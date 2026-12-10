@@ -1,0 +1,54 @@
+# Ready-made apps (`pctl catalog`, Bridge > Launch > Ready-made apps). Each entry is reviewed by hand:
+#
+# * the image is pinned to the digest of its linux/amd64 manifest; `pctl catalog fetch` copies exactly those bytes
+#   (every blob checked against its digest) into this server's own registry, and the app runs from there, so a
+#   changed tag upstream can never change what runs here;
+# * it runs as a numeric non-root user with a read-only root filesystem, no capabilities and only its own named
+#   volumes, like every app on the platform (policy is not relaxed for the catalog);
+# * it starts private (`private = true`): only a browser opened from Bridge reaches it until its first admin
+#   account is claimed and the owner makes it public.
+#
+# Updating an entry means a new tag, a new digest, and a run of the install test that launches it.
+# {host} in an env value is the app's first host name.
+
+[uptime-kuma]
+title = "Uptime Kuma"
+about = "Uptime monitoring for websites and services, with status pages and alerts"
+license = "MIT"
+homepage = "https://github.com/louislam/uptime-kuma"
+image = "ghcr.io/louislam/uptime-kuma"
+tag = "2.5.13-slim-rootless"
+digest = "sha256:095cd15bbd8cb5dee65bdfa52456eabbe0e6b8985341250d6632769b08ba30b2"
+user = "1000:1000"
+port = 3001
+health_path = "/api/entry-page"
+health = ["CMD", "node", "-e", "fetch('http://127.0.0.1:3001/api/entry-page').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+start_period = "120s"
+volumes = { data = "/app/data" }
+tmpfs = ["/tmp:size=64m,uid=1000,gid=1000"]
+env = { UPTIME_KUMA_PORT = "3001", UPTIME_KUMA_HOST = "0.0.0.0" }
+memory = "384m"
+cpus = 0.5
+long_lived = true
+first_step = "Open it from Bridge and create the admin account; then remove private = true to publish its status pages"
+
+[gitea]
+title = "Gitea"
+about = "Git hosting with code review, issues and a package registry"
+license = "MIT"
+homepage = "https://about.gitea.com"
+image = "ghcr.io/go-gitea/gitea"
+tag = "28.4.0-rootless"
+digest = "sha256:0a28ed70ce0509217a48ce8da8d1ed1c8fcabdb54918b5d55540cfc6352a2d12"
+user = "1000:1000"
+port = 3000
+health_path = "/api/healthz"
+health = ["CMD", "curl", "-fsS", "--max-time", "3", "http://127.0.0.1:3000/api/healthz"]
+start_period = "60s"
+volumes = { data = "/var/lib/gitea", config = "/etc/gitea" }
+tmpfs = ["/tmp:size=256m,uid=1000,gid=1000"]
+env = { GITEA__server__ROOT_URL = "https://{host}/", GITEA__server__DOMAIN = "{host}", GITEA__server__DISABLE_SSH = "true", GITEA__database__DB_TYPE = "sqlite3", GITEA__log__MODE = "console" }
+memory = "512m"
+cpus = 1.0
+long_lived = false
+first_step = "Open it from Bridge and finish the installer (SQLite is preset); the first account becomes the administrator"

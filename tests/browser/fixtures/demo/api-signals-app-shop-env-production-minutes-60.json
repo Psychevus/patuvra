@@ -1,0 +1,36 @@
+{
+ "body": {
+  "app": "shop",
+  "current": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+  "env": "production",
+  "minutes": 60,
+  "previous": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+  "releases": {
+   "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c": {
+    "approx": true,
+    "error_rate": 0.0,
+    "errors_5xx": 0,
+    "mean_ms": 8.6,
+    "p50_ms": 7.2,
+    "p95_ms": 19.9,
+    "p99_ms": 42.7,
+    "requests": 11030
+   },
+   "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca": {
+    "approx": true,
+    "error_rate": 0.0,
+    "errors_5xx": 0,
+    "mean_ms": 5.9,
+    "p50_ms": 3.8,
+    "p95_ms": 17.3,
+    "p99_ms": 38.2,
+    "requests": 17071
+   }
+  },
+  "verdict": {
+   "reason": "error rate and p95 within thresholds",
+   "verdict": "ok"
+  }
+ },
+ "status": 200
+}

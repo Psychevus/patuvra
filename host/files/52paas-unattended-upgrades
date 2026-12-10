@@ -1,0 +1,11 @@
+// Installed by host/bootstrap.sh (platform patch policy, docs/runbooks/patching.md):
+// * Ubuntu security updates: daily, automatic (unattended-upgrades default origins).
+// * Docker CE / containerd: NOT here. They restart dockerd, which stalls published traffic for
+//   1-5 s, so they run in the weekly maintenance window (paas-maintenance.timer, Sun 04:30 UTC)
+//   with verification, or immediately with `host/maintenance.sh docker` for an urgent fix.
+// * Reboots are never automatic: doctor reports a pending reboot; the owner schedules it.
+Unattended-Upgrade::Package-Blacklist {
+        "docker-ce$"; "docker-ce-cli$"; "docker-ce-rootless-extras$"; "containerd.io$";
+        "docker-buildx-plugin$"; "docker-compose-plugin$";
+};
+Unattended-Upgrade::Automatic-Reboot "false";

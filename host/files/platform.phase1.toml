@@ -1,0 +1,21 @@
+# Phase 1 (production host, synthetic validation only): no real apps, domains or secrets.
+# Uses a local signed state repo and a loopback-only registry. Replace before onboarding apps.
+[platform]
+domain = "poc.test"                 # RFC 2606 test TLD: never resolvable, never public
+repo_url = "/srv/git/state.git"     # synthetic local repo (Phase 1); GitHub state repo after approval
+repo_branch = "main"
+require_signed_commits = true
+allowed_signers = "/etc/paas/allowed_signers"
+memory_budget = "6g"
+keep_releases = 5
+auto_rollback_window = 1800
+allowed_public_ports = [22]
+notify_url = ""
+
+[policy]
+allowed_registries = ["127.0.0.1:5000/", "ghcr.io/"]
+max_memory = "1g"
+max_cpus = 2.0
+allowed_cap_add = []
+require_healthcheck = true
+auto_apply_max_risk = 4

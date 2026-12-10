@@ -1,0 +1,8 @@
+# Patuvra role-based access to pctl (installed by host/bootstrap.sh, validated with visudo).
+# Authorization is enforced *inside* pctl from SUDO_UID -> group membership:
+#   paas-ops = read, paas-deploy = deploy, paas-admin = admin. No other commands are granted.
+Cmnd_Alias PAAS_PCTL = /usr/local/sbin/pctl, /usr/local/sbin/pctl *
+Defaults!PAAS_PCTL env_reset, !setenv
+%paas-ops    ALL=(root) NOPASSWD: PAAS_PCTL
+%paas-deploy ALL=(root) NOPASSWD: PAAS_PCTL
+%paas-admin  ALL=(root) PAAS_PCTL

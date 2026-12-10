@@ -1,0 +1,23 @@
+[Unit]
+Description=PaaS: build queued app images on this server, each in a throwaway VM, or opted in, a hardened container (build = "server")
+Documentation=file:///opt/platform/docs/autodeploy.md
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# started on demand by autodeploy (systemctl start --no-block); builds every queued request, then exits
+ExecStart=/usr/local/sbin/pctl build work
+TimeoutStartSec=4h
+Nice=10
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+# read-only, not hidden: each repository's read-only deploy key and the SSH aliases live in root's ~/.ssh
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+Environment=DOCKER_CONFIG=/etc/paas/docker
+Environment=HOME=/var/lib/paas

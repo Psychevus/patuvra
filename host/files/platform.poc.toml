@@ -1,0 +1,24 @@
+# pctl configuration for the isolated proof-of-concept VM.
+[platform]
+instance_name = "Test VM"          # this installation's own name (not the software's)
+instance_id = "testvm"
+domain = "poc.test"
+repo_url = "/srv/git/state.git"
+onboarding_local_commit = true      # PoC VM: Bridge launches commit with the synthetic signer
+onboarding_local_paths = ["/opt/platform/poc/apps/"]
+repo_branch = "main"
+require_signed_commits = true
+allowed_signers = "/etc/paas/allowed_signers"
+memory_budget = "1536m"
+keep_releases = 5
+auto_rollback_window = 1800
+allowed_public_ports = [22]
+notify_url = ""
+
+[policy]
+allowed_registries = ["127.0.0.1:5000/", "ghcr.io/"]
+max_memory = "512m"
+max_cpus = 2.0
+allowed_cap_add = []
+require_healthcheck = true
+auto_apply_max_risk = 4

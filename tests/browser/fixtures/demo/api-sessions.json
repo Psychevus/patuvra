@@ -1,0 +1,114 @@
+{
+ "body": {
+  "events": [
+   {
+    "actor": "poc",
+    "event": "console.session",
+    "role": "admin",
+    "ts": "2026-12-10T00:12:58Z"
+   },
+   {
+    "actor": "poc",
+    "event": "console.session",
+    "role": "admin",
+    "ts": "2026-12-10T00:11:27Z"
+   },
+   {
+    "actor": "poc",
+    "event": "console.session",
+    "role": "deploy",
+    "ts": "2026-12-10T00:11:12Z"
+   },
+   {
+    "actor": "poc",
+    "event": "console.session",
+    "role": "read",
+    "ts": "2026-12-10T00:10:59Z"
+   },
+   {
+    "actor": "poc",
+    "event": "console.session",
+    "role": "deploy",
+    "ts": "2026-12-10T00:07:36Z"
+   },
+   {
+    "actor": "poc",
+    "event": "console.session",
+    "role": "read",
+    "ts": "2026-12-10T00:07:36Z"
+   }
+  ],
+  "sessions": [
+   {
+    "created": 1796861578,
+    "current": true,
+    "device": null,
+    "email": null,
+    "expires": 1796904778,
+    "id": "03544f68",
+    "role": "admin",
+    "via": "ssh",
+    "web": false
+   },
+   {
+    "created": 1796861487,
+    "current": false,
+    "device": null,
+    "email": null,
+    "expires": 1796904687,
+    "id": "a074f319",
+    "role": "admin",
+    "via": "ssh",
+    "web": false
+   },
+   {
+    "created": 1796861472,
+    "current": false,
+    "device": null,
+    "email": null,
+    "expires": 1796904672,
+    "id": "1d1b2026",
+    "role": "deploy",
+    "via": "ssh",
+    "web": false
+   },
+   {
+    "created": 1796861459,
+    "current": false,
+    "device": null,
+    "email": null,
+    "expires": 1796904659,
+    "id": "3f0f7010",
+    "role": "read",
+    "via": "ssh",
+    "web": false
+   },
+   {
+    "created": 1796861256,
+    "current": false,
+    "device": null,
+    "email": null,
+    "expires": 1796904456,
+    "id": "b0d4dcca",
+    "role": "read",
+    "via": "ssh",
+    "web": false
+   },
+   {
+    "created": 1796861256,
+    "current": false,
+    "device": null,
+    "email": null,
+    "expires": 1796904456,
+    "id": "fbf609c6",
+    "role": "deploy",
+    "via": "ssh",
+    "web": false
+   }
+  ],
+  "web": {
+   "on": false
+  }
+ },
+ "status": 200
+}

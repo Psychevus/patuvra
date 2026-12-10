@@ -1,0 +1,10 @@
+[Unit]
+Description=PaaS web console (socket-activated, loopback only)
+
+[Socket]
+ListenStream=127.0.0.1:7070
+NoDelay=true
+FileDescriptorName=loopback
+
+[Install]
+WantedBy=sockets.target

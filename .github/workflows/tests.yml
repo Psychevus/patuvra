@@ -1,0 +1,67 @@
+# The checks every change has to pass. No third-party actions beyond checkout, pinned by commit.
+name: tests
+on:
+  push:
+    branches: [main]
+  pull_request:
+permissions:
+  contents: read
+concurrency:
+  group: tests-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  unit:
+    name: unit tests
+    runs-on: ubuntu-24.04            # Python 3.12, as on a supported server
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+      - name: tools some tests use (they skip themselves without them)
+        run: sudo apt-get update -qq && sudo apt-get install -y -qq age openssh-client >/dev/null
+      - name: python3 -m unittest discover -s tests/unit
+        # as root, like pctl itself: some tests set up what an installed host has (a sandbox under /run, a signing
+        # key); signing tests need a clean git configuration
+        run: sudo env GIT_CONFIG_GLOBAL=/dev/null python3 -m unittest discover -s tests/unit
+
+  hygiene:
+    name: publication hygiene
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: no keys, tokens, private addresses or personal identities (files and history)
+        run: python3 tools/publish/hygiene.py --history
+
+  shell:
+    name: shell scripts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+      - name: bash -n and shellcheck (errors)
+        run: |
+          files=$(git ls-files '*.sh' get.sh install.sh | sort -u)
+          for f in $files; do bash -n "$f"; done
+          shellcheck --severity=error $files
+
+  console:
+    name: Bridge without a server
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+      - name: every page renders from the demo fixtures, with no overflow, overlap or script error
+        run: |
+          npm install --no-save --no-audit --no-fund playwright@1 >/dev/null
+          npx playwright install --with-deps chromium >/dev/null
+          node tests/browser/mock_console.js --fixtures tests/browser/fixtures/demo --out "$RUNNER_TEMP/shots"
+          python3 -c "import json,sys; r=json.load(open(sys.argv[1])); bad={k:v for k,v in r.items() if v}; print(json.dumps(bad, indent=1)); sys.exit(1 if bad else 0)" "$RUNNER_TEMP/shots/report.json"

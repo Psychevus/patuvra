@@ -1,0 +1,81 @@
+# Runbook: backup and restore
+
+Configuration: `/etc/paas/backup.env` (root 0600): RESTIC_REPOSITORY, RESTIC_PASSWORD_FILE,
+and for R2: AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY of a token limited to object read/write
+on the backup bucket (no bucket-config permission). The restic password and the age recovery
+identity are also stored offline (password manager). `/etc/paas/keys` is never backed up.
+
+What is backed up: `/var/lib/paas` (release specs, history, routes, metrics), `/etc/paas`
+(minus keys), and every Docker volume labelled `paas.backup=true` (from `[backup] volumes` in
+paas.toml). Databases on Neon/Supabase: nightly `pg_dump` job per app (roadmap, phase 4).
+
+```bash
+pctl backup run            # snapshot (daily via paas-backup.timer, then verify)
+pctl backup verify         # restic check --read-data-subset=10%
+pctl backup restore-test   # restore latest to a temp dir, compare SHA256 manifest
+```
+Restore one volume after data loss (verified in T16):
+```bash
+mp=$(docker volume inspect paas-<app>-<env>-<vol> -f '{{.Mountpoint}}')
+(set -a; . /etc/paas/backup.env; restic snapshots --tag paas)
+(set -a; . /etc/paas/backup.env; restic restore latest --tag paas --include "$mp" --target /)
+```
+Restore is safe to run while the app is up for additive data; stop the app first
+(`docker stop <container>`) for databases or files that are rewritten in place.
+
+## Where backups live, and what that protects (pctl backup status)
+| Destination | Survives | Does not survive |
+|---|---|---|
+| restic REST server on this host (today, PoC target) | accidental deletion of app data, a bad deploy or migration | disk failure, loss of the host, root compromise (root can delete the volume) |
+| Cloudflare R2, bucket-scoped key | + loss of this host | root compromise, unless deletion protection is verified |
+| R2 with time-limited locks per monthly repository, verified | + ransomware on this host (for the lock period) | an attacker with your Cloudflare admin login |
+
+`pctl backup status` classifies the configured repository; doctor says "Backups never leave this
+host" until an off-server target is configured. Append-only on the same host is not ransomware
+protection: root can delete the repository directly.
+
+## The keys a restore needs (never in a backup): recovery kit
+The restic password and the host age identity are excluded from every backup by design. Without an
+offline copy, a lost host means unreadable backups. Create the kit as the owner and copy it off:
+```bash
+sudo pctl recovery-kit --passphrase                       # asks twice on your terminal
+sudo pctl recovery-kit --to ~/.ssh/patuvra_admin.pub      # or: encrypted to your SSH key
+scp root@<host>:/root/patuvra-recovery-kit-<date>.age .   # then delete it on the host
+```
+doctor tracks the key digests: "Restore keys changed since the last recovery kit" (high) after a
+rotation.
+
+## Restore from the vault (no server needed)
+If the server and its local repository are gone, the vault (docs/vault.md) holds the repository and the
+recovery kit, encrypted to the owner's key. On any computer:
+1. `python3 vault_restore.py fetch --chat <id> --identity vault.key --signer <fingerprint> --out restore --check`.
+   Or use `folder <Telegram Desktop export>`, which needs no bot.
+2. Continue below with `RESTIC_REPOSITORY=restore/repo` and `RESTIC_PASSWORD_FILE=restore/kit/keys/restic.pass`.
+
+## Restore drill on a clean machine (poc/backup-drill.sh)
+Fresh VM, no Patuvra installed, only (1) a copy of the repository and (2) a recovery kit:
+full `restic check --read-data`, restore, SHA-256 manifest of protected volumes, the state repository
+history, and decryption of every age-encrypted secret in it. 2026-12-02: all checks ok
+(266 files, 79 state commits, 0 manifest mismatches). With R2 the VM reads the bucket directly.
+
+## Off-server design (R2, approval A7)
+1. Prefer a separate Cloudflare account for backups. The host must never hold an R2 admin token.
+2. **Rolling monthly repositories, time-limited locks** (no permanent locks):
+   * `/etc/paas/backup.env` sets `RESTIC_REPOSITORY_BASE=s3:https://<account>.r2.cloudflarestorage.com/<bucket>`
+     and `RESTIC_EPOCH=monthly`. Each calendar month writes to a fresh repository `epoch-YYYY-MM/`, so a
+     snapshot only references objects uploaded in its own month (the first backup of a month is a full one).
+   * `pctl backup lock-rules --lock-days 45 --months 24` prints the R2 rules: one age-based lock per
+     monthly prefix (`config`, `keys/`, `data/`, `index/`, `snapshots/`), one for `lockprobe/`, and a
+     lifecycle rule that deletes a month after lock days + 35. Apply them once from your computer with
+     an admin token (`wrangler r2 bucket lock set BUCKET --file rules.json`), then regenerate before the
+     printed date. `locks/` is never locked, and there is never a bucket-wide rule.
+   * Bounded storage: at most about (lock days + 35) / 30 full copies plus daily changes. No prune is
+     ever needed. An epoch can still be removed early by you (lift its rule with the admin token), never
+     by the host.
+3. Host token: Object Read & Write limited to the bucket. Connect it in Bridge > Integrations and run
+   "Verify deletion protection" (a delete must be refused with 409).
+4. Escrow off the host: the repository password (the recovery kit), a read-only token, this runbook.
+5. After a suspected compromise: rebuild the host, start NEW repositories with a new password (the old
+   one was known to the host), and let the old months expire on their own.
+Cost: the data is 21 MB today (free tier: 10 GB). At 30 GB with 45-day locks, about 2.6 copies: about
+$1.20 per month (storage $0.015/GB-month, no egress or ingress fees).

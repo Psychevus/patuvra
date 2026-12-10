@@ -1,0 +1,44 @@
+[Unit]
+Description=PaaS web console front (unprivileged HTTP; every API request goes to the broker)
+Requires=paas-console.socket paas-console-broker.socket
+Wants=paas-console-public.socket
+After=paas-console-broker.socket paas-console-public.socket
+
+[Service]
+# Review BR-07: the process that parses HTTP from the tunnel and SSH runs as its own user with no
+# capabilities, no network of its own (it only accepts on the inherited listener and talks to the
+# broker's unix socket), and cannot see tokens, keys, state, home directories or the Docker socket.
+Type=simple
+User=paas-console
+Group=paas-console
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/paas-console-front front --idle 600
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/etc/paas -/var/lib/paas -/run/paas -/var/run/docker.sock -/run/docker.sock -/run/containerd
+MemoryMax=64M
+TasksMax=64
+CPUQuota=50%
+CPUWeight=20

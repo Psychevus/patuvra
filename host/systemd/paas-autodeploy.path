@@ -1,0 +1,10 @@
+[Unit]
+Description=PaaS: run push-to-deploy at once when CI delivers an image or a CI result
+
+[Path]
+# the intake touches this file after each delivered image and each passed CI; the timer stays the fallback
+PathModified=/var/lib/paas-intake/trigger
+Unit=paas-autodeploy.service
+
+[Install]
+WantedBy=paths.target

@@ -1,0 +1,139 @@
+{
+ "body": {
+  "active": {
+   "previous": null,
+   "project": "blog-production-a32e7e5a9096",
+   "release": "a32e7e5a909609443115cd4089a06bee2fe3d39c516c432fea879dd315a08077",
+   "since": "2026-12-09T23:59:56Z",
+   "source": "git:a29bf5f73792"
+  },
+  "app": "blog",
+  "env": "production",
+  "envs": [
+   "production"
+  ],
+  "history": [
+   {
+    "actor": "poc",
+    "project": "blog-production-a32e7e5a9096",
+    "reason": "deploy",
+    "release": "a32e7e5a909609443115cd4089a06bee2fe3d39c516c432fea879dd315a08077",
+    "result": "active",
+    "risk": "medium",
+    "seconds": 3.52,
+    "source": "git:a29bf5f73792",
+    "ts": "2026-12-09T23:59:56Z"
+   },
+   {
+    "actor": "poc",
+    "project": "blog-production-01114e672d2c",
+    "reasons": [
+     "service web: 'privileged' is not allowed",
+     "service web: 'ports' is not allowed"
+    ],
+    "release": "01114e672d2c9d83de751c5aa8befe1da8e838654db12a9ef1d7994e63848d85",
+    "result": "blocked",
+    "ts": "2026-12-10T00:01:53Z"
+   }
+  ],
+  "outside": [],
+  "releases": {
+   "a32e7e5a909609443115cd4089a06bee2fe3d39c516c432fea879dd315a08077": {
+    "app": "blog",
+    "compose": {
+     "networks": {
+      "default": {}
+     },
+     "services": {
+      "web": {
+       "environment": {
+        "APP_NAME": "blog"
+       },
+       "healthcheck": {
+        "interval": "15s",
+        "retries": 3,
+        "start_interval": "1s",
+        "start_period": "3s",
+        "test": [
+         "CMD",
+         "python",
+         "-c",
+         "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"
+        ],
+        "timeout": "3s"
+       },
+       "image": "127.0.0.1:5000/testapp@sha256:cd24a2b13a98b000b530202cdfda4ca7ebeb1d41f56e2660e98601b5008307a3",
+       "networks": {
+        "default": null
+       },
+       "user": "10001:10001"
+      }
+     }
+    },
+    "env": "production",
+    "env_config": {
+     "_env": "production",
+     "cpus": 0.25,
+     "drain_seconds": 1,
+     "enabled": true,
+     "hosts": [
+      "blog.example.com"
+     ],
+     "memory": "96m",
+     "pids": 256,
+     "preview": false,
+     "read_only": true,
+     "secrets": null,
+     "secrets_for": [
+      "web"
+     ],
+     "strategy": "blue-green",
+     "wait_timeout": 90
+    },
+    "meta": {
+     "backup_volumes": [],
+     "health_path": "/healthz",
+     "port": 8080,
+     "route_service": "web"
+    },
+    "project": "blog-production-a32e7e5a9096",
+    "release": "a32e7e5a909609443115cd4089a06bee2fe3d39c516c432fea879dd315a08077",
+    "render": 2,
+    "secrets_sha256": null,
+    "violations": []
+   }
+  },
+  "secrets_count": 0,
+  "status": {
+   "app": "blog",
+   "containers": [
+    {
+     "cpu": {
+      "limit_cpus": 0.25,
+      "periods": 1050,
+      "throttled": 760,
+      "throttled_usec": 50742884
+     },
+     "health": "healthy",
+     "healthcheck": {
+      "every_s": 15,
+      "interpreter": "python"
+     },
+     "memory": 12374016,
+     "name": "blog-production-a32e7e5a9096-web-1",
+     "restarts": 0,
+     "state": "running"
+    }
+   ],
+   "env": "production",
+   "hosts": [
+    "blog.example.com"
+   ],
+   "pending": null,
+   "release": "a32e7e5a909609443115cd4089a06bee2fe3d39c516c432fea879dd315a08077",
+   "since": "2026-12-09T23:59:56Z",
+   "source": "git:a29bf5f73792"
+  }
+ },
+ "status": 200
+}

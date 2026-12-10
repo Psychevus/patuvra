@@ -1,0 +1,42 @@
+{
+ "body": {
+  "apps": [
+   {
+    "about": "Uptime monitoring for websites and services, with status pages and alerts",
+    "digest": "sha256:095cd15bbd8cb5dee65bdfa52456eabbe0e6b8985341250d6632769b08ba30b2",
+    "error": null,
+    "first_step": "Open it from Bridge and create the admin account; then remove private = true to publish its status pages",
+    "homepage": "https://github.com/louislam/uptime-kuma",
+    "id": "uptime-kuma",
+    "image": "127.0.0.1:5000/catalog/uptime-kuma@sha256:095cd15bbd8cb5dee65bdfa52456eabbe0e6b8985341250d6632769b08ba30b2",
+    "license": "MIT",
+    "memory": "384m",
+    "progress": null,
+    "size": 185634430,
+    "state": "ready",
+    "title": "Uptime Kuma",
+    "upstream": "ghcr.io/louislam/uptime-kuma:2.5.13-slim-rootless",
+    "version": "2.5.13-slim-rootless"
+   },
+   {
+    "about": "Git hosting with code review, issues and a package registry",
+    "digest": "sha256:0a28ed70ce0509217a48ce8da8d1ed1c8fcabdb54918b5d55540cfc6352a2d12",
+    "error": null,
+    "first_step": "Open it from Bridge and finish the installer (SQLite is preset); the first account becomes the administrator",
+    "homepage": "https://about.gitea.com",
+    "id": "gitea",
+    "image": null,
+    "license": "MIT",
+    "memory": "512m",
+    "progress": null,
+    "size": null,
+    "state": "not fetched",
+    "title": "Gitea",
+    "upstream": "ghcr.io/go-gitea/gitea:28.4.0-rootless",
+    "version": "28.4.0-rootless"
+   }
+  ],
+  "schema": "paas.catalog/v1"
+ },
+ "status": 200
+}

@@ -1,0 +1,8 @@
+[Unit]
+Description=Patuvra maintenance window: Docker CE upgrade with verification
+After=docker.service network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/lib/patuvra/maintenance.sh docker --if-pending
+TimeoutStartSec=30min
+Nice=5

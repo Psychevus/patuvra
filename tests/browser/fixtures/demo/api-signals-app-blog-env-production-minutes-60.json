@@ -1,0 +1,12 @@
+{
+ "body": {
+  "app": "blog",
+  "current": "a32e7e5a909609443115cd4089a06bee2fe3d39c516c432fea879dd315a08077",
+  "env": "production",
+  "minutes": 60,
+  "previous": null,
+  "releases": {},
+  "verdict": null
+ },
+ "status": 200
+}

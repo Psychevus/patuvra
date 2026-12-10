@@ -1,0 +1,32 @@
+[Unit]
+Description=PaaS route address watcher (re-addresses live routes when Docker restarts a container)
+Requires=docker.service
+After=docker.service
+
+[Service]
+# One sleeping Python process reading Docker's event stream; on a relevant event it runs
+# `pctl routes refresh`, which only rewrites the address of the release already being served.
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/paas-routewatch
+Restart=always
+RestartSec=2
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+Environment=PAAS_SANDBOXED=1
+MemoryMax=96M
+CPUWeight=20
+
+[Install]
+WantedBy=multi-user.target

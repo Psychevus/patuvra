@@ -1,0 +1,78 @@
+# Push-to-deploy, the GitHub half (the server half: `pctl autodeploy`, docs/autodeploy.md).
+#
+# Each push to the branch builds the image here, hands it to the server and follows the deploy:
+#   build (cached) -> deliver (only layers the server lacks) -> wait for CI -> staging -> production
+# Each environment shows as a GitHub deployment with its URL, and the run's summary has the whole story.
+#
+# No secret anywhere. The job proves who it is with GitHub's own identity token (id-token: write): GitHub signs it,
+# it lives a few minutes, and it names this repository, branch and commit. The server accepts images only from its
+# connected repository's deploy branch, labelled with that commit, and deploys only the branch head.
+#
+# Setup: copy this file to .github/workflows/deploy.yml and ship.py to .github/deploy/ship.py, then set the env
+# below. The server side is a few lines in the app's paas.toml ([autodeploy]).
+#
+# Browser-visible build variables (NEXT_PUBLIC_*, VITE_*, ...): with `build_env = true` in [autodeploy] the server
+# hands them over, as its last environment runs them, and the build gets them as the BuildKit secret `buildenv`
+# (never a layer, never the repository). Read them in the Dockerfile's build step:
+#   RUN --mount=type=secret,id=buildenv,required=false \
+#       set -a && if [ -s /run/secrets/buildenv ]; then . /run/secrets/buildenv; fi && set +a && npm run build
+name: Deploy
+on:
+  push:
+    branches: [main]
+  workflow_dispatch: {}
+permissions:
+  contents: read
+  id-token: write       # GitHub's identity token: the server's only proof that this job may deploy
+  actions: read         # wait for CI on this commit
+  deployments: write    # show each environment as a GitHub deployment
+concurrency:
+  group: deploy-${{ github.ref }}
+  cancel-in-progress: true          # a newer push supersedes an older build
+env:
+  DEPLOY_URL: https://panel.example.com   # the server's public address
+  DOCKERFILE: Dockerfile                  # a <Dockerfile>.dockerignore next to it applies
+  CI_WORKFLOW: ci.yml                     # must pass before the deploy; empty: no CI gate
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - id: src
+        run: echo "tree=$(git rev-parse 'HEAD^{tree}')" >> "$GITHUB_OUTPUT"
+      - name: Build variables
+        run: python3 .github/deploy/ship.py build-env "$RUNNER_TEMP/build.env"
+      - uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+      - name: Build
+        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
+        with:
+          context: .
+          file: ${{ env.DOCKERFILE }}
+          platforms: linux/amd64
+          provenance: false
+          sbom: false
+          build-args: |
+            REVISION=${{ github.sha }}
+          secret-files: |
+            buildenv=${{ runner.temp }}/build.env
+          labels: |
+            paas.tree=${{ steps.src.outputs.tree }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+          cache-from: type=gha,scope=deploy
+          cache-to: type=gha,scope=deploy,mode=max
+          outputs: type=oci,dest=${{ runner.temp }}/image.tar,compression=zstd,compression-level=3,force-compression=true
+      - name: Deliver
+        run: python3 .github/deploy/ship.py push "$RUNNER_TEMP/image.tar"
+      - name: Wait for CI
+        if: env.CI_WORKFLOW != ''
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/deploy/ship.py wait-ci "$CI_WORKFLOW"
+      - name: Deploy
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: python3 .github/deploy/ship.py watch

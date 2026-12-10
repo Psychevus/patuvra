@@ -1,0 +1,25 @@
+[Unit]
+Description=PaaS: push-to-deploy (a new image built by CI for an app's branch head)
+Requires=docker.service
+After=docker.service paas-boot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pctl autodeploy run
+
+TimeoutStartSec=45min
+Nice=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+# a deploy that adds a database binding seals the new role's password under /etc/paas/services/<service>/roles
+ReadWritePaths=/etc/paas/services
+# read-only, not hidden: each repository's read-only deploy key and the SSH aliases live in root's ~/.ssh,
+# and the state-commit signing key may live under /root (gitops_status names it)
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+Environment=DOCKER_CONFIG=/etc/paas/docker
+Environment=HOME=/var/lib/paas

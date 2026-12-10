@@ -1,0 +1,8 @@
+[Unit]
+Description=PaaS weekly maintenance window (Sun 04:30 UTC)
+[Timer]
+OnCalendar=Sun *-*-* 04:30:00 UTC
+RandomizedDelaySec=10min
+Persistent=true
+[Install]
+WantedBy=timers.target

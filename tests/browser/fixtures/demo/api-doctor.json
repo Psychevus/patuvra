@@ -1,0 +1,184 @@
+{
+ "body": {
+  "findings": [
+   {
+    "actions": [
+     {
+      "command": "systemctl start paas-reconcile.timer paas-watchdog.timer paas-metrics.timer paas-backup.timer paas-audit.timer paas-maintenance.timer paas-vault.timer",
+      "risk": "changes-state",
+      "why": ""
+     }
+    ],
+    "hypotheses": [
+     {
+      "confidence": "medium",
+      "text": "Stopped by hand, or paused by an acceptance run that did not finish"
+     }
+    ],
+    "observations": [
+     "paas-reconcile.timer is not active",
+     "paas-watchdog.timer is not active",
+     "paas-metrics.timer is not active",
+     "paas-backup.timer is not active",
+     "paas-audit.timer is not active",
+     "paas-maintenance.timer is not active",
+     "paas-vault.timer is not active"
+    ],
+    "severity": "medium",
+    "subject": "platform",
+    "title": "Some background jobs are off: reconcile, watchdog, metrics, backup, audit, maintenance, vault"
+   },
+   {
+    "actions": [
+     {
+      "command": "replace allowed_signers with your own SSH signing key (approval A9)",
+      "risk": "changes-state",
+      "why": "owner"
+     }
+    ],
+    "hypotheses": [
+     {
+      "confidence": "high",
+      "text": "Expected for the synthetic test signer; real signers keep their key off the host"
+     }
+    ],
+    "observations": [
+     "the private key of allowed signer platform-ci (SHA256:EOPx8rRMweKEF...) is at /etc/paas/keys/poc-signing",
+     "root on this host can therefore produce commits that reconcile accepts"
+    ],
+    "severity": "medium",
+    "subject": "platform",
+    "title": "Desired state can be signed on this host (platform-ci)"
+   },
+   {
+    "actions": [
+     {
+      "command": "connect Cloudflare R2 in Bridge > Integrations",
+      "risk": "changes-state",
+      "why": "owner approval (A7)"
+     }
+    ],
+    "hypotheses": [
+     {
+      "confidence": "high",
+      "text": "Fine for synthetic workloads; real data needs an off-server copy with deletion protection"
+     }
+    ],
+    "observations": [
+     "repository: restic REST server at 127.0.0.1",
+     "not protected against: disk failure or loss of this host",
+     "not protected against: root compromise or ransomware (root can delete the repository)"
+    ],
+    "severity": "medium",
+    "subject": "platform",
+    "title": "Backups never leave this host"
+   },
+   {
+    "actions": [
+     {
+      "command": "sudo pctl recovery-kit --passphrase",
+      "risk": "safe",
+      "why": "owner: then copy the file off the host"
+     },
+     {
+      "command": "sudo pctl recovery-kit --to ~/.ssh/<your key>.pub",
+      "risk": "safe",
+      "why": "encrypt to your SSH key instead"
+     }
+    ],
+    "hypotheses": [],
+    "observations": [
+     "the restic password and the host age identity are never part of a backup (by design)",
+     "if this host is lost, every backup is unreadable without an offline copy of them"
+    ],
+    "severity": "medium",
+    "subject": "platform",
+    "title": "The keys that unlock the backups exist only on this host"
+   },
+   {
+    "actions": [
+     {
+      "command": "schedule a reboot in a quiet hour (owner): containers come back via paas-boot",
+      "risk": "changes-state",
+      "why": "owner"
+     }
+    ],
+    "hypotheses": [],
+    "observations": [
+     "since 2026-12-10T00:10:22Z: dbus dbus",
+     "kernel and libc security fixes are installed but not running until a reboot"
+    ],
+    "severity": "low",
+    "subject": "platform",
+    "title": "Reboot pending for 0 day(s)"
+   },
+   {
+    "actions": [
+     {
+      "command": "move the state repository to GitHub (approval A5)",
+      "risk": "changes-state",
+      "why": "owner"
+     }
+    ],
+    "hypotheses": [],
+    "observations": [
+     "platform.repo_url is a local path: a lost host loses the history of desired state (it is in the backups)"
+    ],
+    "severity": "low",
+    "subject": "platform",
+    "title": "Desired state comes from a local repository on this host"
+   },
+   {
+    "actions": [
+     {
+      "command": "fix the app's files in Git and push, then: pctl reconcile",
+      "risk": "safe",
+      "why": ""
+     }
+    ],
+    "hypotheses": [],
+    "observations": [
+     "commit eb86567b83c8, 2026-12-10T00:05:53Z: worker/production: blocked: host(s) ['shop.example.com'] already owned by shop/production",
+     "the running release is unchanged; reconcile retries every run and reports this once per commit"
+    ],
+    "severity": "medium",
+    "subject": "worker/production",
+    "title": "worker/production: the desired state in Git cannot be applied"
+   },
+   {
+    "actions": [
+     {
+      "command": "fix the app's files in Git and push, then: pctl reconcile",
+      "risk": "safe",
+      "why": ""
+     }
+    ],
+    "hypotheses": [],
+    "observations": [
+     "commit eb86567b83c8, 2026-12-10T00:05:54Z: worker/staging: release 2625f40861ab failed at prepare (will retry): secrets scope mismatch: file is bound to 'shop/production', expected 'worker/staging'",
+     "the running release is unchanged; reconcile retries every run and reports this once per commit"
+    ],
+    "severity": "medium",
+    "subject": "worker/staging",
+    "title": "worker/staging: the desired state in Git cannot be applied"
+   },
+   {
+    "actions": [
+     {
+      "command": "pctl net --probe",
+      "risk": "safe",
+      "why": "large transfers (TLS, git, image pulls) may hang: check that ICMP 'packet too big' is not filtered"
+     }
+    ],
+    "hypotheses": [],
+    "observations": [
+     "1500-byte packets with don't-fragment set were lost (path-MTU black hole?)"
+    ],
+    "severity": "medium",
+    "subject": "platform",
+    "title": "Full-size IPv6 packets do not pass"
+   }
+  ]
+ },
+ "status": 200
+}

@@ -1,0 +1,68 @@
+# Patuvra manifest TEMPLATE for nextjs-realistic. The integrator adapts it before use:
+#   * image: Patuvra policy wants <allowed registry>/<repo>@sha256:<digest> (ghcr.io by default)
+#     for every service, so IMAGE_PLACEHOLDER and postgres:16-alpine both need replacing.
+#   * no ${...} interpolation (pctl rejects it): APP_VERSION is a literal set per build.
+#   * pctl's override adds limits, logging, no-new-privileges, cap_drop ALL, init and the
+#     /tmp tmpfs, and currently forces stop_grace_period to 10s (see README).
+#
+# WARNING (db): pctl runs every release as its own Compose project. With the default
+# blue-green strategy the new release starts its own "db" container on the SAME named volume
+# while the old release's "db" is still running: two postmasters on one data directory can
+# corrupt it. Before switching releases with this file, either move Postgres out of the
+# release (a separate long-lived service/app) or use strategy = "recreate" (gives up
+# zero-downtime switching). See README "Integration notes".
+services:
+  web:
+    image: IMAGE_PLACEHOLDER
+    user: "10001:10001"
+    read_only: true
+    tmpfs: ["/tmp"]          # .next/cache -> /tmp/next-cache inside the image
+    init: true               # forwards SIGTERM, reaps zombies (pctl sets this too)
+    environment:
+      APP_VERSION: "v1"      # literal; must differ between the two releases of a switch test
+      PORT: "3000"
+      # RELEASE_ID: "..."    # pctl does not inject this today; /api/healthz then says "unknown"
+      # SHUTDOWN_TIMEOUT_MS: "25000"
+      # DATABASE_URL is NOT set here: it arrives as /run/secrets/DATABASE_URL (paas.toml secrets)
+    depends_on:
+      db:
+        condition: service_healthy
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:3000/api/healthz',{signal:AbortSignal.timeout(2500)}).then(r=>process.exit(r.ok?0:1),()=>process.exit(1))"]
+      interval: 15s
+      start_interval: 1s     # fast detection while starting, cheap afterwards
+      start_period: 30s      # migrations + Next.js start
+      timeout: 3s
+      retries: 3
+    stop_grace_period: 30s   # > the app's 25 s drain
+
+  db:
+    image: postgres:16-alpine
+    user: "70:70"            # the image's postgres uid; Patuvra requires a numeric non-root uid
+    read_only: true
+    tmpfs: ["/tmp", "/var/run/postgresql"]   # socket + lock file; data lives on the volume
+    environment:
+      POSTGRES_USER: app
+      POSTGRES_DB: app
+      # Test fixture: no password. Patuvra hands secrets only to services that share one uid
+      # (web is 10001, postgres is 70), so POSTGRES_PASSWORD_FILE cannot come from the same
+      # secrets file. The db is reachable only on this release's private network (only "web"
+      # joins the proxy network). For a password, run Postgres outside the release.
+      POSTGRES_HOST_AUTH_METHOD: trust
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      # TCP, so it stays red while the entrypoint's socket-only init server is running
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "app", "-d", "app"]
+      interval: 10s
+      start_interval: 1s
+      start_period: 30s
+      timeout: 3s
+      retries: 5
+    stop_grace_period: 30s
+
+volumes:
+  # Plain named volume (pctl rejects volume options and paas.* labels in compose). The backup
+  # label comes from paas.toml `[backup] volumes = ["pgdata"]`: pctl creates the volume as
+  # paas.<app>.<env>.pgdata with label paas.backup=true, which the daily restic backup picks up.
+  pgdata: {}

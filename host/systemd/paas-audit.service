@@ -1,0 +1,23 @@
+[Unit]
+Description=PaaS: security exposure audit
+Requires=docker.service
+After=docker.service paas-boot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pctl audit
+
+TimeoutStartSec=30min
+Nice=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+# read-only: the audit refreshes the signer facts the sandboxed console reads (review BR-04)
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+Environment=DOCKER_CONFIG=/etc/paas/docker
+Environment=HOME=/var/lib/paas
+Environment="GIT_SSH_COMMAND=ssh -i /etc/paas/keys/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/paas/ssh_known_hosts -o StrictHostKeyChecking=yes"

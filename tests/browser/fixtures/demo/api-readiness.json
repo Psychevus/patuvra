@@ -1,0 +1,79 @@
+{
+ "body": {
+  "items": [
+   {
+    "action": "private state repo on GitHub + your SSH signing key (A5, A9)",
+    "detail": "repository: local path; signers: platform-ci (key on host)",
+    "id": "signing",
+    "label": "Desired state is signed off this host",
+    "ok": false
+   },
+   {
+    "action": null,
+    "detail": "on",
+    "id": "reconcile",
+    "label": "Automatic reconcile is running",
+    "ok": true
+   },
+   {
+    "action": "connect Cloudflare R2 (A7)",
+    "detail": "restic REST server at 127.0.0.1",
+    "id": "offsite",
+    "label": "Backups leave this host",
+    "ok": false
+   },
+   {
+    "action": "R2 time-limited bucket locks per monthly repository (pctl backup lock-rules) + Verify deletion protection",
+    "detail": "deletion protection not verified",
+    "id": "immutable",
+    "label": "Backups cannot be deleted from this host",
+    "ok": false
+   },
+   {
+    "action": "sudo pctl recovery-kit --passphrase, then copy it off the host",
+    "detail": "no current recovery kit",
+    "id": "escrow",
+    "label": "Restore keys are escrowed off this host",
+    "ok": false
+   },
+   {
+    "action": "poc/backup-drill.sh",
+    "detail": "last drill never",
+    "id": "drill",
+    "label": "A restore was proven on a clean machine",
+    "ok": false
+   },
+   {
+    "action": "Integrations > Platform domain: plan, apply, verify (or, without Cloudflare: sudo pctl ingress --apply)",
+    "detail": "no platform domain yet",
+    "id": "edge",
+    "label": "Apps reachable on a domain without open ports",
+    "ok": false
+   },
+   {
+    "action": "apply the platform domain, then verify; or pctl access web setup",
+    "detail": "not verified",
+    "id": "access",
+    "label": "Bridge behind your login (verified from outside)",
+    "ok": false
+   },
+   {
+    "action": null,
+    "detail": "root on /dev/vda1",
+    "id": "disk",
+    "label": "Fast disk (virtio)",
+    "ok": true
+   },
+   {
+    "action": "host/ssh-access.sh install-keys <your.pub>",
+    "detail": "0 key(s) for root",
+    "id": "ssh",
+    "label": "Your SSH key is installed",
+    "ok": false
+   }
+  ],
+  "ready": 2,
+  "total": 10
+ },
+ "status": 200
+}

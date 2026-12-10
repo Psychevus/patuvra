@@ -1,0 +1,136 @@
+{
+ "body": {
+  "backup": {
+   "configured": true,
+   "keys_changed_since_kit": false,
+   "keys_escrowed": false,
+   "last_drill": null,
+   "last_restore_test": {
+    "checked": 4,
+    "mismatched": 0,
+    "ok": true,
+    "ts": "2026-12-10T00:07:34Z"
+   },
+   "last_run": {
+    "bytes": 1074668473,
+    "files": 161,
+    "ok": true,
+    "seconds": 1.7,
+    "snapshot": "873fa26768fdf6eeb1c0cbfedaefd1d9042a383e39814cff2ffad8ed790d761f",
+    "ts": "2026-12-10T00:07:33Z"
+   },
+   "last_verify": {
+    "ok": true,
+    "read_data_subset": "10%",
+    "ts": "2026-12-10T00:04:25Z"
+   },
+   "offsite_copy": null,
+   "protected_volumes": 3,
+   "recovery_kit": null,
+   "target": {
+    "does_not_protect_against": [
+     "disk failure or loss of this host",
+     "root compromise or ransomware (root can delete the repository)"
+    ],
+    "endpoint": "127.0.0.1",
+    "kind": "rest",
+    "protects_against": [
+     "accidental deletion of app data",
+     "a bad deploy or migration that corrupts volumes"
+    ],
+    "provider": "restic REST server",
+    "where": "this host"
+   }
+  },
+  "levels": [
+   {
+    "from": "restic snapshots (this host) + recovery kit",
+    "id": "config",
+    "missing": "a recovery kit (the backup keys)",
+    "name": "Platform configuration",
+    "ok": false,
+    "proven": false,
+    "what": "/etc/paas (without keys), platform state, routes, release history"
+   },
+   {
+    "from": "local repository, included in the backups",
+    "id": "repository",
+    "missing": "an off-server copy: GitHub state repository (A5) or off-server backups",
+    "name": "Desired state (GitOps repository)",
+    "ok": true,
+    "proven": false,
+    "what": "apps, environments, encrypted secrets, history"
+   },
+   {
+    "from": "restic snapshots + SHA-256 manifest",
+    "id": "data",
+    "missing": "off-server copies (R2)",
+    "name": "Application data",
+    "ok": true,
+    "proven": false,
+    "what": "3 volume(s) labelled for backup; managed databases use their provider's restore"
+   },
+   {
+    "from": "platform bundle + recovery kit + off-server backups",
+    "id": "full",
+    "missing": "off-server backups + recovery kit + a timed drill on a second machine",
+    "name": "Complete infrastructure",
+    "ok": false,
+    "proven": false,
+    "what": "new machine -> bootstrap -> keys from the kit -> restore -> reconcile"
+   }
+  ],
+  "snapshots": [
+   {
+    "id": "34883023",
+    "paths": 5,
+    "time": "2026-12-10T00:04:23Z"
+   },
+   {
+    "id": "873fa267",
+    "paths": 5,
+    "time": "2026-12-10T00:07:32Z"
+   }
+  ],
+  "survives_host_loss": false,
+  "vault": {
+   "age": "1.3.2",
+   "bytes": 0,
+   "challenge": null,
+   "channel": null,
+   "channel_title": null,
+   "cleanup": [],
+   "configured": false,
+   "connected": false,
+   "experimental": true,
+   "failures": 0,
+   "files": 0,
+   "forecast": null,
+   "fresh": false,
+   "generation": null,
+   "include_kit": true,
+   "index": null,
+   "last_check": null,
+   "last_full_check": null,
+   "last_package": null,
+   "last_proof": null,
+   "last_push": null,
+   "latest_snapshot": null,
+   "manifest": null,
+   "mode": null,
+   "next": [
+    "create a bot and a private channel, then: pctl vault connect (docs/vault.md)",
+    "add your age public key: pctl vault recipient add age1... --label laptop"
+   ],
+   "orphans": 0,
+   "provider": "telegram",
+   "recipients": [],
+   "retired": [],
+   "signer": null,
+   "synced_at": null,
+   "volumes": 0
+  },
+  "verdict": "Not yet: the backups exist only on this server"
+ },
+ "status": 200
+}

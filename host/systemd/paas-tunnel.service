@@ -1,0 +1,51 @@
+[Unit]
+Description=PaaS edge tunnel (cloudflared: outbound only, no open ports; runs without Docker)
+After=network-online.target paas-edge.socket
+Wants=network-online.target
+ConditionPathExists=/etc/paas/keys/tunnel/token
+
+[Service]
+# A plain service, not a container: a dockerd restart replaced the former `docker run` connector and
+# dropped every public connection (measured). The binary is extracted from the digest-pinned image and
+# verified before every start (root pre-step); the connector itself runs as a throw-away user with no
+# capabilities and reads its token through a systemd credential.
+ExecStartPre=+/usr/local/sbin/pctl edge tunnel-binary
+ExecStart=/usr/local/lib/paas/cloudflared tunnel --no-autoupdate --metrics 127.0.0.1:20241 run --token-file %d/token
+LoadCredential=token:/etc/paas/keys/tunnel/token
+DynamicUser=yes
+# a name of its own: a dynamic user named after the unit collides with the static paas-tunnel group
+# ("User or group with specified name already exists", 217/USER)
+User=paas-cloudflared
+# may open the console's tunnel-only socket (/run/paas-console-public/http.sock), nothing else
+SupplementaryGroups=paas-tunnel
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+UMask=0077
+MemoryMax=128M
+TasksMax=128
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

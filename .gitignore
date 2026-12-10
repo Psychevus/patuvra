@@ -1,0 +1,13 @@
+__pycache__/
+*.pyc
+.venv/
+node_modules/
+.next/
+*.age
+*.agekey
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+/out/

@@ -1,0 +1,5 @@
+# Scripts and units run on Linux: keep their line endings as LF even when the tree is checked out on Windows.
+* text=auto eol=lf
+*.png binary
+*.ico binary
+*.woff2 binary

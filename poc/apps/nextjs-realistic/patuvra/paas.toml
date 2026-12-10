@@ -1,0 +1,24 @@
+# Deployment intent for nextjs-realistic (TEMPLATE; pctl reads this, Compose ignores it).
+name = "nextjs-realistic"
+route_service = "web"
+port = 3000
+health_path = "/api/healthz"
+
+[defaults]
+memory = "512m"      # per container: Next.js ~150 MB RSS, Postgres shared_buffers 128 MB
+cpus = 1.0
+wait_timeout = 120   # db start + migrations + Next.js start must be healthy within this
+# After the switch the old release keeps serving its in-flight requests for drain_seconds,
+# then gets SIGTERM. A stream started before the switch completes if it ends within
+# drain_seconds + the stop grace period (pctl: 10 s today). Allowed range 0..60.
+drain_seconds = 20
+# strategy = "recreate"   # see the db WARNING in compose.yaml
+
+[env.production]
+hosts = ["nextjs-realistic.poc.test"]
+# One key per file under /run/secrets, e.g. DATABASE_URL=postgres://app@db:5432/app
+# (pctl secrets encrypt --scope nextjs-realistic/production ...). Delivered to route_service only.
+secrets = "secrets.production.env.age"
+
+[backup]
+volumes = ["pgdata"]   # pctl labels this volume paas.backup=true

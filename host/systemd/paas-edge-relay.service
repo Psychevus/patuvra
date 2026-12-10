@@ -1,0 +1,42 @@
+[Unit]
+Description=PaaS front-door relay: 127.0.0.1:8080 -> the proxy's unix socket
+Documentation=man:systemd-socket-proxyd(8)
+Requires=paas-edge.socket
+After=paas-edge.socket
+
+[Service]
+# Byte relay only (splice), no parsing. It runs with no network at all (PrivateNetwork): it gets the
+# accepted TCP connections from the socket unit and reaches the proxy through a filesystem socket
+# that only the proxy's group (paas-edge = the proxy's gid under userns-remap) may open.
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=4096 /run/paas-edge/http.sock
+DynamicUser=yes
+SupplementaryGroups=paas-edge
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+CapabilityBoundingSet=
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+LimitNOFILE=16384
+MemoryMax=64M
+TasksMax=16
+Restart=always
+RestartSec=1

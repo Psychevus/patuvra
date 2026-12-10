@@ -1,0 +1,26 @@
+# pctl configuration template for the production host. Review every value before use.
+[platform]
+# instance_name = "My platform"        # how THIS installation names itself (Bridge, recovery kit, cloud resources)
+# instance_id = "my-platform"          # slug for resource names (tunnel, Access apps, GitHub App); default from instance_name
+# organization = ""                    # optional owner organisation shown in the console
+domain = "example.com"                      # TODO: your Cloudflare zone
+repo_url = "git@github.com:OWNER/platform-state.git"  # read-only deploy key
+repo_branch = "main"
+require_signed_commits = true
+allowed_signers = "/etc/paas/allowed_signers"
+memory_budget = "7g"                        # admission-control budget for app containers
+keep_releases = 5
+# build_isolation = "container"       # builds on a server without KVM: a hardened container instead of the build VM;
+                                      # weaker isolation (docs/autodeploy.md), then run: sudo pctl build setup
+auto_rollback_window = 1800
+allowed_public_ports = [22]                 # web traffic arrives through the tunnel, or through `pctl ingress` (which
+                                            # manages direct_https, acme_email and its two ports itself)
+notify_url = ""                             # set with: pctl notify --set https://ntfy.sh/<private-topic>
+
+[policy]
+allowed_registries = ["ghcr.io/OWNER/"]
+max_memory = "1g"
+max_cpus = 2.0
+allowed_cap_add = []
+require_healthcheck = true
+auto_apply_max_risk = 4

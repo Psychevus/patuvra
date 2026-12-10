@@ -1,0 +1,21 @@
+## Patuvra audit trail (ADR-0009). Query: ausearch -k exec -ts today -i --format text | tail
+# Commands started from login sessions (SSH, console). Daemons, timers and container healthchecks
+# have no login uid, so they are not recorded.
+-a always,exit -F arch=b64 -S execve -F auid>=0 -F auid!=unset -k exec
+-a always,exit -F arch=b32 -S execve -F auid>=0 -F auid!=unset -k exec
+# security-relevant configuration and code
+-w /etc/ssh/ -p wa -k ssh
+-w /root/.ssh/ -p wa -k ssh
+-w /etc/sudoers -p wa -k sudo
+-w /etc/sudoers.d/ -p wa -k sudo
+-w /etc/passwd -p wa -k identity
+-w /etc/group -p wa -k identity
+-w /etc/shadow -p wa -k identity
+-w /etc/ufw/ -p wa -k firewall
+-w /etc/docker/ -p wa -k docker
+-w /etc/paas/ -p wa -k paas
+-w /etc/systemd/system/ -p wa -k systemd
+-w /usr/local/lib/patuvra/ -p wa -k patuvra
+-w /usr/local/sbin/ -p wa -k patuvra
+-w /etc/audit/ -p wa -k audit
+-w /usr/local/share/patuvra/ -p wa -k patuvra

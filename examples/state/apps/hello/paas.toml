@@ -1,0 +1,28 @@
+# Deployment intent for app "hello" (pctl reads this; Compose ignores it).
+name = "hello"
+route_service = "web"
+port = 8080
+health_path = "/healthz"
+
+[defaults]
+memory = "128m"
+cpus = 0.5
+pids = 128
+drain_seconds = 2
+wait_timeout = 30   # a release must be healthy within 30 s or it is rejected
+
+[env.production]
+hosts = ["hello.poc.test"]
+secrets = "secrets.production.env.age"
+
+[env.staging]
+hosts = ["hello-staging.poc.test"]
+memory = "96m"
+
+# template for pull-request previews (apps/hello/previews/pr-<n>.toml)
+[env.preview]
+memory = "96m"
+cpus = 0.25
+
+[backup]
+volumes = ["data"]

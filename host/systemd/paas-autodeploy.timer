@@ -1,0 +1,10 @@
+[Unit]
+Description=PaaS: push-to-deploy (timer)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=60s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

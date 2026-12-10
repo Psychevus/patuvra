@@ -1,0 +1,17 @@
+[Unit]
+Description=PaaS web console, tunnel-only listener (Cloudflare Access always required)
+
+[Socket]
+# Only the tunnel connector (group paas-tunnel) can open this socket. Requests accepted here are marked
+# "tunnel" by the front, so the broker requires a verified Access identity no matter what the Host or
+# Cloudflare headers say. 127.0.0.1:7070 (paas-console.socket) stays the SSH/loopback recovery path.
+ListenStream=/run/paas-console-public/http.sock
+SocketUser=root
+SocketGroup=paas-tunnel
+SocketMode=0660
+DirectoryMode=0755
+FileDescriptorName=tunnel
+Service=paas-console.service
+
+[Install]
+WantedBy=sockets.target

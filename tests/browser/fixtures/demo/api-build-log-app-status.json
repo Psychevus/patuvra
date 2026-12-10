@@ -1,0 +1,9 @@
+{
+ "body": {
+  "app": "status",
+  "build": null,
+  "log": "",
+  "running": false
+ },
+ "status": 200
+}

@@ -1,0 +1,9 @@
+# Every change is reviewed by the maintainers. Security-critical paths are listed on their own so that a later
+# split of maintainers keeps them under review.
+*                       @Psychevus
+/pctl/                  @Psychevus
+/host/                  @Psychevus
+/install.sh             @Psychevus
+/get.sh                 @Psychevus
+/release-signers        @Psychevus
+/.github/               @Psychevus

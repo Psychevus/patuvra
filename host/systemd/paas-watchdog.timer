@@ -1,0 +1,10 @@
+[Unit]
+Description=PaaS: policy-driven self-healing (timer)
+
+[Timer]
+OnBootSec=3min
+OnUnitActiveSec=30s
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

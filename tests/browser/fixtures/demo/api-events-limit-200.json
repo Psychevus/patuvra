@@ -1,0 +1,923 @@
+{
+ "body": {
+  "events": [
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "risk": "medium",
+    "seconds": 3.09,
+    "secrets": 2,
+    "ts": "2026-12-09T23:59:50Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "staging",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "68e4af4f2cd298cd5216c13e3c805da462b42d91ddb74641ed73f8f3a8443bd2",
+    "risk": "low",
+    "seconds": 3.02,
+    "secrets": 0,
+    "ts": "2026-12-09T23:59:53Z"
+   },
+   {
+    "actor": "poc",
+    "app": "blog",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "a32e7e5a909609443115cd4089a06bee2fe3d39c516c432fea879dd315a08077",
+    "risk": "medium",
+    "seconds": 3.52,
+    "secrets": 0,
+    "ts": "2026-12-09T23:59:57Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "risk": "low",
+    "seconds": 6.47,
+    "secrets": 2,
+    "ts": "2026-12-10T00:00:08Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "staging",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "7190718b73d8ea8e8baf6271fb85068bc7562222d4006b744d38049b2e0d85d7",
+    "risk": "low",
+    "seconds": 6.49,
+    "secrets": 0,
+    "ts": "2026-12-10T00:00:14Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "error": "268ee5459_default Creating \n Network shop-production-11a268ee5459_default Created \n Container shop-production-11a268ee5459-web-1 Creating \n Container shop-production-11a268ee5459-web-1 Created \n Container shop-production-11a268ee5459-web-1 Starting \n Container shop-production-11a268ee5459-web-1 Started \n Container shop-production-11a268ee5459-web-1 Waiting \napplication not healthy after 30s\n",
+    "event": "deploy.failed",
+    "release": "11a268ee5459664622b7c5d243c5a99d10daaa7f9d875291ffd449ec957722ac",
+    "restored": null,
+    "stage": "health",
+    "ts": "2026-12-10T00:00:58Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "commit": "115cd5e7c39b",
+    "env": "production",
+    "error": "shop/production: release 11a268ee5459 failed at health; previous release keeps serving",
+    "event": "deploy.failed",
+    "hint": "the running release is unchanged; fix the files in Git and push",
+    "stage": "desired-state",
+    "ts": "2026-12-10T00:00:58Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "staging",
+    "error": " shop-staging-580fe3a1e1c4_default Creating \n Network shop-staging-580fe3a1e1c4_default Created \n Container shop-staging-580fe3a1e1c4-web-1 Creating \n Container shop-staging-580fe3a1e1c4-web-1 Created \n Container shop-staging-580fe3a1e1c4-web-1 Starting \n Container shop-staging-580fe3a1e1c4-web-1 Started \n Container shop-staging-580fe3a1e1c4-web-1 Waiting \napplication not healthy after 30s\n",
+    "event": "deploy.failed",
+    "release": "580fe3a1e1c408db06b40c0a159c415fb9d0ec679c6125c5b2f967ee471f7085",
+    "restored": null,
+    "stage": "health",
+    "ts": "2026-12-10T00:01:29Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "commit": "115cd5e7c39b",
+    "env": "staging",
+    "error": "shop/staging: release 580fe3a1e1c4 failed at health; previous release keeps serving",
+    "event": "deploy.failed",
+    "hint": "the running release is unchanged; fix the files in Git and push",
+    "stage": "desired-state",
+    "ts": "2026-12-10T00:01:29Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "rollback:manual",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "risk": "low",
+    "seconds": 6.7,
+    "secrets": 2,
+    "ts": "2026-12-10T00:01:39Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "risk": "low",
+    "seconds": 5.96,
+    "secrets": 2,
+    "ts": "2026-12-10T00:01:51Z"
+   },
+   {
+    "actor": "poc",
+    "commit": "db1247da65e7",
+    "event": "deploy.failed",
+    "reason": "not SSH-signed by an allowed signer",
+    "stage": "signature",
+    "ts": "2026-12-10T00:01:52Z"
+   },
+   {
+    "actor": "poc",
+    "app": "blog",
+    "env": "production",
+    "event": "deploy.failed",
+    "reasons": [
+     "service web: 'privileged' is not allowed",
+     "service web: 'ports' is not allowed"
+    ],
+    "release": "01114e672d2c9d83de751c5aa8befe1da8e838654db12a9ef1d7994e63848d85",
+    "stage": "policy",
+    "ts": "2026-12-10T00:01:53Z"
+   },
+   {
+    "actor": "poc",
+    "app": "blog",
+    "commit": "94ae55449f4e",
+    "env": "production",
+    "error": "blog/production: blocked: service web: 'privileged' is not allowed; service web: 'ports' is not allowed",
+    "event": "deploy.failed",
+    "hint": "the running release is unchanged; fix the files in Git and push",
+    "stage": "desired-state",
+    "ts": "2026-12-10T00:01:53Z"
+   },
+   {
+    "changes": [
+     "shop/production: upstream 172.30.1.4:8080 -> 172.30.1.3:8080"
+    ],
+    "event": "routes.refreshed",
+    "ts": "2026-12-10T00:02:10Z"
+   },
+   {
+    "changes": [
+     "shop/production: upstream 172.30.1.3:8080 -> shop-production-84d7ebffc8dd-web-1:8080"
+    ],
+    "event": "routes.refreshed",
+    "ts": "2026-12-10T00:03:25Z"
+   },
+   {
+    "changes": [
+     "shop/production: upstream shop-production-84d7ebffc8dd-web-1:8080 -> 172.30.1.3:8080"
+    ],
+    "event": "routes.refreshed",
+    "ts": "2026-12-10T00:03:26Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "rollback.auto",
+    "reason": "shop-production-84d7ebffc8dd-web-1 starting after 3 restarts in 60 min",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "ts": "2026-12-10T00:03:26Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "rollback:watchdog",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "risk": "low",
+    "seconds": 5.22,
+    "secrets": 2,
+    "ts": "2026-12-10T00:03:32Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "risk": "low",
+    "seconds": 5.56,
+    "secrets": 2,
+    "ts": "2026-12-10T00:03:38Z"
+   },
+   {
+    "actor": "poc",
+    "event": "host.profiled",
+    "flush_p50_ms": 2.907,
+    "queue_scaling": 6.5,
+    "read_qd1_iops": 7181,
+    "safe_budget_mb": 1792,
+    "ts": "2026-12-10T00:03:50Z"
+   },
+   {
+    "actor": "poc",
+    "detail": "implicit 8080/tcp -> 0.0.0.0:9998",
+    "event": "audit.violation",
+    "kind": "public_port",
+    "severity": "high",
+    "ts": "2026-12-10T00:03:55Z"
+   },
+   {
+    "actor": "poc",
+    "detail": "rogue 8080/tcp -> 0.0.0.0:9999",
+    "event": "audit.violation",
+    "kind": "public_port",
+    "severity": "high",
+    "ts": "2026-12-10T00:03:55Z"
+   },
+   {
+    "actor": "poc",
+    "detail": "implicit 8080/tcp -> 0.0.0.0:9998",
+    "event": "doctor.finding",
+    "first": "2026-12-10T00:03:58Z",
+    "next": "pctl audit",
+    "severity": "high",
+    "subject": "platform",
+    "title": "Security: public port",
+    "ts": "2026-12-10T00:03:58Z"
+   },
+   {
+    "actor": "poc",
+    "bytes": 874273,
+    "event": "backup.succeeded",
+    "files": 112,
+    "paths": 5,
+    "seconds": 0.8,
+    "snapshot": "3488302362d12324360459e72560a292d42b2af160e4237a93beeee2265e1cc5",
+    "ts": "2026-12-10T00:04:24Z"
+   },
+   {
+    "actor": "poc",
+    "checked": 3,
+    "event": "backup.restore_test",
+    "manifest_restored": true,
+    "mismatched": 0,
+    "ok": true,
+    "ts": "2026-12-10T00:04:25Z"
+   },
+   {
+    "actor": "poc",
+    "event": "backup.verify",
+    "stage": "verify",
+    "ts": "2026-12-10T00:04:25Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "rollback:manual",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "risk": "low",
+    "seconds": 5.29,
+    "secrets": 2,
+    "ts": "2026-12-10T00:04:36Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "risk": "low",
+    "seconds": 5.31,
+    "secrets": 2,
+    "ts": "2026-12-10T00:04:41Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "error": "127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused\nError response from daemon: Get \"http://127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused\nError response from daemon: Get \"http://127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused",
+    "event": "deploy.failed",
+    "release": "e81ee6c36b5c7f7f32f8f0eb6abeff7915159c29085fc6b83be77130921fc0dc",
+    "retry_at": "2026-12-10T00:05:42Z",
+    "stage": "pull",
+    "ts": "2026-12-10T00:04:42Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "commit": "553872ebaa79",
+    "env": "production",
+    "error": "shop/production: release e81ee6c36b5c failed at pull (will retry): 127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused\nError response from daemon: Get \"http://127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused\nError response from daemon: Get \"http://127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused",
+    "event": "deploy.failed",
+    "hint": "the running release is unchanged; fix the files in Git and push",
+    "stage": "desired-state",
+    "ts": "2026-12-10T00:04:42Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "staging",
+    "error": "127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused\nError response from daemon: Get \"http://127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused\nError response from daemon: Get \"http://127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused",
+    "event": "deploy.failed",
+    "release": "a832551becb7b40350ecb58f8e8ee2375709a06dba6e08043f4fee5f9a9b898e",
+    "retry_at": "2026-12-10T00:05:43Z",
+    "stage": "pull",
+    "ts": "2026-12-10T00:04:43Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "commit": "553872ebaa79",
+    "env": "staging",
+    "error": "shop/staging: release a832551becb7 failed at pull (will retry): 127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused\nError response from daemon: Get \"http://127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused\nError response from daemon: Get \"http://127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused",
+    "event": "deploy.failed",
+    "hint": "the running release is unchanged; fix the files in Git and push",
+    "stage": "desired-state",
+    "ts": "2026-12-10T00:04:43Z"
+   },
+   {
+    "changes": [
+     "shop/production: upstream 172.30.1.3:8080 -> shop-production-84d7ebffc8dd-web-1:8080"
+    ],
+    "event": "routes.refreshed",
+    "ts": "2026-12-10T00:04:45Z"
+   },
+   {
+    "actor": "poc",
+    "changes": [
+     "shop/production: upstream shop-production-84d7ebffc8dd-web-1:8080 -> 172.30.1.3:8080"
+    ],
+    "event": "routes.refreshed",
+    "ts": "2026-12-10T00:04:45Z"
+   },
+   {
+    "actor": "poc",
+    "event": "doctor.resolved",
+    "since": "2026-12-10T00:03:58Z",
+    "title": "Security: public port",
+    "ts": "2026-12-10T00:04:47Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "pr-7",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "d75f06455e5f05843d8f0e16bb0ec4c032ba95b3fcfdde22b1ba425136ad56e8",
+    "risk": "low",
+    "seconds": 3.58,
+    "secrets": 0,
+    "ts": "2026-12-10T00:04:51Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "pr-7",
+    "event": "destroyed",
+    "purge_volumes": true,
+    "ts": "2026-12-10T00:04:53Z"
+   },
+   {
+    "actor": "poc",
+    "app": "worker",
+    "env": "production",
+    "event": "deploy.failed",
+    "reasons": [
+     "host(s) ['shop.example.com'] already owned by shop/production"
+    ],
+    "release": "afe7d94db031334829c569c59f9cfdfffe48ee6f801951710e089e7a787d6cdd",
+    "stage": "policy",
+    "ts": "2026-12-10T00:05:53Z"
+   },
+   {
+    "actor": "poc",
+    "app": "worker",
+    "commit": "eb86567b83c8",
+    "env": "production",
+    "error": "worker/production: blocked: host(s) ['shop.example.com'] already owned by shop/production",
+    "event": "deploy.failed",
+    "hint": "the running release is unchanged; fix the files in Git and push",
+    "stage": "desired-state",
+    "ts": "2026-12-10T00:05:53Z"
+   },
+   {
+    "actor": "poc",
+    "app": "worker",
+    "env": "staging",
+    "error": "secrets scope mismatch: file is bound to 'shop/production', expected 'worker/staging'",
+    "event": "deploy.failed",
+    "release": "2625f40861ab8cc65d7fd55e9d19d864c88138776a5dc3dde7b2e752cab6633e",
+    "retry_at": "2026-12-10T00:06:53Z",
+    "stage": "prepare",
+    "ts": "2026-12-10T00:05:53Z"
+   },
+   {
+    "actor": "poc",
+    "app": "worker",
+    "commit": "eb86567b83c8",
+    "env": "staging",
+    "error": "worker/staging: release 2625f40861ab failed at prepare (will retry): secrets scope mismatch: file is bound to 'shop/production', expected 'worker/staging'",
+    "event": "deploy.failed",
+    "hint": "the running release is unchanged; fix the files in Git and push",
+    "stage": "desired-state",
+    "ts": "2026-12-10T00:05:54Z"
+   },
+   {
+    "actor": "poc",
+    "commit": "35dafd22cd15",
+    "event": "deploy.failed",
+    "last": "883891087afd",
+    "stage": "history",
+    "ts": "2026-12-10T00:05:54Z"
+   },
+   {
+    "action": "shop/production: rolled back interrupted deploy of ea2129ba41c1 (phase starting)",
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.recovered",
+    "phase": "starting",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "ts": "2026-12-10T00:06:24Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "risk": "low",
+    "seconds": 5.6,
+    "secrets": 2,
+    "ts": "2026-12-10T00:06:31Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "staging",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "68e4af4f2cd298cd5216c13e3c805da462b42d91ddb74641ed73f8f3a8443bd2",
+    "risk": "low",
+    "seconds": 5.06,
+    "secrets": 0,
+    "ts": "2026-12-10T00:06:36Z"
+   },
+   {
+    "action": "shop/production: completed interrupted switch to healthy 84d7ebffc8dd",
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.recovered",
+    "phase": "switching",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "ts": "2026-12-10T00:06:40Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "staging",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "7190718b73d8ea8e8baf6271fb85068bc7562222d4006b744d38049b2e0d85d7",
+    "risk": "low",
+    "seconds": 5.4,
+    "secrets": 0,
+    "ts": "2026-12-10T00:06:46Z"
+   },
+   {
+    "action": "shop/production: finished committed deploy of ea2129ba41c1",
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.recovered",
+    "phase": "committed",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "ts": "2026-12-10T00:06:50Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "staging",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "68e4af4f2cd298cd5216c13e3c805da462b42d91ddb74641ed73f8f3a8443bd2",
+    "risk": "low",
+    "seconds": 4.88,
+    "secrets": 0,
+    "ts": "2026-12-10T00:06:56Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "rollback:manual",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "risk": "low",
+    "seconds": 6.35,
+    "secrets": 2,
+    "ts": "2026-12-10T00:07:13Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "risk": "low",
+    "seconds": 6.6,
+    "secrets": 2,
+    "ts": "2026-12-10T00:07:20Z"
+   },
+   {
+    "actor": "poc",
+    "bytes": 1074668473,
+    "event": "backup.succeeded",
+    "files": 161,
+    "paths": 5,
+    "seconds": 1.7,
+    "snapshot": "873fa26768fdf6eeb1c0cbfedaefd1d9042a383e39814cff2ffad8ed790d761f",
+    "ts": "2026-12-10T00:07:33Z"
+   },
+   {
+    "actor": "poc",
+    "checked": 4,
+    "event": "backup.restore_test",
+    "manifest_restored": true,
+    "mismatched": 0,
+    "ok": true,
+    "ts": "2026-12-10T00:07:34Z"
+   },
+   {
+    "actor": "poc",
+    "event": "console.session",
+    "role": "read",
+    "ts": "2026-12-10T00:07:36Z"
+   },
+   {
+    "actor": "poc",
+    "event": "console.session",
+    "role": "deploy",
+    "ts": "2026-12-10T00:07:36Z"
+   },
+   {
+    "actor": "console:fbf609c6",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "rollback:console",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "risk": "low",
+    "seconds": 5.67,
+    "secrets": 2,
+    "ts": "2026-12-10T00:07:43Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "risk": "low",
+    "seconds": 5.62,
+    "secrets": 2,
+    "ts": "2026-12-10T00:07:49Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "by": "mcp:admin",
+    "env": "production",
+    "event": "action.requested",
+    "id": "91f99c122d",
+    "kind": "rollback",
+    "ts": "2026-12-10T00:07:49Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "action.confirmed",
+    "id": "91f99c122d",
+    "kind": "rollback",
+    "requested_by": "mcp:admin",
+    "ts": "2026-12-10T00:07:50Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "rollback:confirmed:mcp:admin",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "risk": "low",
+    "seconds": 5.4,
+    "secrets": 2,
+    "ts": "2026-12-10T00:07:55Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "risk": "low",
+    "seconds": 5.12,
+    "secrets": 2,
+    "ts": "2026-12-10T00:08:01Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "rollback:manual",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "risk": "low",
+    "seconds": 6.49,
+    "secrets": 2,
+    "ts": "2026-12-10T00:08:11Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "risk": "low",
+    "seconds": 6.54,
+    "secrets": 2,
+    "ts": "2026-12-10T00:08:21Z"
+   },
+   {
+    "actor": "poc",
+    "by": "poc",
+    "event": "service.created",
+    "kind": "postgres",
+    "memory": "160m",
+    "service": "t36pg",
+    "ts": "2026-12-10T00:08:41Z",
+    "version": "17.12"
+   },
+   {
+    "actor": "poc",
+    "by": "poc",
+    "event": "service.created",
+    "kind": "valkey",
+    "memory": "48m",
+    "service": "t36vk",
+    "ts": "2026-12-10T00:08:55Z",
+    "version": "8.1.12"
+   },
+   {
+    "actor": "poc",
+    "app": "api",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "00ea4dfa2c048d8865c8ad083c9b9b96860d111745ccac84adbce6ffd9361573",
+    "risk": "medium",
+    "seconds": 3.68,
+    "secrets": 2,
+    "ts": "2026-12-10T00:08:59Z"
+   },
+   {
+    "actor": "poc",
+    "bytes": 437520,
+    "databases": 1,
+    "event": "service.backup",
+    "seconds": 2.0,
+    "service": "t36pg",
+    "ts": "2026-12-10T00:09:27Z"
+   },
+   {
+    "actor": "poc",
+    "bytes": 2164,
+    "databases": 1,
+    "event": "service.backup",
+    "seconds": 6.3,
+    "service": "t36vk",
+    "ts": "2026-12-10T00:09:33Z"
+   },
+   {
+    "actor": "poc",
+    "backup": "2026-12-10T00:09:27Z",
+    "by": "poc",
+    "databases": 1,
+    "event": "service.drill",
+    "ok": true,
+    "proved": [
+     "restored",
+     "bytes",
+     "content",
+     "schema",
+     "sequences",
+     "roles",
+     "app-login",
+     "app-checks"
+    ],
+    "seconds": 4.5,
+    "service": "t36pg",
+    "ts": "2026-12-10T00:09:38Z"
+   },
+   {
+    "actor": "poc",
+    "backup": "2026-12-10T00:09:33Z",
+    "by": "poc",
+    "databases": 1,
+    "event": "service.drill",
+    "ok": true,
+    "proved": [
+     "restored",
+     "bytes",
+     "counts"
+    ],
+    "seconds": 2.1,
+    "service": "t36vk",
+    "ts": "2026-12-10T00:09:40Z"
+   },
+   {
+    "actor": "poc",
+    "backup": "2026-12-10T00:09:27Z",
+    "by": "poc",
+    "databases": 1,
+    "event": "service.drill",
+    "ok": false,
+    "proved": [],
+    "seconds": 5.4,
+    "service": "t36pg",
+    "ts": "2026-12-10T00:09:46Z"
+   },
+   {
+    "actor": "poc",
+    "app": "api",
+    "env": "production",
+    "event": "destroyed",
+    "purge_volumes": false,
+    "ts": "2026-12-10T00:09:48Z"
+   },
+   {
+    "actor": "poc",
+    "by": "poc",
+    "event": "service.deleted",
+    "network_removed": true,
+    "purge": true,
+    "service": "t36pg",
+    "ts": "2026-12-10T00:09:49Z",
+    "volume_kept": false
+   },
+   {
+    "actor": "poc",
+    "by": "poc",
+    "event": "service.deleted",
+    "network_removed": true,
+    "purge": true,
+    "service": "t36vk",
+    "ts": "2026-12-10T00:09:49Z",
+    "volume_kept": false
+   },
+   {
+    "actor": "poc",
+    "by": "poc",
+    "event": "service.created",
+    "kind": "postgres",
+    "memory": "256m",
+    "service": "main",
+    "ts": "2026-12-10T00:10:47Z",
+    "version": "17.12"
+   },
+   {
+    "actor": "poc",
+    "bytes": 150336,
+    "databases": 1,
+    "event": "service.backup",
+    "seconds": 2.0,
+    "service": "main",
+    "ts": "2026-12-10T00:10:49Z"
+   },
+   {
+    "actor": "poc",
+    "backup": "2026-12-10T00:10:49Z",
+    "by": "poc",
+    "databases": 1,
+    "event": "service.drill",
+    "ok": true,
+    "proved": [
+     "restored",
+     "bytes",
+     "content",
+     "schema",
+     "sequences",
+     "roles"
+    ],
+    "seconds": 4.4,
+    "service": "main",
+    "ts": "2026-12-10T00:10:54Z"
+   },
+   {
+    "actor": "poc",
+    "event": "console.session",
+    "role": "read",
+    "ts": "2026-12-10T00:10:59Z"
+   },
+   {
+    "actor": "poc",
+    "event": "console.session",
+    "role": "deploy",
+    "ts": "2026-12-10T00:11:12Z"
+   },
+   {
+    "actor": "console:1d1b2026",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "rollback:console",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "risk": "low",
+    "seconds": 5.4,
+    "secrets": 2,
+    "ts": "2026-12-10T00:11:20Z"
+   },
+   {
+    "actor": "poc",
+    "app": "shop",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "risk": "low",
+    "seconds": 5.3,
+    "secrets": 2,
+    "ts": "2026-12-10T00:11:27Z"
+   },
+   {
+    "actor": "poc",
+    "event": "console.session",
+    "role": "admin",
+    "ts": "2026-12-10T00:11:27Z"
+   },
+   {
+    "actor": "console:a074f319",
+    "app": "uptime-kuma",
+    "by": "console:a074f319",
+    "event": "catalog.fetch_started",
+    "ts": "2026-12-10T00:11:32Z"
+   },
+   {
+    "app": "uptime-kuma",
+    "bytes": 185634430,
+    "digest": "sha256:095cd15bbd8cb5dee65bdfa52456eabbe0e6b8985341250d6632769b08ba30b2",
+    "event": "catalog.fetched",
+    "ts": "2026-12-10T00:11:43Z"
+   },
+   {
+    "by": "console:a074f319",
+    "event": "onboarding.analyzed",
+    "framework": "catalog",
+    "source": "catalog:uptime-kuma",
+    "ts": "2026-12-10T00:11:44Z"
+   },
+   {
+    "app": "status",
+    "by": "console:a074f319",
+    "commit": "dbedfe9c9a2a",
+    "env": "production",
+    "event": "onboarding.launched",
+    "ts": "2026-12-10T00:11:45Z"
+   },
+   {
+    "app": "status",
+    "env": "production",
+    "event": "deploy.succeeded",
+    "reason": "deploy",
+    "release": "550bd2013cc08282668a802391318d860ee0376127959993e01aab7894e41b8a",
+    "risk": "medium",
+    "seconds": 25.72,
+    "secrets": 0,
+    "ts": "2026-12-10T00:12:11Z"
+   },
+   {
+    "actor": "poc",
+    "event": "console.session",
+    "role": "admin",
+    "ts": "2026-12-10T00:12:58Z"
+   }
+  ]
+ },
+ "status": 200
+}

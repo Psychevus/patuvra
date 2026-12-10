@@ -1,0 +1,12 @@
+{
+ "body": {
+  "app": "shop",
+  "current": "68e4af4f2cd298cd5216c13e3c805da462b42d91ddb74641ed73f8f3a8443bd2",
+  "env": "staging",
+  "minutes": 60,
+  "previous": "7190718b73d8ea8e8baf6271fb85068bc7562222d4006b744d38049b2e0d85d7",
+  "releases": {},
+  "verdict": null
+ },
+ "status": 200
+}

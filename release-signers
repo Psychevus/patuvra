@@ -1,0 +1,10 @@
+# Release keys: the SSH keys whose signatures on release tags (vX.Y.Z) this project vouches for.
+# Format: git's allowed signers file (one "principal key-type key" line per key). See docs/upgrade.md.
+#
+# install.sh copies this list to /etc/paas/release_signers on a first install; `install.sh --upgrade` verifies the
+# next release against that copy, never against the keys a new release brings along. A changed list is taken over
+# only from a release that the trusted keys signed, so keys rotate through a signed release.
+#
+#
+# The Patuvra release key (Ed25519, kept offline by the maintainer), added 2026-12-10.
+patuvra-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOnsxekh/tWLi66zEto1fW/LUgifiGhLq2EDlREGsv0l

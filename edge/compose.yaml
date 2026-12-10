@@ -1,0 +1,52 @@
+# Edge layer: Caddy (router). The tunnel connector is a systemd service (paas-tunnel.service), not a
+# container, so a dockerd restart cannot drop public connections.
+# Platform component - installed to /etc/paas/edge/compose.yaml by host/bootstrap.sh.
+# Images are pinned by digest; update via PR like any other change.
+name: paas-edge
+services:
+  caddy:
+    image: docker.io/library/caddy:2-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    command: ["caddy", "run", "--config", "/etc/caddy/caddy.json"]
+    # dedicated uid (host uid 110100 with userns-remap): never shared with app containers,
+    # which must run as other non-root uids (policy). Owns only the admin socket directory.
+    user: "10100:10100"
+    restart: unless-stopped
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: ["no-new-privileges:true"]
+    tmpfs: ["/tmp", "/data:uid=10100,gid=10100,mode=0700", "/config:uid=10100,gid=10100,mode=0700"]
+    environment:
+      XDG_DATA_HOME: /data
+      XDG_CONFIG_HOME: /config
+    volumes:
+      - /var/lib/paas/caddy/caddy.json:/etc/caddy/caddy.json:ro
+      - /run/paas/caddy-admin:/run/caddy-admin
+      - /var/lib/paas/www:/srv/www:ro
+      - /var/lib/paas/caddy/live:/srv/live:ro      # per-route upstream/release files: zero-reload switches
+      - /run/paas-edge:/run/edge                   # front-door socket (http.sock), owned by the proxy uid
+      - /var/log/paas-edge:/var/log/edge           # access log written directly (never through dockerd)
+    # No published port: the front door is paas-edge.socket (127.0.0.1:8080, held by systemd) relayed to
+    # the unix socket mounted above, so it does not depend on Docker's port publishing, which disappears for
+    # ~0.6 s on every dockerd restart. The proxy listens on no Docker network at all.
+    networks: [edge]
+    labels: { paas.platform: "true" }
+    mem_limit: 128m
+    memswap_limit: 128m
+    pids_limit: 256
+    # (local health listener) Caddy binds a new SO_REUSEPORT listener on every config load and closes the old one; this
+    # (per-netns) sysctl hands connections still queued on the old socket to the new listener
+    # instead of resetting them (rare resets seen once during switches under concurrent load).
+    sysctls: { net.ipv4.tcp_migrate_req: 1 }
+    logging: { driver: journald, options: { tag: paas/edge/caddy } }
+    healthcheck:
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/__paas/health"]
+      interval: 10s
+      timeout: 3s
+      retries: 3
+      start_period: 5s
+
+networks:
+  edge:
+    name: paas-edge
+    external: true
+

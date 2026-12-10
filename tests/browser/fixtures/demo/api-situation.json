@@ -1,0 +1,708 @@
+{
+ "body": {
+  "actions": [
+   {
+    "because": "Backups exist only on this server",
+    "do": "connect off-site storage (R2) and run a backup there",
+    "owner": true,
+    "runbook": "docs/runbooks/backup-restore.md"
+   },
+   {
+    "because": "Backup keys exist only on this server",
+    "do": "pctl recovery-kit --to <your age public key>, store it off the server",
+    "owner": true,
+    "runbook": null
+   },
+   {
+    "because": "The next reboot starts software this machine has never booted",
+    "do": "reboot in a planned window with the provider's console open, then confirm services return",
+    "owner": true,
+    "runbook": "docs/runbooks/patching.md"
+   }
+  ],
+  "affected": [],
+  "age_s": 120,
+  "caveats": [],
+  "changed": [
+   {
+    "count": 1,
+    "kind": "service",
+    "nodes": [
+     "postgres main"
+    ],
+    "title": "service main created",
+    "ts": "2026-12-10T00:10:47Z"
+   },
+   {
+    "count": 1,
+    "kind": "packages",
+    "nodes": [
+     "Operating system"
+    ],
+    "title": "92 packages installed and upgraded",
+    "ts": "2026-12-10T00:10:16Z"
+   },
+   {
+    "count": 1,
+    "kind": "service",
+    "nodes": [
+     "t36pg"
+    ],
+    "title": "temporary service t36pg (lived 1 min)",
+    "ts": "2026-12-10T00:09:49Z"
+   },
+   {
+    "count": 1,
+    "kind": "service",
+    "nodes": [
+     "t36vk"
+    ],
+    "title": "temporary service t36vk (lived under a minute)",
+    "ts": "2026-12-10T00:09:49Z"
+   },
+   {
+    "count": 1,
+    "kind": "removed",
+    "nodes": [
+     "api/production"
+    ],
+    "title": "api/production removed",
+    "ts": "2026-12-10T00:09:48Z"
+   },
+   {
+    "count": 1,
+    "kind": "deploy",
+    "nodes": [
+     "api/production"
+    ],
+    "title": "api/production deployed 00ea4dfa",
+    "ts": "2026-12-10T00:08:59Z"
+   },
+   {
+    "count": 4,
+    "kind": "deploy",
+    "nodes": [
+     "shop/production"
+    ],
+    "title": "shop/production deployed ea2129ba (x4)",
+    "ts": "2026-12-10T00:08:21Z"
+   },
+   {
+    "count": 1,
+    "kind": "action",
+    "nodes": [
+     "shop/production"
+    ],
+    "title": "operator confirmed rollback of shop/production",
+    "ts": "2026-12-10T00:07:50Z"
+   },
+   {
+    "count": 4,
+    "kind": "deploy",
+    "nodes": [
+     "shop/production"
+    ],
+    "title": "shop/production deployed ea2129ba (x4)",
+    "ts": "2026-12-10T00:07:49Z"
+   },
+   {
+    "count": 1,
+    "kind": "deploy",
+    "nodes": [
+     "shop/staging"
+    ],
+    "title": "shop/staging deployed 68e4af4f",
+    "ts": "2026-12-10T00:06:56Z"
+   },
+   {
+    "count": 1,
+    "kind": "deploy",
+    "nodes": [
+     "shop/production"
+    ],
+    "title": "shop/production recovered after a failed deploy",
+    "ts": "2026-12-10T00:06:50Z"
+   },
+   {
+    "count": 1,
+    "kind": "deploy",
+    "nodes": [
+     "shop/staging"
+    ],
+    "title": "shop/staging deployed 7190718b",
+    "ts": "2026-12-10T00:06:46Z"
+   }
+  ],
+  "changed_total": 53,
+  "graph": {
+   "edges": [
+    {
+     "from": "net:host",
+     "group": null,
+     "to": "net:v4",
+     "when": "serving"
+    },
+    {
+     "from": "net:host",
+     "group": null,
+     "to": "net:v6",
+     "when": "serving"
+    },
+    {
+     "from": "net:v4",
+     "group": "ssh",
+     "to": "access:ssh",
+     "when": "serving"
+    },
+    {
+     "from": "net:v6",
+     "group": "ssh",
+     "to": "access:ssh",
+     "when": "serving"
+    },
+    {
+     "from": "host:boot",
+     "group": null,
+     "to": "access:ssh",
+     "when": "on_restart"
+    },
+    {
+     "from": "host:os",
+     "group": null,
+     "to": "access:ssh",
+     "when": "on_restart"
+    },
+    {
+     "from": "host:disk",
+     "group": null,
+     "to": "host:docker",
+     "when": "serving"
+    },
+    {
+     "from": "host:boot",
+     "group": null,
+     "to": "host:docker",
+     "when": "on_restart"
+    },
+    {
+     "from": "host:os",
+     "group": null,
+     "to": "host:docker",
+     "when": "on_restart"
+    },
+    {
+     "from": "host:docker",
+     "group": null,
+     "to": "edge:proxy",
+     "when": "serving"
+    },
+    {
+     "from": "net:v4",
+     "group": "reach",
+     "to": "ext:github.com",
+     "when": "serving"
+    },
+    {
+     "from": "net:v4",
+     "group": "reach",
+     "to": "ext:ghcr.io",
+     "when": "serving"
+    },
+    {
+     "from": "net:v4",
+     "group": "reach",
+     "to": "ext:registry-1.docker.io",
+     "when": "serving"
+    },
+    {
+     "from": "net:v6",
+     "group": "reach",
+     "to": "ext:registry-1.docker.io",
+     "when": "serving"
+    },
+    {
+     "from": "net:v4",
+     "group": "reach",
+     "to": "ext:r2.cloudflarestorage.com",
+     "when": "serving"
+    },
+    {
+     "from": "net:v6",
+     "group": "reach",
+     "to": "ext:r2.cloudflarestorage.com",
+     "when": "serving"
+    },
+    {
+     "from": "net:v4",
+     "group": "reach",
+     "to": "ext:api.cloudflare.com",
+     "when": "serving"
+    },
+    {
+     "from": "net:v6",
+     "group": "reach",
+     "to": "ext:api.cloudflare.com",
+     "when": "serving"
+    },
+    {
+     "from": "net:v4",
+     "group": "reach",
+     "to": "ext:archive.ubuntu.com",
+     "when": "serving"
+    },
+    {
+     "from": "net:v6",
+     "group": "reach",
+     "to": "ext:archive.ubuntu.com",
+     "when": "serving"
+    },
+    {
+     "from": "host:docker",
+     "group": null,
+     "to": "plat:reconcile",
+     "when": "on_deploy"
+    },
+    {
+     "from": "host:disk",
+     "group": null,
+     "to": "plat:backups",
+     "when": "serving"
+    },
+    {
+     "from": "plat:keys",
+     "group": null,
+     "to": "plat:backups",
+     "when": "on_recovery"
+    },
+    {
+     "from": "host:docker",
+     "group": null,
+     "to": "svc:main",
+     "when": "serving"
+    },
+    {
+     "from": "host:disk",
+     "group": null,
+     "to": "svc:main",
+     "when": "serving"
+    },
+    {
+     "from": "plat:backups",
+     "group": null,
+     "to": "svc:main",
+     "when": "on_recovery"
+    },
+    {
+     "from": "host:docker",
+     "group": null,
+     "to": "app:shop/production",
+     "when": "serving"
+    },
+    {
+     "from": "edge:proxy",
+     "group": null,
+     "to": "app:shop/production",
+     "when": "serving"
+    },
+    {
+     "from": "plat:reconcile",
+     "group": null,
+     "to": "app:shop/production",
+     "when": "on_deploy"
+    },
+    {
+     "from": "host:docker",
+     "group": null,
+     "to": "app:shop/staging",
+     "when": "serving"
+    },
+    {
+     "from": "edge:proxy",
+     "group": null,
+     "to": "app:shop/staging",
+     "when": "serving"
+    },
+    {
+     "from": "plat:reconcile",
+     "group": null,
+     "to": "app:shop/staging",
+     "when": "on_deploy"
+    },
+    {
+     "from": "host:docker",
+     "group": null,
+     "to": "app:blog/production",
+     "when": "serving"
+    },
+    {
+     "from": "edge:proxy",
+     "group": null,
+     "to": "app:blog/production",
+     "when": "serving"
+    },
+    {
+     "from": "plat:reconcile",
+     "group": null,
+     "to": "app:blog/production",
+     "when": "on_deploy"
+    }
+   ],
+   "nodes": [
+    {
+     "detail": "18% used",
+     "id": "host:disk",
+     "kind": "host",
+     "label": "Disk",
+     "state": "ok"
+    },
+    {
+     "detail": "kernel 6.8.0-147-generic",
+     "id": "host:boot",
+     "kind": "host",
+     "label": "Boot path",
+     "state": "ok"
+    },
+    {
+     "detail": "",
+     "id": "host:os",
+     "kind": "host",
+     "label": "Operating system",
+     "state": "ok"
+    },
+    {
+     "detail": "",
+     "id": "host:docker",
+     "kind": "host",
+     "label": "Container engine",
+     "state": "ok"
+    },
+    {
+     "detail": "",
+     "id": "net:host",
+     "kind": "network",
+     "label": "Host network and firewall",
+     "state": "ok"
+    },
+    {
+     "detail": "",
+     "id": "net:v4",
+     "kind": "network",
+     "label": "IPv4",
+     "state": "ok"
+    },
+    {
+     "detail": "",
+     "id": "net:v6",
+     "kind": "network",
+     "label": "IPv6",
+     "state": "ok"
+    },
+    {
+     "detail": "",
+     "id": "edge:proxy",
+     "kind": "edge",
+     "label": "Edge proxy",
+     "state": "ok"
+    },
+    {
+     "detail": "",
+     "id": "access:ssh",
+     "kind": "access",
+     "label": "SSH access",
+     "state": "ok"
+    },
+    {
+     "detail": "GitOps source and deploy keys",
+     "id": "ext:github.com",
+     "kind": "external",
+     "label": "github.com",
+     "state": "ok"
+    },
+    {
+     "detail": "container images (GHCR)",
+     "id": "ext:ghcr.io",
+     "kind": "external",
+     "label": "ghcr.io",
+     "state": "ok"
+    },
+    {
+     "detail": "container images (Docker Hub)",
+     "id": "ext:registry-1.docker.io",
+     "kind": "external",
+     "label": "registry-1.docker.io",
+     "state": "ok"
+    },
+    {
+     "detail": "off-site backups (R2)",
+     "id": "ext:r2.cloudflarestorage.com",
+     "kind": "external",
+     "label": "r2.cloudflarestorage.com",
+     "state": "ok"
+    },
+    {
+     "detail": "tunnel, DNS and Access management",
+     "id": "ext:api.cloudflare.com",
+     "kind": "external",
+     "label": "api.cloudflare.com",
+     "state": "ok"
+    },
+    {
+     "detail": "OS updates",
+     "id": "ext:archive.ubuntu.com",
+     "kind": "external",
+     "label": "archive.ubuntu.com",
+     "state": "ok"
+    },
+    {
+     "detail": "desired state from a repository on this host",
+     "id": "plat:reconcile",
+     "kind": "platform",
+     "label": "Reconciliation (GitOps)",
+     "state": "ok"
+    },
+    {
+     "detail": "kept on this host only",
+     "id": "plat:backups",
+     "kind": "platform",
+     "label": "Backups",
+     "state": "ok"
+    },
+    {
+     "detail": "only on this host",
+     "id": "plat:keys",
+     "kind": "platform",
+     "label": "Backup keys",
+     "state": "exposed"
+    },
+    {
+     "detail": "",
+     "id": "svc:main",
+     "kind": "service",
+     "label": "postgres main",
+     "state": "ok"
+    },
+    {
+     "detail": "release ea2129ba",
+     "id": "app:shop/production",
+     "kind": "app",
+     "label": "shop/production",
+     "state": "ok"
+    },
+    {
+     "detail": "release 68e4af4f",
+     "id": "app:shop/staging",
+     "kind": "app",
+     "label": "shop/staging",
+     "state": "ok"
+    },
+    {
+     "detail": "release a32e7e5a",
+     "id": "app:blog/production",
+     "kind": "app",
+     "label": "blog/production",
+     "state": "ok"
+    }
+   ]
+  },
+  "headline": "Serving normally. Main risk, on loss of this server (disk, provider, compromise): backups exist only on this server.",
+  "next": [
+   {
+    "act": true,
+    "consequence": [
+     "shop/production",
+     "shop/staging",
+     "blog/production",
+     "postgres main"
+    ],
+    "disarm": "connect off-site storage (R2) and run a backup there",
+    "id": "backups-local",
+    "owner": true,
+    "runbook": "docs/runbooks/backup-restore.md",
+    "severity": "high",
+    "title": "Backups exist only on this server",
+    "trigger": "loss of this server (disk, provider, compromise)",
+    "why": "the backup repository is on this host: one failure takes the data and its backups"
+   },
+   {
+    "act": true,
+    "consequence": [],
+    "disarm": "pctl recovery-kit --to <your age public key>, store it off the server",
+    "id": "keys-local",
+    "owner": true,
+    "runbook": null,
+    "severity": "high",
+    "title": "Backup keys exist only on this server",
+    "trigger": "loss of this server",
+    "why": "without the keys, off-site backups cannot be decrypted"
+   },
+   {
+    "act": true,
+    "consequence": [
+     "Container engine",
+     "Edge proxy",
+     "SSH access",
+     "shop/production",
+     "shop/staging",
+     "blog/production",
+     "postgres main"
+    ],
+    "disarm": "reboot in a planned window with the provider's console open, then confirm services return",
+    "id": "kernel-unbooted",
+    "owner": true,
+    "runbook": "docs/runbooks/patching.md",
+    "severity": "medium",
+    "title": "The next reboot starts software this machine has never booted",
+    "trigger": "reboot",
+    "why": "a reboot is pending for: dbus, dbus"
+   },
+   {
+    "act": false,
+    "consequence": [],
+    "disarm": "nothing to do unless IPv4 is unreliable here; the provider publishes no IPv6 address for these, so they cannot fail over",
+    "id": "only-v4",
+    "owner": false,
+    "runbook": null,
+    "severity": "low",
+    "title": "2 dependencies reachable over IPv4 only",
+    "trigger": "loss of IPv4",
+    "why": "ghcr.io, github.com"
+   }
+  ],
+  "recover": [
+   {
+    "debt": 2,
+    "debt_items": [
+     "13 packages installed: age 1.1.1-1ubuntu0.24.04.3, containerd.io 2.4.2-4~ubuntu.24.04~noble, docker-ce-cli 5:29.10.1-1~ubuntu.24.04~noble, docker-ce 5:29.10.1-1~ubuntu.24.04~noble and more",
+     "92 packages installed and upgraded"
+    ],
+    "debt_ts": [
+     "2026-12-09T23:59:17Z",
+     "2026-12-10T00:10:16Z"
+    ],
+    "id": "reboot",
+    "proof": "last successful boot",
+    "proof_age": "12 min",
+    "proven_at": "2026-12-09T23:58:32Z",
+    "question": "Will the next reboot come back?",
+    "verdict": "last proven 12 min ago; 2 boot-relevant change(s) since"
+   },
+   {
+    "debt": 0,
+    "debt_items": [],
+    "debt_ts": [],
+    "id": "restore:main",
+    "proof": "restore drill",
+    "proof_age": "under a minute",
+    "proven_at": "2026-12-10T00:10:54Z",
+    "question": "Can main be restored?",
+    "verdict": "proven under a minute ago"
+   },
+   {
+    "debt": 0,
+    "debt_items": [],
+    "debt_ts": [],
+    "id": "host-loss",
+    "ok": false,
+    "proof": "recovery drill from the backups",
+    "proof_age": "never",
+    "proven_at": null,
+    "question": "Can everything be rebuilt if this server is lost?",
+    "verdict": "Not yet: the backups exist only on this server"
+   }
+  ],
+  "ts": "2026-12-10T00:10:58Z",
+  "what_if": [
+   {
+    "id": "ipv4",
+    "if": "IPv4 is lost",
+    "keeps_serving": [
+     "shop/production",
+     "shop/staging",
+     "blog/production"
+    ],
+    "stops_now": [],
+    "unreachable": [
+     "ghcr.io",
+     "github.com"
+    ],
+    "waits": []
+   },
+   {
+    "id": "ipv6",
+    "if": "IPv6 is lost",
+    "keeps_serving": [
+     "shop/production",
+     "shop/staging",
+     "blog/production"
+    ],
+    "stops_now": [],
+    "unreachable": [],
+    "waits": []
+   },
+   {
+    "id": "cloudflare",
+    "if": "Cloudflare is unreachable",
+    "keeps_serving": [
+     "shop/production",
+     "shop/staging",
+     "blog/production"
+    ],
+    "stops_now": [],
+    "unreachable": [
+     "api.cloudflare.com",
+     "r2.cloudflarestorage.com"
+    ],
+    "waits": []
+   },
+   {
+    "id": "github",
+    "if": "GitHub is unreachable",
+    "keeps_serving": [
+     "shop/production",
+     "shop/staging",
+     "blog/production"
+    ],
+    "stops_now": [],
+    "unreachable": [
+     "github.com"
+    ],
+    "waits": []
+   },
+   {
+    "id": "docker",
+    "if": "the container engine stops",
+    "keeps_serving": [],
+    "stops_now": [
+     "Edge proxy",
+     "shop/production",
+     "shop/staging",
+     "blog/production",
+     "postgres main"
+    ],
+    "unreachable": [],
+    "waits": [
+     "Reconciliation (GitOps)"
+    ]
+   },
+   {
+    "id": "disk",
+    "if": "the disk fills up",
+    "keeps_serving": [],
+    "stops_now": [
+     "Backups",
+     "Container engine",
+     "Edge proxy",
+     "shop/production",
+     "shop/staging",
+     "blog/production",
+     "postgres main"
+    ],
+    "unreachable": [],
+    "waits": [
+     "Reconciliation (GitOps)"
+    ]
+   }
+  ]
+ },
+ "status": 200
+}

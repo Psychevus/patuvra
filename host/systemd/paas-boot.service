@@ -1,0 +1,26 @@
+[Unit]
+Description=PaaS: restore edge and active releases after boot
+Documentation=file:///opt/platform/docs/runbooks/recovery.md
+Requires=docker.service
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/pctl boot
+TimeoutStartSec=15min
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+Environment=DOCKER_CONFIG=/etc/paas/docker
+Environment=HOME=/var/lib/paas
+Environment="GIT_SSH_COMMAND=ssh -i /etc/paas/keys/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/paas/ssh_known_hosts -o StrictHostKeyChecking=yes"
+
+[Install]
+WantedBy=multi-user.target

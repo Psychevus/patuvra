@@ -1,0 +1,32 @@
+{
+  "name": "nextjs-realistic",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Patuvra release-switch test app: Next.js 15 standalone behind a custom server (WebSockets, streaming, SSE, Postgres, migrations, graceful shutdown).",
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "scripts": {
+    "prebuild": "node scripts/gen-assets.mjs",
+    "build": "next build",
+    "dev": "next dev",
+    "dev:server": "node server.mjs --dev",
+    "migrate": "node scripts/migrate.mjs",
+    "start": "node scripts/migrate.mjs && node server.mjs",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "next": "15.5.29",
+    "pg": "8.23.1",
+    "react": "19.2.9",
+    "react-dom": "19.2.9",
+    "ws": "8.23.0"
+  },
+  "devDependencies": {
+    "@types/node": "22.20.5",
+    "@types/pg": "8.23.1",
+    "@types/react": "19.2.18",
+    "@types/react-dom": "19.2.7",
+    "typescript": "5.9.3"
+  }
+}

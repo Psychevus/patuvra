@@ -1,0 +1,16 @@
+[Unit]
+Description=PaaS image intake, no open port (CI delivers images; GitHub OIDC token required)
+
+[Socket]
+# Only the tunnel connector and, when published with `pctl ingress --apply --intake`, the direct HTTPS ingress
+# (group paas-tunnel) can open this socket. Either routes one path prefix (/_paas/) of one public name here.
+# Nothing listens on a port.
+ListenStream=/run/paas-intake/http.sock
+SocketUser=root
+SocketGroup=paas-tunnel
+SocketMode=0660
+DirectoryMode=0755
+Service=paas-intake.service
+
+[Install]
+WantedBy=sockets.target

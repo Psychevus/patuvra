@@ -1,0 +1,48 @@
+[Unit]
+Description=PaaS image intake (unprivileged: CI hands over images, proven by GitHub's OIDC token)
+Requires=paas-intake.socket
+After=paas-intake.socket
+
+[Service]
+# Parses HTTP from the internet, so it runs as its own user with no capabilities, no Docker socket, no keys and
+# no state repository. It can write only its own directory, read the feed root writes for it, and reach the
+# loopback registry and GitHub's key endpoint. pctl autodeploy (root) checks every upload again before deploying.
+Type=simple
+User=paas-intake
+Group=paas-intake
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/paas-intake serve --idle 900
+StateDirectory=paas-intake
+StateDirectoryMode=0750
+Environment=PAAS_INTAKE_STATE=/var/lib/paas-intake PAAS_INTAKE_FEED=/var/lib/paas-intake-feed
+UMask=0027
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadOnlyPaths=/var/lib/paas-intake-feed
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+InaccessiblePaths=-/etc/paas -/var/lib/paas -/run/paas -/var/run/docker.sock -/run/docker.sock -/run/containerd
+MemoryMax=512M
+TasksMax=64
+CPUQuota=100%
+CPUWeight=50
+IOWeight=50

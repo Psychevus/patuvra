@@ -1,0 +1,93 @@
+# Upgrading
+
+An installation upgrades from the git checkout it was installed from:
+
+```bash
+cd platform                      # the directory you ran ./install.sh in
+sudo ./install.sh --upgrade      # the newest release, after showing what changes
+sudo ./install.sh --upgrade --to v0.14.0
+```
+
+What it does, in order:
+
+1. Checks that this is a clean checkout of the repository and that the platform is installed.
+2. Fetches tags from `origin` and picks the newest release tag (`vX.Y.Z`), or the one you name with `--to`.
+3. **Verifies the tag's signature** against `/etc/paas/release_signers`: the release keys this server trusted
+   when it was installed. A release is never verified against keys it brings along itself, so a tampered
+   repository or a hijacked mirror cannot vouch for its own code.
+4. Shows the installed and the new version and asks. It keeps a copy of `/etc/paas` in
+   `/var/lib/paas/upgrades/` (the last five) and remembers the commit it came from.
+5. Checks the release out and runs that release's own installer steps (preflight, bootstrap). Your apps keep
+   running: only the control plane (`pctl`, the systemd units, the proxy configuration) is replaced. Timers and
+   the console stay as they were; `/etc/paas/platform.toml` is never rewritten.
+6. Waits until the front door answers and every app environment that served before serves again. If that does
+   not happen within two minutes, it **goes back by itself**: the previous commit, its bootstrap, and a note of
+   why (exit code 1, event `upgrade.rolled_back`). A success is recorded as `upgrade.succeeded` and in
+   `pctl version` ("installed from v0.14.0 ...").
+
+## An installation from another tree or under another name
+
+An installation made before it followed this repository (a copy of the code, a working name) moves in two steps.
+`host/migrate-id.sh` renames what carries the install-path identifier (`PRODUCT["id"]`): the control plane's
+folders, the AI operations account and its SSH files, the sudoers rule and the audit watches. It shows the changes
+first and changes nothing; `--apply` makes them after keeping a copy of every file it touches; `--back` makes the
+same move in the other direction. sshd and sudo are checked before they are used.
+
+```bash
+git clone https://github.com/Psychevus/patuvra && cd patuvra
+git checkout v0.13.0
+sudo host/migrate-id.sh oldname                  # what would change
+sudo host/migrate-id.sh oldname --apply
+sudo ./install.sh --upgrade --to v0.13.0 --from <commit that runs now> [--unsigned]
+```
+
+`--from` names the commit the installation runs now when it is not the checked-out one. If the upgrade does not
+serve within two minutes, it goes back to that commit, as above, without that commit's own preflight (it may not
+know what the newer version left behind). The name change stays. Keep a copy of `host/migrate-id.sh` outside the
+checkout before you start: an older commit may not have it, nor `install.sh`. The whole way back by hand:
+
+```bash
+git checkout <commit that ran before>
+sudo PAAS_MODE=production PAAS_ENABLE_TIMERS=1 PAAS_ENABLE_CONSOLE=1 host/bootstrap.sh
+sudo /root/migrate-id.sh oldname patuvra --back --apply      # the kept copy; then that tree's bootstrap again
+```
+
+## Release keys
+
+`release-signers` in the repository lists the SSH keys whose tag signatures the project vouches for, in git's
+allowed-signers format. A first install copies it to `/etc/paas/release_signers`. A release may change the list
+(a new maintainer, a rotated key); the change is taken over only after that release was verified with the keys
+already trusted, so trust moves forward through signed releases only.
+
+Check a release by hand:
+
+```bash
+git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=/etc/paas/release_signers verify-tag v0.14.0
+```
+
+Until the project publishes signed releases, or for a commit you have reviewed yourself (a fork, a branch you
+follow), pass `--unsigned`. The installer then says plainly that the code was not verified.
+
+## Recovering from a failed upgrade
+
+When going back fails as well (exit code 2), nothing has been deleted:
+
+```bash
+cd platform && git checkout <previous commit>     # printed by the upgrade, also in /var/lib/paas/install.json
+sudo ./install.sh --yes                           # re-runs that version's steps; idempotent
+pctl doctor
+```
+
+The configuration from just before the upgrade is in `/var/lib/paas/upgrades/<time>-<commit>.etc-paas.tgz`.
+
+## For maintainers: publishing a release
+
+```bash
+git config gpg.format ssh
+git config user.signingkey ~/.ssh/release_ed25519      # a key listed in release-signers
+# bump VERSION in pctl/pctl.py and the CHANGELOG, commit, then:
+git tag -s v0.14.0 -m "Patuvra 0.14.0"
+git push origin main v0.14.0
+```
+
+Keep the release key off the servers that run the platform, ideally on a hardware key.

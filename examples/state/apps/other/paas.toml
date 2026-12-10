@@ -1,0 +1,12 @@
+name = "other"
+route_service = "web"
+port = 8080
+health_path = "/healthz"
+
+[defaults]
+memory = "96m"
+cpus = 0.25
+drain_seconds = 1
+
+[env.production]
+hosts = ["other.poc.test"]

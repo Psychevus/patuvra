@@ -1,0 +1,12 @@
+{
+ "body": {
+  "apps": [],
+  "audience": "",
+  "ghcr_connected": false,
+  "github_connected": false,
+  "intake_ready": false,
+  "last_run": "2026-12-10T00:12:52Z",
+  "paused": false
+ },
+ "status": 200
+}

@@ -1,0 +1,9 @@
+# The control plane has no third-party dependencies; only the actions that run the checks are kept current.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: "ci"

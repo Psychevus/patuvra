@@ -1,0 +1,22 @@
+[Unit]
+Description=PaaS: policy-driven self-healing
+Requires=docker.service
+After=docker.service paas-boot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pctl watchdog
+
+TimeoutStartSec=30min
+Nice=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+Environment=DOCKER_CONFIG=/etc/paas/docker
+Environment=HOME=/var/lib/paas
+Environment="GIT_SSH_COMMAND=ssh -i /etc/paas/keys/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/paas/ssh_known_hosts -o StrictHostKeyChecking=yes"

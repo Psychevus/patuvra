@@ -1,0 +1,104 @@
+{
+ "body": {
+  "done": 3,
+  "next": "visitors",
+  "ready": false,
+  "schema": "paas.guide/v1",
+  "server_builds": {
+   "isolation": "vm",
+   "ok": false,
+   "why": "the build VM needs 5120 MiB and this server has 3915 MiB (build_vm_memory_mb in platform.toml can be lowered, for example to 2048)"
+  },
+  "steps": [
+   {
+    "detail": "a state repository, its signing key and an image registry on this server",
+    "done": true,
+    "id": "state",
+    "next": [
+     "sudo pctl setup            # shows the plan and what it means",
+     "sudo pctl setup --apply"
+    ],
+    "or": "keep the repository and your signing key off the server (docs/runbooks/bootstrap.md)",
+    "title": "Desired state has a home and a signing key",
+    "waiting": false
+   },
+   {
+    "detail": "no path from the internet yet",
+    "done": false,
+    "id": "visitors",
+    "next": [
+     "sudo pctl ingress          # shows the plan and what it means",
+     "sudo pctl ingress --apply"
+    ],
+    "or": "use a Cloudflare Tunnel instead, with no open ports (Bridge > Integrations > Platform domain)",
+    "title": "Visitors can reach your apps over HTTPS",
+    "waiting": false
+   },
+   {
+    "detail": "timers are off",
+    "done": false,
+    "id": "automation",
+    "needs": "state",
+    "next": [
+     "sudo ./install.sh --finish   # in the directory you installed from"
+    ],
+    "title": "The server follows desired state by itself",
+    "waiting": false
+   },
+   {
+    "detail": "4 app environments active",
+    "done": true,
+    "id": "app",
+    "needs": "state",
+    "next": [
+     "ssh -L 7070:127.0.0.1:7070 root@<this server>   # on your computer, keep it open",
+     "pctl console                                   # on the server: prints a one-time link to Bridge",
+     "# in Bridge: Launch, paste your repository's address, follow the five steps",
+     "# builds: GitHub Actions (this server cannot build: the build VM needs 5120 MiB and this server has 3915 MiB (build_vm_memory_mb in platform.toml can be lowered, for example to 2048); docs/autodeploy.md)",
+     "# or start with a ready-made app: Bridge > Launch > Ready-made apps (Uptime Kuma, Gitea)"
+    ],
+    "title": "A first app is running",
+    "waiting": false
+   },
+   {
+    "detail": "reachable over the SSH forward only (always available)",
+    "done": false,
+    "id": "signin",
+    "next": [
+     "sudo pctl access web host --host bridge.example.com",
+     "sudo pctl access web setup     # a password and a one-time code",
+     "sudo pctl ingress --apply --console"
+    ],
+    "optional": true,
+    "or": "private access for your own devices over WireGuard (pctl access, docs/access.md)",
+    "title": "Bridge opens in a browser without the SSH forward",
+    "waiting": false
+   },
+   {
+    "detail": "configured; last run 2026-12-10T00:07:33Z",
+    "done": true,
+    "id": "backups",
+    "next": [
+     "pctl readiness             # lists what backups still need, each with its next action",
+     "# guide: docs/runbooks/backup-restore.md"
+    ],
+    "title": "Backups are configured and have run",
+    "waiting": false
+   },
+   {
+    "detail": "nothing tells you when a deploy fails or an app keeps crashing",
+    "done": false,
+    "id": "notify",
+    "next": [
+     "sudo pctl notify --set https://ntfy.sh/<a long random topic>   # or a Slack, Mattermost or Discord webhook",
+     "pctl notify --test"
+    ],
+    "optional": true,
+    "title": "You hear about failures without looking",
+    "waiting": false
+   }
+  ],
+  "total": 7
+ },
+ "status": 200
+}

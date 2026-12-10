@@ -1,0 +1,11 @@
+[Unit]
+Description=PaaS: encrypted vault copy (timer; also started after every successful backup)
+
+[Timer]
+OnCalendar=*-*-* 05:40:00
+OnCalendar=*-*-* 17:40:00
+RandomizedDelaySec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

@@ -1,0 +1,19 @@
+{
+ "body": {
+  "actions": {
+   "rollback": "roll an app environment back to its previous healthy release"
+  },
+  "cloud": {
+   "connected": true,
+   "endpoint": "https://api.anthropic.com/v1",
+   "model": "claude-haiku-4-5",
+   "provider": "claude"
+  },
+  "engine": "cloud",
+  "engines": [
+   "cloud",
+   "off"
+  ]
+ },
+ "status": 200
+}

@@ -1,0 +1,40 @@
+[Unit]
+Description=PaaS web console broker (root: authentication, authorization and every action; exits when idle)
+Requires=paas-console-broker.socket docker.service
+After=docker.service
+
+[Service]
+# Receives framed JSON requests from the unprivileged front only (peer uid checked); never parses HTTP.
+Type=simple
+ExecStart=/usr/local/sbin/pctl broker --idle 600
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+# home directories stay hidden; signer facts come from a cache written by root-run jobs
+ProtectHome=yes
+Environment=PAAS_SANDBOXED=1
+# the only /etc paths the console may write: encrypted integration credentials and the tunnel token
+ReadWritePaths=/etc/paas/integrations /etc/paas/keys/tunnel /etc/paas/services
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectClock=yes
+ProtectHostname=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+SystemCallArchitectures=native
+# root, but only the capabilities its operations need: files owned by other uids (proxy route files,
+# app volumes for backups) and ownership changes. No CAP_SYS_ADMIN, no raw network, no module loading.
+CapabilityBoundingSet=CAP_CHOWN CAP_DAC_OVERRIDE CAP_DAC_READ_SEARCH CAP_FOWNER CAP_KILL
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictNamespaces=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+ProtectControlGroups=yes
+MemoryDenyWriteExecute=yes
+MemoryMax=128M
+CPUQuota=100%
+CPUWeight=20

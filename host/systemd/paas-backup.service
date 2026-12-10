@@ -1,0 +1,24 @@
+[Unit]
+Description=PaaS: encrypted backup
+Requires=docker.service
+After=docker.service paas-boot.service
+# the vault copy follows a good backup at once (it skips itself until configured or while paused)
+OnSuccess=paas-vault.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pctl backup run
+ExecStartPost=/usr/local/sbin/pctl backup verify
+TimeoutStartSec=30min
+Nice=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+Environment=DOCKER_CONFIG=/etc/paas/docker
+Environment=HOME=/var/lib/paas
+Environment="GIT_SSH_COMMAND=ssh -i /etc/paas/keys/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/paas/ssh_known_hosts -o StrictHostKeyChecking=yes"

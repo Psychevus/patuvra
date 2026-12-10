@@ -1,0 +1,149 @@
+{
+ "body": {
+  "catalog": {
+   "postgres": {
+    "default_memory": "256m",
+    "min_memory": "96m",
+    "version": "17.12"
+   },
+   "supabase": {
+    "default_memory": "1g",
+    "min_memory": "640m",
+    "version": "17.6.1.136"
+   },
+   "valkey": {
+    "default_memory": "96m",
+    "min_memory": "32m",
+    "version": "8.1.12"
+   }
+  },
+  "memory": {
+   "budget": 1610612736,
+   "committed": 1006632960
+  },
+  "services": [
+   {
+    "backup": {
+     "bytes": 150336,
+     "databases": [
+      "shop_production"
+     ],
+     "ok": true,
+     "seconds": 2.0,
+     "ts": "2026-12-10T00:10:49Z"
+    },
+    "created": "2026-12-10T00:10:35Z",
+    "drill": {
+     "backup": "2026-12-10T00:10:49Z",
+     "checks": [
+      {
+       "content_identical": true,
+       "database": "shop_production",
+       "different_schema_sections": [],
+       "different_sequences": [],
+       "different_tables": [],
+       "missing_tables": [],
+       "not_comparable_sections": [],
+       "ok": true,
+       "proof": "content",
+       "rows": 40000,
+       "rows_restored": 40000,
+       "schema_identical": true,
+       "sequences_behind": [],
+       "sequences_identical": true,
+       "sequences_safe": true,
+       "tables": 1,
+       "unexpected_tables": []
+      },
+      {
+       "check": "roles",
+       "different": [],
+       "identical": true,
+       "ok": true,
+       "roles": 1
+      }
+     ],
+     "ok": true,
+     "proved": [
+      "restored",
+      "bytes",
+      "content",
+      "schema",
+      "sequences",
+      "roles"
+     ],
+     "seconds": 4.4,
+     "ts": "2026-12-10T00:10:54Z"
+    },
+    "health": {
+     "bloat": [],
+     "bound_by": [],
+     "cache_hit": 0.9970690926603157,
+     "connections": {
+      "active": 1,
+      "idle_in_tx": 0,
+      "max": 42,
+      "used": 1
+     },
+     "databases": [
+      {
+       "bytes": 7771827,
+       "name": "postgres"
+      },
+      {
+       "bytes": 11163315,
+       "name": "shop_production"
+      }
+     ],
+     "deadlocks": 0,
+     "findings": [],
+     "health": "healthy",
+     "kind": "postgres",
+     "last_backup": {
+      "bytes": 150336,
+      "databases": 1,
+      "ok": true,
+      "seconds": 2.0,
+      "ts": "2026-12-10T00:10:49Z"
+     },
+     "last_drill": {
+      "backup": "2026-12-10T00:10:49Z",
+      "ok": true,
+      "proved": [
+       "restored",
+       "bytes",
+       "content",
+       "schema",
+       "sequences",
+       "roles"
+      ],
+      "seconds": 4.4,
+      "ts": "2026-12-10T00:10:54Z"
+     },
+     "memory_limit": 268435456,
+     "memory_used": "55.6MiB",
+     "oldest_query_s": 0,
+     "reads": 265788,
+     "restarts": 0,
+     "seq_heavy": [],
+     "service": "main",
+     "state": "running",
+     "temp_bytes": 560000,
+     "top_queries": {},
+     "unused_indexes": [],
+     "uptime_s": 25,
+     "version": "17.12"
+    },
+    "ip": "172.30.255.10",
+    "kind": "postgres",
+    "memory": "256m",
+    "mode": "store",
+    "name": "main",
+    "protected": true,
+    "stopped": null,
+    "version": "17.12"
+   }
+  ]
+ },
+ "status": 200
+}

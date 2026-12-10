@@ -1,0 +1,25 @@
+[Unit]
+Description=Scheduled SQL jobs of the platform's PostgreSQL services (cron.job in each database; pg_cron's jobs without pg_cron)
+Documentation=file:///root/platform/host/db-jobs/paas-db-jobs
+After=docker.service
+Wants=docker.service
+
+[Service]
+Type=simple
+ExecStart=/usr/local/sbin/paas-db-jobs serve
+Restart=always
+RestartSec=15
+Environment=HOME=/root
+Nice=5
+MemoryMax=96M
+TasksMax=64
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=/var/lib/paas/db-jobs
+StateDirectory=paas/db-jobs
+StateDirectoryMode=0700
+
+[Install]
+WantedBy=multi-user.target

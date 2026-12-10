@@ -1,0 +1,14 @@
+[Unit]
+Description=PaaS front door: 127.0.0.1:8080 held by systemd (independent of dockerd)
+Documentation=man:systemd-socket-proxyd(8)
+
+[Socket]
+# The tunnel connector, local tools and pctl's post-deploy checks connect here. systemd owns the
+# listening socket, so it stays up while dockerd restarts or the relay restarts (connections queue).
+ListenStream=127.0.0.1:8080
+NoDelay=true
+Backlog=4096
+Service=paas-edge-relay.service
+
+[Install]
+WantedBy=sockets.target

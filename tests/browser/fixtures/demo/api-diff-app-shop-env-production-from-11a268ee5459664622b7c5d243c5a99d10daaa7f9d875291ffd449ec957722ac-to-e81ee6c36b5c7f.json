@@ -1,0 +1,19 @@
+{
+ "body": {
+  "changes": [
+   {
+    "after": "127.0.0.1:5000/testapp@sha256:8a277d3f7f069b38daa5ce8abd7b37ac5ac204021df9617d1815921f4c6bd2bf",
+    "area": "image",
+    "before": "127.0.0.1:5000/testapp@sha256:8871ca5654aa9c4ac1c7ff5657ba3fb1223053450d4df83892ccde72d298f4b8",
+    "field": "web",
+    "note": ""
+   }
+  ],
+  "from": "11a268ee5459664622b7c5d243c5a99d10daaa7f9d875291ffd449ec957722ac",
+  "summary": {
+   "image": 1
+  },
+  "to": "e81ee6c36b5c7f7f32f8f0eb6abeff7915159c29085fc6b83be77130921fc0dc"
+ },
+ "status": 200
+}

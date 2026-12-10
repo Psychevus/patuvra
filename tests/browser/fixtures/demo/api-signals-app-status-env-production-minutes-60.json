@@ -1,0 +1,23 @@
+{
+ "body": {
+  "app": "status",
+  "current": "550bd2013cc08282668a802391318d860ee0376127959993e01aab7894e41b8a",
+  "env": "production",
+  "minutes": 60,
+  "previous": null,
+  "releases": {
+   "550bd2013cc08282668a802391318d860ee0376127959993e01aab7894e41b8a": {
+    "approx": true,
+    "error_rate": 0.0,
+    "errors_5xx": 0,
+    "mean_ms": 2.2,
+    "p50_ms": 2.5,
+    "p95_ms": 2.9,
+    "p99_ms": 3.0,
+    "requests": 3
+   }
+  },
+  "verdict": null
+ },
+ "status": 200
+}

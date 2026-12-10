@@ -1,0 +1,8 @@
+# Platform: key material and credentials stay out of /etc history (rotation must not leave old keys behind)
+/paas/keys/
+/paas/backup.env
+/ssh/ssh_host_*_key
+/shadow
+/shadow-
+/gshadow
+/gshadow-

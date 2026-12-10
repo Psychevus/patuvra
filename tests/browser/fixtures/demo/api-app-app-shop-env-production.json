@@ -1,0 +1,589 @@
+{
+ "body": {
+  "active": {
+   "previous": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+   "project": "shop-production-ea2129ba41c1",
+   "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+   "since": "2026-12-10T00:11:24Z",
+   "source": "git:a46453ab2d43"
+  },
+  "app": "shop",
+  "env": "production",
+  "envs": [
+   "production",
+   "staging"
+  ],
+  "history": [
+   {
+    "actor": "poc",
+    "project": "shop-production-ea2129ba41c1",
+    "reason": "deploy",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "result": "active",
+    "risk": "medium",
+    "seconds": 3.09,
+    "source": "git:a29bf5f73792",
+    "ts": "2026-12-09T23:59:50Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-84d7ebffc8dd",
+    "reason": "deploy",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "result": "active",
+    "risk": "low",
+    "seconds": 6.47,
+    "source": "git:4e190e618fcd",
+    "ts": "2026-12-10T00:00:08Z"
+   },
+   {
+    "actor": "poc",
+    "error": "268ee5459_default Creating \n Network shop-production-11a268ee5459_default Created \n Container shop-production-11a268ee5459-web-1 Creating \n Container shop-production-11a268ee5459-web-1 Created \n Container shop-production-11a268ee5459-web-1 Starting \n Container shop-production-11a268ee5459-web-1 Started \n Container shop-production-11a268ee5459-web-1 Waiting \napplication not healthy after 30s\n",
+    "logs": "web-1  | {\"ts\": 1796860829.215948, \"app\": \"shop\", \"version\": \"v3\", \"msg\": \"\\\"GET /healthz HTTP/1.1\\\" 503 -\"}\nweb-1  | {\"ts\": 1796860830.1628625, \"app\": \"shop\", \"version\": \"v3\", \"msg\": \"\\\"GET /healthz HTTP/1.1\\\" 503 -\"}\nweb-1  | {\"ts\": 1796860845.6735945, \"app\": \"shop\", \"version\": \"v3\", \"msg\": \"\\\"GET /healthz HTTP/1.1\\\" 503 -\"}\n",
+    "project": "shop-production-11a268ee5459",
+    "release": "11a268ee5459664622b7c5d243c5a99d10daaa7f9d875291ffd449ec957722ac",
+    "result": "failed",
+    "retryable": false,
+    "stage": "health",
+    "ts": "2026-12-10T00:00:58Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-ea2129ba41c1",
+    "reason": "rollback:manual",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "result": "active",
+    "risk": "low",
+    "seconds": 6.7,
+    "source": "rollback:84d7ebffc8dd",
+    "ts": "2026-12-10T00:01:39Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-84d7ebffc8dd",
+    "reason": "deploy",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "result": "active",
+    "risk": "low",
+    "seconds": 5.96,
+    "source": "git:4060801861c1",
+    "ts": "2026-12-10T00:01:51Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-ea2129ba41c1",
+    "reason": "rollback:watchdog",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "result": "active",
+    "risk": "low",
+    "seconds": 5.22,
+    "source": "rollback:84d7ebffc8dd",
+    "ts": "2026-12-10T00:03:32Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-84d7ebffc8dd",
+    "reason": "deploy",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "result": "active",
+    "risk": "low",
+    "seconds": 5.56,
+    "source": "git:42709ad53c3f",
+    "ts": "2026-12-10T00:03:38Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-ea2129ba41c1",
+    "reason": "rollback:manual",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "result": "active",
+    "risk": "low",
+    "seconds": 5.29,
+    "source": "rollback:84d7ebffc8dd",
+    "ts": "2026-12-10T00:04:36Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-84d7ebffc8dd",
+    "reason": "deploy",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "result": "active",
+    "risk": "low",
+    "seconds": 5.31,
+    "source": "git:42709ad53c3f",
+    "ts": "2026-12-10T00:04:41Z"
+   },
+   {
+    "actor": "poc",
+    "error": "127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused\nError response from daemon: Get \"http://127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused\nError response from daemon: Get \"http://127.0.0.1:5000/v2/\": dial tcp 127.0.0.1:5000: connect: connection refused",
+    "project": "shop-production-e81ee6c36b5c",
+    "release": "e81ee6c36b5c7f7f32f8f0eb6abeff7915159c29085fc6b83be77130921fc0dc",
+    "result": "failed",
+    "retryable": true,
+    "stage": "pull",
+    "ts": "2026-12-10T00:04:42Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-ea2129ba41c1",
+    "reason": "deploy",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "result": "active",
+    "risk": "low",
+    "seconds": 5.6,
+    "source": "git:e1faf840fd37",
+    "ts": "2026-12-10T00:06:31Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-84d7ebffc8dd",
+    "reason": "recovered after interruption",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "result": "active",
+    "ts": "2026-12-10T00:06:40Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-ea2129ba41c1",
+    "reason": "deploy",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "result": "active",
+    "risk": "low",
+    "seconds": 6.6,
+    "source": "git:b651a9eff859",
+    "ts": "2026-12-10T00:07:20Z"
+   },
+   {
+    "actor": "console:fbf609c6",
+    "project": "shop-production-84d7ebffc8dd",
+    "reason": "rollback:console",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "result": "active",
+    "risk": "low",
+    "seconds": 5.67,
+    "source": "rollback:ea2129ba41c1",
+    "ts": "2026-12-10T00:07:43Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-ea2129ba41c1",
+    "reason": "deploy",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "result": "active",
+    "risk": "low",
+    "seconds": 5.62,
+    "source": "git:b651a9eff859",
+    "ts": "2026-12-10T00:07:49Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-84d7ebffc8dd",
+    "reason": "rollback:confirmed:mcp:admin",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "result": "active",
+    "risk": "low",
+    "seconds": 5.4,
+    "source": "rollback:ea2129ba41c1",
+    "ts": "2026-12-10T00:07:55Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-ea2129ba41c1",
+    "reason": "deploy",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "result": "active",
+    "risk": "low",
+    "seconds": 5.12,
+    "source": "git:b651a9eff859",
+    "ts": "2026-12-10T00:08:01Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-84d7ebffc8dd",
+    "reason": "rollback:manual",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "result": "active",
+    "risk": "low",
+    "seconds": 6.49,
+    "source": "rollback:ea2129ba41c1",
+    "ts": "2026-12-10T00:08:11Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-ea2129ba41c1",
+    "reason": "deploy",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "result": "active",
+    "risk": "low",
+    "seconds": 6.54,
+    "source": "git:b651a9eff859",
+    "ts": "2026-12-10T00:08:21Z"
+   },
+   {
+    "actor": "console:1d1b2026",
+    "project": "shop-production-84d7ebffc8dd",
+    "reason": "rollback:console",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "result": "active",
+    "risk": "low",
+    "seconds": 5.4,
+    "source": "rollback:ea2129ba41c1",
+    "ts": "2026-12-10T00:11:20Z"
+   },
+   {
+    "actor": "poc",
+    "project": "shop-production-ea2129ba41c1",
+    "reason": "deploy",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "result": "active",
+    "risk": "low",
+    "seconds": 5.3,
+    "source": "git:a46453ab2d43",
+    "ts": "2026-12-10T00:11:27Z"
+   }
+  ],
+  "outside": [],
+  "releases": {
+   "11a268ee5459664622b7c5d243c5a99d10daaa7f9d875291ffd449ec957722ac": {
+    "app": "shop",
+    "compose": {
+     "networks": {
+      "default": {}
+     },
+     "services": {
+      "web": {
+       "environment": {
+        "APP_NAME": "shop"
+       },
+       "healthcheck": {
+        "interval": "15s",
+        "retries": 3,
+        "start_interval": "1s",
+        "start_period": "3s",
+        "test": [
+         "CMD",
+         "python",
+         "-c",
+         "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"
+        ],
+        "timeout": "3s"
+       },
+       "image": "127.0.0.1:5000/testapp@sha256:8871ca5654aa9c4ac1c7ff5657ba3fb1223053450d4df83892ccde72d298f4b8",
+       "networks": {
+        "default": null
+       },
+       "user": "10001:10001",
+       "volumes": [
+        {
+         "source": "data",
+         "target": "/data",
+         "type": "volume",
+         "volume": {}
+        }
+       ]
+      }
+     },
+     "volumes": {
+      "data": {}
+     }
+    },
+    "env": "production",
+    "env_config": {
+     "_env": "production",
+     "cpus": 0.5,
+     "drain_seconds": 2,
+     "enabled": true,
+     "hosts": [
+      "shop.example.com"
+     ],
+     "memory": "128m",
+     "pids": 128,
+     "preview": false,
+     "read_only": true,
+     "secrets": "secrets.production.env.age",
+     "secrets_for": [
+      "web"
+     ],
+     "strategy": "blue-green",
+     "wait_timeout": 30
+    },
+    "meta": {
+     "backup_volumes": [
+      "data"
+     ],
+     "health_path": "/healthz",
+     "port": 8080,
+     "route_service": "web"
+    },
+    "project": "shop-production-11a268ee5459",
+    "release": "11a268ee5459664622b7c5d243c5a99d10daaa7f9d875291ffd449ec957722ac",
+    "render": 2,
+    "secrets_sha256": "demo-fixture-not-a-real-hash",
+    "violations": []
+   },
+   "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c": {
+    "app": "shop",
+    "compose": {
+     "networks": {
+      "default": {}
+     },
+     "services": {
+      "web": {
+       "environment": {
+        "APP_NAME": "shop"
+       },
+       "healthcheck": {
+        "interval": "15s",
+        "retries": 3,
+        "start_interval": "1s",
+        "start_period": "3s",
+        "test": [
+         "CMD",
+         "python",
+         "-c",
+         "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"
+        ],
+        "timeout": "3s"
+       },
+       "image": "127.0.0.1:5000/testapp@sha256:bfdbc63e2fbad8ad6e6513079e90f7842334577e143fd8a4eb40728c4c5db100",
+       "networks": {
+        "default": null
+       },
+       "user": "10001:10001",
+       "volumes": [
+        {
+         "source": "data",
+         "target": "/data",
+         "type": "volume",
+         "volume": {}
+        }
+       ]
+      }
+     },
+     "volumes": {
+      "data": {}
+     }
+    },
+    "env": "production",
+    "env_config": {
+     "_env": "production",
+     "cpus": 0.5,
+     "drain_seconds": 2,
+     "enabled": true,
+     "hosts": [
+      "shop.example.com"
+     ],
+     "memory": "128m",
+     "pids": 128,
+     "preview": false,
+     "read_only": true,
+     "secrets": "secrets.production.env.age",
+     "secrets_for": [
+      "web"
+     ],
+     "strategy": "blue-green",
+     "wait_timeout": 30
+    },
+    "meta": {
+     "backup_volumes": [
+      "data"
+     ],
+     "health_path": "/healthz",
+     "port": 8080,
+     "route_service": "web"
+    },
+    "project": "shop-production-84d7ebffc8dd",
+    "release": "84d7ebffc8ddc6184308332888423fe24116917751dc087a44a68b6596e5176c",
+    "render": 2,
+    "secrets_sha256": "demo-fixture-not-a-real-hash",
+    "violations": []
+   },
+   "e81ee6c36b5c7f7f32f8f0eb6abeff7915159c29085fc6b83be77130921fc0dc": {
+    "app": "shop",
+    "compose": {
+     "networks": {
+      "default": {}
+     },
+     "services": {
+      "web": {
+       "environment": {
+        "APP_NAME": "shop"
+       },
+       "healthcheck": {
+        "interval": "15s",
+        "retries": 3,
+        "start_interval": "1s",
+        "start_period": "3s",
+        "test": [
+         "CMD",
+         "python",
+         "-c",
+         "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"
+        ],
+        "timeout": "3s"
+       },
+       "image": "127.0.0.1:5000/testapp@sha256:8a277d3f7f069b38daa5ce8abd7b37ac5ac204021df9617d1815921f4c6bd2bf",
+       "networks": {
+        "default": null
+       },
+       "user": "10001:10001",
+       "volumes": [
+        {
+         "source": "data",
+         "target": "/data",
+         "type": "volume",
+         "volume": {}
+        }
+       ]
+      }
+     },
+     "volumes": {
+      "data": {}
+     }
+    },
+    "env": "production",
+    "env_config": {
+     "_env": "production",
+     "cpus": 0.5,
+     "drain_seconds": 2,
+     "enabled": true,
+     "hosts": [
+      "shop.example.com"
+     ],
+     "memory": "128m",
+     "pids": 128,
+     "preview": false,
+     "read_only": true,
+     "secrets": "secrets.production.env.age",
+     "secrets_for": [
+      "web"
+     ],
+     "strategy": "blue-green",
+     "wait_timeout": 30
+    },
+    "meta": {
+     "backup_volumes": [
+      "data"
+     ],
+     "health_path": "/healthz",
+     "port": 8080,
+     "route_service": "web"
+    },
+    "project": "shop-production-e81ee6c36b5c",
+    "release": "e81ee6c36b5c7f7f32f8f0eb6abeff7915159c29085fc6b83be77130921fc0dc",
+    "render": 2,
+    "secrets_sha256": "demo-fixture-not-a-real-hash",
+    "violations": []
+   },
+   "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca": {
+    "app": "shop",
+    "compose": {
+     "networks": {
+      "default": {}
+     },
+     "services": {
+      "web": {
+       "environment": {
+        "APP_NAME": "shop"
+       },
+       "healthcheck": {
+        "interval": "15s",
+        "retries": 3,
+        "start_interval": "1s",
+        "start_period": "3s",
+        "test": [
+         "CMD",
+         "python",
+         "-c",
+         "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"
+        ],
+        "timeout": "3s"
+       },
+       "image": "127.0.0.1:5000/testapp@sha256:cd24a2b13a98b000b530202cdfda4ca7ebeb1d41f56e2660e98601b5008307a3",
+       "networks": {
+        "default": null
+       },
+       "user": "10001:10001",
+       "volumes": [
+        {
+         "source": "data",
+         "target": "/data",
+         "type": "volume",
+         "volume": {}
+        }
+       ]
+      }
+     },
+     "volumes": {
+      "data": {}
+     }
+    },
+    "env": "production",
+    "env_config": {
+     "_env": "production",
+     "cpus": 0.5,
+     "drain_seconds": 2,
+     "enabled": true,
+     "hosts": [
+      "shop.example.com"
+     ],
+     "memory": "128m",
+     "pids": 128,
+     "preview": false,
+     "read_only": true,
+     "secrets": "secrets.production.env.age",
+     "secrets_for": [
+      "web"
+     ],
+     "strategy": "blue-green",
+     "wait_timeout": 30
+    },
+    "meta": {
+     "backup_volumes": [
+      "data"
+     ],
+     "health_path": "/healthz",
+     "port": 8080,
+     "route_service": "web"
+    },
+    "project": "shop-production-ea2129ba41c1",
+    "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "render": 2,
+    "secrets_sha256": "demo-fixture-not-a-real-hash",
+    "violations": []
+   }
+  },
+  "secrets_count": 2,
+  "status": {
+   "app": "shop",
+   "containers": [
+    {
+     "cpu": {
+      "limit_cpus": 0.5,
+      "periods": 86,
+      "throttled": 36,
+      "throttled_usec": 1545662
+     },
+     "health": "healthy",
+     "healthcheck": {
+      "every_s": 15,
+      "interpreter": "python"
+     },
+     "memory": 15294464,
+     "name": "shop-production-ea2129ba41c1-web-1",
+     "restarts": 0,
+     "state": "running"
+    }
+   ],
+   "env": "production",
+   "hosts": [
+    "shop.example.com"
+   ],
+   "pending": null,
+   "release": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+   "since": "2026-12-10T00:11:24Z",
+   "source": "git:a46453ab2d43"
+  }
+ },
+ "status": 200
+}

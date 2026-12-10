@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Report a security vulnerability
+    url: https://github.com/Psychevus/patuvra/security/advisories/new
+    about: Privately, never in a public issue (SECURITY.md).
+  - name: Questions and ideas
+    url: https://github.com/Psychevus/patuvra/discussions
+    about: How do I ..., is this expected, what do you think of ...

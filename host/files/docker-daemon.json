@@ -1,0 +1,10 @@
+{
+  "userns-remap": "default",
+  "live-restore": true,
+  "no-new-privileges": true,
+  "log-driver": "journald",
+  "userland-proxy": false,
+  "ip": "127.0.0.1",
+  "icc": false,
+  "default-address-pools": [{ "base": "172.30.0.0/16", "size": 24 }]
+}

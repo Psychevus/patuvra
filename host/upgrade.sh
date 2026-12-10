@@ -1,0 +1,215 @@
+#!/usr/bin/env bash
+# Upgrade an installation to a newer release of this repository, from the checkout it was installed from.
+# Run through the installer:   sudo ./install.sh --upgrade [--to TAG] [--yes] [--unsigned]
+#
+#   1. checks: an installation exists, this is a clean git checkout
+#   2. fetches tags from origin (when there is one) and picks the newest release tag v<major>.<minor>.<patch>
+#   3. verifies the tag's signature against /etc/paas/release_signers, the release keys this server trusted at
+#      install time (never against the keys in the new release itself)
+#   4. shows what changes and asks; keeps a copy of /etc/paas and the commit it came from
+#   5. checks the release out and runs its own installer steps (preflight, bootstrap); timers and the console
+#      stay as they were; apps keep running (only the control plane is replaced)
+#   6. waits until the front door and every app that served before serve again; otherwise it goes back to the
+#      previous commit, runs that bootstrap, and says so
+#
+# The second half (from step 5) always runs the TARGET's copy of this script, from a temporary file, so the
+# checkout can change under it. Its interface between versions: `upgrade.sh --continue` with the environment
+# variables PAAS_UPGRADE_HERE, PAAS_UPGRADE_FROM, PAAS_UPGRADE_TO, PAAS_UPGRADE_LABEL (see docs/interfaces.md).
+set -euo pipefail
+
+# the PAAS_* overrides exist for tests (tests/unit/test_upgrade.py); an installation uses the defaults
+ETC=${PAAS_ETC:-/etc/paas}
+SIGNERS=$ETC/release_signers
+CONF=$ETC/platform.toml
+VAR=${PAAS_VAR:-/var/lib/paas}
+RECORD=$VAR/install.json
+KEEP=$VAR/upgrades
+PCTL=${PAAS_PCTL:-/usr/local/sbin/pctl}
+FRONT=${PAAS_FRONT:-http://127.0.0.1:8080}
+say()  { printf '%s\n' "$*"; }
+step() { printf '\n==> %s\n' "$*"; }
+die()  { printf 'upgrade: %s\n' "$*" >&2; exit 1; }
+
+PHASE=plan; TO=""; YES=0; UNSIGNED=0; FROMREF=""
+while (($#)); do
+  case $1 in
+    --to) [[ $# -ge 2 ]] || die "--to needs a tag"; TO=$2; shift ;;
+    --to=*) TO=${1#*=} ;;
+    --yes|-y) YES=1 ;;
+    --unsigned) UNSIGNED=1 ;;
+    --from) [[ $# -ge 2 ]] || die "--from needs a commit"; FROMREF=$2; shift ;;
+    --from=*) FROMREF=${1#*=} ;;
+    --continue) PHASE=continue ;;
+    *) die "unknown option: $1" ;;
+  esac
+  shift
+done
+[[ $EUID -eq 0 ]] || die "run as root (sudo ./install.sh --upgrade)"
+
+ask() {
+  ((YES)) && return 0
+  [[ -t 0 ]] || die "$1 - answer needed: run in a terminal, or pass --yes"
+  local a; read -r -p "$1 [y/N] " a; [[ $a == y || $a == Y || $a == yes ]]
+}
+version_of() {   # version_of REF -> VERSION in that commit's pctl/pctl.py
+  git -C "$HERE" show "$1:pctl/pctl.py" 2>/dev/null | sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' | head -1
+}
+serving() {      # app environments whose containers all run and are healthy, as "app/env" lines
+  "$PCTL" --json status 2>/dev/null | python3 -I -c '
+import json, sys
+try:
+    st = json.load(sys.stdin)
+except ValueError:
+    sys.exit(0)
+for a in st.get("apps", []):
+    cs = a.get("containers") or []
+    if cs and all(c.get("state") == "running" and c.get("health") in (None, "healthy") for c in cs):
+        print(a["app"] + "/" + a["env"])'
+}
+event() {        # event KIND key=value...: into the platform's own event log (Bridge > Activity)
+  python3 -I - "$@" <<'PY' >/dev/null 2>&1 || true
+import importlib.util, os, sys
+lib = os.path.dirname(os.path.realpath(os.environ.get("PAAS_PCTL", "/usr/local/sbin/pctl")))
+sys.path.insert(0, lib)
+spec = importlib.util.spec_from_file_location("pctl", os.path.join(lib, "pctl.py"))
+pctl = importlib.util.module_from_spec(spec); spec.loader.exec_module(pctl)
+pctl.Ctx().event(sys.argv[1], **dict(a.split("=", 1) for a in sys.argv[2:]))
+PY
+}
+has_keys() { [[ -f $1 ]] && grep -qvE '^[[:space:]]*(#|$)' "$1"; }
+front_door() { [[ $(curl -s -o /dev/null -m 5 -w '%{http_code}' "$FRONT/__paas/health") == 200 ]]; }
+record() {       # record COMMIT LABEL: where this installation came from (pctl version shows it)
+  install -d -m 0755 "$(dirname "$RECORD")"
+  python3 -I -c 'import json, sys, datetime
+json.dump({"checkout": sys.argv[1], "commit": sys.argv[2], "release": sys.argv[3], "version": sys.argv[4],
+           "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}, open(sys.argv[5], "w"), indent=1)' \
+    "$HERE" "$1" "$2" "$(version_of "$1")" "$RECORD.tmp" && mv "$RECORD.tmp" "$RECORD"
+}
+
+# ------------------------------------------------------------------------------------------------ plan
+if [[ $PHASE == plan ]]; then
+  HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+  [[ -x $PCTL && -f $CONF ]] || die "nothing is installed here yet: run ./install.sh first"
+  git -C "$HERE" rev-parse --git-dir >/dev/null 2>&1 \
+    || die "$HERE is not a git checkout: upgrades come from the repository (git clone ..., then ./install.sh --upgrade there)"
+  [[ -z $(git -C "$HERE" status --porcelain --untracked-files=no) ]] \
+    || die "$HERE has local changes to tracked files: commit or stash them first (git status)"
+
+  step "Looking for releases"
+  if git -C "$HERE" remote get-url origin >/dev/null 2>&1; then
+    git -C "$HERE" fetch -q --tags --force origin || die "could not fetch from origin ($(git -C "$HERE" remote get-url origin))"
+  else
+    say "  note  no remote named origin: using the tags already in this checkout"
+  fi
+  if [[ -z $TO ]]; then
+    TO=$(git -C "$HERE" tag -l 'v[0-9]*.[0-9]*.[0-9]*' --sort=-v:refname | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | head -1 || true)
+    [[ -n $TO ]] || die "no release tags (vX.Y.Z) in this repository"
+  fi
+  target=$(git -C "$HERE" rev-parse -q --verify "$TO^{commit}") || die "unknown release: $TO"
+  # --from: the installation runs another commit than the one checked out here (it was installed from another
+  # tree, e.g. before it moved to this repository); going back after a failed upgrade returns to that commit
+  if [[ -n $FROMREF ]]; then
+    from=$(git -C "$HERE" rev-parse -q --verify "$FROMREF^{commit}") || die "unknown commit for --from: $FROMREF"
+  else
+    from=$(git -C "$HERE" rev-parse HEAD)
+  fi
+  installed=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("commit", ""))' "$RECORD" 2>/dev/null || true)
+  now_version=$("$PCTL" --json version 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null || echo "?")
+  to_version=$(version_of "$target")
+  if [[ $target == "$from" && ( -z $installed || $installed == "$target" ) && $now_version == "$to_version" ]]; then
+    say "  Already at $TO ($to_version). Nothing to do."; exit 0
+  fi
+
+  is_tag=0; git -C "$HERE" rev-parse -q --verify "refs/tags/$TO" >/dev/null && is_tag=1
+  if ((UNSIGNED)); then
+    say "  warn  --unsigned: $TO is NOT verified; you vouch for this commit yourself"
+  else
+    ((is_tag)) || die "$TO is not a tag: only signed release tags are installed (or pass --unsigned for a commit you vouch for)"
+    has_keys "$SIGNERS" || die "no release keys are trusted on this server ($SIGNERS is missing or empty). Releases cannot be verified;
+         add the maintainers' key there (docs/upgrade.md), or pass --unsigned to install $TO without verification"
+    git -C "$HERE" -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen -c "gpg.ssh.allowedSignersFile=$SIGNERS" verify-tag "$TO" >/dev/null 2>&1 \
+      || die "the signature of $TO does not verify against $SIGNERS: refusing it (nothing was changed)"
+    say "  ok    $TO is signed by a release key this server trusts"
+  fi
+  ahead=$(git -C "$HERE" rev-list --count "$from..$target" 2>/dev/null || echo 0)
+  behind=$(git -C "$HERE" rev-list --count "$target..$from" 2>/dev/null || echo 0)
+  ((behind == 0)) || say "  warn  $TO does not contain the commit checked out now ($behind commit(s) would go away)"
+
+  step "Plan"
+  say "  installed  $now_version  (commit ${installed:-${from}})"
+  say "  upgrade to $to_version  ($TO, commit ${target:0:12}, $ahead commit(s) newer)"
+  say "  apps keep running; the control plane (pctl, units, proxy config) is replaced; timers stay as they are"
+  say "  /etc/paas is copied to $KEEP first; if the platform does not serve afterwards, it goes back to ${from:0:12}"
+  ask "Upgrade to $TO?" || die "stopped, nothing changed"
+
+  tmp=$(mktemp /tmp/paas-upgrade.XXXXXX)
+  if git -C "$HERE" cat-file -e "$target:host/upgrade.sh" 2>/dev/null; then
+    git -C "$HERE" show "$target:host/upgrade.sh" > "$tmp"
+  else
+    cp "$HERE/host/upgrade.sh" "$tmp"      # an older target without this script: finish with this copy
+  fi
+  chmod 0700 "$tmp"
+  export PAAS_UPGRADE_HERE=$HERE PAAS_UPGRADE_FROM=$from PAAS_UPGRADE_TO=$target PAAS_UPGRADE_LABEL=$TO
+  exec bash "$tmp" --continue $( ((YES)) && echo --yes)
+fi
+
+# -------------------------------------------------------------------------------------------- continue
+HERE=${PAAS_UPGRADE_HERE:?}; FROM=${PAAS_UPGRADE_FROM:?}; TARGET=${PAAS_UPGRADE_TO:?}; LABEL=${PAAS_UPGRADE_LABEL:-$TARGET}
+trap 'rm -f "$0"' EXIT              # this file is the temporary copy
+
+step "Saving the current state"
+install -d -m 0700 "$KEEP"
+snap="$KEEP/$(date -u +%Y%m%dT%H%M%SZ)-${FROM:0:12}"
+tar -C "$(dirname "$ETC")" -czf "$snap.etc-paas.tgz" "$(basename "$ETC")" && chmod 0600 "$snap.etc-paas.tgz"
+ls -1t "$KEEP"/*.etc-paas.tgz 2>/dev/null | tail -n +6 | xargs -r rm -f       # the last five
+before=$(serving | sort)
+say "  kept  $snap.etc-paas.tgz; $(grep -c . <<<"$before" || true) app environment(s) serving"
+
+timers=0; systemctl is-enabled -q paas-reconcile.timer 2>/dev/null && timers=1
+run_bootstrap() {     # run_bootstrap [back]: going back skips the preflight, which ran for that version before
+  local ufw=0; ufw status 2>/dev/null | grep -q "172.30.0.0/16" && ufw=1
+  # (an older preflight does not know what a newer version left behind, e.g. the front door holding 8080)
+  if [[ ${1:-} != back ]]; then
+    local pf; pf=$("$HERE/host/preflight.sh" 2>&1) || { grep -E 'FAIL' <<<"$pf" >&2 || true; return 1; }
+  fi
+  PAAS_MODE=production PAAS_ENABLE_TIMERS=$timers PAAS_ENABLE_CONSOLE=1 PAAS_MANAGE_UFW=$ufw "$HERE/host/bootstrap.sh"
+}
+healthy() {     # the front door answers and everything that served before serves again
+  local missing
+  [[ ${PAAS_UPGRADE_FAULT:-} != health ]] || { echo "simulated failure (PAAS_UPGRADE_FAULT=health)"; return 1; }
+  front_door || { echo "the front door does not answer"; return 1; }
+  missing=$(comm -23 <(printf '%s\n' "$before" | sed '/^$/d') <(serving | sort))
+  [[ -z $missing ]] || { echo "not serving: $(tr '\n' ' ' <<<"$missing")"; return 1; }
+}
+
+step "Installing $LABEL"
+git -C "$HERE" -c advice.detachedHead=false checkout -q --detach "$TARGET"
+ok=1; why=""
+if ! run_bootstrap; then ok=0; why="the installer steps of $LABEL failed"; fi
+if ((ok)); then
+  for _ in $(seq 1 "${PAAS_UPGRADE_WAIT:-60}"); do why=$(healthy) && break; [[ ${PAAS_UPGRADE_FAULT:-} == health ]] && break; sleep 2; done
+  [[ -z $why ]] || ok=0
+fi
+
+if ((ok)); then
+  # release keys rotate only through a release the old keys signed: the verified tree's list replaces ours
+  if has_keys "$HERE/release-signers"; then install -m 0644 "$HERE/release-signers" "$SIGNERS"; fi
+  record "$TARGET" "$LABEL"
+  event upgrade.succeeded from="${FROM:0:12}" to="${TARGET:0:12}" release="$LABEL"
+  step "Upgraded"
+  "$PCTL" version || true
+  say "  previous configuration: $snap.etc-paas.tgz"
+  exit 0
+fi
+
+step "Going back: $why"
+git -C "$HERE" -c advice.detachedHead=false checkout -q --detach "$FROM"
+if run_bootstrap back && { for _ in $(seq 1 "${PAAS_UPGRADE_WAIT:-60}"); do front_door && break; sleep 2; done; front_door; }; then
+  record "$FROM" "$(git -C "$HERE" describe --tags --exact-match "$FROM" 2>/dev/null || echo "${FROM:0:12}")"
+  event upgrade.rolled_back from="${FROM:0:12}" to="${TARGET:0:12}" release="$LABEL" reason="$why"
+  say "  back on ${FROM:0:12}; nothing of $LABEL stays installed. Reason: $why"
+  exit 1
+fi
+say "  the previous version did not come back cleanly either. The configuration from before is in $snap.etc-paas.tgz;" >&2
+say "  run 'pctl doctor' and see docs/upgrade.md (Recovering from a failed upgrade)." >&2
+exit 2

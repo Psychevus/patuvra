@@ -1,0 +1,418 @@
+#!/usr/bin/env python3
+"""paas-db-jobs: scheduled SQL jobs for the platform's plain PostgreSQL services (pg_cron's job, without pg_cron).
+
+Each database keeps its own jobs in cron.job (the same table and functions as pg_cron: cron.schedule,
+cron.unschedule, cron.alter_job), so the jobs travel with the database's backups and migrations. This daemon
+wakes every minute, finds the postgres services pctl manages (/var/lib/paas/services/*/service.json), reads
+the active jobs of every database that has a cron schema, and runs the ones due in that minute (UTC, like
+pg_cron's default). A run is recorded in cron.job_run_details, as pg_cron records it.
+
+Safety:
+* A job runs as the role that scheduled it (cron.job.username, set by a trigger to current_user for anyone
+  but a superuser), never as a superuser: a job recorded for a superuser or an unknown role is refused.
+* The command is sent to the server as one query string (psql \\gexec), so psql never interprets it.
+* A job never overlaps itself; each run has statement_timeout 15 min and lock_timeout 1 min.
+* A failure is posted to the platform's notify_url (once, then at most every 6 hours while it keeps failing),
+  and a recovery after that is posted too.
+
+Usage:
+  paas-db-jobs serve                      the daemon (systemd: paas-db-jobs.service)
+  paas-db-jobs list                       every job with its last run
+  paas-db-jobs run SERVICE DATABASE JOB   run one job now (recorded like a scheduled run)
+  paas-db-jobs next 'EXPR' [N]            the next N times an expression fires (checks a schedule)
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import subprocess
+import sys
+import threading
+import time
+import tomllib
+import urllib.request
+from pathlib import Path
+
+SERVICES = Path(os.environ.get("PAAS_SERVICES_DIR", "/var/lib/paas/services"))
+STATE = Path(os.environ.get("PAAS_DB_JOBS_STATE", "/var/lib/paas/db-jobs/state.json"))
+PLATFORM = Path(os.environ.get("PAAS_PLATFORM_TOML", "/etc/paas/platform.toml"))
+RETENTION_DAYS = 14
+RENOTIFY_SECONDS = 6 * 3600
+CATCH_UP_MINUTES = 5
+
+# --------------------------------------------------------------------------- cron expressions
+
+NAMES = {
+    3: {n: i for i, n in enumerate(["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"], 1)},
+    4: {n: i for i, n in enumerate(["sun", "mon", "tue", "wed", "thu", "fri", "sat"])},
+}
+BOUNDS = [(0, 59), (0, 23), (1, 31), (1, 12), (0, 7)]
+MACROS = {"@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *", "@monthly": "0 0 1 * *", "@weekly": "0 0 * * 0",
+          "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@hourly": "0 * * * *"}
+
+
+class CronError(ValueError):
+    pass
+
+
+def _value(text: str, field: int) -> int:
+    low = text.lower()
+    if field in NAMES and low in NAMES[field]:
+        return NAMES[field][low]
+    if not text.isdigit():
+        raise CronError(f"{text!r} is not a number")
+    return int(text)
+
+
+def _field(text: str, field: int) -> tuple[set[int], bool]:
+    """One field -> (allowed values, restricted?). '*' and '*/1' are unrestricted."""
+    lo, hi = BOUNDS[field]
+    out: set[int] = set()
+    for part in text.split(","):
+        if not part:
+            raise CronError("empty list item")
+        rng, _, step_s = part.partition("/")
+        step = int(step_s) if step_s else 1
+        if step_s and (not step_s.isdigit() or step < 1):
+            raise CronError(f"bad step {step_s!r}")
+        if rng == "*":
+            a, b = lo, hi
+        elif "-" in rng:
+            a_s, b_s = rng.split("-", 1)
+            a, b = _value(a_s, field), _value(b_s, field)
+        else:
+            a = b = _value(rng, field)
+            if step_s:
+                b = hi
+        if not (lo <= a <= hi and lo <= b <= hi) or a > b:
+            raise CronError(f"{part!r} is outside {lo}-{hi}")
+        out.update(range(a, b + 1, step))
+    if field == 4 and 7 in out:            # 7 is Sunday too
+        out.discard(7)
+        out.add(0)
+    restricted = not text.startswith("*")      # as Vixie cron (and pg_cron) decide it
+    return out, restricted
+
+
+def parse(expr: str) -> list[tuple[set[int], bool]]:
+    expr = MACROS.get(expr.strip().lower(), expr.strip())
+    parts = expr.split()
+    if len(parts) != 5:
+        raise CronError(f"{expr!r}: expected 5 fields (minute hour day-of-month month day-of-week)")
+    return [_field(p, i) for i, p in enumerate(parts)]
+
+
+def matches(spec: list[tuple[set[int], bool]], t: dt.datetime) -> bool:
+    (mi, _), (ho, _), (dom, dom_r), (mon, _), (dow, dow_r) = spec
+    if t.minute not in mi or t.hour not in ho or t.month not in mon:
+        return False
+    day_ok, wday_ok = t.day in dom, (t.isoweekday() % 7) in dow
+    if dom_r and dow_r:                    # Vixie cron: either restricted day field may match
+        return day_ok or wday_ok
+    return day_ok and wday_ok
+
+
+def upcoming(expr: str, start: dt.datetime, n: int = 5) -> list[dt.datetime]:
+    spec, t, out = parse(expr), start.replace(second=0, microsecond=0) + dt.timedelta(minutes=1), []
+    for _ in range(60 * 24 * 366 * 5):
+        if matches(spec, t):
+            out.append(t)
+            if len(out) == n:
+                break
+        t += dt.timedelta(minutes=1)
+    return out
+
+# --------------------------------------------------------------------------- the engines
+
+
+def log(level: str, msg: str, **kv) -> None:
+    print(json.dumps({"level": level, "msg": msg, **kv}, ensure_ascii=False), flush=True)
+
+
+def services() -> list[dict]:
+    """The postgres services pctl manages whose container is running (a stopped or removed one is skipped)."""
+    r = subprocess.run(["docker", "ps", "--format", "{{.Names}}"], capture_output=True, text=True, timeout=60)
+    running = set(r.stdout.split()) if r.returncode == 0 else set()
+    out = []
+    for f in sorted(SERVICES.glob("*/service.json")):
+        try:
+            svc = json.loads(f.read_text())
+        except (OSError, ValueError):
+            continue
+        if svc.get("kind") == "postgres" and svc.get("container") in running:
+            out.append({"name": svc.get("name") or f.parent.name, "container": svc["container"]})
+    return out
+
+
+def psql(container: str, db: str, script: str, variables: dict | None = None, timeout: int = 120) -> subprocess.CompletedProcess:
+    cmd = ["docker", "exec", "-i", container, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", db,
+           "--no-psqlrc", "-At"]
+    for k, v in (variables or {}).items():
+        cmd += ["-v", f"{k}={v}"]
+    return subprocess.run(cmd, input=script, capture_output=True, text=True, timeout=timeout)
+
+
+PREVIEW_DB_SUFFIX = "_pr_"
+
+
+def wanted(names: list[str]) -> list[str]:
+    """The databases whose jobs run: not a pull request preview's copy (<db>_pr_<n>), whose jobs were copied from
+    production and must never run twice."""
+    out = []
+    for d in names:
+        head, sep, n = d.rpartition(PREVIEW_DB_SUFFIX)
+        if d and not (sep and head and n.isdigit() and len(n) <= 6):
+            out.append(d)
+    return out
+
+
+def databases(container: str) -> list[str]:
+    r = subprocess.run(["docker", "exec", container, "psql", "-X", "-At", "-U", "postgres", "-d", "postgres", "-c",
+                        "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate AND datname <> 'postgres' ORDER BY 1"],
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode:
+        raise RuntimeError(r.stderr.strip()[:300])
+    return wanted(r.stdout.split("\n"))
+
+
+JOBS = r"""
+SELECT to_regclass('cron.job') IS NOT NULL AS has_cron \gset
+\if :has_cron
+SELECT coalesce(json_agg(json_build_object(
+         'jobid', j.jobid, 'jobname', j.jobname, 'schedule', j.schedule, 'command', j.command, 'username', j.username,
+         'active', j.active,
+         'refuse', coalesce((SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = j.username), true),
+         'last', (SELECT json_build_object('status', d.status, 'start', d.start_time, 'end', d.end_time,
+                                          'message', left(d.return_message, 200))
+                  FROM cron.job_run_details d WHERE d.jobid = j.jobid ORDER BY d.start_time DESC NULLS LAST LIMIT 1)
+       ) ORDER BY j.jobid), '[]')
+FROM cron.job j;
+\else
+SELECT '[]';
+\endif
+"""
+
+
+def jobs(container: str, db: str) -> list[dict]:
+    r = psql(container, db, JOBS, timeout=60)
+    if r.returncode:
+        raise RuntimeError(r.stderr.strip()[:300])
+    lines = [line for line in r.stdout.split("\n") if line.strip()]
+    return json.loads(lines[-1]) if lines else []
+
+
+START = r"""
+INSERT INTO cron.job_run_details (jobid, job_pid, database, username, command, status, start_time)
+VALUES (:jobid, pg_backend_pid(), current_database(), :'username', :'command', 'running', clock_timestamp())
+RETURNING runid \gset run_
+\echo RUNID :run_runid
+SET application_name = 'paas-db-jobs';
+SET statement_timeout = '15min';
+SET lock_timeout = '1min';
+SET ROLE :"username";
+SELECT :'command' \gexec
+RESET ROLE;
+"""
+
+FINISH = r"""
+UPDATE cron.job_run_details SET status = :'status', return_message = :'message', end_time = clock_timestamp()
+WHERE runid = :runid;
+"""
+
+CLOSE_STALE = r"""
+SELECT to_regclass('cron.job_run_details') IS NOT NULL AS has_cron \gset
+\if :has_cron
+UPDATE cron.job_run_details SET status = 'failed', end_time = clock_timestamp(),
+       return_message = 'the job runner stopped while this run was in progress'
+WHERE status = 'running' AND end_time IS NULL
+  AND job_pid NOT IN (SELECT pid FROM pg_stat_activity WHERE application_name = 'paas-db-jobs');
+\endif
+"""
+
+PRUNE = r"""
+SELECT to_regclass('cron.job_run_details') IS NOT NULL AS has_cron \gset
+\if :has_cron
+DELETE FROM cron.job_run_details WHERE start_time < now() - make_interval(days => :days);
+\endif
+"""
+
+# --------------------------------------------------------------------------- running
+
+
+class Runner:
+    def __init__(self) -> None:
+        self.running: set[tuple[str, str, int]] = set()
+        self.lock = threading.Lock()
+        try:
+            self.state = json.loads(STATE.read_text())
+        except (OSError, ValueError):
+            self.state = {}
+
+    def save(self) -> None:
+        with self.lock:
+            STATE.parent.mkdir(parents=True, exist_ok=True)
+            tmp = STATE.with_suffix(".tmp")
+            tmp.write_text(json.dumps(self.state, indent=1, sort_keys=True))
+            os.replace(tmp, STATE)
+
+    def notify(self, title: str, payload: dict) -> None:
+        try:
+            url = tomllib.loads(PLATFORM.read_text()).get("platform", {}).get("notify_url", "")
+        except (OSError, ValueError):
+            url = ""
+        if not url:
+            return
+        try:
+            req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
+                                         headers={"Title": f"paas: {title}", "Content-Type": "application/json"})
+            urllib.request.urlopen(req, timeout=10).close()
+        except Exception as e:                       # alerting must never stop the jobs
+            log("warn", "notify failed", error=str(e)[:200])
+
+    def outcome(self, svc: str, db: str, job: dict, ok: bool, message: str) -> None:
+        key = f"{svc}/{db}/{job.get('jobname') or job['jobid']}"
+        now = time.time()
+        with self.lock:
+            st = self.state.setdefault(key, {})
+            st["last"] = {"ok": ok, "ts": int(now)}
+            send = None
+            if ok:
+                if st.pop("failing_since", None) is not None and st.pop("notified", None):
+                    send = ("db-job.recovered", {"job": key})
+            else:
+                st.setdefault("failing_since", int(now))
+                if now - st.get("notified", 0) >= RENOTIFY_SECONDS:
+                    st["notified"] = int(now)
+                    send = ("db-job.failed", {"job": key, "since": st["failing_since"], "error": message[:400]})
+        self.save()
+        if send:
+            self.notify(*send)
+
+    def run(self, svc: dict, db: str, job: dict) -> bool:
+        key = (svc["container"], db, int(job["jobid"]))
+        with self.lock:
+            if key in self.running:
+                log("warn", "job still running: this run is skipped", service=svc["name"], database=db, job=job["jobname"])
+                return False
+            self.running.add(key)
+        t0 = time.time()
+        try:
+            if job.get("refuse"):
+                ok, message, runid = False, f"refused: role {job['username']!r} is a superuser or does not exist", None
+                r = psql(svc["container"], db, START.split("SET application_name")[0],
+                         {"jobid": job["jobid"], "username": job["username"], "command": job["command"]})
+                runid = next((ln.split()[1] for ln in r.stdout.split("\n") if ln.startswith("RUNID ")), None)
+            else:
+                r = psql(svc["container"], db, START,
+                         {"jobid": job["jobid"], "username": job["username"], "command": job["command"]}, timeout=16 * 60)
+                runid = next((ln.split()[1] for ln in r.stdout.split("\n") if ln.startswith("RUNID ")), None)
+                ok = r.returncode == 0
+                out = [ln for ln in r.stdout.split("\n") if ln and not ln.startswith("RUNID ")]
+                message = ("\n".join(out)[-500:] or "ok") if ok else (r.stderr.strip()[-500:] or f"psql exit {r.returncode}")
+            if runid:
+                fin = psql(svc["container"], db, FINISH,
+                           {"runid": runid, "status": "succeeded" if ok else "failed", "message": message})
+                if fin.returncode:
+                    log("error", "could not record the run", service=svc["name"], database=db, error=fin.stderr.strip()[:300])
+            log("info" if ok else "error", "job " + ("succeeded" if ok else "failed"), service=svc["name"], database=db,
+                job=job["jobname"], seconds=round(time.time() - t0, 2), message=message[:300])
+            self.outcome(svc["name"], db, job, ok, message)
+            return ok
+        except Exception as e:
+            log("error", "job runner error", service=svc["name"], database=db, job=job.get("jobname"), error=str(e)[:300])
+            self.outcome(svc["name"], db, job, False, str(e))
+            return False
+        finally:
+            with self.lock:
+                self.running.discard(key)
+
+    def tick(self, minutes: list[dt.datetime]) -> None:
+        for svc in services():
+            try:
+                dbs = databases(svc["container"])
+            except Exception as e:
+                log("warn", "service unreachable", service=svc["name"], error=str(e)[:200])
+                continue
+            for db in dbs:
+                if any(m.minute == 7 and m.hour == 5 for m in minutes):
+                    psql(svc["container"], db, PRUNE, {"days": RETENTION_DAYS})
+                try:
+                    found = jobs(svc["container"], db)
+                except Exception as e:
+                    log("warn", "could not read jobs", service=svc["name"], database=db, error=str(e)[:200])
+                    continue
+                for job in found:
+                    if not job.get("active"):
+                        continue
+                    try:
+                        spec = parse(job["schedule"])
+                    except (CronError, ValueError) as e:
+                        log("error", "bad schedule", service=svc["name"], database=db, job=job["jobname"], error=str(e))
+                        continue
+                    if any(matches(spec, m) for m in minutes):
+                        threading.Thread(target=self.run, args=(svc, db, job), daemon=True).start()
+
+    def serve(self) -> None:
+        log("info", "paas-db-jobs started")
+        for svc in services():                       # runs a crash left 'running' are closed
+            try:
+                for db in databases(svc["container"]):
+                    psql(svc["container"], db, CLOSE_STALE)
+            except Exception as e:
+                log("warn", "startup housekeeping skipped", service=svc["name"], error=str(e)[:200])
+        last = dt.datetime.now(dt.timezone.utc).replace(second=0, microsecond=0)
+        while True:
+            now = dt.datetime.now(dt.timezone.utc)
+            nxt = now.replace(second=0, microsecond=0) + dt.timedelta(minutes=1)
+            time.sleep(max(0.5, (nxt - now).total_seconds() + 0.2))
+            cur = dt.datetime.now(dt.timezone.utc).replace(second=0, microsecond=0)
+            gap = int((cur - last).total_seconds() // 60)
+            minutes = [last + dt.timedelta(minutes=i) for i in range(1, min(gap, CATCH_UP_MINUTES) + 1)] or [cur]
+            if gap > CATCH_UP_MINUTES:
+                log("warn", "minutes skipped (host paused?)", skipped=gap - CATCH_UP_MINUTES)
+                minutes = [cur - dt.timedelta(minutes=i) for i in range(CATCH_UP_MINUTES - 1, -1, -1)]
+            last = cur
+            try:
+                self.tick(minutes)
+            except Exception as e:
+                log("error", "tick failed", error=str(e)[:300])
+
+
+def main(argv: list[str]) -> int:
+    cmd = argv[1] if len(argv) > 1 else "help"
+    if cmd == "serve":
+        Runner().serve()
+        return 0
+    if cmd == "next":
+        try:
+            for t in upcoming(argv[2], dt.datetime.now(dt.timezone.utc), int(argv[3]) if len(argv) > 3 else 5):
+                print(t.strftime("%Y-%m-%d %H:%M UTC"))
+        except (CronError, IndexError, ValueError) as e:
+            print(f"error: {e}", file=sys.stderr)
+            return 2
+        return 0
+    if cmd == "list":
+        for svc in services():
+            for db in databases(svc["container"]):
+                for j in jobs(svc["container"], db):
+                    last = j.get("last") or {}
+                    print(f"{svc['name']}/{db}  {j['jobname'] or j['jobid']:<40} {j['schedule']:<14} as {j['username']:<14} "
+                          f"{'active' if j['active'] else 'paused':<7} last: {last.get('status', '-')} {str(last.get('start') or '')[:19]}")
+        return 0
+    if cmd == "run" and len(argv) == 5:
+        svc = next((s for s in services() if s["name"] == argv[2]), None)
+        if not svc:
+            print(f"no postgres service {argv[2]!r}", file=sys.stderr)
+            return 2
+        job = next((j for j in jobs(svc["container"], argv[3]) if j["jobname"] == argv[4] or str(j["jobid"]) == argv[4]), None)
+        if not job:
+            print(f"no job {argv[4]!r} in {argv[2]}/{argv[3]}", file=sys.stderr)
+            return 2
+        return 0 if Runner().run(svc, argv[3], job) else 1
+    print(__doc__)
+    return 0 if cmd in ("help", "-h", "--help") else 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))

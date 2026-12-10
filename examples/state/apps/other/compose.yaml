@@ -1,0 +1,14 @@
+# Second, independent app used to prove cross-app isolation.
+services:
+  web:
+    image: __IMAGE__
+    user: "10001:10001"
+    environment:
+      APP_NAME: other
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8080/healthz', timeout=2)"]
+      interval: 15s
+      start_interval: 1s   # fast health detection while starting, cheap afterwards
+      timeout: 3s
+      retries: 3
+      start_period: 3s

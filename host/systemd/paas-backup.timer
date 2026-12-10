@@ -1,0 +1,10 @@
+[Unit]
+Description=PaaS: encrypted backup (timer)
+
+[Timer]
+OnCalendar=*-*-* 03:15:00
+RandomizedDelaySec=20min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

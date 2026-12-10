@@ -1,0 +1,147 @@
+{
+ "body": {
+  "active": {
+   "previous": null,
+   "project": "status-production-550bd2013cc0",
+   "release": "550bd2013cc08282668a802391318d860ee0376127959993e01aab7894e41b8a",
+   "since": "2026-12-10T00:12:11Z",
+   "source": "git:dbedfe9c9a2a"
+  },
+  "app": "status",
+  "env": "production",
+  "envs": [
+   "production"
+  ],
+  "history": [
+   {
+    "project": "status-production-550bd2013cc0",
+    "reason": "deploy",
+    "release": "550bd2013cc08282668a802391318d860ee0376127959993e01aab7894e41b8a",
+    "result": "active",
+    "risk": "medium",
+    "seconds": 25.72,
+    "source": "git:dbedfe9c9a2a",
+    "ts": "2026-12-10T00:12:11Z"
+   }
+  ],
+  "outside": [],
+  "releases": {
+   "550bd2013cc08282668a802391318d860ee0376127959993e01aab7894e41b8a": {
+    "app": "status",
+    "compose": {
+     "networks": {
+      "default": {}
+     },
+     "services": {
+      "web": {
+       "environment": {
+        "UPTIME_KUMA_HOST": "0.0.0.0",
+        "UPTIME_KUMA_PORT": "3001"
+       },
+       "healthcheck": {
+        "interval": "30s",
+        "retries": 3,
+        "start_interval": "2s",
+        "start_period": "120s",
+        "test": [
+         "CMD",
+         "node",
+         "-e",
+         "fetch('http://127.0.0.1:3001/api/entry-page').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"
+        ],
+        "timeout": "5s"
+       },
+       "image": "127.0.0.1:5000/catalog/uptime-kuma@sha256:095cd15bbd8cb5dee65bdfa52456eabbe0e6b8985341250d6632769b08ba30b2",
+       "networks": {
+        "default": null
+       },
+       "read_only": true,
+       "stop_grace_period": "30s",
+       "tmpfs": [
+        "/tmp:size=64m,uid=1000,gid=1000"
+       ],
+       "user": "1000:1000",
+       "volumes": [
+        {
+         "source": "data",
+         "target": "/app/data",
+         "type": "volume",
+         "volume": {}
+        }
+       ]
+      }
+     },
+     "volumes": {
+      "data": {}
+     }
+    },
+    "env": "production",
+    "env_config": {
+     "_env": "production",
+     "cpus": 0.5,
+     "drain_seconds": 10,
+     "enabled": true,
+     "hosts": [
+      "status.example.com"
+     ],
+     "memory": "384m",
+     "pids": 256,
+     "preview": false,
+     "private": true,
+     "read_only": true,
+     "secrets": null,
+     "secrets_for": [
+      "web"
+     ],
+     "strategy": "recreate",
+     "wait_timeout": 180
+    },
+    "meta": {
+     "backup_volumes": [
+      "data"
+     ],
+     "health_path": "/api/entry-page",
+     "port": 3001,
+     "route_service": "web"
+    },
+    "project": "status-production-550bd2013cc0",
+    "release": "550bd2013cc08282668a802391318d860ee0376127959993e01aab7894e41b8a",
+    "render": 2,
+    "secrets_sha256": null,
+    "violations": []
+   }
+  },
+  "secrets_count": 0,
+  "status": {
+   "app": "status",
+   "containers": [
+    {
+     "cpu": {
+      "limit_cpus": 0.5,
+      "periods": 50,
+      "throttled": 33,
+      "throttled_usec": 2436880
+     },
+     "health": "healthy",
+     "healthcheck": {
+      "every_s": 30,
+      "interpreter": "node"
+     },
+     "memory": 119934976,
+     "name": "status-production-550bd2013cc0-web-1",
+     "restarts": 0,
+     "state": "running"
+    }
+   ],
+   "env": "production",
+   "hosts": [
+    "status.example.com"
+   ],
+   "pending": null,
+   "release": "550bd2013cc08282668a802391318d860ee0376127959993e01aab7894e41b8a",
+   "since": "2026-12-10T00:12:11Z",
+   "source": "git:dbedfe9c9a2a"
+  }
+ },
+ "status": 200
+}

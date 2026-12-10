@@ -1,0 +1,59 @@
+name: Bug report
+description: Something does not work as documented
+labels: [bug]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        **Security problems do not belong here**: report them privately (SECURITY.md).
+        Remove domains, addresses, tokens and secrets from everything you paste.
+  - type: textarea
+    id: what
+    attributes:
+      label: What happened
+    validations:
+      required: true
+  - type: textarea
+    id: expected
+    attributes:
+      label: What you expected
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1.
+        2.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Output of `pctl version`
+    validations:
+      required: true
+  - type: input
+    id: os
+    attributes:
+      label: Operating system
+      description: "`lsb_release -ds` and `uname -m`"
+    validations:
+      required: true
+  - type: dropdown
+    id: how
+    attributes:
+      label: Installed with
+      options:
+        - get.sh (one command)
+        - install.sh from a checkout
+        - the manual path (docs/runbooks/bootstrap.md)
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics
+      description: Output of `sudo pctl doctor`, and the lines around the failure from `journalctl -u 'paas-*'`.
+      render: text

@@ -1,0 +1,369 @@
+{
+ "body": {
+  "booted": 1796860712,
+  "drift": {
+   "findings": [],
+   "ts": "2026-12-10T00:07:04Z"
+  },
+  "events": [],
+  "history": [
+   {
+    "flush_p50_ms": 2.873,
+    "flush_p99_ms": 4.567,
+    "read_qd1_p50_ms": 0.126,
+    "steal_pct": 0.0,
+    "ts": "2026-12-10T00:03:53Z"
+   }
+  ],
+  "memory_budget": 1610612736,
+  "network": {
+   "epoch": 1796861457.6669006,
+   "findings": [
+    {
+     "detail": "1500-byte packets with don't-fragment set were lost (path-MTU black hole?)",
+     "kind": "pmtu",
+     "next": "large transfers (TLS, git, image pulls) may hang: check that ICMP 'packet too big' is not filtered",
+     "severity": "medium",
+     "title": "Full-size IPv6 packets do not pass"
+    }
+   ],
+   "fingerprint": {
+    "4": {
+     "addresses": [
+      "10.0.2.15/24"
+     ],
+     "gateway": "10.0.2.2",
+     "host_route": true,
+     "uplink": "enp0s2"
+    },
+    "6": {
+     "addresses": [
+      "fec0::5054:ff:fe12:3456/64"
+     ],
+     "gateway": "fe80::2",
+     "host_route": false,
+     "uplink": "enp0s2"
+    }
+   },
+   "probe": {
+    "dependencies": [
+     {
+      "families": [
+       "4"
+      ],
+      "host": "github.com",
+      "why": "GitOps source and deploy keys"
+     },
+     {
+      "families": [
+       "4"
+      ],
+      "host": "ghcr.io",
+      "why": "container images (GHCR)"
+     },
+     {
+      "families": [
+       "4",
+       "6"
+      ],
+      "host": "registry-1.docker.io",
+      "why": "container images (Docker Hub)"
+     },
+     {
+      "families": [
+       "4",
+       "6"
+      ],
+      "host": "r2.cloudflarestorage.com",
+      "why": "off-site backups (R2)"
+     },
+     {
+      "families": [
+       "4",
+       "6"
+      ],
+      "host": "api.cloudflare.com",
+      "why": "tunnel, DNS and Access management"
+     },
+     {
+      "families": [
+       "4",
+       "6"
+      ],
+      "host": "archive.ubuntu.com",
+      "why": "OS updates"
+     }
+    ],
+    "families": {
+     "4": {
+      "dns": [
+       {
+        "answers": 2,
+        "ms": 0.3,
+        "ok": true,
+        "rcode": 0,
+        "server": "127.0.0.53"
+       }
+      ],
+      "full_size_packets": {
+       "avg_ms": 4.633,
+       "ok": true,
+       "received": 2,
+       "sent": 2
+      },
+      "gateway_ping": {
+       "avg_ms": 0.167,
+       "ok": true,
+       "received": 2,
+       "sent": 2
+      },
+      "https": {
+       "ok": true,
+       "peer": "104.16.124.96",
+       "tcp_ms": 5.2,
+       "tls": "TLSv1.3",
+       "tls_ms": 23.2
+      },
+      "source_address": "10.0.2.15",
+      "source_is_global": false
+     },
+     "6": {
+      "dns": [],
+      "full_size_packets": {
+       "ok": false,
+       "received": 0,
+       "sent": 2
+      },
+      "gateway_ping": {
+       "avg_ms": 0.166,
+       "ok": true,
+       "received": 2,
+       "sent": 2
+      },
+      "https": {
+       "ok": true,
+       "peer": "2606:4700::6810:7c60",
+       "tcp_ms": 6.8,
+       "tls": "TLSv1.3",
+       "tls_ms": 25.1
+      },
+      "source_address": "fec0::5054:ff:fe12:3456",
+      "source_is_global": false
+     }
+    },
+    "ts": "2026-12-10T00:10:57Z"
+   },
+   "probe_epoch": 1796861457.6660757,
+   "probe_ts": "2026-12-10T00:10:57Z",
+   "snapshot": {
+    "docker": {
+     "daemon_ipv6": false,
+     "ip6tables": null,
+     "ipv6_networks": []
+    },
+    "exposure": [
+     {
+      "addr": "0.0.0.0",
+      "families": [
+       "4"
+      ],
+      "port": 22,
+      "process": "sshd",
+      "proto": "tcp",
+      "reachable": [
+       "4"
+      ]
+     },
+     {
+      "addr": "::",
+      "families": [
+       "6"
+      ],
+      "port": 22,
+      "process": "sshd",
+      "proto": "tcp",
+      "reachable": [
+       "6"
+      ]
+     }
+    ],
+    "families": {
+     "4": {
+      "addresses": [
+       {
+        "addr": "10.0.2.15",
+        "dev": "enp0s2",
+        "global": false,
+        "prefixlen": 24
+       }
+      ],
+      "default_route": {
+       "dev": "enp0s2",
+       "onlink": false,
+       "proto": "dhcp",
+       "via": "10.0.2.2"
+      },
+      "gateway": {
+       "addr": "10.0.2.2",
+       "host_route": true,
+       "inside_prefix": true,
+       "lladdr": "52:55:0a:00:02:02",
+       "state": "REACHABLE"
+      },
+      "mtu": 1500,
+      "nat": true,
+      "on_link_prefixes": [
+       "10.0.2.0/24"
+      ],
+      "up": true,
+      "uplink": "enp0s2"
+     },
+     "6": {
+      "addresses": [
+       {
+        "addr": "fec0::5054:ff:fe12:3456",
+        "dev": "enp0s2",
+        "global": false,
+        "prefixlen": 64
+       }
+      ],
+      "default_route": {
+       "dev": "enp0s2",
+       "onlink": false,
+       "proto": "ra",
+       "via": "fe80::2"
+      },
+      "gateway": {
+       "addr": "fe80::2",
+       "host_route": false,
+       "inside_prefix": false,
+       "lladdr": "52:56:00:00:00:02",
+       "state": "STALE"
+      },
+      "mtu": 1500,
+      "nat": true,
+      "on_link_prefixes": [],
+      "up": true,
+      "uplink": "enp0s2"
+     }
+    },
+    "firewall": {
+     "ip6tables_input": "-P INPUT DROP",
+     "ipv6_filtered": true,
+     "parity_gaps": [],
+     "rules": [
+      {
+       "action": "DENY",
+       "comment": "containers -> host",
+       "direction": "IN",
+       "family": "4",
+       "from": "172.30.0.0/16",
+       "to": "Anywhere"
+      },
+      {
+       "action": "ALLOW",
+       "comment": "SSH",
+       "direction": "IN",
+       "family": "4",
+       "from": "Anywhere",
+       "to": "22/tcp"
+      },
+      {
+       "action": "ALLOW",
+       "comment": "SSH",
+       "direction": "IN",
+       "family": "6",
+       "from": "Anywhere",
+       "to": "22/tcp"
+      }
+     ],
+     "ufw_active": true
+    },
+    "listeners_public_bound": 3,
+    "resolvers": [
+     "127.0.0.53"
+    ],
+    "stack": "dual-stack",
+    "ts": "2026-12-10T00:10:54Z"
+   },
+   "ts": "2026-12-10T00:10:57Z"
+  },
+  "profile": {
+   "character": {
+    "commit_ceiling_per_writer": 344,
+    "cpu": "2 vCPUs behave like dedicated cores right now (steal 0.18%, 1.8x scaling)",
+    "durable_commit": "a durable commit waits ~2.9 ms for the storage flush (p99 5.6 ms): at most ~344 commits/s per serial writer; concurrent writers share flushes",
+    "memory": {
+     "jobs_headroom_mb": 512,
+     "kernel_margin_mb": 256,
+     "other_workloads_mb": 0,
+     "page_cache_floor_mb": 1024,
+     "platform_mb": 226,
+     "safe_budget_mb": 1792,
+     "total_mb": 3915
+    },
+    "queue_scaling": 6.5,
+    "storage": "low-latency flash with working queues"
+   },
+   "cpu": {
+    "scaling": 1.82,
+    "sha256_mb_s_1": 2564.0,
+    "sha256_mb_s_2": 4662.5
+   },
+   "directory": "/var/lib/paas",
+   "epoch": 1796861030.4271107,
+   "facts": {
+    "cpu_model": "AMD EPYC-Genoa Processor",
+    "cpu_vulnerabilities_reported": {
+     "spec_rstack_overflow": "Vulnerable: Safe RET, no microcode",
+     "spec_store_bypass": "Mitigation: Speculative Store Bypass disabled via prctl",
+     "spectre_v1": "Mitigation: usercopy/swapgs barriers and __user pointer sanitization",
+     "spectre_v2": "Mitigation: Enhanced / Automatic IBRS; IBPB: conditional; STIBP: disabled; PBRSB-eIBRS: Not affected; BHI: Not affected",
+     "tsa": "Vulnerable: Clear CPU buffers attempted, no microcode"
+    },
+    "disk": {
+     "device": "vda",
+     "driver": "virtio_blk",
+     "queues": 2,
+     "scheduler": "none",
+     "size_gib": 25,
+     "write_cache": "write back"
+    },
+    "kernel": "6.8.0-147-generic",
+    "memory_mb": 3915,
+    "vcpus": 2,
+    "virtualized": true
+   },
+   "flush": {
+    "max_ms": 6.688,
+    "mean_ms": 3.016,
+    "ops": 995,
+    "p50_ms": 2.907,
+    "p99_ms": 5.602
+   },
+   "other_workloads": [],
+   "pg_hints": {
+    "effective_io_concurrency": "16",
+    "maintenance_io_concurrency": "16",
+    "random_page_cost": "1.1"
+   },
+   "platform_rss_mb": 226,
+   "read_parallel": {
+    "iops": 46505,
+    "p50_ms": 0.287,
+    "p99_ms": 1.06,
+    "threads": 16
+   },
+   "read_qd1": {
+    "iops": 7181,
+    "p50_ms": 0.133,
+    "p99_ms": 0.2,
+    "threads": 1
+   },
+   "seconds": 11.5,
+   "steal_pct": 0.177,
+   "ts": "2026-12-10T00:03:38Z"
+  }
+ },
+ "status": 200
+}

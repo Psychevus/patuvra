@@ -1,0 +1,537 @@
+{
+ "body": {
+  "features": [
+   {
+    "benefit": "Pick a repository; Patuvra reads it to detect the framework, env vars and build strategy.",
+    "id": "import",
+    "missing": [
+     {
+      "cap": "repo.read",
+      "label": "Read the repositories you select",
+      "provider": "github",
+      "provider_name": "GitHub"
+     }
+    ],
+    "name": "Import from GitHub",
+    "ready": false
+   },
+   {
+    "benefit": "Deploy progress starts at the CI build, not when the image appears.",
+    "id": "build_status",
+    "missing": [
+     {
+      "cap": "actions.read",
+      "label": "Read build (Actions) status",
+      "provider": "github",
+      "provider_name": "GitHub"
+     }
+    ],
+    "name": "Live build progress",
+    "ready": false
+   },
+   {
+    "benefit": "Each pushed commit shows its deploy (queued, live, failed, waiting for approval) with the live URL.",
+    "id": "deploy_status",
+    "missing": [
+     {
+      "cap": "deployments.write",
+      "label": "Show each deploy on GitHub (Deployments: queued, live, failed, waiting)",
+      "provider": "github",
+      "provider_name": "GitHub"
+     }
+    ],
+    "name": "Deploys on GitHub",
+    "ready": false
+   },
+   {
+    "benefit": "Pull private GHCR images by digest (public images need nothing).",
+    "id": "private_images",
+    "missing": [
+     {
+      "cap": "pull",
+      "label": "Pull private images by digest",
+      "provider": "ghcr",
+      "provider_name": "GitHub Container Registry"
+     }
+    ],
+    "name": "Private images",
+    "ready": false
+   },
+   {
+    "benefit": "Each app and preview gets a hostname through an outbound-only tunnel.",
+    "id": "domains",
+    "missing": [
+     {
+      "cap": "tunnel",
+      "label": "Manage the Cloudflare Tunnel",
+      "provider": "cloudflare",
+      "provider_name": "Cloudflare"
+     },
+     {
+      "cap": "dns",
+      "label": "Manage DNS records in your zone",
+      "provider": "cloudflare",
+      "provider_name": "Cloudflare"
+     }
+    ],
+    "name": "Public domains, no open ports",
+    "ready": false
+   },
+   {
+    "benefit": "Bridge, previews and staging behind your email login (Cloudflare Access).",
+    "id": "protected",
+    "missing": [
+     {
+      "cap": "access",
+      "label": "Manage Access applications and policies",
+      "provider": "cloudflare",
+      "provider_name": "Cloudflare"
+     }
+    ],
+    "name": "Login-protected URLs",
+    "ready": false
+   },
+   {
+    "benefit": "Nightly encrypted backups survive the loss of this server.",
+    "id": "offsite_backup",
+    "missing": [
+     {
+      "cap": "write",
+      "label": "Write new backups",
+      "provider": "r2",
+      "provider_name": "Cloudflare R2"
+     }
+    ],
+    "name": "Off-server backups",
+    "ready": false
+   },
+   {
+    "benefit": "Even root on this server cannot delete or overwrite existing backups.",
+    "id": "ransomware",
+    "missing": [
+     {
+      "cap": "write",
+      "label": "Write new backups",
+      "provider": "r2",
+      "provider_name": "Cloudflare R2"
+     },
+     {
+      "cap": "lock",
+      "label": "Deletion protection (bucket lock) verified",
+      "provider": "r2",
+      "provider_name": "Cloudflare R2"
+     }
+    ],
+    "name": "Ransomware-resistant backups",
+    "ready": false
+   },
+   {
+    "benefit": "An extra encrypted off-site copy of the backups in your private channel; only your own key opens it.",
+    "id": "vault",
+    "missing": [
+     {
+      "cap": "post",
+      "label": "Post documents to the channel (the only right it needs)",
+      "provider": "telegram",
+      "provider_name": "Telegram vault (experimental)"
+     }
+    ],
+    "name": "Telegram vault (experimental)",
+    "ready": false
+   },
+   {
+    "benefit": "Failed deploys, crash loops, failed backups and serious problems reach your phone or chat.",
+    "id": "alerts",
+    "missing": [
+     {
+      "cap": "send",
+      "label": "Send a message to that address (a test message is sent when you save or check)",
+      "provider": "notify",
+      "provider_name": "Notifications"
+     }
+    ],
+    "name": "Alerts when something needs you",
+    "ready": false
+   },
+   {
+    "benefit": "Every preview gets its own copy-on-write Postgres branch, deleted with the preview.",
+    "id": "preview_db",
+    "missing": [
+     {
+      "cap": "branches",
+      "label": "Create and delete database branches for previews",
+      "provider": "neon",
+      "provider_name": "Neon"
+     }
+    ],
+    "name": "A database per preview",
+    "ready": false
+   },
+   {
+    "benefit": "Database health and pooler settings next to the apps that use them.",
+    "id": "managed_pg",
+    "missing": [
+     {
+      "cap": "health",
+      "label": "Read project health",
+      "provider": "supabase",
+      "provider_name": "Supabase"
+     }
+    ],
+    "name": "Managed Postgres health",
+    "ready": false
+   }
+  ],
+  "providers": [
+   {
+    "caps": {
+     "actions.read": "Read build (Actions) status",
+     "deployments.write": "Show each deploy on GitHub (Deployments: queued, live, failed, waiting)",
+     "events": "Receive push events (needs a public tunnel)",
+     "repo.read": "Read the repositories you select"
+    },
+    "check": null,
+    "connected": false,
+    "connected_at": null,
+    "credential": "GitHub App (read, plus deploy status; created in one click)",
+    "docs": "https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest",
+    "fields": [
+     {
+      "key": "app_id",
+      "label": "App ID"
+     },
+     {
+      "key": "slug",
+      "label": "App slug"
+     },
+     {
+      "key": "client_id",
+      "label": "Client ID"
+     },
+     {
+      "key": "private_key",
+      "label": "Private key (PEM)",
+      "multiline": true,
+      "secret": true
+     }
+    ],
+    "group": "Source",
+    "id": "github",
+    "link": null,
+    "meta": {},
+    "name": "GitHub",
+    "never": [
+     "push, merge or open pull requests",
+     "change workflows or settings",
+     "read Actions secrets",
+     "push images",
+     "sign commits the host would accept"
+    ],
+    "setup": "manifest",
+    "status": null,
+    "steps": []
+   },
+   {
+    "caps": {
+     "pull": "Pull private images by digest"
+    },
+    "check": null,
+    "connected": false,
+    "connected_at": null,
+    "credential": "Pull token (classic PAT, read:packages only)",
+    "docs": null,
+    "fields": [
+     {
+      "key": "username",
+      "label": "GitHub user (ideally a machine user)"
+     },
+     {
+      "key": "token",
+      "label": "Token with only read:packages",
+      "secret": true
+     },
+     {
+      "key": "package",
+      "label": "A package to test, e.g. owner/app (optional)",
+      "optional": true
+     }
+    ],
+    "group": "Source",
+    "id": "ghcr",
+    "link": "https://github.com/settings/tokens/new?scopes=read:packages&description=paas-pull",
+    "meta": {},
+    "name": "GitHub Container Registry",
+    "never": [
+     "push or delete images",
+     "read source code"
+    ],
+    "setup": "token",
+    "status": null,
+    "steps": [
+     "Public images need no credential at all: skip this if your packages are public.",
+     "Otherwise create a classic token with only read:packages (fine-grained tokens and GitHub App tokens cannot pull from GHCR), ideally for a machine user that has Read on your packages only."
+    ]
+   },
+   {
+    "caps": {
+     "access": "Manage Access applications and policies",
+     "dns": "Manage DNS records in your zone",
+     "token": "Token is active",
+     "tunnel": "Manage the Cloudflare Tunnel"
+    },
+    "check": null,
+    "connected": false,
+    "connected_at": null,
+    "credential": "Account API token",
+    "docs": null,
+    "fields": [
+     {
+      "key": "account_id",
+      "label": "Account ID"
+     },
+     {
+      "key": "api_token",
+      "label": "Account API token",
+      "secret": true
+     },
+     {
+      "key": "zone_id",
+      "label": "Zone ID of your domain",
+      "optional": true
+     },
+     {
+      "key": "team_domain",
+      "label": "Zero Trust team domain (team.cloudflareaccess.com)",
+      "optional": true
+     }
+    ],
+    "group": "Edge",
+    "id": "cloudflare",
+    "link": "https://dash.cloudflare.com/?to=/:account/api-tokens&name=paas&permissionGroupKeys=%5B%7B%22key%22%3A%20%22dns%22%2C%20%22type%22%3A%20%22edit%22%7D%2C%20%7B%22key%22%3A%20%22access_acct%22%2C%20%22type%22%3A%20%22edit%22%7D%5D",
+    "meta": {},
+    "name": "Cloudflare",
+    "never": [
+     "change other zones",
+     "read or change billing",
+     "touch Workers, Pages or R2 data"
+    ],
+    "setup": "token",
+    "status": null,
+    "steps": [
+     "Create an account-owned token from the prefilled template (DNS edit + Access edit are preset).",
+     "Add 'Cloudflare One Connector: cloudflared - Edit' (the tunnel permission has no template key).",
+     "Limit the DNS permission to the one zone Patuvra may use, then create the token and paste it here."
+    ]
+   },
+   {
+    "caps": {
+     "lock": "Deletion protection (bucket lock) verified",
+     "read": "List and read backup objects",
+     "write": "Write new backups"
+    },
+    "check": null,
+    "connected": false,
+    "connected_at": null,
+    "credential": "Bucket-scoped S3 key (object read/write)",
+    "docs": null,
+    "fields": [
+     {
+      "key": "account_id",
+      "label": "Account ID"
+     },
+     {
+      "key": "bucket",
+      "label": "Bucket"
+     },
+     {
+      "key": "access_key_id",
+      "label": "Access key ID"
+     },
+     {
+      "key": "secret_access_key",
+      "label": "Secret access key",
+      "secret": true
+     }
+    ],
+    "group": "Backups",
+    "id": "r2",
+    "link": "https://dash.cloudflare.com/?to=/:account/r2/api-tokens",
+    "meta": {},
+    "name": "Cloudflare R2",
+    "never": [
+     "change bucket settings or lock rules",
+     "delete locked backups",
+     "touch other buckets"
+    ],
+    "setup": "token",
+    "status": null,
+    "steps": [
+     "Best: a separate Cloudflare account just for backups (hardware-key 2FA). This server must never hold a token with R2 admin rights: such a token can remove lock rules and then delete everything.",
+     "Create a bucket (for example paas-backups). Backups go to one restic repository per month (RESTIC_EPOCH=monthly), so a time-limited lock covers every object the newest snapshot needs. Apply the rules from 'Patuvra backup lock-rules' (one age-based lock per monthly prefix, plus a lifecycle rule that expires old months): storage stays bounded and nothing is locked forever. Never lock locks/.",
+     "Create an R2 API token with 'Object Read & Write' limited to that bucket only and paste its S3 credentials.",
+     "Run 'Verify deletion protection': Patuvra writes lockprobe/paas-probe and must fail to delete it (409).",
+     "Pruning old backups happens only from your own computer with a short-lived admin token (docs/runbooks/backup-restore.md), never from this server."
+    ]
+   },
+   {
+    "caps": {
+     "bot": "Bot token is valid",
+     "channel": "A private channel the bot administers",
+     "index": "Keep one index message current (you pin it once)",
+     "post": "Post documents to the channel (the only right it needs)"
+    },
+    "check": null,
+    "connected": false,
+    "connected_at": null,
+    "credential": "Bot token of a dedicated bot + your private channel",
+    "docs": null,
+    "fields": [
+     {
+      "key": "bot_token",
+      "label": "Bot token from @BotFather",
+      "secret": true
+     },
+     {
+      "key": "chat_id",
+      "label": "Channel ID (found automatically when empty)",
+      "optional": true
+     }
+    ],
+    "group": "Backups",
+    "id": "telegram",
+    "link": "https://t.me/BotFather",
+    "meta": {},
+    "name": "Telegram vault (experimental)",
+    "never": [
+     "read your other chats",
+     "post anywhere but the vault channel",
+     "delete or edit anything but its own posts",
+     "delete an older recovery copy unless you tell it to",
+     "upload anything that is not encrypted to your own keys",
+     "hold the key that decrypts the vault"
+    ],
+    "setup": "token",
+    "status": null,
+    "steps": [
+     "An extra copy only: Telegram is not durable storage. Keep R2, B2, S3 or SFTP as the main off-site copy.",
+     "In Telegram, open @BotFather, send /newbot, pick a name and a username ending in 'bot', copy the token.",
+     "Create a NEW private channel just for the vault (no public link). Channel settings > Administrators > Add the bot and allow ONLY 'Post messages' (turn off Edit, Delete and everything else).",
+     "Post any message in the channel (so the bot can find it), then connect here or run 'patuvra vault connect' over SSH (the token is read without echo).",
+     "Add your age PUBLIC key as a recipient (post-quantum age1pq1... recommended; the private key never comes here).",
+     "After the first copy, pin the message that starts with 'Vault index' in the channel (once)."
+    ]
+   },
+   {
+    "caps": {
+     "send": "Send a message to that address (a test message is sent when you save or check)"
+    },
+    "check": "sends one test message to it",
+    "connected": false,
+    "connected_at": null,
+    "credential": "An address that receives messages: a private ntfy topic, or a Slack, Mattermost or Discord webhook",
+    "docs": null,
+    "fields": [
+     {
+      "key": "url",
+      "label": "Address (https://...)",
+      "secret": true
+     },
+     {
+      "key": "format",
+      "label": "Format: ntfy, slack, discord or json (empty: follows the address)",
+      "optional": true
+     }
+    ],
+    "group": "Alerts",
+    "id": "notify",
+    "link": "https://docs.ntfy.sh/",
+    "meta": {},
+    "name": "Notifications",
+    "never": [
+     "read anything from the address",
+     "send your apps' secret values (every message is redacted)"
+    ],
+    "setup": "token",
+    "status": null,
+    "steps": [
+     "Phone notifications: install the ntfy app, subscribe to a long random topic name (it works like a password), and enter https://ntfy.sh/<that topic> here. A self-hosted ntfy works the same way.",
+     "Slack, Mattermost or Discord: create an incoming webhook for a channel and paste its address.",
+     "You hear about failed deploys, crash loops, failed backups, releases that wait for approval and serious problems the hourly check finds. An address set on the server with pctl notify --set takes precedence."
+    ]
+   },
+   {
+    "caps": {
+     "branches": "Create and delete database branches for previews",
+     "project": "Read the project"
+    },
+    "check": null,
+    "connected": false,
+    "connected_at": null,
+    "credential": "Project-scoped API key",
+    "docs": null,
+    "fields": [
+     {
+      "key": "project_id",
+      "label": "Project ID"
+     },
+     {
+      "key": "api_key",
+      "label": "Project-scoped API key",
+      "secret": true
+     }
+    ],
+    "group": "Databases",
+    "id": "neon",
+    "link": "https://console.neon.tech/app/settings/api-keys",
+    "meta": {},
+    "name": "Neon",
+    "never": [
+     "delete the project",
+     "manage members or other projects"
+    ],
+    "setup": "token",
+    "status": null,
+    "steps": [
+     "In Neon: Organization settings > API keys > create a key scoped to one project (Editor on that project only)."
+    ]
+   },
+   {
+    "caps": {
+     "health": "Read project health",
+     "pooler": "Read pooler connection settings"
+    },
+    "check": null,
+    "connected": false,
+    "connected_at": null,
+    "credential": "Scoped access token",
+    "docs": null,
+    "fields": [
+     {
+      "key": "project_ref",
+      "label": "Project ref"
+     },
+     {
+      "key": "access_token",
+      "label": "Scoped access token",
+      "secret": true
+     }
+    ],
+    "group": "Databases",
+    "id": "supabase",
+    "link": "https://supabase.com/dashboard/account/tokens",
+    "meta": {},
+    "name": "Supabase",
+    "never": [
+     "read data in your database",
+     "change project settings"
+    ],
+    "setup": "token",
+    "status": null,
+    "steps": [
+     "Create a scoped access token limited to this project with read access to project health and connection pooling. Apps connect with their own Postgres role, never postgres or service_role."
+    ]
+   }
+  ]
+ },
+ "status": 200
+}

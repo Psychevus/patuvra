@@ -1,0 +1,24 @@
+[Unit]
+Description=PaaS: encrypted vault copy of the backups (experimental, Telegram)
+After=network-online.target paas-backup.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+# a no-op until the owner connects a bot and adds a recipient; skipped while paused (pctl automation)
+ExecStart=/usr/local/sbin/pctl vault push --if-configured
+TimeoutStartSec=3h
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictSUIDSGID=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+Environment=HOME=/var/lib/paas

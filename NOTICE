@@ -1,0 +1,20 @@
+Patuvra
+Copyright (C) 2026 Psychevus
+
+This program is free software: you can redistribute it and/or modify it under the terms of the
+GNU Affero General Public License, version 3, as published by the Free Software Foundation.
+
+This program is distributed in the hope that it will be useful, but WITHOUT ANY WARRANTY; without
+even the implied warranty of MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE. See the GNU Affero
+General Public License for more details (LICENSE).
+
+Which licence applies where
+---------------------------
+* Everything in this repository, unless stated otherwise below: AGPL-3.0-only (LICENSE).
+* templates/ and examples/: Apache-2.0 (templates/LICENSE, examples/LICENSE). These are files you copy
+  into your own application and state repositories, so they carry no copyleft.
+* Code adapted from third parties keeps its own licence: THIRD_PARTY_NOTICES.md.
+
+A commercial licence is available from Psychevus for organisations that cannot use the AGPL
+(docs/licensing.md). The names "Patuvra" and "Bridge" and the logo are not licensed by the AGPL or
+by Apache-2.0 (docs/licensing.md, "Name and logo").

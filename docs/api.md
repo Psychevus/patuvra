@@ -1,0 +1,114 @@
+# Bridge HTTP API
+
+Everything Bridge shows comes from this API, so anything Bridge does can be scripted. It is served by the console
+(`pctl console`, `paas-console.socket`) on the same address as Bridge: loopback `127.0.0.1:7070` by default, or
+the published name (`pctl ingress --console`, the Cloudflare Tunnel). Code: `pctl/console.py`.
+
+## Sessions and roles
+Every call carries a session token: `Authorization: Bearer <token>`. A token comes from
+`sudo pctl console [--role read|deploy|admin]` (printed once, as a link), a web sign-in (password and one-time
+code), or a registered WireGuard device. Tokens expire; `GET /api/session` says when.
+
+| Role | May |
+|---|---|
+| read | every `GET` except `/api/sessions` |
+| deploy | also roll back, approve held releases, open previews and private apps, retry an automatic deploy |
+| admin | everything else: integrations, launches, app settings, domains, backups, services, ready-made apps, sessions |
+
+A request above the session's role gets `403`. Writes are `POST` with a JSON object body; unknown keys and wrong
+types are refused with `400` before any handler runs. Answers are JSON. Secret values never appear in an answer:
+every response passes the same redaction as the logs. Errors look like
+`{"error": "...", "hint": "..."}`. Requests through Cloudflare must also carry a verified Access token.
+
+## Reading (role read)
+| Endpoint | Query | Answer |
+|---|---|---|
+| `GET /api/session` | | role, expiry, how the session was opened, product names |
+| `GET /api/sessions` | | open sessions (admin) |
+| `GET /api/overview` | | host, apps and their health, capacity, recent events and findings |
+| `GET /api/deployments` | | every app's automatic deploys: commit, build, per-environment state |
+| `GET /api/app` | `app`, `env` | one environment: releases, containers, routes, history |
+| `GET /api/mcp` | | remote MCP: on or off, its address, and the connected AI clients (never their tokens) |
+| `GET /api/mcp/request` | `id` | an AI client's waiting sign-in: its name, who vouches for it, where the browser returns, what this session may grant |
+| `GET /api/diff` | `app`, `env`, `from`, `to` | what changed between two releases |
+| `GET /api/logs` | `app`, `env`, `service`, `n` | the last lines of a service's log, redacted |
+| `GET /api/build-log` | `app`, `sha` | the log of a build on this server (latest, or of a commit) |
+| `GET /api/events` | `limit` | the event journal, newest first |
+| `GET /api/signals` | `app`, `env`, `minutes` | traffic per release: requests, errors, latency |
+| `GET /api/traffic` | `minutes` (1 to 180, default 30) | live traffic for the Overview: requests and 5xx errors per minute for every routed app environment (plus `other` for hosts no route owns), the last minute as `per_second`, and the window's latency percentiles; only complete minutes, read from the proxy's own access log |
+| `GET /api/metrics` | `scope` (`host` or `APP/ENV`), `range` (`1h`, `6h`, `24h`, `7d`, `30d`) | resource history from the minutely samples: CPU, memory, disk and load of the host, or CPU and memory of one environment, averaged per bucket with the peak, and the limits |
+| `GET /api/doctor` | | findings with evidence and the next step (`pctl doctor`) |
+| `GET /api/readiness` | | production readiness from verified facts (`pctl readiness`) |
+| `GET /api/guide` | | getting started: what is set up and the next step (`pctl guide`) |
+| `GET /api/situation` | | the briefing of the last privileged run (`pctl situation`) |
+| `GET /api/recovery` | | backups, restores and drills |
+| `GET /api/machine` | | measured host profile: disk, CPU, memory budget, network |
+| `GET /api/services` | | databases and other managed services |
+| `GET /api/integrations` | | providers, what each one unlocks, connection state |
+| `GET /api/domain` | | the platform domain and its DNS/tunnel state |
+| `GET /api/catalog` | | ready-made apps and whether each image is on this server (`paas.catalog/v1`) |
+| `GET /api/onboarding/progress` | `app`, `env`, `commit`, `unit`, `since` | live stages of a launch, an import or a settings change (from `/api/onboarding/apply`, `/api/import/apply`, `/api/app/settings/apply`) |
+| `GET /api/import/status` | `app` | a Compose import: fetching (each image's state), committing, deploying (with the commit and unit for `/api/onboarding/progress`) or failed |
+| `GET /api/platform/settings` | | the server settings Bridge may change (`pctl config`): value, default, bounds, whether `platform.toml` sets it, when a change takes effect |
+| `GET /api/ask/status` | | Ask Bridge: whether it is on (`cloud`) or `off`, the connected AI provider and model, the actions it can prepare |
+| `GET /api/ask` | `id` | one question in progress: `status` (`loading`, `thinking`, `writing`, `done`, `error`), the answer so far, the steps it took, a prepared action (`proposal`) |
+| `GET /api/actions` | | changes an agent (Ask Bridge, an MCP client) prepared that wait for a person, each valid for 15 minutes |
+| `GET /api/app/settings` | `app`, `env` | what Bridge can change for one environment (memory, CPUs, host names, private, variables), the state repository's version of it (`base`) and how a change is made (`mode`) |
+
+## Changing (role deploy)
+| Endpoint | Body | Does |
+|---|---|---|
+| `POST /api/rollback` | `app`, `env`, `release` | switches back to an earlier release |
+| `POST /api/approve` | `app`, `env`, `release` | lets a release held by the risk gate continue |
+| `POST /api/onboarding/approve` | `app`, `env`, `release` | the same, from the launch screen |
+| `POST /api/preview-link` | `app`, `env` | a one-time link that opens a preview or private environment in this browser |
+| `POST /api/autodeploy/retry` | `app` | tries the current commit of an automatic deploy again |
+| `POST /api/actions/confirm` | `id` | carries out a change an agent prepared (`pctl confirm`) |
+| `POST /api/actions/dismiss` | `id` | drops a prepared change |
+| `POST /api/mcp/decide` | `id`, `allow`, `role` (`read` or `deploy`) | answers an AI client's sign-in; the answer has the address to send the browser back to. Declining works from any session, allowing needs deploy or admin and never grants more than the session has |
+| `POST /api/mcp/revoke` | `id` (or `all`) | disconnects an AI client: its tokens stop working at once |
+
+## Asking (role read)
+| Endpoint | Body | Does |
+|---|---|---|
+| `POST /api/ask` | `q`, `history` (up to six earlier `{q, a}` pairs) | starts an answer and returns its `id`; one answer is written at a time. The model reads this server's data through read-only tools and can only prepare a rollback, never carry one out |
+
+## Changing (role admin)
+| Endpoint | Body | Does |
+|---|---|---|
+| `POST /api/onboarding/analyze` | `source`: `{"type": "url", "url", "ref", "subdir"}` or `{"type": "catalog", "id"}` | reads a public repository (never runs it) or a ready-made app; the answer's `id` names it for an hour |
+| `POST /api/onboarding/propose` | `id`, `options` | `compose.yaml` and `paas.toml`, policy check, capacity, risk and the path to production; writes nothing |
+| `POST /api/onboarding/apply` | `id`, `options`, `secrets` | commits and signs the proposal (local state repository only) and starts reconcile |
+| `POST /api/ask/engine` | `engine`: `cloud` or `off` | switches Ask Bridge on or off; `cloud` needs an AI provider in Integrations and sends questions and the data they need to it |
+| `POST /api/catalog/fetch` | `id` | copies a ready-made app's pinned image into this server's registry, in the background |
+| `POST /api/import/propose` | `text`, `options` | reviews a Docker Compose file (up to 64 KB): services, findings, variables, secrets, the two files, the validator's result and memory; writes nothing |
+| `POST /api/import/apply` | `text`, `options` | checks again, seals the secrets and starts `pctl import finish` as its own unit: copy and pin the images, commit signed, deploy (local state repository only) |
+| `POST /api/platform/settings/propose` | `changes` | the checked changes (old and new value, when each takes effect) and notes; writes nothing |
+| `POST /api/platform/settings/apply` | `changes` | writes them to `platform.toml` through `pctl config set` (its own unit: the console cannot write /etc) |
+| `POST /api/app/settings/propose` | `app`, `env`, `changes` | the new `paas.toml`, its diff, the validator's findings, risks and memory needed; writes nothing |
+| `POST /api/app/settings/apply` | `app`, `env`, `changes`, `base` | commits and signs that `paas.toml` (standalone servers: state repository and signer on this host) and starts reconcile; refused when `base` is no longer the state repository's version |
+| `POST /api/integrations/connect` | `provider`, `fields` | tests a credential with read-only calls, then stores it encrypted |
+| `POST /api/integrations/check` | `provider` | tests a stored credential again |
+| `POST /api/integrations/disconnect` | `provider`, `confirm` | forgets a credential |
+| `POST /api/integrations/verify-lock` | | checks the vault bucket's object lock |
+| `POST /api/integrations/github/start` | `origin`, `org` | starts creating the read-only GitHub App |
+| `POST /api/integrations/github/finish` | `state`, `code` | finishes it after GitHub's redirect |
+| `POST /api/domain` | `action`, `domain`, `emails`, `confirm` | plans, applies or verifies the platform domain |
+| `POST /api/backup` | `action` | runs a backup or a restore drill |
+| `POST /api/vault` | `action`, `proof`, `gen`, `code` | the off-site vault (docs/vault.md) |
+| `POST /api/services/create` | `kind`, `name`, `memory` | creates a managed service |
+| `POST /api/services/backup` | `name` | backs a service up now |
+| `POST /api/services/drill` | `name` | restores a service's backup into a scratch copy and compares it |
+| `POST /api/sessions/revoke` | `id` | ends a session |
+| `POST /api/mcp/key` | `name`, `role`, `days` | a remote MCP connection key for clients that send a header instead of signing in; shown once |
+
+## Sign-in (no session yet)
+| Endpoint | Body | Does |
+|---|---|---|
+| `POST /api/session/access` | | exchanges a registered WireGuard device or a verified Cloudflare Access identity for a session |
+| `POST /api/session/login` | `password`, `code` | web sign-in; rate-limited |
+| `POST /api/session/logout` | | ends this session |
+
+## Stability
+Paths and body keys listed here are stable; answers only gain fields (docs/interfaces.md). Anything not listed is
+internal and may change. `tests/unit/test_api_doc.py` fails when a route is added without a line here.

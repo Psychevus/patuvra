@@ -1,0 +1,24 @@
+[Unit]
+Description=PaaS: reconcile desired state from Git
+Requires=docker.service
+After=docker.service paas-boot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pctl reconcile
+
+TimeoutStartSec=30min
+Nice=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+# a deploy that adds a database binding seals the new role's password under /etc/paas/services/<service>/roles
+ReadWritePaths=/etc/paas/services
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+Environment=DOCKER_CONFIG=/etc/paas/docker
+Environment=HOME=/var/lib/paas
+Environment="GIT_SSH_COMMAND=ssh -i /etc/paas/keys/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/paas/ssh_known_hosts -o StrictHostKeyChecking=yes"
