@@ -36,7 +36,7 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.16.1"
+VERSION = "0.16.4"
 RENDER_VERSION = 2  # bump when override rendering changes semantics (2: init, stop_grace_period, 12-hex projects)
 CONF_PATH = Path(os.environ.get("PAAS_CONF", "/etc/paas/platform.toml"))
 
@@ -688,10 +688,15 @@ def sandboxed(cmd: list[str], src: Path, extra_env: dict | None = None) -> str:
         if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]{0,127}", k) or not re.fullmatch(r"[A-Za-z0-9_]{0,200}", str(val)):
             raise PctlError(f"sandboxed: refusing the variable {k[:40]!r}")
     # own root, traversable by 'nobody'; /run/paas itself stays 0700
-    base = Path(os.environ.get("PAAS_SANDBOX_DIR", "/run/paas-sandbox"))
-    base.mkdir(parents=True, exist_ok=True)
-    os.chmod(base, 0o711)
-    work = Path(tempfile.mkdtemp(dir=base))
+    # root (every installed use) parses under /run; any other user (a developer, the tests) in a fresh private
+    # temporary directory, never under a predictable name in a shared /tmp
+    if os.environ.get("PAAS_SANDBOX_DIR") or os.geteuid() == 0:
+        base = Path(os.environ.get("PAAS_SANDBOX_DIR") or "/run/paas-sandbox")
+        base.mkdir(parents=True, exist_ok=True)
+        os.chmod(base, 0o711)
+        work = Path(tempfile.mkdtemp(dir=base))
+    else:
+        work = Path(tempfile.mkdtemp(prefix="paas-sandbox-"))
     try:
         for f in src.iterdir():
             if f.is_file() and not f.is_symlink() and f.name in ("compose.yaml", "paas.toml"):
@@ -2477,7 +2482,8 @@ def signer_key_facts(ctx: Ctx) -> dict:
     access to /root at all. Only public facts are cached: key blob and file path, never key material."""
     cache = ctx.state / SIGNER_FACTS
     home_visible = any(os.path.exists(p) for p in ("/root/.bashrc", "/root/.profile"))   # False, not an error, where /root is closed
-    if os.environ.get("PAAS_SANDBOXED") == "1" or not home_visible:
+    blind = not home_visible and any(str(b).startswith("/root") for b in KEY_SEARCH)          # it would search /root, and cannot
+    if os.environ.get("PAAS_SANDBOXED") == "1" or blind:
         # never conclude "no key" from a view that cannot see the key directories (review BR-04)
         data = read_json(cache, {}) or {}
         fresh = bool(data.get("complete")) and data.get("ts") and \
@@ -5343,6 +5349,10 @@ def cmd_plan_data(ctx: Ctx, app: str | None, env: str | None, sync: bool = False
         try:
             spec = build_spec(ctx, a, e)
             act = ctx.active(a, e)
+            if not spec["env_config"].get("enabled", True):          # reconcile skips it too
+                items.append({"app": a, "env": e, "action": "none", "skipped": "switched off (enabled = false)",
+                              "release": act["release"] if act else None})
+                continue
             if act and act["release"] == spec["release"]:
                 items.append({"app": a, "env": e, "action": "none", "release": spec["release"]})
                 continue
@@ -5708,6 +5718,8 @@ def main(argv: list[str] | None = None) -> int:
     p = cmd("metrics"); p.add_argument("action", choices=["collect"])
     cmd("readiness"); cmd("context"); cmd("crypto")
     p = cmd("setup"); p.add_argument("--apply", action="store_true", help="carry out the plan (admin)")
+    p.add_argument("--move-signer", action="store_true",
+                   help="only the signing step: move signing to this server's standard key and stop trusting an older key on the host (admin)")
     p = cmd("access"); p.add_argument("action", choices=["status", "enable", "disable", "add", "remove", "psk", "devices", "dns", "tls",
                                                           "acme-auth", "acme-cleanup", "acme-deploy", "web"])
     p.add_argument("name", nargs="?", help="device name (add, remove); web: status | host | setup | off | on | unlock")
@@ -6382,10 +6394,10 @@ def main(argv: list[str] | None = None) -> int:
         elif c == "setup":
             import standalone
             try:
-                if args.apply:
+                if args.apply or args.move_signer:
                     if ROLES[role] < ROLES["admin"]:
                         raise PctlError("pctl setup --apply needs the admin role")
-                    r = standalone.apply(sys.modules[__name__], ctx, CONF_PATH)
+                    r = standalone.apply(sys.modules[__name__], ctx, CONF_PATH, only="signer" if args.move_signer else None)
                 else:
                     r = standalone.plan(sys.modules[__name__], ctx, CONF_PATH)
             except standalone.SetupError as e:

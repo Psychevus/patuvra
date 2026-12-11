@@ -1,6 +1,34 @@
 # Changelog
 
-## Unreleased
+## 0.16.4 (2026-12-11)
+* Fixed: `pctl plan` listed an environment switched off in Git (`enabled = false`) as a deploy, although reconcile
+  skips it. It now shows `none` with `skipped: switched off`.
+* The unit tests pass without root again, as the README says (11 failed as an ordinary user): a parser sandbox
+  outside `/run` for non-root callers, the signing-key scan looks blind only when it would search `/root`, and the
+  two tests that need root to mean anything skip without it.
+
+## 0.16.3 (2026-12-11)
+* **`pctl setup --move-signer`.** A server that signs its desired state with another key on the host (a test key,
+  an earlier setup) moves to the standalone key `/etc/paas/keys/state-signing` (`platform-host`): one commit signed
+  by the new key records the change, then the old key leaves `allowed_signers` (the previous file is kept as
+  `allowed_signers.before-move`). Nothing else in the setup runs.
+* Doctor: the standalone setup's own key is no longer a medium finding. When the repository and its key are this
+  server's by choice, Doctor says so once, as information, with the trade-off; any other key on the host stays a
+  medium finding and now names the command that fixes it. Readiness still lists signing off the host as missing.
+
+## 0.16.2 (2026-12-11)
+* **Turn remote MCP on and off from Bridge.** Access > AI clients has **Turn on** (host name, at most read or
+  read and propose) and **Turn off** for admins, doing what `pctl mcp remote on/off` does, including the tunnel
+  route when Cloudflare is connected. The sign-in address is the Bridge address you use, and must be one this
+  console answers on. The console picks up the new host at once, without a restart.
+* Fixed: the connection key form's fields were unstyled.
+
+## 0.16.1 (2026-12-10), the first public release
+* **`pctl mcp remote on` routes the MCP host itself** when the Cloudflare integration is connected and the
+  tunnel runs from its token: the name goes into the tunnel just before the rule that would otherwise answer for
+  it, every other rule and setting is kept, and a proxied DNS record is created only when neither a record nor a
+  wildcard already points at the tunnel. Everything is checked before the first write; a name routed elsewhere
+  is refused. `remote off` removes the route; `--no-route` leaves it to you.
 * **One-command install:** `curl -fsSL https://psychevus.com/patuvra/get.sh | sudo bash -s -- --domain example.com`.
   `get.sh` clones the repository, picks the newest release, verifies its signature against the release keys it
   carries and runs `install.sh` from that tag; an unverified release is refused. docs/install.md.
@@ -15,13 +43,6 @@
   Bridge follows it: night and off-white with live lime for what is live, primary or selected (dark olive in the
   light theme), Inter as `bridge-sans.woff2` in place of Geist, the new mark in the rail and on the sign-in
   screen. README screenshots and the social preview re-rendered.
-
-## 0.16.1 (2026-12-10)
-* **`pctl mcp remote on` routes the MCP host itself** when the Cloudflare integration is connected and the
-  tunnel runs from its token: the name goes into the tunnel just before the rule that would otherwise answer for
-  it, every other rule and setting is kept, and a proxied DNS record is created only when neither a record nor a
-  wildcard already points at the tunnel. Everything is checked before the first write; a name routed elsewhere
-  is refused. `remote off` removes the route; `--no-route` leaves it to you.
 
 ## 0.16.0 (2026-12-10)
 * **Remote MCP, with sign-in through Bridge.** AI clients on any machine (claude.ai, Claude Code, ChatGPT, Cursor,

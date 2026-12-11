@@ -429,6 +429,7 @@ class SecretsEnv(unittest.TestCase):
                 "env_config": {**pctl.env_config(self.ctx, paas, "production"), "_env": "production"},
                 "meta": {"route_service": "ghost", "port": 2368, "health_path": "/"}, "_secrets_ct": b"x", "violations": []}, paas
 
+    @unittest.skipUnless(os.geteuid() == 0, "secrets are written by root into a root-owned directory, as on a server")
     def test_values_reach_only_the_services_that_get_secrets_under_their_names(self):
         s, paas = self.spec({"database__connection__password": "DB_PASSWORD", "MYSQL_ROOT_PASSWORD": "DB_PASSWORD"})
         pctl.materialize_secrets(self.ctx, s)

@@ -314,6 +314,25 @@ class Remote(unittest.TestCase):
         self.assertNotIn(MCP, b.allowed_hosts)
         self.assertEqual(b.mcp.grants(), [])
 
+    def test_bridge_turns_it_off_and_on(self):
+        _cid, tok, _c, _v = self.sign_in()
+        body = {"enabled": False}
+        self.assertEqual(self.bridge("/api/mcp/remote", "POST", body)[0], 403)           # admin only
+        c, out = self.bridge("/api/mcp/remote", "POST", body, role="admin")
+        self.assertEqual(c, 200, out)
+        self.assertFalse(out["enabled"])
+        self.assertNotIn(MCP, self.b.allowed_hosts)                                       # at once, no restart
+        self.assertNotEqual(self.rpc(tok, "tools/list")[0], 200)                         # the old name answers no more
+        on = {"enabled": True, "host": "agents.example.org", "role": "read", "bridge": "http://127.0.0.1:7070"}
+        c, out = self.bridge("/api/mcp/remote", "POST", on, role="admin")
+        self.assertEqual(c, 200, out)
+        self.assertEqual((out["host"], out["role"]), ("agents.example.org", "read"))
+        self.assertIn("agents.example.org", self.b.allowed_hosts)
+        self.assertIn("no Access application", out["manual"])                             # no Cloudflare here: by hand
+        c, out = self.bridge("/api/mcp/remote", "POST", {**on, "bridge": "https://evil.example.net"}, role="admin")
+        self.assertEqual(c, 400)                                                           # only an address of this console
+        self.assertIn("console answers on", out["error"])
+
     def test_configure_checks(self):
         ctx = pctl.Ctx()
         for kw in ({"host_name": "not a host"}, {"host_name": MCP, "bridge": "http://bridge.example.org"},

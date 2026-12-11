@@ -110,7 +110,9 @@ def facts(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_
     placeholder = not url or bool(PLACEHOLDER.search(url))
     remote = not placeholder and not url.startswith("/")
     go = pctl.gitops_status(ctx)
-    signer = next((s for s in go["signers"] if s.get("private_key_on_host")), None)
+    on_host = [s for s in go["signers"] if s.get("private_key_on_host")]
+    signer = next((s for s in on_host if s["private_key_on_host"] == str(key)), None)
+    others = [s for s in on_host if s["private_key_on_host"] != str(key)]
     head = pctl.run(["git", "--git-dir", str(repo), "rev-parse", "--verify", "-q", "refs/heads/" + ctx.p["repo_branch"]],
                     check=False).stdout.strip() if (repo / "HEAD").is_file() else ""
     reg = pctl.run(["docker", "inspect", "-f", "{{.State.Running}}", REGISTRY_NAME], check=False)
@@ -120,9 +122,21 @@ def facts(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_
         conf_error = "" if conf_path.is_file() else f"{conf_path} does not exist (run the installer first)"
     except SetupError as e:
         conf_changes, conf_error = [], str(e)
-    return {"repo_url": url, "remote": remote, "signer": signer, "key_exists": key.exists(), "repo_exists": (repo / "HEAD").is_file(),
+    return {"repo_url": url, "remote": remote, "signer": signer, "other_signers": others, "key_exists": key.exists(), "repo_exists": (repo / "HEAD").is_file(),
             "repo_head": head, "registry_running": reg.returncode == 0 and reg.stdout.strip() == "true",
             "registry_exists": reg.returncode == 0, "registry_other": other, "conf_changes": conf_changes, "conf_error": conf_error}
+
+
+def _signer_detail(ctx, f: dict, key: Path) -> str:
+    olds = ", ".join(f"{s['principal']} ({s['private_key_on_host']})" for s in f["other_signers"])
+    if f["other_signers"] and f["repo_head"]:
+        return (f"move signing from {olds} to {key} as {PRINCIPAL}: one signed commit records the change, then the old "
+                f"key is no longer trusted")
+    if f["other_signers"] and not f["signer"]:
+        return f"create {key} (Ed25519) and list it as {PRINCIPAL}, then stop trusting {olds}"
+    if f["signer"]:
+        return f"{f['signer']['principal']} ({f['signer']['fingerprint']})"
+    return f"create {key} (Ed25519) and list it in {ctx.p['allowed_signers']} as {PRINCIPAL}"
 
 
 def _port_owner(pctl) -> str:
@@ -138,9 +152,8 @@ def plan(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_K
                 "steps": [], "todo": 0}
     reg_done = f["registry_running"] or bool(f["registry_other"])
     steps = [
-        {"id": "signer", "label": "A signing key for desired state on this server", "done": bool(f["signer"]),
-         "detail": (f"{f['signer']['principal']} ({f['signer']['fingerprint']})" if f["signer"] else
-                    f"create {key} (Ed25519) and list it in {ctx.p['allowed_signers']} as {PRINCIPAL}")},
+        {"id": "signer", "label": "A signing key for desired state on this server", "done": bool(f["signer"]) and not f["other_signers"],
+         "detail": _signer_detail(ctx, f, key)},
         {"id": "repo", "label": "A state repository on this server", "done": bool(f["repo_head"]),
          "detail": (f"{repo} at {f['repo_head'][:12]}" if f["repo_head"] else
                     f"create {repo} with a first signed commit (README, keys/recipients.txt with this host's age recipient)")},
@@ -158,18 +171,24 @@ def plan(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_K
 
 
 # ------------------------------------------------------------------------------------------------- apply
-def apply(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_KEY) -> dict:
+def apply(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_KEY, only: str | None = None) -> dict:
     """Do the missing steps in dependency order. Each one is checked again before it runs, so a second run
-    after an interruption continues instead of repeating."""
+    after an interruption continues instead of repeating. `only` limits it to one step (`pctl setup --move-signer`)."""
     p = plan(pctl, ctx, conf_path, repo, key)
     if not p["applicable"]:
         raise SetupError(p["reason"])
-    if p.get("blocked"):
+    if p.get("blocked") and only is None:
         raise SetupError(p["blocked"])
-    todo = {s["id"] for s in p["steps"] if not s["done"]}
+    todo = {s["id"] for s in p["steps"] if not s["done"] and (only is None or s["id"] == only)}
     done = []
     if "signer" in todo:
+        olds = facts(pctl, ctx, conf_path, repo, key)["other_signers"]
         _make_signer(pctl, ctx, key)
+        if olds:
+            if (repo / "HEAD").is_file():
+                with pctl.locked(ctx):
+                    _record_move(pctl, pctl.Ctx(conf_path), repo, key, olds)
+            _untrust(pctl, ctx, olds)
         done.append("signer")
     if "repo" in todo:
         _make_repo(pctl, ctx, repo, key)
@@ -203,6 +222,41 @@ def _make_signer(pctl, ctx, key: Path) -> None:
     old = signers.read_text() if signers.is_file() else ""
     if fields[1] not in old:
         pctl.write_atomic(signers, old + ("" if not old or old.endswith("\n") else "\n") + line + "\n", 0o644)
+
+
+def _record_move(pctl, ctx, repo: Path, key: Path, olds: list[dict]) -> None:
+    """One commit signed by the new key on top of the branch, so the head that reconcile checks is trusted once
+    the old key is not. It changes no file. Pushed, never forced: an autodeploy that raced it makes this fail
+    before any key is untrusted, and a second run continues."""
+    branch = ctx.p["repo_branch"]
+    names = ", ".join(s["principal"] for s in olds)
+    base = ctx.run if ctx.run.is_dir() else None
+    with tempfile.TemporaryDirectory(prefix="paas-setup-signer-", dir=str(base) if base else None) as tmp:
+        wd = Path(tmp) / "state"
+        pctl.git(ctx, "clone", "--quiet", "--branch", branch, str(repo), str(wd))
+        pctl.git(ctx, "-C", str(wd), "-c", f"user.name={PRINCIPAL}", "-c", f"user.email={PRINCIPAL}",
+                 "-c", "gpg.format=ssh", "-c", f"user.signingkey={key}", "commit", "-q", "--allow-empty", "-S", "-m",
+                 f"Desired state is signed by {PRINCIPAL} from now on; {names} is no longer trusted")
+        if pctl.ssh_signed_by_allowed(ctx, wd, "HEAD") != PRINCIPAL:
+            raise SetupError(f"the commit signed with {key} does not verify against {ctx.p['allowed_signers']}: nothing changed")
+        pctl.git(ctx, "-C", str(wd), "push", "--quiet", "origin", f"HEAD:{branch}")
+
+
+def _untrust(pctl, ctx, olds: list[dict]) -> None:
+    """Drop the old signers' lines from allowed_signers (a copy of the file stays next to it). Only lines whose
+    key is one of theirs go; their private key files are left for the owner to delete."""
+    signers = Path(ctx.p["allowed_signers"])
+    text = signers.read_text()
+    blobs = set()
+    for s in olds:
+        pub = Path(s["private_key_on_host"] + ".pub")
+        if pub.is_file():
+            blobs.add(pub.read_text().split()[1])
+    keep = [l for l in text.splitlines() if not (l.split() and any(b in l.split() for b in blobs))]
+    if len(keep) == len(text.splitlines()):
+        return
+    pctl.write_atomic(signers.with_name(signers.name + ".before-move"), text, 0o644)
+    pctl.write_atomic(signers, "\n".join(keep) + "\n", 0o644)
 
 
 def _make_repo(pctl, ctx, repo: Path, key: Path) -> None:

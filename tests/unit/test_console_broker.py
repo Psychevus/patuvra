@@ -20,7 +20,7 @@ class Broker(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         t = self.tmp.name
         conf = Path(t) / "platform.toml"
-        conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\nmemory_budget = "1g"\ndomain = "poc.test"\n')
+        conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\nrepo_dir = "{t}/repo"\nmemory_budget = "1g"\ndomain = "poc.test"\n')
         os.environ["PAAS_CONFIG"] = str(conf)
         os.environ["PAAS_DOCKER_DAEMON_JSON"] = str(Path(t) / "nodaemon.json")
         (Path(t) / "state").mkdir()

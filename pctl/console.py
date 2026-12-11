@@ -927,6 +927,7 @@ BODY_SCHEMA = {
     "/api/mcp/decide": {"id": S, "allow": bool, "role": S},
     "/api/mcp/revoke": {"id": S},
     "/api/mcp/key": {"name": S, "role": S, "days": int},
+    "/api/mcp/remote": {"enabled": bool, "host": S, "role": S, "bridge": S},
 }
 LONG_FIELDS = {("/api/import/propose", "text"): 64 * 1024, ("/api/import/apply", "text"): 64 * 1024}   # a Compose file
 
@@ -983,11 +984,8 @@ class Broker:
                               | self.web_hosts)
         import mcpremote
         self.mcpremote, self.mcp = mcpremote, mcpremote.Remote(pctl)
-        self.mcp_conf = mcpremote.conf(pctl.Ctx())
-        mh = mcpremote.host(self.mcp_conf)
-        self.mcp_hosts = {mh} if mh else set()     # remote MCP: its own name, nothing else answers there (docs/mcp.md)
-        self.allowed_hosts |= self.mcp_hosts
-        self.public_hosts = {h.lower() for h in conf.get("console_hosts", [])} | self.web_hosts | self.mcp_hosts
+        self._hosts = (set(self.allowed_hosts), {h.lower() for h in conf.get("console_hosts", [])} | self.web_hosts)
+        self._mcp_load()
         self.run_dir = pctl.Ctx().run
         self.last = time.time()
         self.GET = {"/api/overview": api.overview, "/api/app": api.app, "/api/diff": api.diff, "/api/logs": api.logs,
@@ -1019,7 +1017,17 @@ class Broker:
                      "/api/import/propose": api.import_propose, "/api/import/apply": api.import_apply,
                      "/api/ask": api.ask_start, "/api/ask/engine": api.ask_engine,
                      "/api/actions/confirm": api.action_confirm, "/api/actions/dismiss": api.action_dismiss,
-                     "/api/mcp/decide": None, "/api/mcp/revoke": None, "/api/mcp/key": None}
+                     "/api/mcp/decide": None, "/api/mcp/revoke": None, "/api/mcp/key": None,
+                     "/api/mcp/remote": None}
+
+    def _mcp_load(self) -> None:
+        """Remote MCP: its own name, nothing else answers there (docs/mcp.md). Re-read after Bridge turns it on or
+        off; the front picks the new names up within a minute (its config cache)."""
+        self.mcp_conf = self.mcpremote.conf(self.pctl.Ctx())
+        mh = self.mcpremote.host(self.mcp_conf)
+        self.mcp_hosts = {mh} if mh else set()
+        self.allowed_hosts = self._hosts[0] | self.mcp_hosts
+        self.public_hosts = self._hosts[1] | self.mcp_hosts
 
     def front_config(self) -> dict:
         """What the unprivileged front needs to know (nothing secret)."""
@@ -1191,7 +1199,7 @@ class Broker:
             return self.js(403, {"error": "this console session is read-only" if meta["role"] == "read"
                                  else f"this needs an {need} session: sudo pctl console --role {need}"})
         if path.startswith("/api/mcp/"):
-            return self._mcp_post(path, parsed, meta)
+            return self._mcp_post(path, parsed, meta, host)
         try:
             return self.js(200, self.POST[path](parsed, f"console:{meta['id']}"))
         except BlockingIOError:
@@ -1204,10 +1212,13 @@ class Broker:
             pctl.log("error", "console mutation failed", path=path, error=type(e).__name__)
             return self.js(500, {"error": "internal error (see journal)"})
 
-    def _mcp_post(self, path: str, body: dict, meta: dict) -> tuple[int, bytes]:
-        """Bridge's side of remote MCP: approve or decline a sign-in, disconnect a client, make a connection key."""
+    def _mcp_post(self, path: str, body: dict, meta: dict, host: str = "") -> tuple[int, bytes]:
+        """Bridge's side of remote MCP: approve or decline a sign-in, disconnect a client, make a connection key,
+        turn it on or off (admin)."""
         who = f"console:{meta['id']}"
         try:
+            if path == "/api/mcp/remote":
+                return self.js(200, self._mcp_remote(body, host, who))
             if path == "/api/mcp/decide":
                 return self.js(200, self.mcp.bridge_decide(body.get("id", ""), bool(body.get("allow")), body.get("role"),
                                                            meta, who))
@@ -1217,6 +1228,30 @@ class Broker:
                                                  int(body.get("days") or 90), who))
         except self.mcpremote.McpError as e:
             return self.js(400, {"error": str(e)})
+
+    def _mcp_remote(self, body: dict, host: str, who: str) -> dict:
+        """On (host, role; people sign in on the Bridge address this request came to) or off, with the tunnel route
+        when the platform can set it (pctl.mcp_route)."""
+        pctl, mr = self.pctl, self.mcpremote
+        bridge = (body.get("bridge") or "").rstrip("/")
+        if body.get("enabled"):
+            u = urlsplit(bridge)
+            if not u.hostname or (u.hostname.lower() not in self._hosts[0] and u.hostname not in ("127.0.0.1", "localhost")):
+                raise mr.McpError("the Bridge address must be one this console answers on")
+            if u.hostname.lower() != (host or "").split(":")[0].lower() and u.hostname not in ("127.0.0.1", "localhost"):
+                raise mr.McpError("turn it on from the Bridge address people will sign in on")
+        ctx = pctl.Ctx()
+        before = mr.conf(ctx).get("host") if mr.host(mr.conf(ctx)) else None
+        c = mr.configure(pctl, ctx, enabled=bool(body.get("enabled")), host_name=body.get("host"), bridge=bridge or None,
+                         role=body.get("role") or None, who=who)
+        route = None
+        if before and before != c.get("host"):
+            route = pctl.mcp_route(ctx, before, remove=True)
+        if c.get("enabled"):
+            route = pctl.mcp_route(ctx, c["host"])
+        self._mcp_load()
+        return {**self.mcp.status(), "route": route, "manual": None if not c.get("enabled") or (route and route.get("ok")) else
+                f"route {c['host']} to {pctl.CONSOLE_PUBLIC_SOCK} in your tunnel (no Access application on that name)"}
 
     def _sessions(self, meta: dict) -> dict:
         """Who holds a console session now, how sign-in is protected, and the recent sign-ins and failures."""

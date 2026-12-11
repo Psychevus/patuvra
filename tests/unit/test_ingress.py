@@ -396,6 +396,7 @@ class TestApply(Ctx):
         self.assertEqual(r["applied"], ["conf", "config", "service"])
         self.assertIn(f"systemctl restart {ingress.UNIT}", self.ran)
 
+    @unittest.skipUnless(os.geteuid() == 0, "the web sign-in settings are root's: only root reads Bridge's name from them")
     def test_bridge_is_published_only_with_web_sign_in_ready(self):
         import weblogin
         state, dropin = Path(self.tmp.name) / "weblogin.json", Path(self.tmp.name) / "unit.d" / "console.conf"

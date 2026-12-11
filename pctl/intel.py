@@ -18,6 +18,8 @@ from pathlib import Path
 
 from words import actor_text, rollback_how, stage_text
 
+STANDALONE_KEY = "/etc/paas/keys/state-signing"   # = standalone.SIGN_KEY
+
 # --------------------------------------------------------------------------- failure classifier
 
 # (class, compiled pattern, title, explanation, actions)  - first match wins, ordered by specificity
@@ -518,17 +520,32 @@ def doctor(st: dict, audit: dict, drift: dict, cap: dict, history: dict[str, lis
                            ["no paas-*.timer is active: Git changes, crashes and backups need a manual pctl run"],
                            actions=[act("PAAS_ENABLE_TIMERS=1 host/bootstrap.sh", "changes-state", "owner decision")]))
     go = gitops or {}
-    for s in go.get("signers", []):
-        if s.get("private_key_on_host"):
-            out.append(finding("medium", f"Desired state can be signed on this host ({s['principal']})",
-                               [f"the private key of allowed signer {s['principal']} ({s['fingerprint'][:20]}...) is at {s['private_key_on_host']}",
-                                "root on this host can therefore produce commits that reconcile accepts"],
-                               [{"text": "Expected for the synthetic test signer; real signers keep their key off the host", "confidence": "high"}],
-                               [act("replace allowed_signers with your own SSH signing key", "changes-state", "owner")]))
+    local = bool((go.get("repo") or {}).get("synthetic"))
+    host_signers = [s for s in go.get("signers", []) if s.get("private_key_on_host")]
+    standalone = [s for s in host_signers if local and s["private_key_on_host"] == STANDALONE_KEY]
+    for s in host_signers:
+        if s in standalone:
+            continue
+        out.append(finding("medium", f"Desired state can be signed on this host ({s['principal']})",
+                           [f"the private key of allowed signer {s['principal']} ({s['fingerprint'][:20]}...) is at {s['private_key_on_host']}",
+                            "root on this host can therefore produce commits that reconcile accepts"],
+                           [{"text": "A key from a test or an earlier setup: the standalone key lives at " + STANDALONE_KEY
+                                     if local else "Expected for a synthetic test signer; real signers keep their key off the host",
+                             "confidence": "high"}],
+                           [act("sudo pctl setup --move-signer", "changes-state",
+                                "one signed commit moves signing to this server's standard key; the old key stops being trusted")
+                            if local else act("replace allowed_signers with your own SSH signing key", "changes-state", "owner")]))
     if (go.get("last_reconcile") or {}).get("skipped"):
         out.append(finding("medium", "No state repository yet", [go["last_reconcile"]["skipped"]],
                            actions=[act("connect GitHub in Bridge > Integrations, or set platform.repo_url", "changes-state")]))
-    elif (go.get("repo") or {}).get("synthetic"):
+    elif standalone and len(host_signers) == 1:
+        out.append(finding("info", f"This server keeps and signs its own desired state ({standalone[0]['principal']})",
+                           ["standalone setup: the state repository and its signing key are on this host",
+                            "signatures catch a tampered repository, not a compromised host",
+                            "the history of desired state is in the backups"],
+                           actions=[act("move the state repository and the signing key off the host (docs/runbooks/bootstrap.md)",
+                                        "changes-state", "owner, when a compromised host must not be able to sign")]))
+    elif local:
         out.append(finding("low", "Desired state comes from a local repository on this host",
                            ["platform.repo_url is a local path: a lost host loses the history of desired state (it is in the backups)"],
                            actions=[act("move the state repository to GitHub", "changes-state", "owner")]))

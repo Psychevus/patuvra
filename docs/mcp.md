@@ -28,6 +28,9 @@ Both offer the same tools. Nothing here can change the platform by itself.
    `--bridge` is where people sign in to Bridge (your Cloudflare Access name, the web sign-in name, the
    WireGuard name, or `http://127.0.0.1:17070` when you reach Bridge through an SSH tunnel). `--role read` keeps
    every agent read-only; the default, `deploy`, lets you allow an agent to prepare rollbacks.
+   Or, as an admin, from Bridge: **Access > AI clients > Turn on** with the host name and the most an agent may
+   do. Bridge takes the address you are signed in on as `--bridge`, so turn it on from the address people will
+   sign in on. **Turn off** there disconnects every client.
 3. Route the name to the console's public listener, like Bridge's own. When the Cloudflare integration is
    connected and the tunnel runs from its token, `remote on` does this itself: it adds the name to the tunnel
    just before the rule that would otherwise answer for it (a wildcard or the catch-all), keeps every other rule,

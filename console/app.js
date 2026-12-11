@@ -2477,13 +2477,14 @@ function agentsPanel() {
   const headRow = h("div", { class: "row panel-head" }, h("b", null, "AI clients"),
     h("span", { class: "muted" }, m?.enabled ? plural(m.grants.length, "connected client") : "Claude, ChatGPT, Cursor and others, over MCP"),
     h("span", { class: "grow" }),
-    m?.enabled && S.role === "admin" ? h("button", { class: "btn", onclick: newMcpKey }, icon("key"), "Connection key") : null);
+    m?.enabled && S.role === "admin" ? h("button", { class: "btn", onclick: newMcpKey }, icon("key"), "Connection key") : null,
+    m?.enabled && S.role === "admin" ? h("button", { class: "btn ghost", onclick: () => confirmPlain("Turn off AI clients?",
+      `Every connected client is disconnected at once and ${m.host} stops answering.`, "Turn off", () => mcpRemote({ enabled: false })) }, "Turn off") : null);
   if (!m) return h("section", { class: "panel" }, headRow, h("p", { class: "muted pad-x" }, "Loading…"));
   if (!m.enabled) return h("section", { class: "panel agents" }, headRow,
     h("div", { class: "agents-off" },
       h("p", null, "AI clients can read this server and prepare rollbacks for you to confirm, after you approve each one here. It is off."),
-      h("p", { class: "muted" }, "Turn it on over SSH with a host name of its own:"),
-      h("pre", { class: "agents-cmd" }, "sudo pctl mcp remote on --host mcp.example.org --bridge https://" + location.host)));
+      S.role === "admin" ? agentsOn(m) : h("p", { class: "muted" }, "An admin turns it on here, or over SSH with sudo pctl mcp remote on.")));
   const urlBox = h("div", { class: "agents-url" }, h("span", { class: "muted" }, "Server address"), h("code", null, m.url),
     h("button", { class: "btn ghost icon-only", "aria-label": "Copy the server address", onclick: () => navigator.clipboard?.writeText(m.url).then(() => toast("ok", "Copied", m.url)) }, icon("copy")));
   const rows = m.grants.map((g) => h("li", { class: "agent" },
@@ -2499,16 +2500,40 @@ function agentsPanel() {
     rows.length ? h("ul", { class: "agent-list" }, rows)
       : h("p", { class: "muted pad-x" }, "No client is connected. Add the address above in your AI client; it opens this console to ask you."));
 }
+// Turning it on needs a name of its own; people sign in on the Bridge address this page was opened on.
+function agentsOn(m) {
+  const parts = location.hostname.split(".");
+  const guess = /^[\d.]+$|^localhost$/.test(location.hostname) ? "" : "mcp." + (parts.length > 2 ? parts.slice(1) : parts).join(".");
+  const host = h("input", { class: "input", type: "text", value: m.host || guess, placeholder: "mcp.example.org", spellcheck: "false", "aria-label": "Its host name" });
+  const role = h("select", { class: "input", "aria-label": "The most a client may do" }, h("option", { value: "deploy" }, "Read and propose rollbacks"),
+    h("option", { value: "read", selected: m.role === "read" ? "" : null }, "Read only"));
+  const go = h("button", { class: "btn primary" }, "Turn on");
+  go.addEventListener("click", async () => { go.disabled = true; await mcpRemote({ enabled: true, host: host.value.trim(), role: role.value }); go.disabled = false; });
+  return h("div", { class: "agents-on" },
+    h("label", { class: "field grow" }, h("span", null, "Host name"), host),
+    h("label", { class: "field" }, h("span", null, "At most"), role), go,
+    h("p", { class: "muted agents-note" }, "When Cloudflare is connected, the name is added to your tunnel for you. Sign-in happens here, on ",
+      h("code", null, location.host), "."));
+}
+async function mcpRemote(body) {
+  try {
+    const r = await api("/api/mcp/remote", { method: "POST", body: JSON.stringify({ ...body, bridge: location.origin }) });
+    if (!body.enabled) toast("ok", "AI clients are off", "Every client was disconnected.");
+    else if (r.route?.ok) toast("ok", `On at ${r.url}`, "Added to your tunnel. It answers within a minute.");
+    else toast("warn", `On at ${r.url}`, (r.route?.error ? r.route.error + ". " : "") + (r.manual ? cap(r.manual) + "." : ""));
+  } catch (e) { toast("bad", body.enabled ? "Could not turn it on" : "Could not turn it off", e.hint || e.message); }
+  refresh();
+}
 async function mcpRevoke(id) {
   try { await api("/api/mcp/revoke", { method: "POST", body: JSON.stringify({ id }) }); toast("ok", "Disconnected", "Its tokens no longer work."); }
   catch (e) { toast("bad", "Could not disconnect", e.hint || e.message); }
   refresh();
 }
 function newMcpKey() {
-  const name = h("input", { type: "text", maxlength: "80", placeholder: "for example Claude Code on my laptop", "aria-label": "Name" });
-  const role = h("select", { "aria-label": "What it may do" }, h("option", { value: "read" }, "Read only"),
+  const name = h("input", { class: "input", type: "text", maxlength: "80", placeholder: "for example Claude Code on my laptop", "aria-label": "Name" });
+  const role = h("select", { class: "input", "aria-label": "What it may do" }, h("option", { value: "read" }, "Read only"),
     (S.mcp?.role || "deploy") === "deploy" ? h("option", { value: "deploy" }, "Read and propose rollbacks") : null);
-  const days = h("select", { "aria-label": "Works for" }, [30, 90, 365].map((d) => h("option", { value: d, selected: d === 90 ? "" : null }, `${d} days`)));
+  const days = h("select", { class: "input", "aria-label": "Works for" }, [30, 90, 365].map((d) => h("option", { value: d, selected: d === 90 ? "" : null }, `${d} days`)));
   const body = h("div", { class: "stack" },
     h("p", { class: "muted" }, "For clients that take a header instead of signing in. The key is shown once."),
     h("label", { class: "field" }, h("span", null, "Name"), name),

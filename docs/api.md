@@ -101,6 +101,7 @@ every response passes the same redaction as the logs. Errors look like
 | `POST /api/services/drill` | `name` | restores a service's backup into a scratch copy and compares it |
 | `POST /api/sessions/revoke` | `id` | ends a session |
 | `POST /api/mcp/key` | `name`, `role`, `days` | a remote MCP connection key for clients that send a header instead of signing in; shown once |
+| `POST /api/mcp/remote` | `enabled`, `host`, `role`, `bridge` | turns remote MCP on or off, as `pctl mcp remote on/off`; `bridge` must be an address this console answers on and the one the request came in on; routes the host through the tunnel when Cloudflare is connected |
 
 ## Sign-in (no session yet)
 | Endpoint | Body | Does |

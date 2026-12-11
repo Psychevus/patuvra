@@ -59,6 +59,9 @@ Automation (reconcile, watchdog, metrics, backups) stays off until you finish th
      registry on the loopback address for images built here, then points `platform.toml` at them. The trade-off is
      stated in the plan: root on this server can sign desired state, so signatures protect against a tampered
      repository but not against a compromised host.
+     A server that already signs with another key on the host (a test key, an earlier setup) moves to the standard
+     key with `sudo pctl setup --move-signer`: one signed commit records the change and the old key is no longer
+     trusted (`allowed_signers.before-move` keeps the previous file); delete the old private key afterwards.
    - *Off this server* (recommended for production): a private repository on a forge and your own signing key on
      your computer; see `docs/runbooks/bootstrap.md`. You can move from the first to the second later without
      reinstalling.

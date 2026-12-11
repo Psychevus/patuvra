@@ -185,6 +185,37 @@ class TestApply(unittest.TestCase):
         self.assertEqual(r["applied"], ["repo", "registry", "conf"]); self.assertEqual(r["todo"], 0)
         self.assertEqual((h.d / "allowed_signers").read_text().count(sa.PRINCIPAL), 1)
 
+    def test_move_signer_from_an_older_key_on_the_host(self):
+        """A host set up before `pctl setup` signs with a key elsewhere (a test signer). --move-signer creates the
+        standard key, records the move in one commit signed by it, and stops trusting the old key; nothing else."""
+        h = Host(self)
+        old = h.d / "keys" / "poc" / "signing"; old.parent.mkdir()
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "platform-ci", "-f", str(old)], check=True)
+        blob = (old.parent / "signing.pub").read_text().split()[1]
+        (h.d / "allowed_signers").write_text(f'platform-ci namespaces="git" ssh-ed25519 {blob}\n')
+        sa._make_repo(pctl, h.ctx(), h.repo, old)                 # history signed by the old key
+        before = h.plan()
+        sig = next(s for s in before["steps"] if s["id"] == "signer")
+        self.assertFalse(sig["done"]); self.assertIn("move signing from platform-ci", sig["detail"])
+        r = sa.apply(pctl, h.ctx(), h.conf, h.repo, h.key, only="signer")
+        self.assertEqual(r["applied"], ["signer"])
+        self.assertTrue(next(s for s in r["steps"] if s["id"] == "signer")["done"])
+        self.assertFalse(any(c[1] in ("run", "start") for c in h.docker_calls))      # the registry step was not run
+        self.assertNotIn("onboarding_local_commit = true", h.conf.read_text())       # nor the configuration step
+        signers = (h.d / "allowed_signers").read_text()
+        self.assertNotIn(blob, signers); self.assertIn(sa.PRINCIPAL, signers)
+        self.assertIn(blob, (h.d / "allowed_signers.before-move").read_text())
+        ctx = h.ctx()
+        log = subprocess.run(["git", "--git-dir", str(h.repo), "log", "--format=%s", "main"], capture_output=True, text=True).stdout
+        self.assertIn("no longer trusted", log.splitlines()[0]); self.assertEqual(len(log.splitlines()), 2)
+        v = pctl.git(ctx, "--git-dir", str(h.repo), "-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={h.d}/allowed_signers",
+                     "verify-commit", "main", check=False)
+        self.assertEqual(v.returncode, 0, v.stderr)
+        self.assertTrue(old.exists())                              # the old private key is the owner's to delete
+        go = pctl.gitops_status(ctx)
+        self.assertEqual([s["principal"] for s in go["signers"]], [sa.PRINCIPAL])
+        self.assertEqual(sa.apply(pctl, h.ctx(), h.conf, h.repo, h.key, only="signer")["applied"], [])   # second run: nothing
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -120,7 +120,7 @@ privately as described there.
 ## Limits today
 
 - One server, Ubuntu 24.04 or Debian 12 on x86_64.
-- Pre-release (0.16.1): the interfaces in [docs/interfaces.md](docs/interfaces.md) are kept stable, everything
+- Pre-release (0.16.4): the interfaces in [docs/interfaces.md](docs/interfaces.md) are kept stable, everything
   else may change before 1.0.
 - With direct HTTPS alone, wildcard routes are not served ([docs/network.md](docs/network.md)).
 

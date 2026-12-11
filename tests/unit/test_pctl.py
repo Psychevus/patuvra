@@ -928,6 +928,24 @@ class TestIntel(unittest.TestCase):
         f = doc(pctl.automation_state(pctl.parse_unit_show(show(True)), [], pause))
         self.assertEqual(f[0]["severity"], "high")
 
+    def test_doctor_on_state_signing(self):
+        st = {"proxy": True, "apps": []}
+        def doc(path, kind="local path"):
+            go = {"repo": {"kind": kind, "synthetic": kind == "local path"},
+                  "signers": [{"principal": "p", "fingerprint": "SHA256:" + "x" * 43, "private_key_on_host": path}]}
+            return [(x["severity"], x["title"], x["actions"][0]["command"]) for x in
+                    intel.doctor(st, {"findings": []}, {"issues": []}, {}, {}, [], 1.0, gitops=go)
+                    if "sign" in x["title"] or "desired state" in x["title"].lower()]
+        # an older key on the host: medium, with the command that moves it
+        self.assertEqual(doc("/root/.poc/signing"),
+                         [("medium", "Desired state can be signed on this host (p)", "sudo pctl setup --move-signer"),
+                          ("low", "Desired state comes from a local repository on this host", "move the state repository to GitHub")])
+        # the standalone setup's own key: one information line that says the trade-off
+        f = doc(intel.STANDALONE_KEY)
+        self.assertEqual([x[0] for x in f], ["info"]); self.assertIn("keeps and signs its own desired state", f[0][1])
+        # a remote repository with a key on the host: still medium, and the advice is an off-host key
+        self.assertEqual(doc(intel.STANDALONE_KEY, "remote")[0][0], "medium")
+
     def test_doctor_is_evidence_based(self):
         st = {"proxy": False, "apps": [{"app": "a", "env": "production", "pending": None,
               "containers": [{"name": "a-1", "state": "running", "health": "unhealthy", "restarts": 4}]}]}
@@ -1204,6 +1222,20 @@ class TestDriftSwitchedOff(unittest.TestCase):
         issues = self._drift({("shop", "production"): {"release": "r1"}, ("shop", "staging"): {"release": "r0"}})
         self.assertEqual(len([i for i in issues if i.startswith("shop/staging: switched off in Git")]), 1)
         self.assertFalse([i for i in issues if "orphan" in i])
+
+    def test_plan_skips_a_switched_off_env_like_reconcile(self):
+        saved = {n: getattr(pctl, n) for n in ("desired_targets", "build_spec")}
+        try:
+            pctl.desired_targets = lambda ctx, repo, errors=None: [("shop", "staging", None), ("shop", "production", None)]
+            pctl.build_spec = lambda ctx, a, e: {"release": "r1", "env_config": {"enabled": e != "staging"}}
+            ctx = type("C", (), {"repo": Path("/nonexistent"), "active": staticmethod(lambda a, e: {"release": "r1"} if e == "production" else None)})()
+            items = {(i["app"], i["env"]): i for i in pctl.cmd_plan_data(ctx, None, None)["items"]}
+        finally:
+            for n, v in saved.items():
+                setattr(pctl, n, v)
+        self.assertEqual(items[("shop", "staging")]["action"], "none")
+        self.assertIn("switched off", items[("shop", "staging")]["skipped"])
+        self.assertEqual(items[("shop", "production")]["action"], "none")
 
 
 class TestAuditWithoutFirewallAccess(unittest.TestCase):
