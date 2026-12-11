@@ -192,8 +192,10 @@ class Cli(unittest.TestCase):
         self.tmp.cleanup()
 
     def pctl(self, *a):
-        env = {**os.environ, "PAAS_CONF": str(self.conf), "PAAS_DOCKER_DAEMON_JSON": str(Path(self.tmp.name) / "none.json"),
-               "no_proxy": "127.0.0.1,localhost", "NO_PROXY": "127.0.0.1,localhost"}
+        # root itself, not "sudo by someone": under sudo, pctl takes the role of SUDO_USER (CI runs the suite that way)
+        env = {k: v for k, v in os.environ.items() if not k.startswith("SUDO_")}
+        env.update({"PAAS_CONF": str(self.conf), "PAAS_DOCKER_DAEMON_JSON": str(Path(self.tmp.name) / "none.json"),
+                    "no_proxy": "127.0.0.1,localhost", "NO_PROXY": "127.0.0.1,localhost"})
         return subprocess.run([sys.executable, str(ROOT / "pctl" / "pctl.py"), *a], env=env, capture_output=True, text=True)
 
     @unittest.skipUnless(os.geteuid() == 0, "changing notifications needs the admin role (root here)")
