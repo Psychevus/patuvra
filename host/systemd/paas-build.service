@@ -13,7 +13,9 @@ Nice=10
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=full
-# read-only, not hidden: each repository's read-only deploy key and the SSH aliases live in root's ~/.ssh
+# the known_hosts of a Git host whose published keys are built in is written on first use (gitrepo.py)
+ReadWritePaths=/etc/paas/keys/deploy
+# read-only, not hidden: SSH aliases of earlier releases (and their deploy keys) live in root's ~/.ssh
 ProtectHome=read-only
 PrivateTmp=yes
 ProtectKernelTunables=yes

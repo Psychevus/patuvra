@@ -401,12 +401,15 @@ class TestApply(Ctx):
         import weblogin
         state, dropin = Path(self.tmp.name) / "weblogin.json", Path(self.tmp.name) / "unit.d" / "console.conf"
         saved, weblogin.STATE = weblogin.STATE, state
+        import users
+        self.addCleanup(setattr, users, "STATE", users.STATE)
+        users.STATE = Path(self.tmp.name) / "users.json"
         try:
             with self.assertRaises(ingress.IngressError) as e:
                 ingress.apply(pctl, self.ctx, self.conf, "tester", console=True, conf_path=self.cfg, dropin=dropin)
             self.assertIn("pctl access web setup", str(e.exception))
             self.assertNotIn("direct_https", self.conf.read_text())
-            state.write_text(json.dumps({"host": "bridge.example.com", "enabled": True, "password": {}, "totp": {}}))
+            state.write_text(json.dumps({"host": "bridge.example.com", "enabled": True, "password": {"scrypt": "fixture"}, "totp": {"secret": "JBSWY3DPEHPK3PXP"}}))
             r = ingress.apply(pctl, self.ctx, self.conf, "tester", console=True, conf_path=self.cfg, dropin=dropin)
             self.assertEqual(r["facts"]["console"], "bridge.example.com")
             self.assertIn("console access", r["applied"])
@@ -423,7 +426,7 @@ class TestApply(Ctx):
             self.assertNotIn("bridge.example.com", self.cfg.read_text())
             # the owner switched web sign-in off while Bridge was published: it is no longer served here either
             ingress.apply(pctl, self.ctx, self.conf, "tester", console=True, conf_path=self.cfg, dropin=dropin)
-            state.write_text(json.dumps({"host": "bridge.example.com", "enabled": False, "password": {}, "totp": {}}))
+            state.write_text(json.dumps({"host": "bridge.example.com", "enabled": False, "password": {"scrypt": "fixture"}, "totp": {"secret": "JBSWY3DPEHPK3PXP"}}))
             gone = ingress.apply(pctl, self.ctx, self.conf, "tester", conf_path=self.cfg, dropin=dropin)
             self.assertEqual((gone["facts"]["console"], dropin.exists()), (None, False))
         finally:

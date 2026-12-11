@@ -13,7 +13,11 @@ def routes() -> set[tuple[str, str]]:
         table = re.search(rf"self\.{method} = \{{(.*?)\}}\n", src, re.S).group(1)
         out |= {(method, p) for p in re.findall(r'"(/api/[a-z0-9/_-]+)"\s*:', table)}
     schema = re.search(r"\nBODY_SCHEMA = \{(.*?)\n\}", src, re.S).group(1)
-    out |= {("POST", p) for p in re.findall(r'"(/api/session/[a-z]+)"\s*:', schema)}
+    out |= {("POST", p) for p in re.findall(r'"(/api/session/[a-z/-]+)"\s*:', schema)}
+    team = (ROOT / "pctl" / "teamapi.py").read_text()          # People and account routes live there
+    for name in ("PEOPLE_POST", "ACCOUNT_POST"):
+        block = re.search(rf"\n{name} = \((.*?)\)\n", team, re.S).group(1)
+        out |= {("POST", p) for p in re.findall(r'"(/api/[a-z0-9/_-]+)"', block)}
     return out
 
 

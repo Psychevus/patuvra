@@ -41,7 +41,9 @@ PLACEHOLDERS = {b"AKIAIOSFODNN7EXAMPLE"}
 PROJECT_MAIL = {"security@psychevus.com"}
 EMAIL = rb"[A-Za-z0-9._%+-]+@[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)*\.[A-Za-z]{2,}"
 RESERVED_MAIL = re.compile(r"@(?:[\w-]+\.)*(?:example\.(?:com|net|org)|example|test|invalid|internal|local|localhost)$"
-                           r"|@users\.noreply\.github\.com$|^noreply@github\.com$|^git@github\.com$"
+                           r"|@users\.noreply\.github\.com$|^noreply@github\.com$"
+                           # SSH addresses of the public Git hosts (git@host:owner/repo.git), not mailboxes
+                           r"|^git@(?:ssh\.)?(?:github\.com|gitlab\.com|bitbucket\.org|codeberg\.org|gitea\.com)$"
                            r"|@openssh\.com$", re.I)
 IPV4 = rb"(?<![\d.])(?:\d{1,3}\.){3}\d{1,3}(?![\d.])"
 PUBLIC_OK = [ipaddress.ip_network(n) for n in (

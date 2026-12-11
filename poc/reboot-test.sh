@@ -2,7 +2,13 @@
 # Reboot-recovery test (run on the host after poc/e2e.sh). Reboots the PoC VM with all timers
 # enabled and measures time until every app serves again with its secrets.
 set -uo pipefail
-S="ssh -F /var/lib/paas-poc/ssh/config poc"
+# PAAS_POC_DIR: the test VM's directory (poc/release-gate.sh passes the install-test VM's). Never a live build VM.
+D=${PAAS_POC_DIR:-/var/lib/paas-poc}
+port=$(awk '$1 == "Port" {print $2}' "$D/ssh/config" 2>/dev/null)
+[[ -n $port && $port != 2223 ]] || { echo "no test VM in $D (or it is the build VM's port 2223)" >&2; exit 2; }
+# on a host that runs the platform itself, 2222 may belong to its own VMs: only a dedicated test VM's port
+[[ $port != 2222 || ! -d /etc/paas ]] || { echo "port 2222 on a host with an installation: pass PAAS_POC_DIR of the test VM" >&2; exit 2; }
+S="ssh -F $D/ssh/config poc"
 $S 'sudo systemctl enable --now paas-reconcile.timer paas-watchdog.timer paas-metrics.timer paas-audit.timer >/dev/null 2>&1; sudo pctl --json status | jq -c "[.apps[] | .app+\"/\"+.env+\"@\"+.release]"'
 before=$($S 'curl -s -H "Host: hello.poc.test" http://127.0.0.1:8080/ | jq -c .secrets')
 $S 'sudo systemctl reboot' >/dev/null 2>&1 || true

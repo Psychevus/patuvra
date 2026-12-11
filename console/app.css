@@ -891,9 +891,18 @@ textarea.input { font-family: var(--mono); font-size: 12px; resize: vertical; }
 .stage .actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 16px; }
 .aside { display: flex; gap: 12px; padding: 14px 16px; margin-top: 14px; border: 1px solid var(--line); border-radius: var(--radius); background: var(--surface-2); font-size: 13px; }
 .aside > svg { flex: none; color: var(--accent); margin-top: 2px; }
+.aside > div { min-width: 0; flex: 1; }
 .aside p { margin: 4px 0 6px; color: var(--text-2); }
 .aside pre { margin: 6px 0 0; padding: 10px 12px; background: var(--surface); border: 1px solid var(--line); border-radius: var(--radius-sm); overflow-x: auto; font-size: 12px; }
 .aside a { color: var(--accent); }
+.aside.warn > svg { color: var(--warn); }
+.aside .fps { list-style: none; margin: 6px 0 0; padding: 0; display: grid; gap: 6px; }
+.aside .fps li { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.aside .fps code { font-size: 12px; overflow-wrap: anywhere; }
+.aside .fps .btn { margin-left: auto; }
+.aside pre.keyline { white-space: pre-wrap; overflow-wrap: anywhere; }
+.aside .actions { margin-top: 8px; justify-content: flex-start; flex-wrap: wrap; }
+.aside small { overflow-wrap: anywhere; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; }
 .split2 { display: grid; grid-template-columns: minmax(0, 1.1fr) minmax(0, 1fr); gap: 22px; }
 .split2 h2:first-child { margin-top: 0; }
@@ -1770,3 +1779,53 @@ pre.diffview .hunk { color: var(--text-3); }
 .agents-on .field { min-width: 0; margin: 0; }
 .agents-on .field.grow { flex: 1 1 240px; }
 .agents-on .agents-note { flex-basis: 100%; margin: 2px 0 0; font-size: 12.5px; }
+
+/* ---------- accounts: sign-in, invitations, people (people.js) ---------- */
+.btn.wide { width: 100%; justify-content: center; min-height: 44px; font-size: 15px; }
+.login-quick, .iv-ways { display: grid; gap: 10px; margin: 0 0 18px; }
+.iv-ways .btn.ghost { justify-self: start; padding-left: 0; padding-right: 0; color: var(--text-2); }
+.login-or { display: flex; align-items: center; gap: 12px; color: var(--text-3); font-size: 12.5px; margin: 2px 0 14px; }
+.login-or::before, .login-or::after { content: ""; flex: 1; height: 1px; background: var(--line); }
+.gate .login .btn { justify-self: start; min-width: 120px; margin-top: 6px; }
+.iv-who { padding: 0; margin: 0 0 18px; grid-template-columns: 76px minmax(0, 1fr); font-size: 14px; }
+.iv-pw { display: grid; gap: 6px; padding: 18px 0 0; border-top: 1px solid var(--line); }
+.iv-pw > .btn { justify-self: start; min-width: 120px; margin-top: 6px; }
+.iv-qr { display: grid; grid-template-columns: 168px minmax(0, 1fr); gap: 16px; align-items: start; margin-bottom: 8px; }
+.iv-qr img { width: 168px; height: 168px; border-radius: var(--radius-sm); background: #fff; padding: 6px; image-rendering: pixelated; }
+.iv-qr p { margin: 6px 0 0; font-size: 13px; }
+.iv-key { font-size: 13px; letter-spacing: .04em; overflow-wrap: anywhere; }
+@media (max-width: 560px) { .iv-qr { grid-template-columns: minmax(0, 1fr); } }
+.linkbox { display: flex; align-items: center; gap: 8px; min-width: 0; padding: 8px 8px 8px 12px; margin: 0 0 14px; border: 1px solid var(--line);
+  border-radius: var(--radius-sm); background: var(--surface-2); }
+.linkbox code { flex: 1; min-width: 0; font-size: 12.5px; overflow-wrap: anywhere; }
+.linkbox .btn { flex: none; }
+.role-words { margin: 6px 0 0; font-size: 12.5px; }
+.actions.start { justify-content: flex-start; }
+.account-body .actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 4px; }
+.pk-list { list-style: none; margin: 0 0 12px; padding: 0; border: 1px solid var(--line); border-radius: var(--radius-sm); }
+.pk { display: grid; grid-template-columns: 18px minmax(0, 1fr) auto; gap: 10px; align-items: center; padding: 10px 12px; }
+.pk + .pk { border-top: 1px solid var(--line); }
+.pk > svg { color: var(--accent); }
+.pk-main { display: grid; min-width: 0; }
+.pk-main .muted { font-size: 12.5px; }
+.person { display: flex; flex-wrap: wrap; align-items: baseline; gap: 2px 8px; }
+.person .muted { font-size: 12.5px; }
+.ways { display: flex; flex-wrap: wrap; gap: 4px; }
+.way { font-size: 12px; padding: 2px 8px; border: 1px solid var(--line); border-radius: 999px; color: var(--text-2); white-space: nowrap; }
+tr.dim td { opacity: .55; }
+.menu { position: relative; display: inline-block; }
+.menu > summary { list-style: none; }
+.menu > summary::-webkit-details-marker { display: none; }
+.menu-pop { position: absolute; right: 0; top: calc(100% + 4px); z-index: 20; display: grid; min-width: 180px; padding: 4px;
+  background: var(--surface); border: 1px solid var(--line-strong); border-radius: var(--radius-sm); box-shadow: var(--shadow); }
+.menu-pop .btn { justify-content: flex-start; width: 100%; }
+.invites { padding: 12px 18px 16px; border-top: 1px solid var(--line); }
+.invites ul { list-style: none; margin: 8px 0 0; padding: 0; display: grid; gap: 6px; }
+.invites li { display: flex; flex-wrap: wrap; align-items: center; gap: 4px 12px; }
+.invites li .btn { margin-left: auto; }
+/* a decision the person makes with the facts in front of them (rollback on a changed database) */
+.callout { border: 1px solid color-mix(in srgb, var(--warn) 30%, transparent); background: var(--warn-soft); border-radius: 10px; padding: 12px 14px; margin: 10px 0; }
+.callout b { color: var(--warn); }
+.callout ul { margin: 6px 0 8px 18px; padding: 0; }
+.callout li { overflow-wrap: anywhere; }
+.callout label.row { gap: 8px; align-items: center; margin-top: 6px; }

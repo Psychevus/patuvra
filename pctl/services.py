@@ -1242,6 +1242,8 @@ def _pipe(src: list[str], dst: list[str], src_env=None, dst_env=None, timeout: i
     Returns (sha256 of the stream, bytes, dst stdout); raises if either side fails."""
     import subprocess
     import threading
+    import pctl as _p
+    src, dst = _p.restic_argv(src), _p.restic_argv(dst)
     a = subprocess.Popen(src, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=src_env)
     b = subprocess.Popen(dst, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dst_env)
     bufs = {"out": b"", "berr": b"", "aerr": b""}

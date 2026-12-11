@@ -1,0 +1,85 @@
+# Rollbacks and your data
+
+A rollback in Patuvra switches **code**: the previous release starts next to the live one, passes its health
+check, and traffic moves to it atomically. Databases and volumes are not rolled back. They hold what your users
+wrote since, and silently replacing them would lose it.
+
+So the question before every rollback is whether the older code can work with the data as it is now. Patuvra
+answers it with facts.
+
+## What a deploy records
+
+For every PostgreSQL database an environment is bound to (`[bindings]`, [services.md](services.md)), each
+deploy that goes live records, with the release:
+
+- **the schema fingerprint**: tables and columns, constraints, indexes, views, functions, triggers, types,
+  extensions, row security, privileges and database settings. Each section is stored as a count and a digest,
+  measured with the same queries the backup drills use.
+- **the migration ledgers it finds**: Prisma (`_prisma_migrations`), Django (`django_migrations`), Alembic
+  (`alembic_version`), Rails and golang-migrate (`schema_migrations`), Knex (`knex_migrations`), Drizzle
+  (`drizzle.__drizzle_migrations`), Flyway (`flyway_schema_history`), Sequelize (`SequelizeMeta`), TypeORM
+  (`migrations`) and `pctl service migrate` (`paas.migrations`). For each one it records how many entries there
+  are and the newest twenty.
+
+It reads only the catalog and those small tables, never your rows. On a database with 80 tables, 300 Prisma
+migrations and 200,000 rows it took 0.11 to 0.14 s (PostgreSQL 16, three `psql` calls; on a server each call
+also starts a `docker exec`). A database that cannot be measured is recorded as not measured, and never stops
+a deploy.
+
+## Before a rollback
+
+The database as it is now is compared with what the target release saw the last time it ran:
+
+| Result | Rollback by a person | Automatic rollback (watchdog) |
+|---|---|---|
+| **unchanged** | goes ahead | goes ahead |
+| **changed** | refused until you confirm that the older code works with the schema as it is now | **held**: the crash loop stays visible and an alert (`rollback.held`) says what changed. An outage you can see beats wrong data you cannot. |
+| **not recorded** (a release from before 0.17, or not measurable) | goes ahead, and says it could not compare | goes ahead, as before |
+| no PostgreSQL binding | goes ahead | goes ahead |
+
+```bash
+pctl rollback shop production --dry-run            # the configuration diff and the database check
+pctl rollback shop production                      # refused if the database changed, with what changed
+pctl rollback shop production --schema-changed-ok  # you checked: the older code works with it
+```
+
+In Bridge, the rollback dialog shows the changes and a box to confirm the same thing. Every check is an event
+(`rollback.schema`, with what changed and whether it was accepted).
+
+What a change looks like:
+
+```
+shop/production: the database changed since 3f2a9c1e04d1 ran:
+  db (pg/shop_production): schema changed (tables and columns)
+  db (pg/shop_production): Prisma migrations applied since: 20261210_rename_email
+```
+
+## A release that fails after migrating
+
+A release whose containers start, run their migrations and then fail the health check never takes traffic:
+the previous release keeps serving. But it now serves on the schema the failed release left behind. Patuvra
+measures the database before and after such a start. When it changed, the failure says so, the release's
+history keeps the changes, and the event `deploy.schema_changed` raises an alert.
+
+## Making rollbacks safe in the first place
+
+Rollbacks of code stay safe when every migration keeps the previous release working. The usual way is
+**expand, then contract**:
+
+1. **Expand** in one release: add the new column, table or index. Old code ignores it, new code uses it.
+2. **Migrate** the data, in the background or in that release.
+3. **Contract** in a later release, once you will not roll back past the expand: drop what the old code needed.
+
+A rename is an add, a copy and a later drop. A type change is a new column. With migrations like these, the
+check above reports a change, you confirm it, and the older code keeps working.
+
+When a migration cannot be undone and the older code cannot live with it, fix forward: deploy a corrected
+release. If the data itself is damaged, restore a backup: `pctl service backup NAME` before a risky deploy,
+`pctl service drill NAME` proves the backup restores, and [the restore runbook](runbooks/backup-restore.md)
+covers bringing one back.
+
+## Volumes
+
+Named volumes (`volumes:` in compose.yaml) belong to the environment, not to a release. A rollback never changes
+them, and Patuvra does not version their files. Apps that change the layout of files on a volume should treat it
+like a schema: expand, then contract.

@@ -14,13 +14,11 @@ import base64
 import contextlib
 import datetime as dt
 import fcntl
-import grp
 import hashlib
 import http.client
 import ipaddress
 import json
 import os
-import pwd
 import re
 import secrets as _secrets
 import shutil
@@ -36,7 +34,7 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.16.4"
+VERSION = "0.17.0"
 RENDER_VERSION = 2  # bump when override rendering changes semantics (2: init, stop_grace_period, 12-hex projects)
 CONF_PATH = Path(os.environ.get("PAAS_CONF", "/etc/paas/platform.toml"))
 
@@ -287,8 +285,23 @@ def tail_text(text: str, limit: int) -> str:
     return "… " + (cut[m.end():] if m else cut).lstrip()
 
 
+RESTIC_LOCK_WAIT = "5m"
+RESTIC_NO_LOCK_WAIT = {"version", "init", "unlock", "help"}
+
+
+def restic_argv(cmd: list[str]) -> list[str]:
+    """A restic command that meets another restic process's lock waits for it (up to RESTIC_LOCK_WAIT)
+    instead of failing at once: the nightly backup, `pctl backup verify`, a service dump and a drill
+    can overlap. Commands that take no lock are left as they are."""
+    if (len(cmd) > 1 and cmd[0] == "restic" and cmd[1] not in RESTIC_NO_LOCK_WAIT
+            and "--no-lock" not in cmd and "--retry-lock" not in cmd):
+        return [cmd[0], "--retry-lock", RESTIC_LOCK_WAIT, *cmd[1:]]
+    return cmd
+
+
 def run(cmd: list[str], *, check: bool = True, input: str | bytes | None = None, cwd=None,
         timeout: int = 900, env: dict | None = None, binary: bool = False) -> subprocess.CompletedProcess:
+    cmd = restic_argv(cmd)
     p = subprocess.run(cmd, input=input, capture_output=True, text=not binary, cwd=cwd,
                        timeout=timeout, env=env)
     if check and p.returncode != 0:
@@ -1796,7 +1809,9 @@ def publish_planes(ctx: Ctx) -> list[str]:
 
 def probe(ctx: Ctx, host: str, path: str, timeout: float = 5, gate: str | None = None) -> tuple[int, str]:
     """GET path through the edge as host; (status, X-Paas-Release). A preview's edge answers 401 to anything without
-    its pass (render_caddy), so the platform's own checks of a preview carry it, like the browser Bridge opened."""
+    its pass (render_caddy), so the platform's own checks of a preview carry it, like the browser Bridge opened.
+    The release header is read from error answers too: an app whose "/" answers 400 or 404 (a media server, an
+    API) is still the release the edge serves, and the boot check counted it as not serving."""
     url = ctx.p["proxy_url"].rstrip("/") + path
     headers = {"Host": host}
     if gate:
@@ -1806,7 +1821,8 @@ def probe(ctx: Ctx, host: str, path: str, timeout: float = 5, gate: str | None =
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return r.status, r.headers.get("X-Paas-Release", "")
     except urllib.error.HTTPError as e:
-        return e.code, ""
+        with contextlib.closing(e):
+            return e.code, (e.headers.get("X-Paas-Release", "") if e.headers else "")
     except Exception:
         return 0, ""
 
@@ -2243,6 +2259,10 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
         raise PctlError(f"{app}/{env}: release {rid[:12]} failed at {stage} (will retry): {msg}",
                         hint=f"pctl explain {app} {env}") from None
 
+    data_before = None
+    if spec["meta"].get("bindings"):
+        import datastate
+        data_before = datastate.measure(sys.modules[__name__], ctx, spec)
     recreate = spec["env_config"]["strategy"] == "recreate" and active is not None
     if recreate:
         stop_release(ctx, app, env, active["release"])
@@ -2292,15 +2312,25 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
             except Exception as e:
                 restored = f"FAILED:{e}"[:80]
         journal_clear(ctx, app, env)
+        changed = None
+        if data_before:
+            import datastate
+            cmp = datastate.compare(data_before, datastate.measure(sys.modules[__name__], ctx, spec))
+            if cmp["state"] == "changed":
+                changed = cmp["changes"]
+                ctx.event("deploy.schema_changed", app=app, env=env, release=rid, changes=changed[:10],
+                          serving=active["release"] if active else None)
         app_caused = stage in ("health", "proxy-verify")
         if app_caused:  # the release itself is bad: never retry it automatically
             write_atomic(edir / "failed" / rid, iso())
         else:
             note_retry(ctx, app, env, rid)
         ctx.event("deploy.failed", app=app, env=env, release=rid, stage=stage, error=tail_text(redact(err), 400), restored=restored)
-        record(ctx, spec, "failed", stage=stage, logs=logs[-2000:], error=tail_text(redact(err), 400), retryable=not app_caused)
-        raise PctlError(f"{app}/{env}: release {rid[:12]} failed at {stage}; previous release keeps serving",
-                        hint=f"pctl explain {app} {env}")
+        record(ctx, spec, "failed", stage=stage, logs=logs[-2000:], error=tail_text(redact(err), 400), retryable=not app_caused,
+               **({"schema_changed": changed[:10]} if changed else {}))
+        raise PctlError(f"{app}/{env}: release {rid[:12]} failed at {stage}; previous release keeps serving"
+                        + (f", on a database this release changed ({'; '.join(changed[:3])})" if changed else ""),
+                        hint=f"pctl explain {app} {env}" + (" (docs/rollback.md: a failed release that migrated)" if changed else ""))
 
     fault("after-switch")
     # commit: active.json is the single source of truth and is written *before* retiring the old release
@@ -2318,7 +2348,12 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
         with contextlib.suppress(FileNotFoundError):
             (edir / f).unlink()
     secs = round(now() - t0, 2)
-    record(ctx, spec, "active", source=source, reason=reason, seconds=secs, risk=risk["level"])
+    data_after = None
+    if spec["meta"].get("bindings"):
+        import datastate
+        data_after = datastate.measure(sys.modules[__name__], ctx, spec)
+    record(ctx, spec, "active", source=source, reason=reason, seconds=secs, risk=risk["level"],
+           **({"data": data_after} if data_after else {}))
     ctx.event("deploy.succeeded", app=app, env=env, release=rid, seconds=secs, reason=reason,
               risk=risk["level"], secrets=len(secret_keys))
     prune_releases(ctx, app, env)
@@ -2352,7 +2387,23 @@ def resolve_rid(ctx: Ctx, app: str, env: str, ref: str) -> str:
     return hits.pop()
 
 
-def rollback(ctx: Ctx, app: str, env: str, to: str | None = None, reason: str = "manual") -> str:
+class RollbackHeld(PctlError):
+    """A rollback that would put older code on a database schema it never ran with (datastate.py)."""
+
+    def __init__(self, msg: str, check: dict, hint: str | None = None):
+        super().__init__(msg, hint=hint)
+        self.check = check
+
+
+def schema_check(ctx: Ctx, app: str, env: str, spec: dict) -> dict:
+    """Is each database the release would use still as it was when that release last ran? (datastate.py)"""
+    import datastate
+    now_state = datastate.measure(sys.modules[__name__], ctx, spec)
+    return datastate.compare(datastate.recorded(ctx.history(app, env), spec["release"]), now_state)
+
+
+def rollback(ctx: Ctx, app: str, env: str, to: str | None = None, reason: str = "manual",
+             schema_changed_ok: bool = False) -> str:
     active = ctx.active(app, env)
     if not active:
         raise PctlError(f"{app}/{env}: nothing deployed")
@@ -2370,6 +2421,19 @@ def rollback(ctx: Ctx, app: str, env: str, to: str | None = None, reason: str = 
     spec = load_release(ctx, app, env, target)
     if spec["violations"]:
         raise PctlError(f"{app}/{env}: release {target[:12]} violates current policy: " + "; ".join(spec["violations"]))
+    check = schema_check(ctx, app, env, spec)
+    if check["state"] != "none":
+        ctx.event("rollback.schema", app=app, env=env, release=target, state=check["state"], changes=check["changes"][:10],
+                  accepted=bool(schema_changed_ok))
+    if check["state"] == "changed" and not schema_changed_ok:
+        what = "; ".join(check["changes"][:5])
+        if reason == "watchdog":
+            raise RollbackHeld(f"{app}/{env}: not rolled back to {target[:12]} automatically: the database changed since "
+                               f"it ran ({what})", check,
+                               hint=f"decide: pctl rollback {app} {env} --schema-changed-ok, or fix forward (docs/rollback.md)")
+        raise RollbackHeld(f"{app}/{env}: the database changed since {target[:12]} ran: {what}", check,
+                           hint=f"older code on a newer schema can fail or write wrong data. If it is compatible: "
+                                f"pctl rollback {app} {env} --schema-changed-ok (docs/rollback.md)")
     return deploy(ctx, spec, source=f"rollback:{active['release'][:12]}", approve=True, reason=f"rollback:{reason}")
 
 
@@ -3279,6 +3343,10 @@ def _access_web_setup(ctx: Ctx, st: dict, args, who: str, end_sessions, reload_c
     st.update(password=wl.hash_password(pw), totp={"secret": secret, "alg": "SHA1", "digits": wl.DIGITS, "period": wl.PERIOD},
               set_up=iso(), by=who)
     wl.save(st)
+    import users as us
+    if us.STATE.exists():           # accounts exist: the owner's account gets the new password and code (docs/team.md)
+        with us.edit(legacy=st) as db:
+            us.set_owner_credentials(db, st["password"], secret, who)
     n = end_sessions()
     wl.unlock(ctx.run)
     reload_console()
@@ -3547,6 +3615,11 @@ def watchdog(ctx: Ctx) -> dict:
                         try:
                             rollback(ctx, app, env, reason="watchdog")
                             actions.append(f"{app}/{env}: auto-rollback")
+                        except RollbackHeld as e:
+                            if once_per(ctx, app, env, f"held:{rel}", 6 * 3600):
+                                ctx.event("rollback.held", app=app, env=env, release=rel, error=str(e),
+                                          changes=e.check["changes"][:10])
+                            actions.append(f"{app}/{env}: auto-rollback held: {e}")
                         except PctlError as e:
                             actions.append(f"{app}/{env}: auto-rollback failed: {e}")
                         break
@@ -4252,6 +4325,10 @@ def backup_run(ctx: Ctx) -> dict:
         ctx.event("backup.failed", stage="manifest", error=f"{type(e).__name__}: {e}"[:200])
     if run(["restic", "cat", "config"], check=False, env=env).returncode != 0:
         run(["restic", "init"], env=env)
+    # a restic process that died holding a lock (killed, OOM, power loss) would block every later backup
+    # until someone runs unlock by hand; plain `restic unlock` removes only such stale locks (their process
+    # is gone from this host, or they went 30 minutes without a refresh), never a live one
+    run(["restic", "unlock"], check=False, env=env, timeout=120)
     t0 = now()
     p = run(["restic", "backup", "--json", "--tag", "paas", "--exclude", "/etc/paas/keys",
              "--exclude", str(ctx.state / "repo"), *paths], env=env, check=False, timeout=7200)
@@ -4841,6 +4918,49 @@ def alert_findings(ctx: Ctx, findings: list[dict], at: float | None = None) -> d
             "open": sorted(v.get("title", k) for k, v in known.items() if v.get("sent"))}
 
 
+def environment_report(ctx: Ctx) -> dict:
+    """What a bug report or a beta report needs to know about this server, and nothing that identifies it: no host
+    name, address, domain, app name, key or path of the owner's (docs/beta.md). Read-only; works on a broken host."""
+    def safe(f, default=None):
+        try:
+            return f()
+        except Exception:                      # noqa: BLE001 - a report is most useful when something is broken
+            return default
+    osr = safe(lambda: dict(l.rstrip().split("=", 1) for l in open("/etc/os-release") if "=" in l), {}) or {}
+    mem = safe(lambda: int(next(l for l in open("/proc/meminfo") if l.startswith("MemTotal:")).split()[1]) // 1024)
+    du = safe(lambda: shutil.disk_usage("/"))
+    nested = safe(lambda: next((Path(f).read_text().strip() for f in ("/sys/module/kvm_amd/parameters/nested",
+                                                                       "/sys/module/kvm_intel/parameters/nested")
+                                if Path(f).exists()), None))
+    findings = safe(lambda: doctor_findings(ctx, fast=True), []) or []
+    ready = safe(lambda: readiness(ctx), {}) or {}
+    import services as svcs
+    kinds: dict[str, int] = {}
+    for sv in safe(lambda: svcs.all_services(ctx), []) or []:
+        kinds[sv.get("kind", "?")] = kinds.get(sv.get("kind", "?"), 0) + 1
+    timers = {t: safe(lambda t=t: run(["systemctl", "is-enabled", f"paas-{t}.timer"], check=False).stdout.strip())
+              for t in ("reconcile", "watchdog", "metrics", "audit", "backup", "autodeploy")}
+    edge = "direct" if ctx.p.get("direct_https") else ("tunnel" if (safe(lambda: edge_state(ctx).get("domain")) or
+                                                                     safe(lambda: run(["systemctl", "is-active", "paas-tunnel"], check=False).stdout.strip()) == "active") else "none")
+    return {
+        "schema": "paas.report/v1", "version": VERSION,
+        "installed": safe(lambda: {k: v for k, v in (read_json(Path("/var/lib/paas/install.json"), {}) or {}).items()
+                                   if k in ("release", "version", "ts")}),
+        "os": f"{osr.get('ID', '?')} {osr.get('VERSION_ID', '?').strip(chr(34))}", "kernel": os.uname().release,
+        "arch": os.uname().machine,
+        "virtualization": safe(lambda: run(["systemd-detect-virt"], check=False).stdout.strip() or "none"),
+        "cpus": os.cpu_count(), "memory_mb": mem,
+        "disk_gb": {"total": du.total // 2**30, "free": du.free // 2**30} if du else None,
+        "kvm": os.path.exists("/dev/kvm"), "nested_kvm": nested,
+        "docker": safe(lambda: run(["docker", "version", "--format", "{{.Server.Version}}"], check=False).stdout.strip() or None),
+        "build_isolation": ctx.p.get("build_isolation", "vm"), "edge": edge,
+        "apps": len(safe(lambda: all_active(ctx), []) or []), "services": kinds, "timers": timers,
+        "doctor": {sev: sum(1 for f in findings if f.get("severity") == sev) for sev in ("critical", "high", "medium", "low")},
+        "readiness": {"ready": ready.get("ready"), "total": ready.get("total"),
+                      "open": [i["id"] for i in ready.get("items", []) if not i.get("ok")]},
+    }
+
+
 def doctor_findings(ctx: Ctx, st: dict | None = None, cap: dict | None = None, fast: bool = False) -> list[dict]:
     """fast=True never blocks on the expensive drift render (UI path); a warm-up thread fills the cache."""
     import intel
@@ -5033,73 +5153,22 @@ def list_actions(ctx: Ctx) -> list[dict]:
     return [a for a in out if a and now() - a["ts"] <= ACTION_TTL]
 
 
+
+
+
+
+
+
+
+
+
+
+
+
+
 # ---------------------------------------------------------------------- RBAC
-# pctl runs as root. Non-root operators (humans or AI agents) reach it only through sudo;
-# sudo sets SUDO_UID (not forgeable by the caller under env_reset/!setenv) and pctl maps the
-# caller's groups to a role. File permissions (state 0700, keys 0400) back this up.
-ROLES = {"none": 0, "read": 1, "deploy": 2, "admin": 3}
-# full-sudo groups can become root anyway, so they are admins (not a weakening)
-GROUP_ROLE = (("paas-admin", "admin"), ("sudo", "admin"), ("admin", "admin"), ("wheel", "admin"),
-              ("paas-deploy", "deploy"), ("paas-ops", "read"))
-CMD_ROLE = {"version": "none", "init": "none", "status": "read", "releases": "read", "logs": "read", "plan": "read",
-            "drift": "read", "capacity": "read", "doctor": "read", "explain": "read", "signals": "read",
-            "diff": "read", "events": "read", "validate": "read", "audit": "read", "mcp": "read",
-            "deploy": "deploy", "rollback": "deploy", "approve": "deploy", "reconcile": "deploy",
-            "console": "read", "destroy": "admin", "edge": "admin", "boot": "admin", "backup": "admin",
-            "secrets": "admin", "secrets-restore": "admin", "watchdog": "admin", "metrics": "admin",
-            "dashboard": "admin", "serve": "admin", "broker": "admin", "routes": "deploy", "watch": "read", "net": "read", "host": "admin", "service": "admin", "actions": "read", "confirm": "deploy",
-            "automation": "read", "recovery-kit": "admin", "integrations": "read", "readiness": "read", "domain": "read", "context": "read", "situation": "read",
-            "access": "read", "vault": "read", "crypto": "read", "autodeploy": "read", "build": "read", "setup": "read",
-            "ingress": "read", "guide": "read", "notify": "read", "ask": "read", "catalog": "read", "config": "read", "import": "admin"}
-
-
-def build_command(args, ctx: Ctx, role: str, mod, server: dict, emit) -> None:
-    """pctl build: the builds of apps with [autodeploy] build = "server" (builder.py)."""
-    import builder as bd
-    if args.action == "status":
-        st = bd.status(mod, ctx, sorted(server))
-        emit(st, bd.human(st))
-    elif args.action == "log":
-        print(redact(bd.read_log(ctx, args.app, args.sha)))
-    elif args.action == "setup" and ROLES[role] < ROLES["admin"]:
-        raise PctlError("preparing builds on this server (the build VM, or containers) needs the admin role")
-    elif ROLES[role] < ROLES["deploy"]:
-        raise PctlError(f"pctl build {args.action} needs the deploy role")
-    elif args.action == "setup":
-        emit(bd.setup(mod, ctx, refresh=args.refresh, log=lambda s: print(s, file=sys.stderr)))
-    elif args.action == "work":
-        emit(bd.work(mod, ctx, log=lambda s: print(s, file=sys.stderr)))
-    elif args.action == "stop":
-        bd.stop(ctx)
-        emit({"stopped": True})
-    elif args.action == "reset-cache":
-        emit(bd.reset_cache(ctx, args.app))
-    else:
-        cfg = server.get(args.app)
-        if cfg is None or args.dockerfile:          # try a server build before switching the app over
-            cfg = try_build_config(args.app, load_paas(ctx.repo, args.app), args.dockerfile)
-        rec = bd.run_once(mod, ctx, args.app, cfg, args.ref or cfg["branch"], log=lambda s: print(s, file=sys.stderr))
-        emit(rec)
-        if rec.get("state") != "ok":                # a failed try is a failed command, for scripts and CI alike
-            raise SystemExit(1)
-
-
-def caller() -> tuple[str, str]:
-    """(role, name) of whoever invoked pctl."""
-    if os.geteuid() != 0:
-        return "none", pwd.getpwuid(os.getuid()).pw_name
-    sudo_uid = os.environ.get("SUDO_UID")
-    if not sudo_uid or sudo_uid == "0":
-        return "admin", "root"
-    pw = pwd.getpwuid(int(sudo_uid))
-    names = set()
-    for gid in os.getgrouplist(pw.pw_name, pw.pw_gid):
-        with contextlib.suppress(KeyError):
-            names.add(grp.getgrgid(gid).gr_name)
-    for group, role in GROUP_ROLE:
-        if group in names:
-            return role, pw.pw_name
-    return "none", pw.pw_name
+# Roles and the table of who may run what are in roles.py (re-exported here: pctl.caller, pctl.required_role, ...).
+from roles import ROLES, GROUP_ROLE, CMD_ROLE, ACTION_ROLE, MCP_ROLE, required_role, caller   # noqa: E402,F401
 
 
 # ------------------------------------------------------------------------ MCP
@@ -5211,10 +5280,9 @@ def mcp_remote_command(ctx: Ctx, args, role: str, who: str) -> dict:
     import mcpremote as mr
     w = list(args.words)
     rem = mr.Remote(sys.modules[__name__])
-    need = {"on": "admin", "off": "admin", "key": "admin", "revoke": "deploy"}
     sub = w[1] if w[0] == "remote" and len(w) > 1 else w[0]
-    if ROLES[role] < ROLES[need.get(sub, "read")]:
-        raise PctlError(f"pctl mcp {' '.join(w[:2])} needs the {need[sub]} role")
+    if ROLES[role] < ROLES[MCP_ROLE.get(sub, "admin")]:
+        raise PctlError(f"pctl mcp {' '.join(w[:2])} needs the {MCP_ROLE.get(sub, 'admin')} role")
     try:
         if w[0] == "remote" and sub in ("on", "off"):
             before = rem.status().get("host")
@@ -5275,25 +5343,6 @@ def mcp_route(ctx: Ctx, host: str | None, remove: bool = False) -> dict | None:
     return {"ok": True, **res}
 
 
-def mcp_remote_human(r: dict) -> str:
-    if "key" in r:
-        return (f"Connection key for {r['url']} (shown once, store it now):\n\n  {r['key']}\n\n"
-                f"Send it as the header  Authorization: Bearer <key>. It works for {r['expires_in_days']} days; "
-                f"revoke it with: sudo pctl mcp revoke {r['id']}")
-    if "revoked" in r:
-        return f"disconnected {r['revoked']} client(s)"
-    lines = []
-    if "enabled" in r:
-        lines.append(f"remote MCP: {'on at ' + r['url'] if r['enabled'] else 'off'}"
-                     + (f" (sign-in on {r['bridge']}; at most {r['role']})" if r["enabled"] else ""))
-    for g in r.get("grants", []):
-        used = iso(g["last_used"]) if g.get("last_used") else "never used"
-        lines.append(f"  {g['id']}  {g['client']}  {g['role']}  {g['kind']}  {used}")
-    rt = r.get("route") or {}
-    lines += [f"route: {d}" for d in rt.get("done", [])] + ([f"route: {rt['dns']}"] if rt.get("dns") else []) + \
-             ([f"route: not set up ({rt['error']})"] if rt.get("error") else [])
-    lines += [f"next: {n}" for n in r.get("next", [])]
-    return "\n".join(lines) or "no connected clients"
 
 
 def cmd_mcp(ctx: Ctx, role: str = "admin") -> int:
@@ -5364,79 +5413,6 @@ def cmd_plan_data(ctx: Ctx, app: str | None, env: str | None, sync: bool = False
     return {"ts": iso(), "items": items}
 
 
-HELP = {
-    "version": "show versions",
-    "status": "health, releases and memory of every app environment",
-    "plan": "dry run: what reconcile would change, with risk scores (no side effects)",
-    "deploy": "deploy what Git says for one app environment (health-gated blue/green)",
-    "rollback": "switch back to a previously healthy release (works offline)",
-    "approve": "approve a release that is waiting because of its risk score",
-    "reconcile": "converge every app environment to the latest signed commit",
-    "releases": "release history of one app environment",
-    "diff": "compare two releases (default: previous -> live)",
-    "logs": "recent logs of one service (secrets redacted)",
-    "events": "unified audit trail of deploys, rollbacks, failures, backups",
-    "doctor": "diagnose the platform: observations, likely causes, next steps",
-    "situation": "what changed, why, what is affected, what could fail next, what to do, can I recover",
-    "explain": "explain the last failed deploy of an app environment and how to recover",
-    "signals": "golden signals (traffic, 5xx rate, latency) per release from proxy logs",
-    "drift": "differences between Git desired state and what is running",
-    "audit": "security audit: exposure, privileges, unmanaged containers, plaintext secrets",
-    "capacity": "memory budget, commitments and growth forecast",
-    "validate": "check an app manifest against the platform policy",
-    "init": f"detect a project's framework and generate {PRODUCT['name']} manifests (no root needed)",
-    "console": f"open the {PRODUCT['console']} console (prints a one-time link)",
-    "serve": "run the console API server in one process (tests and development)",
-    "broker": "run the root half of the console (paas-console-broker.socket; the HTTP front is unprivileged)",
-    "routes": "refresh: re-address the releases being served after container restarts (paas-routes.service)",
-    "watch": "outside-in check of public hostnames (DNS, HTTPS, certificate, provider failures)",
-    "host": "what this machine really does: measured storage, flush latency, CPU, a safe memory budget (--measure)",
-    "net": "network per address family: addresses, gateways, firewall parity, what is reachable (--probe: egress tests)",
-    "service": "stateful services: list | show | create KIND NAME | backup | drill | start | stop | delete | resize NAME",
-    "destroy": "remove an app environment (keeps volumes unless --purge-volumes)",
-    "watchdog": "policy-driven self-healing pass (timer)",
-    "boot": "restore edge and active releases after a host start",
-    "edge": "start/reload the edge proxy",
-    "backup": "encrypted backups: run | verify | restore-test",
-    "metrics": "collect a metrics sample (timer)",
-    "domain": "platform domain: status | plan | apply | verify  [--domain D] [--email owner@...] (plan/apply/verify: admin)",
-    "access": "private access to Bridge: status | enable --host bridge.D | add DEVICE [--pubkey K] [--role R] | psk DEVICE | remove DEVICE | web setup|status|off"
-              " | devices | dns | tls | disable  (WireGuard; SSH always works; changes: admin)",
-    "vault": "experimental encrypted off-site copy in a private Telegram channel: status | connect | recipient add KEY | push | check"
-             " | proof LINE | challenge [verify CODE] | package | cleanup",
-    "crypto": "cryptographic posture per channel, measured on this host: post-quantum hybrid, symmetric, classical (docs/crypto.md)",
-    "context": "one typed document for agents and new sessions: state, gaps, findings, trust, recovery, agent contract",
-    "readiness": "production readiness from verified facts, with the next action for each gap",
-    "guide": "getting started: what is set up on this server and the one next step (changes nothing)",
-    "notify": "where failures and approvals are sent (notify_url); --set URL, --off, --test (admin to change or test)",
-    "ask": "Ask Bridge: status, engine cloud|off (admin), or ask a question (connect a provider in Integrations first)",
-    "config": "server settings Bridge may change (memory budget, limits, risk gate, builds): show | set KEY=VALUE ... (set: admin)",
-    "catalog": "ready-made apps: list | fetch ID (verified copy into this server's registry) | launch ID --name N [--host H] [--public] (admin)",
-    "import": "an app from a Docker Compose file: compose FILE [--name N] (review; --yes imports, --out DIR writes the files) | status N | finish N (admin)",
-    "ingress": "direct HTTPS without a tunnel: TLS on ports 80/443 of this server; shows the plan, --apply switches it on, --off off, --check verifies certificates (admin)",
-    "setup": "standalone setup on this server: state repository, signing key and image registry; shows the plan, --apply does it (admin)",
-    "integrations": "integration center: list | check P | connect P (JSON on stdin) | disconnect P | verify-lock (admin)",
-    "recovery-kit": "encrypt the keys a restore needs (not in any backup) for the owner's offline storage",
-    "automation": "background jobs: status | pause JOB --reason TEXT | resume JOB (pause/resume: admin)",
-    "autodeploy": "push-to-deploy from GitHub: status | run [APP] [--dry-run] [--retry]  (run: deploy role; the timer runs it every minute)",
-    "build": "builds on this server (build = \"server\"): status | log APP [SHA] | run APP [--ref BRANCH] [--dockerfile PATH] | setup [--refresh] (admin) | stop | reset-cache APP",
-    "dashboard": "render the static status page",
-    "secrets": "encrypt a dotenv file for an app environment",
-    "secrets-restore": "re-materialise secrets on tmpfs (docker.service pre-start)",
-    "actions": "actions requested by AI agents that wait for a human",
-    "confirm": "execute an action requested by an agent (human confirmation)",
-    "mcp": "Model Context Protocol: on stdio, or remote over HTTPS with sign-in through Bridge (docs/mcp.md)",
-}
-EXAMPLES = """examples:
-  pctl status                       what is running and is it healthy?
-  pctl plan                         what would the next reconcile do?
-  pctl deploy shop production       deploy what Git says, with progress
-  pctl rollback shop production     back to the previous healthy release
-  pctl explain shop production      why did the last deploy fail?
-  pctl doctor                       everything that needs attention
-  pctl init ./shop --name shop      generate manifests for a repository
-  pctl console --role deploy        open the web console
-add --json to any command for machine-readable output."""
 
 
 def situation_brief(ctx: Ctx, max_age: float = 900, refresh_after: float | None = None) -> dict:
@@ -5454,107 +5430,8 @@ def situation_brief(ctx: Ctx, max_age: float = 900, refresh_after: float | None 
     return situation.cached(me, ctx, max_age)
 
 
-def _human_situation(d: dict) -> str:
-    out = [d.get("headline", ""), ""]
-    if d.get("pending"):
-        return out[0]
-    out.append(f"What changed (last 24 h: {d.get('changed_total', 0)})")
-    out += [f"  {c['ts'][5:16].replace('T', ' ')}  {c['title']}" for c in d.get("changed", [])] or ["  nothing recorded"]
-    out += ["", "What is affected"]
-    for a in d.get("affected", []):
-        out.append(f"  {a['label']} is {a['state']}" + (f" since {a['since'][5:16].replace('T', ' ')}" if a.get("since") else "")
-                   + (f"; takes down {', '.join(a['takes_down'])}" if a["takes_down"] else ""))
-        if a.get("kind") != "site" and a["state"] == "degraded" and a.get("detail"):
-            out.append(f"    {a['detail']}")
-        if a["blocks_later"]:
-            out.append(f"    later blocks: {', '.join(a['blocks_later'])}")
-        if a.get("at_risk"):
-            out.append(f"    still working; if it fails: {', '.join(a['at_risk'])}")
-        if a.get("kind") == "site":
-            out.append(f"    {a['detail'] or 'not answering'}")
-            continue
-        out += [f"    suspect ({x.get('confidence', '?')}): {x['title']} ({x['before']} before)" for x in a["suspects"][:3]] or \
-               ["    no recorded change upstream: look outside (provider, network, dependency)"]
-        if (a.get("cleared") or {}).get("count"):
-            out.append(f"    cleared: {a['cleared']['count']} other change(s), not upstream of it")
-    if not d.get("affected"):
-        out.append("  nothing: every component is serving")
-    if d.get("caveats"):
-        out.append(f"  could not read: {', '.join(d['caveats'])}")
-    out += ["", "What could fail next"]
-    for t in d.get("next", []):
-        out.append(f"  [{t['severity']}] {t['title']}")
-        out.append(f"      on {t['trigger']}; {t['why']}")
-        if t["consequence"]:
-            out.append(f"      affects: {', '.join(t['consequence'][:6])}")
-    if not d.get("next"):
-        out.append("  nothing armed")
-    out += ["", "What to do"]
-    out += [f"  {i}. {a['do']}" + ("  (owner)" if a["owner"] else "") + (f"  -> {a['runbook']}" if a.get("runbook") else "")
-            for i, a in enumerate(d.get("actions", []), 1)] or ["  nothing"]
-    out += ["", "Can I recover?"]
-    for r in d.get("recover", []):
-        out.append(f"  {r['question']}  {r['verdict']}")
-        out += [f"      since: {x}" for x in r.get("debt_items", [])[-3:]]
-    out += ["", "If ..."]
-    for w in d.get("what_if", []):
-        out.append(f"  {w['if']}: " + "; ".join(x for x in (
-            f"stops {', '.join(w['stops_now'])}" if w["stops_now"] else "nothing stops",
-            f"unreachable {', '.join(w['unreachable'])}" if w["unreachable"] else "",
-            f"waits {', '.join(w['waits'])}" if w["waits"] else "") if x))
-    return "\n".join(out)
 
 
-def _human(c: str, data) -> str | None:
-    """Readable renderings for the commands people run most. None -> JSON."""
-    if c == "situation":
-        return _human_situation(data)
-    if c == "doctor":
-        if not data:
-            return "all checks passed"
-        out = []
-        for f in data:
-            out.append(f"[{f['severity']}] {f['title']}  ({f['subject']})")
-            out += [f"    observed: {o}" for o in f["observations"]]
-            out += [f"    likely:   {h['text']} ({h['confidence']} confidence)" for h in f["hypotheses"]]
-            out += [f"    next:     {a['command']}  [{a['risk']}]" for a in f["actions"]]
-        return "\n".join(out)
-    if c == "explain":
-        if not data.get("failure"):
-            return data["message"]
-        f = data["failure"]
-        return "\n".join([f"{data['app']}/{data['env']} release {data['release']} {data['result']} at {data['stage']} ({data['ts']})",
-                          f"cause:    {f['title']} [{f['class']}, {f['confidence']} confidence]",
-                          f"why:      {f['explanation']}", f"evidence: {f['evidence'][:400]}"]
-                         + [f"next:     {a}" for a in f["actions"]])
-    if c == "diff":
-        if not data["changes"]:
-            return f"{data['from']} -> {data['to']}: identical"
-        return "\n".join([f"{data['from']} -> {data['to']}: {len(data['changes'])} changes"]
-                         + [f"  {ch['area']:<12} {ch['field']:<28} {json.dumps(ch['before'])} -> {json.dumps(ch['after'])} {ch['note']}"
-                            for ch in data["changes"]])
-    if c == "events":
-        return "\n".join(f"{e['ts']}  {e['event']:<26} {e.get('app', '')}{'/' if e.get('env') else ''}{e.get('env', '')}"
-                         f"{'  ' + str(e.get('release', ''))[:8] if e.get('release') else ''}{'  by ' + e['actor'] if e.get('actor') else ''}"
-                         for e in data) or "no events"
-    if c == "signals":
-        if not data["releases"]:
-            return f"no traffic observed for {data['app']}/{data['env']} in the last {data['minutes']} min"
-        rows = [f"{'release':<18}{'req':>8}{'5xx':>8}{'p50':>9}{'p95':>9}{'p99':>9}"]
-        for rid, s in data["releases"].items():
-            mark = " live" if rid == data["current"] else ""
-            rows.append(f"{rid:<18}{s['requests']:>8}{s['error_rate']:>8.2%}{s['p50_ms']:>7.0f}ms{s['p95_ms']:>7.0f}ms{s['p99_ms']:>7.0f}ms{mark}")
-        if data["verdict"]:
-            rows.append(f"verdict: {data['verdict']['verdict']} - {data['verdict']['reason']}")
-        return "\n".join(rows)
-    if c == "init":
-        lines = [f"framework: {data['framework']}  (port {data['port']}, memory {data['memory']}, health {data['health_path']})"]
-        lines += [f"evidence:  {e}" for e in data["evidence"]] + [f"warning:   {w}" for w in data["warnings"]]
-        lines += [f"{'wrote' if data['written'] else 'would write'}: {f}" for f in data["files"]]
-        if not data["written"]:
-            lines.append("re-run with --write to create these files")
-        return "\n".join(lines)
-    return None
 
 
 def explain(ctx: Ctx, app: str, env: str) -> dict:
@@ -5573,12 +5450,21 @@ def init_project(src: Path, name: str, write: bool) -> dict:
     import intel
     if not NAME_RE.match(name):
         raise PctlError(f"invalid app name {name!r}", hint="lowercase letters, digits and '-', starting with a letter")
+    import recipes
     det = intel.detect_framework(src)
     tdir = LIB_DIR.parent / "templates" if (LIB_DIR.parent / "templates").is_dir() else Path(f"/usr/local/share/{PRODUCT['id']}/templates")
-    tpl = {"nextjs": "nextjs", "node": "node", "mcp-node": "node", "python-fastapi": "python",
-           "python-flask": "python", "python-django": "python", "mcp-python": "python"}.get(det["framework"])
     port, hp = det["port"], det["health_path"]
-    probe = (f'["CMD", "node", "-e", "fetch(\'http://127.0.0.1:{port}{hp}\').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]'
+    own = (src / "Dockerfile").exists()
+    plan, written = None, {}
+    if not own:                    # the recipe a server build would use, written into the repository to keep
+        try:
+            plan = recipes.plan(recipes.DirTree(src))
+        except recipes.RecipeError as e:
+            raise PctlError(f"no Dockerfile in {src}, and {e}", hint="add a Dockerfile, then run pctl init again")
+        port, hp = plan["port"], plan["health_path"]
+        written = {k: v for k, v in recipes.eject(plan).items() if not (k == ".dockerignore" and (src / k).exists())}
+    probe = (json.dumps(recipes.healthcheck(plan, port, hp)) if plan else
+             f'["CMD", "node", "-e", "fetch(\'http://127.0.0.1:{port}{hp}\').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]'
              if det["framework"] in ("nextjs", "node", "mcp-node") else
              f'["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen(\'http://127.0.0.1:{port}{hp}\', timeout=3)"]')
     tmpfs = '\n    tmpfs: ["/app/.next/cache:size=256m,uid=10001,gid=10001"]' if det["framework"] == "nextjs" else ""
@@ -5619,8 +5505,7 @@ memory = "{det['memory']}"
 """
     files = {f"{PRODUCT['id']}/apps/{name}/compose.yaml": compose, f"{PRODUCT['id']}/apps/{name}/paas.toml": paas,
              f".github/workflows/{PRODUCT['id']}-deploy.yml": (tdir / "github" / "deploy.yml").read_text().replace("my-app", name)}
-    if tpl and not (src / "Dockerfile").exists():
-        files["Dockerfile"] = (tdir / tpl / "Dockerfile").read_text()
+    files.update(written)
     if write:
         for rel, content in files.items():
             dst = src / rel
@@ -5628,989 +5513,72 @@ memory = "{det['memory']}"
                 raise PctlError(f"{dst} already exists; refusing to overwrite")
             dst.parent.mkdir(parents=True, exist_ok=True)
             dst.write_text(content)
-    return {**det, "name": name, "files": sorted(files), "written": write}
+    return {**det, "port": port, "health_path": hp, "name": name, "files": sorted(files), "written": write,
+            **({"recipe": plan["label"], "evidence": plan["evidence"], "warnings": plan.get("warnings", [])} if plan else {})}
+
+
+# The command line itself (arguments, help texts, dispatch) is cli.py. These names stay here for everything that
+# calls pctl.py (the installed /usr/local/sbin/pctl, tests, older tools).
+class _ThisModule:
+    """This module as cli.py and the modules it calls see it: these very globals, also when a second copy of
+    pctl.py was loaded under the same name (tests do), where sys.modules would name the other copy."""
+    __slots__ = ()
+
+    def __getattr__(self, name):
+        try:
+            return _GLOBALS[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
+    def __setattr__(self, name, value):
+        _GLOBALS[name] = value
+
+
+_GLOBALS = globals()
+
+
+def _cli():
+    import cli
+    cli.bind(_ThisModule())
+    return cli
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap = argparse.ArgumentParser(prog="pctl", description=f"{PRODUCT['name']} control plane - GitOps platform for your own servers.",
-                                 epilog=EXAMPLES, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--json", action="store_true", help="machine-readable output (stable keys, for scripts and AI agents)")
-    sub = ap.add_subparsers(dest="cmd", required=True, metavar="command")
-    def cmd(name, **kw):
-        return sub.add_parser(name, help=HELP[name], description=HELP[name], **kw)
-    def target(p, release=False):
-        p.add_argument("app"); p.add_argument("env")
-        if release:
-            p.add_argument("release")
-        return p
-    cmd("version"); cmd("status"); cmd("drift"); cmd("audit"); cmd("capacity"); cmd("doctor"); cmd("watchdog"); cmd("boot")
-    cmd("situation")
-    cmd("dashboard"); cmd("secrets-restore")
-    p = cmd("mcp"); p.add_argument("words", nargs="*", help="nothing: serve MCP on stdio | remote [status|on|off] | "
-                                                           "grants | revoke ID|all | key NAME")
-    p.add_argument("--host", help="remote on: the host name the MCP endpoint answers on (e.g. mcp.example.org)")
-    p.add_argument("--bridge", help="remote on: the Bridge address people sign in on (https://bridge.example.org)")
-    p.add_argument("--no-route", action="store_true", help="remote on/off: leave the tunnel and DNS alone (route the host yourself)")
-    p.add_argument("--role", choices=["read", "deploy"], help="remote on: the most an agent may get; key: its role")
-    p.add_argument("--days", type=int, default=90, help="key: how long the connection key works (1-365, default 90)")
-    p = cmd("validate"); p.add_argument("app"); p.add_argument("--repo", help="state repo checkout (admin only)")
-    p = cmd("plan"); p.add_argument("app", nargs="?"); p.add_argument("env", nargs="?")
-    p = target(cmd("deploy")); p.add_argument("--approve", action="store_true", help="skip the risk gate (audited)")
-    p.add_argument("--dry-run", action="store_true", help="show the plan for this app environment and exit")
-    target(cmd("approve"), release=True)
-    p = target(cmd("rollback")); p.add_argument("--to", metavar="RELEASE", help="specific previously active release id")
-    p.add_argument("--dry-run", action="store_true", help="show what would change and exit")
-    p = cmd("reconcile"); p.add_argument("--retry-failed", action="store_true", help="also retry releases that failed before")
-    target(cmd("releases")); target(cmd("explain"))
-    p = target(cmd("diff")); p.add_argument("frm", nargs="?", metavar="FROM"); p.add_argument("to", nargs="?", metavar="TO")
-    p = target(cmd("logs")); p.add_argument("--service", default="web"); p.add_argument("-n", type=int, default=100)
-    p = target(cmd("signals")); p.add_argument("--minutes", type=int, default=60)
-    p = cmd("events"); p.add_argument("-n", type=int, default=50)
-    cmd("actions")
-    p = cmd("confirm"); p.add_argument("id", help="action id printed by an agent's request")
-    p = target(cmd("destroy")); p.add_argument("--purge-volumes", action="store_true"); p.add_argument("--yes", action="store_true")
-    p = cmd("edge"); p.add_argument("action", choices=["up", "reload", "tunnel-binary", "ingress-binary"])
-    cmd("guide")
-    p = cmd("catalog"); p.add_argument("action", nargs="?", default="list", choices=["list", "fetch", "launch"])
-    p.add_argument("id", nargs="?", help="the ready-made app (pctl catalog lists them)")
-    p.add_argument("--name", help="with launch: the app's name (default: the catalog id)")
-    p.add_argument("--host", help="with launch: its host name (default: <name>.<domain>)")
-    p.add_argument("--public", action="store_true", help="with launch: public at once instead of private until you publish it")
-    p = cmd("import"); p.add_argument("action", choices=["compose", "status", "finish"])
-    p.add_argument("target", help="compose: the Compose file (- for stdin); status, finish: the app name")
-    p.add_argument("--name", help="the app's name")
-    p.add_argument("--host", action="append", default=[], help="its host name (repeat for more; default <name>.<domain>)")
-    p.add_argument("--route", help="the service that serves the web (default: the one that publishes a web port)")
-    p.add_argument("--port", type=int, help="its port (default: the port it publishes)")
-    p.add_argument("--health", help="the path the platform checks after a deploy (default /)")
-    p.add_argument("--memory", help="memory for each service (default: the file's largest limit, else 512m)")
-    p.add_argument("--set", action="append", default=[], metavar="VAR=VALUE", help="a value for a ${VAR} of the file")
-    p.add_argument("--secret", action="append", default=[], metavar="VAR", help="treat this ${VAR} as a secret")
-    p.add_argument("--plain", action="append", default=[], metavar="VAR", help="treat this ${VAR} as plain configuration")
-    p.add_argument("--public", action="store_true", help="public at once instead of private until you publish it")
-    p.add_argument("--yes", action="store_true", help="import now (copy the images, commit, deploy)")
-    p.add_argument("--out", help="copy the images and write the app's files into this directory (to commit yourself)")
-    p = cmd("config")
-    p.add_argument("action", nargs="?", choices=["show", "set"], default="show")
-    p.add_argument("pairs", nargs="*", metavar="KEY=VALUE", help="with set: the settings to change")
-    p = cmd("notify"); g = p.add_mutually_exclusive_group()
-    g.add_argument("--set", metavar="URL", help="send notifications to this address (https; ntfy, Slack, Mattermost, Discord or JSON)")
-    g.add_argument("--off", action="store_true", help="stop sending notifications")
-    g.add_argument("--test", action="store_true", help="send a test notification now and report what the address answered")
-    p.add_argument("--format", choices=["json", "ntfy", "slack", "discord", "auto"], help="with --set: what the address expects (default: auto)")
-    p = cmd("ask"); p.add_argument("words", nargs="*", help="status | engine cloud|off | a question in quotes")
-    p = cmd("ingress"); g = p.add_mutually_exclusive_group()
-    g.add_argument("--apply", action="store_true", help="switch direct HTTPS on: open 80/443 and start the TLS ingress (admin)")
-    g.add_argument("--off", action="store_true", help="switch it off: stop the ingress and close both ports (admin)")
-    g.add_argument("--check", action="store_true", help="order and verify the certificate of every routed name")
-    p.add_argument("--console", action=argparse.BooleanOptionalAction, default=None,
-                   help="with --apply: publish Bridge at the web sign-in host (needs pctl access web setup); --no-console stops it")
-    p.add_argument("--intake", action=argparse.BooleanOptionalAction, default=None,
-                   help="with --apply: let CI deliver images over direct HTTPS (/_paas/ of the intake address); --no-intake stops it")
-    p.add_argument("--intake-host", metavar="NAME", help="with --apply --intake: the public name CI delivers to (becomes intake_audience)")
-    p.add_argument("--email", help="contact address for the certificate authority (optional, with --apply)")
-    p.add_argument("--ca", help='ACME directory URL, or "internal" for the proxy\'s own CA (with --apply; default Let\'s Encrypt)')
-    p = cmd("backup"); p.add_argument("action", choices=["status", "run", "verify", "restore-test", "lock-rules", "recovery"])
-    p.add_argument("--months", type=int, default=24); p.add_argument("--lock-days", type=int, default=45)
-    p = cmd("recovery-kit"); p.add_argument("--to", help="ssh-ed25519/age public key, or a .pub file")
-    p.add_argument("--passphrase", action="store_true", help="ask for a passphrase on this terminal instead")
-    p.add_argument("--out", type=Path); p.add_argument("--drill", action="store_true", help=argparse.SUPPRESS)
-    p = cmd("metrics"); p.add_argument("action", choices=["collect"])
-    cmd("readiness"); cmd("context"); cmd("crypto")
-    p = cmd("setup"); p.add_argument("--apply", action="store_true", help="carry out the plan (admin)")
-    p.add_argument("--move-signer", action="store_true",
-                   help="only the signing step: move signing to this server's standard key and stop trusting an older key on the host (admin)")
-    p = cmd("access"); p.add_argument("action", choices=["status", "enable", "disable", "add", "remove", "psk", "devices", "dns", "tls",
-                                                          "acme-auth", "acme-cleanup", "acme-deploy", "web"])
-    p.add_argument("name", nargs="?", help="device name (add, remove); web: status | host | setup | off | on | unlock")
-    p.add_argument("--pubkey", help="the device's own WireGuard public key")
-    p.add_argument("--role", choices=["read", "deploy", "admin"], help="device role (default deploy); web: session role (default admin)")
-    p.add_argument("--host", help="bridge host name; web: the sign-in host")
-    p.add_argument("--net"); p.add_argument("--port", type=int); p.add_argument("--endpoint-v4"); p.add_argument("--endpoint-v6")
-    p = cmd("vault"); p.add_argument("action", choices=["status", "connect", "recipient", "push", "check", "proof", "challenge",
-                                                         "package", "cleanup"])
-    p.add_argument("arg", nargs="*", help="recipient: add KEY|- | remove LABEL; proof: the PVPROOF1 line; challenge: [verify CODE]")
-    p.add_argument("--file", help="recipient add: read the public key from this file"); p.add_argument("--out", help="challenge/package: output directory")
-    p.add_argument("--delete", help="cleanup: GEN, delete a superseded generation (your decision; never automatic)")
-    p.add_argument("--chat", help="channel id (connect; found automatically when omitted)"); p.add_argument("--label")
-    p.add_argument("--all", action="store_true", help="check: download every volume"); p.add_argument("--if-configured", action="store_true")
-    p.add_argument("--done", help="cleanup: GEN or all, after deleting the listed messages in Telegram")
-    p = cmd("domain"); p.add_argument("action", choices=["status", "plan", "apply", "verify"])
-    p.add_argument("--domain"); p.add_argument("--email", action="append", default=[])
-    p = cmd("integrations"); p.add_argument("action", nargs="?", choices=["list", "check", "connect", "disconnect", "verify-lock"], default="list")
-    p.add_argument("provider", nargs="?")
-    p = cmd("automation"); p.add_argument("action", nargs="?", choices=["status", "pause", "resume"], default="status")
-    p.add_argument("job", nargs="?", choices=list(AUTOMATION_JOBS)); p.add_argument("--reason", default="")
-    p = cmd("autodeploy"); p.add_argument("action", nargs="?", choices=["status", "run"], default="status")
-    p.add_argument("app", nargs="?"); p.add_argument("--dry-run", action="store_true", help="check GitHub and GHCR, change nothing")
-    p.add_argument("--retry", action="store_true", help="deploy the branch head again although its last attempt failed")
-    p = cmd("build"); p.add_argument("action", nargs="?", choices=["status", "log", "run", "setup", "work", "stop", "reset-cache"],
-                                     default="status")
-    p.add_argument("app", nargs="?"); p.add_argument("sha", nargs="?", help="log: which build (default: the latest)")
-    p.add_argument("--ref", help="run: the branch to build (default: the app's deploy branch); it is not deployed")
-    p.add_argument("--refresh", action="store_true", help="setup: prepare the base again (security updates)")
-    p.add_argument("--dockerfile", help="run: try a server build of an app still built by CI, with this Dockerfile")
-    p = cmd("secrets"); p.add_argument("action", choices=["encrypt"]); p.add_argument("--recipients", required=True)
-    p.add_argument("--out", required=True); p.add_argument("--scope", required=True, help="<app>/<env> the file is bound to")
-    p = cmd("init"); p.add_argument("path", type=Path); p.add_argument("--name", required=True); p.add_argument("--write", action="store_true")
-    p = cmd("console"); p.add_argument("--role", choices=["read", "deploy", "admin"], default="read"); p.add_argument("--port", type=int, default=7070)
-    p.add_argument("--local-port", type=int, help="port of the SSH tunnel on your computer (default: same as --port)")
-    p.add_argument("--list", action="store_true", help="list live console sessions"); p.add_argument("--revoke", metavar="ID|all")
-    p = cmd("serve"); p.add_argument("--port", type=int, default=7070); p.add_argument("--idle", type=int, default=600)
-    p = cmd("broker"); p.add_argument("--idle", type=int, default=600)
-    p = cmd("watch"); p.add_argument("--now", action="store_true", help="check now instead of using the last result")
-    p = cmd("host"); p.add_argument("--measure", action="store_true", help="run the ~12 s self-test now (storage, CPU, steal)")
-    p = cmd("net"); p.add_argument("--probe", action="store_true", help="also test gateway, DNS, HTTPS and full-size packets per family")
-    p = cmd("routes"); p.add_argument("action", choices=["refresh"])
-    p = cmd("service"); p.add_argument("action", choices=["list", "show", "create", "backup", "drill", "start", "stop", "delete", "import", "import-login", "catch-up", "reset", "migrate", "jobs", "configure", "functions", "resize"])
-    p.add_argument("args", nargs="*", help="create: KIND NAME; others: NAME")
-    p.add_argument("--no-auth", action="store_true", help="create supabase: without the Auth component (Data API only)")
-    p.add_argument("--storage", action="store_true", help="create supabase: with Supabase Storage (files on a backed-up volume)")
-    p.add_argument("--functions", action="store_true", help="create supabase: with Edge Functions (prebuilt eszip bundles; "
-                   "pctl service functions NAME --manifest F --dir BUNDLES deploys them)")
-    p.add_argument("--manifest", help="functions: JSON manifest {name: {entrypoint, verify_jwt, env: {VAR: {vault: secret}}}}")
-    p.add_argument("--egress-allow", action="append", default=None, metavar="HOST:PORT",
-                   help="create/configure supabase: the only outbound destinations (pg_net callbacks), e.g. example.com:443; "
-                        "adds the egress component")
-    p.add_argument("--public-host", help="create/configure supabase: the plane's public name (e.g. api.example.com): bound apps "
-                   "resolve it inside the host; the front door serves only --public-paths of it")
-    p.add_argument("--public-paths", help="comma-separated path sets for the public host (default: auth,storage-public,storage-signed)")
-    p.add_argument("--site-url", help="configure supabase: where Auth's e-mail links land (the app's https URL; default https://localhost)")
-    p.add_argument("--redirect-urls", help="configure supabase: comma-separated other URLs a redirect_to may name (https; * and **)")
-    p.add_argument("--smtp", metavar="HOST:PORT", help="configure supabase: Auth's mail relay (port 465 or 587), reached through "
-                   "the egress component; without it Auth sends no e-mail (invitations, password resets)")
-    p.add_argument("--smtp-user", help="configure supabase: the relay's login name")
-    p.add_argument("--smtp-from", help="configure supabase: the From address of Auth's e-mails (a domain the relay may send for)")
-    p.add_argument("--smtp-sender-name", help="configure supabase: the From display name")
-    p.add_argument("--smtp-password-file", help="configure supabase: file holding the relay's password; '-' asks for it "
-                   "without echo (or reads one line from a pipe). Sealed with age, never shown or logged")
-    p.add_argument("--smtp-off", action="store_true", help="configure supabase: remove the relay and its sealed password")
-    p.add_argument("--source-key-file", help="import: file holding the source project's secret (service role) key, for Storage "
-                   "files; '-' reads one line from stdin")
-    p.add_argument("--source-url-file", help="import, catch-up: file holding the hosted project's postgresql:// URL (Session pooler); '-' reads one line from stdin")
-    p.add_argument("--sequence-gap", type=int, default=None, help="import: how far the copy's sequences are advanced after the "
-                   "import (default 1000000; 0: not at all), so ids it hands out never meet ids the source hands out before the switch")
-    p.add_argument("--apply", action="store_true", help="catch-up: copy the source's inserts and updates (default: report only)")
-    p.add_argument("--apply-deletes", action="store_true", help="catch-up: with --apply, also delete rows the source deleted "
-                   "(only rows the plane has not changed)")
-    p.add_argument("--exclude", action="append", default=[], metavar="SCHEMA.TABLE", help="catch-up: leave this table out of --apply")
-    p.add_argument("--source-host", help="import-login: the hosted project's Session pooler host (aws-N-<region>.pooler.supabase.com)")
-    p.add_argument("--source-ref", help="import-login: the hosted project's 20-character reference")
-    p.add_argument("--hours", type=int, default=6, help="import-login: how long the read-only login stays valid (1-24, default 6)")
-    p.add_argument("--dry-run", action="store_true", help="import: inventory and checks only; nothing is copied. migrate: list pending files")
-    p.add_argument("--dir", help="migrate: directory of the app's *.sql files (applied in name order, not recursive)")
-    p.add_argument("--baseline", action="store_true", help="migrate: record pending files as applied without running them "
-                   "(a database imported with them already applied)")
-    p.add_argument("--accept", action="append", default=[], choices=["vault", "storage"], help="import: proceed despite this known limitation")
-    p.add_argument("--source-network", default="bridge", help="import: Docker network the dump client joins (default: bridge, "
-                   "for a hosted project; a named network for a self-hosted source on this machine)")
-    p.add_argument("--resume", action="store_true", help="jobs: let pg_cron launch this plane's jobs (the cutover step)")
-    p.add_argument("--hold", action="store_true", help="jobs: stop pg_cron from launching any job on this plane")
-    p.add_argument("--memory", help="memory budget, e.g. 256m (default per engine); resize: the new one, applied without a restart")
-    p.add_argument("--cpus", type=float, default=1.0)
-    p.add_argument("--confirm", help="delete, reset: the service name, typed")
-    p.add_argument("--purge", action="store_true", help="delete: also remove the data volume (needs a backup < 24 h)")
-    args = ap.parse_args(argv)
-    os.umask(0o077)  # state files are root-only unless written with an explicit mode (review L3)
-    # SIGTERM (unit timeout, shutdown) unwinds normally: locks are released and the deploy journal
-    # tells the next run exactly where we stopped (review N1)
-    signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(143))
+    return _cli().main(argv)
 
-    def emit(data, human=None):
-        if args.json or human is None:
-            print(redact(json.dumps(data, indent=2, default=str)))
-        else:
-            print(redact(human))
 
-    c = args.cmd
-    role, who = caller()
-    need = CMD_ROLE.get(c, "admin")
-    if ROLES[role] < ROLES[need]:
-        log("error", f"'{c}' needs role {need}; {who} has {role}")
-        print(f"pctl: permission denied - '{c}' needs the {need} role (you: {who}, role {role}).", file=sys.stderr)
-        print("hint: run through sudo as a member of paas-ops (read), paas-deploy (deploy) or paas-admin.", file=sys.stderr)
-        return 77
-    if c in ("version", "init"):
-        if c == "version":
-            try:
-                inst_name = instance_identity(Ctx().p)["name"]
-            except Exception:              # version must work even with an unreadable config
-                inst_name = None
-            src = read_json(Path("/var/lib/paas/install.json"), None)     # written by install.sh and its --upgrade
-            emit({"version": VERSION, "render": RENDER_VERSION, "product": PRODUCT["name"], "instance": inst_name,
-                  "installed": src},
-                 f"{PRODUCT['cli']} {VERSION} ({PRODUCT['name']})" + (f" - instance {inst_name}" if inst_name else "")
-                 + (f"\ninstalled from {src.get('release') or str(src.get('commit', ''))[:12]} in {src.get('checkout')} "
-                    f"({src.get('ts')})" if isinstance(src, dict) else ""))
-            return 0
-        if os.geteuid() == 0 and os.environ.get("SUDO_UID", "0") != "0":  # elevated: would leave root-owned files
-            print("pctl: run 'init' as yourself, not through sudo (it writes into your repository)", file=sys.stderr)
-            return 2
-        try:
-            res = init_project(args.path.resolve(), args.name, args.write)
-            emit(res, _human("init", res))
-            return 0
-        except PctlError as e:
-            print(f"pctl: {e}" + (f"\nhint: {e.hint}" if e.hint else ""), file=sys.stderr)
-            return 1
-    ctx = Ctx()
-    ctx.actor = f"{who}" if who != "root" else None
-    if sys.stderr.isatty() and not args.json:
-        ctx.progress = lambda stage, detail: print(f"  ✓ {stage:<8} {detail}", file=sys.stderr, flush=True)
+def build_parser() -> argparse.ArgumentParser:
+    return _cli().build_parser()
 
-    try:
-        if getattr(args, "app", None) and getattr(args, "env", None):
-            validate_target(args.app, args.env)
-        if getattr(args, "release", None):
-            args.release = resolve_rid(ctx, args.app, args.env, args.release)
-        if c == "validate":
-            if args.repo and role != "admin":
-                raise PctlError("--repo is restricted to admins (it makes root read an arbitrary directory)")
-            repo = Path(args.repo) if args.repo else ctx.repo
-            paas = load_paas(repo, args.app)
-            res = {}
-            envs = [e for e in paas["env"] if e != "preview"] + list(list_previews(repo, args.app))
-            for e in envs:
-                spec = build_spec(ctx, args.app, e, repo=repo)
-                res[e] = {"release": spec["release"], "violations": spec["violations"]}
-            emit(res)
-            return 1 if any(r["violations"] for r in res.values()) else 0
-        elif c == "plan":
-            emit(cmd_plan_data(ctx, args.app, args.env))
-        elif c == "deploy":
-            if args.dry_run:
-                emit(cmd_plan_data(ctx, args.app, args.env, sync=False))
-                return 0
-            with locked(ctx):
-                recover(ctx)
-                spec = build_spec(ctx, args.app, args.env)
-                emit({"result": deploy(ctx, spec, source="cli", approve=args.approve), "release": spec["release"]})
-        elif c == "approve":
-            with locked(ctx):
-                emit({"approved": approve(ctx, args.app, args.env, args.release)})
-        elif c == "rollback":
-            if args.dry_run:
-                act = ctx.active(args.app, args.env)
-                if not act:
-                    raise PctlError("nothing deployed")
-                import intel
-                tgt = args.to or next((r["release"] for r in reversed(ctx.history(args.app, args.env))
-                                       if r["result"] == "active" and r["release"] != act["release"]), None)
-                if not tgt:
-                    raise PctlError("no previous healthy release")
-                d = intel.release_diff(public_release(load_release(ctx, args.app, args.env, act["release"])),
-                                       public_release(load_release(ctx, args.app, args.env, tgt)))
-                emit(d, _human("diff", d))
-                return 0
-            with locked(ctx):
-                recover(ctx)
-                emit({"result": rollback(ctx, args.app, args.env, args.to)})
-        elif c == "reconcile":
-            with locked(ctx):
-                res = reconcile(ctx, retry_failed=args.retry_failed)
-            emit(res)
-            return 1 if res["failed"] else 0
-        elif c == "status":
-            st = status(ctx)
-            sw = " (live switches)" if st.get("switching") == "live" else ""
-            au = st.get("automation") or {}
-            bad = [j["name"] for j in au.get("jobs", []) if j["failed"]]
-            held = [j["name"] for j in au.get("jobs", []) if j.get("paused")]
-            lines = [f"proxy: {'up' if st['proxy'] else 'DOWN'}{sw}  memory committed {fmt_bytes(st['host']['committed_app_memory'])}"
-                     f"/{fmt_bytes(st['host']['memory_budget'])}  available {fmt_bytes(st['host']['mem_available'])}",
-                     f"automation: {au.get('mode', 'unknown')} ({sum(j['active'] for j in au.get('jobs', []))}/{len(AUTOMATION_JOBS)} timers)"
-                     + (f"  FAILED: {', '.join(bad)}" if bad else "")
-                     + (f"  paused by owner: {', '.join(held)}" if held else "")
-                     + f"  console: {'listening on loopback' if (au.get('console') or {}).get('listening') else 'off'}"]
-            for a in st["apps"]:
-                hs = ",".join((c_["health"] or c_["state"]) for c_ in a["containers"]) or "no containers"
-                lines.append(f"{a['app']}/{a['env']:<12} {a['release']}  {hs:<12} {fmt_bytes(sum(c_['memory'] or 0 for c_ in a['containers'])):>9}  {' '.join(a['hosts'])}"
-                             + (f"  [awaiting approval: {a['pending']['release']}]" if a.get("pending") else ""))
-            if not st["apps"]:
-                lines.append("no apps deployed yet - see: pctl init --help")
-            emit(st, "\n".join(lines))
-        elif c == "releases":
-            emit({"active": ctx.active(args.app, args.env), "history": ctx.history(args.app, args.env)[-20:]})
-        elif c == "diff":
-            import intel
-            act = ctx.active(args.app, args.env) or {}
-            to = resolve_rid(ctx, args.app, args.env, args.to) if args.to else act.get("release")
-            frm = resolve_rid(ctx, args.app, args.env, args.frm) if args.frm else act.get("previous")
-            if not (frm and to):
-                raise PctlError("need two releases", hint="pctl releases <app> <env> lists release ids")
-            d = intel.release_diff(public_release(load_release(ctx, args.app, args.env, frm)),
-                                   public_release(load_release(ctx, args.app, args.env, to)))
-            emit(d, _human("diff", d))
-        elif c == "explain":
-            d = explain(ctx, args.app, args.env)
-            emit(d, _human("explain", d))
-        elif c == "signals":
-            d = signals_data(ctx, args.app, args.env, args.minutes)
-            emit(d, _human("signals", d))
-        elif c == "events":
-            d = read_events(ctx, args.n)
-            emit(d, _human("events", d))
-        elif c == "situation":
-            d = situation_brief(ctx)
-            emit(d, _human("situation", d))
-        elif c == "doctor":
-            d = doctor_findings(ctx)
-            emit(d, _human("doctor", d))
-            return 1 if any(f["severity"] in ("critical", "high") for f in d) else 0
-        elif c == "logs":
-            print("\n".join(read_logs(ctx, args.app, args.env, args.service, args.n)))
-        elif c == "destroy":
-            if not args.yes and sys.stdin.isatty():
-                if input(f"type {args.app}/{args.env} to destroy it: ").strip() != f"{args.app}/{args.env}":
-                    raise PctlError("not confirmed")
-            with locked(ctx):
-                destroy(ctx, args.app, args.env, args.purge_volumes)
-            emit({"destroyed": f"{args.app}/{args.env}"})
-        elif c == "watchdog":
-            with locked(ctx):
-                emit(watchdog(ctx))
-        elif c == "service":
-            import services as _svc
-            me, a, rest = sys.modules[__name__], args.action, args.args
-            need = lambda n: rest[n] if len(rest) > n else (_ for _ in ()).throw(PctlError(f"pctl service {a}: missing argument"))
-            try:
-                if a == "list":
-                    rows = _svc.all_services(ctx)
-                    emit(rows, "\n".join(f"{s['kind']:8} {s['name']:20} {s['version']:7} {s['memory']:>6}  {s['ip']:15} "
-                                         f"{'STOPPED ' if s.get('stopped') else ''}"
-                                         f"backup {((s.get('last_backup') or {}).get('ts') or 'never')}  drill "
-                                         f"{'ok ' + s['last_drill']['ts'] if (s.get('last_drill') or {}).get('ok') else 'none'}"
-                                         for s in rows) or "no stateful services (pctl service create postgres NAME)")
-                elif a == "show":
-                    emit(_svc.health(me, ctx, need(0)))
-                elif a == "create":
-                    comps = None
-                    if args.no_auth or args.storage or args.egress_allow or args.functions:
-                        import supabase as _sb
-                        comps = [c for c in _sb.DEFAULT_COMPONENTS if not (args.no_auth and c == "auth")]
-                        comps += (["storage"] if args.storage else []) + (["egress"] if args.egress_allow else []) + \
-                            (["functions"] if args.functions else [])
-                    opts = {"egress_allow": args.egress_allow or [],
-                            **({"public": {"host": args.public_host.lower(),
-                                           "paths": [x for x in (args.public_paths or "").split(",") if x]}} if args.public_host else {})}
-                    with locked(ctx, "services"):
-                        emit(_svc.create(me, ctx, need(0), need(1), args.memory, args.cpus, who=ctx.actor or "cli", components=comps,
-                                         options=opts))
-                elif a == "functions":
-                    if not args.manifest or not args.dir:
-                        raise PctlError("usage: pctl service functions NAME --manifest functions.json --dir BUNDLE_DIR")
-                    with locked(ctx, f"service-{need(0)}"):
-                        emit(_svc.functions_deploy(me, ctx, rest[0], Path(args.manifest), Path(args.dir), who=ctx.actor or "cli"))
-                elif a == "reset":
-                    with locked(ctx, f"service-{need(0)}"):
-                        emit(_svc.reset(me, ctx, rest[0], args.confirm or "", who=ctx.actor or "cli"))
-                elif a == "import-login":
-                    import supabase as _sb
-                    if not _svc.load(ctx, need(0)):
-                        raise PctlError(f"no service {rest[0]!r}")
-                    try:
-                        emit(_sb.import_login(me, ctx, rest[0], args.source_host, args.source_ref, hours=args.hours))
-                    except _sb.SupabaseError as e:
-                        raise PctlError(str(e))
-                elif a == "configure":
-                    smtp_given = [v is not None for v in (args.smtp, args.smtp_user, args.smtp_from, args.smtp_sender_name)]
-                    smtp = None if not any(smtp_given) else {"relay": args.smtp, "user": args.smtp_user, "sender": args.smtp_from,
-                                                             "sender_name": args.smtp_sender_name}
-                    smtp_pw = _smtp_password(args.smtp_password_file) if args.smtp_password_file else None
-                    with locked(ctx, f"service-{need(0)}"):
-                        emit(_svc.configure(me, ctx, rest[0], egress_allow=args.egress_allow,
-                                            public_host=args.public_host.lower() if args.public_host else None,
-                                            public_paths=[x for x in (args.public_paths or "").split(",") if x] or None,
-                                            site_url=args.site_url,
-                                            redirect_urls=None if args.redirect_urls is None else
-                                            [x.strip() for x in args.redirect_urls.split(",") if x.strip()],
-                                            smtp=smtp, smtp_password=smtp_pw, smtp_off=args.smtp_off,
-                                            who=ctx.actor or "cli"))
-                elif a == "import":
-                    import supabase as _sb
-                    svc = _svc.load(ctx, need(0))
-                    if not svc:
-                        raise PctlError(f"no service {rest[0]!r}")
-                    if not args.source_url_file:
-                        raise PctlError("pctl service import NAME --source-url-file FILE (or - for stdin)")
-                    url = _source_url(args.source_url_file)
-                    source_api = None
-                    if args.source_key_file:
-                        if args.source_key_file == "-":
-                            import getpass
-                            key = getpass.getpass("source secret key (not shown): ") if sys.stdin.isatty() else sys.stdin.readline()
-                        else:
-                            key = Path(args.source_key_file).read_text()
-                        key = key.strip()
-                        _KNOWN_SECRETS.add(key)
-                        with contextlib.suppress(Exception):
-                            source_api = {"url": _sb.source_api_url(_sb.parse_pg_url(url)), "key": key}
-                        if not (source_api or {}).get("url"):
-                            raise PctlError("--source-key-file: the source URL's user is not a hosted project's pooler user (<user>.<ref>)")
-                    with locked(ctx, f"service-{rest[0]}"):
-                        try:
-                            res = _sb.import_hosted(_svc, me, ctx, svc, url, dry_run=args.dry_run, accept=tuple(args.accept),
-                                                   network=args.source_network, source_api=source_api,
-                                                   sequence_gap=args.sequence_gap)
-                        except _sb.SupabaseError as e:
-                            raise PctlError(str(e))
-                    if not args.dry_run:
-                        append_jsonl(_svc.state_dir(ctx) / rest[0] / "imports.jsonl", res)
-                        ctx.event("service.import", service=rest[0], ok=res.get("ok"), source=res.get("source_host"),
-                                  rows=(res.get("proof") or {}).get("rows"), by=ctx.actor or "cli")
-                    emit(res)
-                    if not res.get("ok"):
-                        return 3
-                elif a == "catch-up":
-                    import supabase as _sb
-                    import supabase_catchup as _cu
-                    svc = _svc.load(ctx, need(0))
-                    if not svc:
-                        raise PctlError(f"no service {rest[0]!r}")
-                    if not args.source_url_file:
-                        raise PctlError("pctl service catch-up NAME --source-url-file FILE [--apply [--apply-deletes]] [--exclude T]")
-                    if args.apply_deletes and not args.apply:
-                        raise PctlError("--apply-deletes goes with --apply")
-                    url = _source_url(args.source_url_file)
-                    with locked(ctx, f"service-{rest[0]}"):
-                        try:
-                            res = _cu.catch_up(me, ctx, svc, url, network=args.source_network, apply=args.apply,
-                                               deletes=args.apply_deletes, exclude=tuple(args.exclude))
-                        except (_sb.SupabaseError, _cu.CatchupError) as e:
-                            raise PctlError(str(e))
-                    emit(res)
-                    if not res.get("ok"):
-                        return 3
-                elif a == "migrate":
-                    import supabase as _sb
-                    svc = _svc.load(ctx, need(0))
-                    if not svc or svc["kind"] != "supabase":
-                        raise PctlError("pctl service migrate: needs a supabase service")
-                    if not args.dir or not Path(args.dir).is_dir():
-                        raise PctlError("pctl service migrate NAME --dir DIR (the app's *.sql files)")
-                    files = [f for f in Path(args.dir).iterdir() if f.is_file() and f.suffix == ".sql"]
-                    with locked(ctx, f"service-{rest[0]}"):
-                        try:
-                            plan = _sb.migrate(me, svc, files, dry_run=True)
-                            res = plan
-                            if plan["pending"] and not args.dry_run:
-                                # schema changes are not undone by an app rollback: a restore point first, always
-                                snap = None if args.baseline else _svc.backup(me, ctx, rest[0])
-                                res = _sb.migrate(me, svc, files, baseline=args.baseline, by=ctx.actor or "cli")
-                                res["restore_point"] = (snap or {}).get("ts")
-                        except _sb.SupabaseError as e:
-                            raise PctlError(str(e))
-                    if res.get("applied"):
-                        ctx.event("service.migrate", service=rest[0], files=[x["name"] for x in res["applied"]], mode=res["mode"],
-                                  by=ctx.actor or "cli")
-                    emit(res)
-                elif a == "jobs":
-                    import supabase as _sb
-                    svc = _svc.load(ctx, need(0))
-                    if not svc or svc["kind"] != "supabase":
-                        raise PctlError("pctl service jobs: needs a supabase service")
-                    if args.resume and args.hold:
-                        raise PctlError("pctl service jobs: --resume or --hold, not both")
-                    with locked(ctx, f"service-{rest[0]}"):
-                        if args.resume or args.hold:
-                            (_sb.jobs_release if args.resume else _sb.jobs_hold)(me, svc)
-                            ctx.event("service.jobs", service=rest[0], action="resume" if args.resume else "hold",
-                                      by=ctx.actor or "cli")
-                        res = {"service": rest[0], **_sb.jobs_state(me, svc)}
-                    emit(res, f"{rest[0]}: jobs {'HELD (pg_cron launches nothing)' if res['held'] else 'running'}, "
-                              f"{res['active_jobs']} active job(s)")
-                elif a in ("backup", "drill"):
-                    with locked(ctx, f"service-{need(0)}"):
-                        res = _svc.backup(me, ctx, rest[0]) if a == "backup" else _svc.drill(me, ctx, rest[0], who=ctx.actor or "cli")
-                    emit(res)
-                    if a == "drill" and not res.get("ok"):
-                        return 3     # a failed proof is a failure for scripts and timers, not just a field in the output
-                elif a == "start":
-                    with locked(ctx, "services"), locked(ctx, f"service-{need(0)}"):
-                        emit(_svc.start(me, ctx, need(0)))
-                elif a == "stop":
-                    with locked(ctx, f"service-{need(0)}"):
-                        emit(_svc.stop(me, ctx, need(0), who=ctx.actor or "cli"))
-                elif a == "delete":
-                    with locked(ctx, "services"):
-                        emit(_svc.delete(me, ctx, need(0), args.confirm or "", purge=args.purge, who=ctx.actor or "cli"))
-                elif a == "resize":
-                    if not args.memory:
-                        raise PctlError("pctl service resize NAME --memory SIZE")
-                    with locked(ctx, "services"), locked(ctx, f"service-{need(0)}"):
-                        emit(_svc.resize(me, ctx, need(0), args.memory, who=ctx.actor or "cli"))
-            except _svc.ServiceError as e:
-                raise PctlError(str(e))
-        elif c == "routes":       # paas-routes.service: lock-free, only re-addresses the releases being served
-            emit({"refreshed": refresh_live(ctx)})
-        elif c == "audit":
-            if role == "admin":
-                with contextlib.suppress(Exception):    # host profile and drift ride on the hourly audit timer
-                    host_watch(ctx)
-            res = audit(ctx, emit=role == "admin")
-            if role == "admin":
-                with contextlib.suppress(Exception):    # serious findings reach the owner (pctl notify), once a day each
-                    alert_findings(ctx, doctor_findings(ctx))
-            if can_read_firewall():                 # the Bridge reads this result; it cannot read the firewall itself
-                with contextlib.suppress(OSError):
-                    write_atomic(ctx.run / "cache" / "audit.json", json.dumps(res, default=str))
-            emit(res)
-            return 0 if res["ok"] else 2
-        elif c == "drift":
-            res = drift(ctx)
-            emit(res)
-            return 0 if res["ok"] else 3
-        elif c == "boot":
-            with locked(ctx):
-                emit(boot(ctx))
-        elif c == "edge":
-            if args.action == "tunnel-binary":     # paas-tunnel.service pre-start (root): no lock needed
-                emit(tunnel_binary(ctx))
-            elif args.action == "ingress-binary":  # paas-ingress.service pre-start (root)
-                emit(ingress_binary(ctx))
-            else:
-                with locked(ctx):
-                    edge_up(ctx)
-                emit({"edge": "up"})
-        elif c == "access":
-            if args.action not in ("status", "devices") and ROLES[role] < ROLES["admin"]:
-                raise PctlError(f"pctl access {args.action} needs the admin role")
-            res = access_action(ctx, args, caller()[1])
-            if args.action == "add" and res.get("config"):
-                emit(res, res["config"] + f"\n# device {res['device']} ({res['role']}) at {res['ip']}: paste the lines above "
-                     "into the tunnel your WireGuard app created, below its own PrivateKey")
-            else:
-                emit(res)
-        elif c == "vault":
-            if args.action != "status" and ROLES[role] < ROLES["admin"]:
-                raise PctlError(f"pctl vault {args.action} needs the admin role")
-            res = vault_action(ctx, args, caller()[1])
-            emit(res, vault_human(args.action, res))
-        elif c == "domain":
-            if args.action != "status" and ROLES[role] < ROLES["admin"]:
-                raise PctlError("domain plan/apply/verify needs the admin role")
-            emit(domain_action(ctx, args.action, args.domain, args.email, caller()[1]))
-        elif c == "context":
-            emit(platform_context(ctx, role))
-        elif c == "crypto":
-            import cryptoposture
-            d = crypto_posture(ctx)
-            emit(d, cryptoposture.human(d))
-        elif c == "guide":
-            import guide
-            g = guide.steps(sys.modules[__name__], ctx, CONF_PATH)
-            emit(g, guide.human(g, PRODUCT["name"]))
-        elif c == "ingress":
-            import ingress
-            mod = sys.modules[__name__]
-            try:
-                if (args.apply or args.off) and ROLES[role] < ROLES["admin"]:
-                    raise PctlError("switching direct HTTPS needs the admin role")
-                if (args.email is not None or args.ca is not None or args.console is not None or args.intake is not None
-                        or args.intake_host is not None) and not args.apply:
-                    raise PctlError("--email, --ca, --console and --intake go with --apply")
-                if args.intake_host is not None and args.intake is False:
-                    raise PctlError("--intake-host goes with --intake")
-                if args.apply:
-                    with locked(ctx):
-                        r = ingress.apply(mod, ctx, CONF_PATH, who, args.email, args.ca, args.console,
-                                          intake=True if args.intake_host else args.intake, intake_name=args.intake_host)
-                elif args.off:
-                    with locked(ctx):
-                        r = ingress.off(mod, ctx, CONF_PATH, who)
-                elif args.check:
-                    r = ingress.check(mod, ctx)
-                else:
-                    r = ingress.plan(mod, ctx)
-            except ingress.IngressError as e:
-                raise PctlError(str(e)) from e
-            emit(r, ingress.human(r))
-        elif c == "notify":
-            import notify
-            try:
-                if (args.set or args.off or args.test) and ROLES[role] < ROLES["admin"]:
-                    raise PctlError("changing or testing notifications needs the admin role")
-                if args.format and not args.set:
-                    raise PctlError("--format goes with --set")
-                if args.set or args.off:
-                    url = "" if args.off else notify.check_url(args.set)
-                    fmt = "" if args.off or args.format in (None, "auto") else args.format
-                    if url:
-                        notify.format_for(url, fmt or None)
-                    with locked(ctx):
-                        text, changed = notify.edit_conf(CONF_PATH.read_text(), url, fmt)
-                        if changed:
-                            write_atomic(CONF_PATH, text, mode=CONF_PATH.stat().st_mode & 0o777)
-                            ctx.p.update(tomllib.loads(text)["platform"])
-                            ctx.event("notify.configured", address=notify.shown(url) if url else "off", by=who)
-                    r = {**notify.status(ctx.notify_conf()), "changed": changed}
-                elif args.test:
-                    st = notify.status(ctx.notify_conf())
-                    if not st["configured"]:
-                        raise PctlError("no notify_url is set: pctl notify --set URL")
-                    try:
-                        code = notify.send(ctx.notify_conf(), {"ts": iso(), "event": "notify.test", "by": who},
-                                           instance_identity(ctx.p).get("name"), redact, timeout=10)
-                        r = {**st, "sent": code, "ok": 200 <= code < 300}
-                    except Exception as e:      # the answer of the address is the result
-                        r = {**st, "sent": 0, "ok": False, "error": str(e)[:200]}
-                    ctx.event("notify.tested", ok=r["ok"], by=who)
-                else:
-                    r = notify.status(ctx.notify_conf())
-            except notify.NotifyError as e:
-                raise PctlError(str(e)) from e
-            emit(r, notify.human(r))
-            if r.get("sent") is not None and not r["ok"]:
-                return 1
-        elif c == "ask":
-            import ask
-            w = list(args.words)
-            sub = w[0] if w and w[0] in ("status", "engine") else None
-            try:
-                if sub == "engine" and ROLES[role] < ROLES["admin"]:
-                    raise PctlError("pctl ask engine needs the admin role")
-                if sub == "engine":
-                    if len(w) != 2:
-                        raise PctlError("pctl ask engine cloud|off")
-                    r = ask.set_engine(ctx, w[1], who)
-                elif sub == "status" or not w:
-                    r = ask.status(ctx)
-                else:
-                    conv = ask.Conversations(sys.modules[__name__])
-                    cid = conv.start(" ".join(w), None, f"cli:{who}")["id"]
-                    while (r := conv.get(cid))["status"] not in ("done", "error"):
-                        time.sleep(0.3)
-                    if r["status"] == "error":
-                        raise PctlError(r["error"])
-            except ask.AskError as e:
-                raise PctlError(str(e)) from e
-            human = None
-            if "text" in r:
-                human = r["text"] + (f"\n\nPrepared: {r['proposal']['kind']} of {r['proposal']['app']}/{r['proposal']['env']}; "
-                                     f"confirm with: sudo pctl confirm {r['proposal']['id']}" if r.get("proposal") else "")
-            emit(r, human)
-        elif c == "config":
-            import serversettings as ss
-            mod = sys.modules[__name__]
-            try:
-                if args.action == "show":
-                    r = ss.show(mod, ctx, CONF_PATH.read_text())
-                    emit(r, "\n".join(f"{x['key']:24} {x['value']!s:12} {'(platform.toml)' if x['set_in_file'] else '(default)'}  {x['label']}"
-                                      for x in r["settings"]))
-                else:
-                    if ROLES[role] < ROLES["admin"]:
-                        raise PctlError("changing server settings needs the admin role")
-                    changes = {}
-                    for pair in args.pairs:
-                        k, sep, v = pair.partition("=")
-                        if not sep:
-                            raise PctlError(f"{pair!r}: expected KEY=VALUE")
-                        changes[k.strip()] = v
-                    with locked(ctx):
-                        text = CONF_PATH.read_text()
-                        pl = ss.plan(mod, ctx, text, changes)
-                        if not pl["nothing"]:
-                            write_atomic(CONF_PATH, pl["text"], mode=CONF_PATH.stat().st_mode & 0o777)
-                            ctx.event("platform.settings_changed", by=who,
-                                      settings=[f"{x['key']}: {x['old']} -> {x['new']}" for x in pl["changes"]])
-                    unit = None
-                    if "build_isolation" in pl["values"]:
-                        unit = f"paas-build-setup-{_secrets.token_hex(3)}"
-                        run(["systemd-run", f"--unit={unit}", "--collect", "--quiet", "--description",
-                             "prepare builds after a settings change", shutil.which("pctl") or "/usr/local/sbin/pctl",
-                             "build", "setup"], check=False)
-                    r = {"changed": pl["changes"], "notes": pl["notes"], "setup_unit": unit}
-                    emit(r, "nothing changed" if pl["nothing"] else "changed: " + ", ".join(
-                        f"{x['key']} {x['old']} -> {x['new']}" for x in pl["changes"]) + "".join(f"\n{n}" for n in pl["notes"]))
-            except ss.ConfigError as e:
-                raise PctlError(str(e)) from e
-        elif c == "import":
-            import composeimport as ci
-            try:
-                if args.action == "status":
-                    r = ci.status(ctx, args.target)
-                    emit(r, f"{args.target}: {r.get('state')}" + (f" ({r['error']})" if r.get("error") else ""))
-                elif args.action == "finish":
-                    ctx.actor = who
-                    r = ci.finish(sys.modules[__name__], ctx, args.target)
-                    emit(r, f"{args.target}: committed {str(r.get('commit'))[:12]}; reconcile deploys it")
-                else:
-                    text = sys.stdin.read() if args.target == "-" else Path(args.target).read_text()
-                    values = {}
-                    for pair in args.set:
-                        k, sep, v = pair.partition("=")
-                        if not sep:
-                            raise PctlError(f"--set {pair!r}: VAR=VALUE expected")
-                        values[k.strip()] = v
-                    opts = {"name": args.name or "", "values": values, "private": not args.public,
-                            "kinds": {**{v: "secret" for v in args.secret}, **{v: "config" for v in args.plain}},
-                            **({"hosts": {"production": [h.strip().lower() for h in args.host]}} if args.host else {}),
-                            **({"route": args.route} if args.route else {}), **({"port": args.port} if args.port else {}),
-                            **({"health_path": args.health} if args.health else {}), **({"memory": args.memory} if args.memory else {})}
-                    if args.out:
-                        r = ci.write_out(sys.modules[__name__], ctx, text, opts, Path(args.out))
-                        emit(r, r["text"])
-                    elif args.yes:
-                        ctx.actor = who
-                        ci.apply(sys.modules[__name__], ctx, text, opts, who, start=False)
-                        r = ci.finish(sys.modules[__name__], ctx, opts["name"])
-                        emit(r, f"{opts['name']}: committed {str(r.get('commit'))[:12]} and deploying")
-                    else:
-                        pl = ci.propose(sys.modules[__name__], ctx, text, opts)
-                        emit(ci.public(pl), ci.human(pl) + ("\n\nimport: add --yes" if pl["mode"] == "local-commit" else
-                                                             "\n\nwrite the files: add --out DIR, then commit them"))
-            except ci.ImportError_ as e:
-                raise PctlError(str(e)) from e
-        elif c == "catalog":
-            import catalog
-            try:
-                if args.action != "list" and ROLES[role] < ROLES["admin"]:
-                    raise PctlError(f"pctl catalog {args.action} needs the admin role")
-                if args.action != "list" and not args.id:
-                    raise PctlError(f"pctl catalog {args.action} ID (pctl catalog lists them)")
-                if args.action == "fetch":
-                    r = catalog.fetch(ctx, args.id)
-                    emit(r, f"{args.id}: {fmt_bytes(r['size'])} verified and stored as {r['image']}\n"
-                            f"next: sudo pctl catalog launch {args.id}")
-                elif args.action == "launch":
-                    import onboarding as ob
-                    e = catalog.entry(args.id)
-                    name = args.name or args.id
-                    opts = {"name": name, "environments": ["production"], "private": not args.public,
-                            **({"hosts": {"production": [args.host.strip().lower()]}} if args.host else {})}
-                    ctx.actor = who
-                    r = ob.apply(sys.modules[__name__], ctx, catalog.analysis(e), opts, {}, who)
-                    emit(r, f"{name}: committed {r['commit'][:12]} and deploying (unit {r['unit']})\n"
-                            f"  host: {', '.join(r['hosts'].get('production') or [])}\n"
-                            + ("  private: open it from Bridge (the app's 'Open private app' button)\n" if not args.public else "")
-                            + f"  first step: {e['first_step']}")
-                else:
-                    r = catalog.status(ctx)
-                    rows = [f"{a['id']:<14} {a['state']:<12} {a['title']} {a['version']} ({a['license']}): {a['about']}"
-                            for a in r["apps"]]
-                    emit(r, "\n".join(rows + ["", "fetch: sudo pctl catalog fetch ID    launch: sudo pctl catalog launch ID"]))
-            except catalog.CatalogError as e:
-                raise PctlError(str(e)) from e
-        elif c == "setup":
-            import standalone
-            try:
-                if args.apply or args.move_signer:
-                    if ROLES[role] < ROLES["admin"]:
-                        raise PctlError("pctl setup --apply needs the admin role")
-                    r = standalone.apply(sys.modules[__name__], ctx, CONF_PATH, only="signer" if args.move_signer else None)
-                else:
-                    r = standalone.plan(sys.modules[__name__], ctx, CONF_PATH)
-            except standalone.SetupError as e:
-                raise PctlError(str(e)) from e
-            emit(r, standalone.human(r))
-        elif c == "readiness":
-            r = readiness(ctx)
-            emit(r, "\n".join([f"production readiness: {r['ready']}/{r['total']}"] +
-                              [f"  {'ok ' if i['ok'] else '-- '} {i['label']}: {i['detail']}" + ("" if i["ok"] else f"\n        next: {i['action']}") for i in r["items"]]))
-        elif c == "autodeploy":
-            import autodeploy as ad
-            if args.action == "status":
-                st = ad.status(sys.modules[__name__], ctx)
-                emit(st, ad.human(st))
-            elif ROLES[role] < ROLES["deploy"]:
-                raise PctlError("running autodeploy needs the deploy role")
-            else:
-                if args.app and not NAME_RE.match(args.app):
-                    raise PctlError(f"invalid app name {args.app!r}")
-                emit(ad.run(sys.modules[__name__], ctx, only=args.app, dry_run=args.dry_run, retry=args.retry))
-        elif c == "build":
-            import autodeploy as ad
-            import builder as bd
-            mod = sys.modules[__name__]
-            server = {a: cfg for a, cfg in ad.configs(mod, ctx) if cfg.get("source") == "server"}
-            if args.app and not NAME_RE.match(args.app):
-                raise PctlError(f"invalid app name {args.app!r}")
-            if args.action in ("log", "run", "reset-cache") and not args.app:
-                raise PctlError(f"pctl build {args.action} APP")
-            try:
-                build_command(args, ctx, role, mod, server, emit)
-            except bd.BuildError as e:
-                raise PctlError(str(e)) from e
-        elif c == "integrations":
-            import integrations as ig
-            if args.action == "list":
-                emit(ig.overview(ctx))
-            elif ROLES[role] < ROLES["admin"]:
-                raise PctlError("changing or probing integrations needs the admin role")
-            elif not args.provider and args.action != "verify-lock":
-                raise PctlError(f"which provider? one of: {', '.join(ig.PROVIDERS)}")
-            elif args.action == "check":
-                emit(ig.check(sys.modules[__name__], ctx, args.provider))
-            elif args.action == "verify-lock":
-                emit(ig.verify_r2_lock(sys.modules[__name__], ctx))
-            elif args.action == "disconnect":
-                emit(ig.disconnect(ctx, args.provider, caller()[1]))
-            else:   # secrets never on the command line (auditd records argv): JSON on stdin
-                if sys.stdin.isatty():
-                    raise PctlError("pipe the fields as JSON on stdin, or connect from Bridge > Integrations")
-                emit(ig.connect(sys.modules[__name__], ctx, args.provider, json.loads(sys.stdin.read(65536) or "{}"), caller()[1]))
-        elif c == "recovery-kit":
-            emit(recovery_kit(ctx, args.to, args.passphrase, args.out, args.drill))
-        elif c == "automation":
-            if args.action == "status":
-                emit(automation(ctx))
-            else:
-                if ROLES[role] < ROLES["admin"]:
-                    raise PctlError("pausing or resuming background jobs needs the admin role")
-                if not args.job:
-                    raise PctlError(f"which job? one of: {', '.join(AUTOMATION_JOBS)}")
-                emit(automation_set(ctx, args.job, args.action == "pause", args.reason))
-        elif c == "backup":
-            with locked(ctx, "backup"):
-                if args.action == "status":
-                    emit(backup_status(ctx))
-                elif args.action == "recovery":
-                    emit(recovery_overview(ctx))
-                elif args.action == "lock-rules":
-                    emit(lock_rules(dt.date.today(), args.months, args.lock_days))
-                elif args.action == "run":
-                    emit(backup_run(ctx))
-                elif args.action == "verify":
-                    p = run(["restic", "check", "--read-data-subset=10%"], env=backup_env(ctx), check=False, timeout=7200)
-                    ok = p.returncode == 0
-                    ctx.event("backup.verify" if ok else "backup.failed", stage="verify")
-                    backup_note(ctx, "verify", ok=ok, read_data_subset="10%")
-                    emit({"ok": ok})
-                    return 0 if ok else 1
-                else:
-                    res = backup_restore_test(ctx)
-                    emit(res)
-                    return 0 if res["ok"] else 1
-        elif c == "metrics":
-            rows = metrics_collect(ctx)
-            with contextlib.suppress(Exception):    # outside-in watch rides on the metrics timer (every 10 min)
-                external_watch(ctx)
-            with contextlib.suppress(Exception):    # so does network intelligence (firewall, exposure, egress)
-                network_intel(ctx)
-            with contextlib.suppress(Exception):    # and drift, from a context that can render as 'nobody' (5 min)
-                drift_cached(ctx, 300) if ctx.repo.exists() else None
-            with contextlib.suppress(Exception):    # and the security audit, from a context that can read the firewall
-                audit_cached(ctx, 600)
-            with contextlib.suppress(Exception):    # and the situation briefing the console serves (5 min)
-                situation_brief(ctx, refresh_after=270)
-            emit({"rows": rows})
-        elif c == "watch":
-            res = external_watch(ctx, force=args.now)
-            emit(res, "\n".join(f"{'ok ' if r.get('ok') else 'BAD'} {r['host']:32} {r.get('status', '-')!s:>4} "
-                                 f"{r.get('ms', '-')!s:>5} ms  cert {r.get('cert_days', '-')} d  {'; '.join(r['problems'])}"
-                                 for r in res.get("results", [])) or "no public hostnames to watch")
-        elif c == "host":
-            prof = host_profile(ctx, measure=args.measure or not (ctx.state / "host-profile.json").exists())
-            ch = prof["character"]
-            m = ch["memory"]
-            budget = parse_size(ctx.p["memory_budget"]) // (1 << 20)
-            f = prof["facts"]
-            d = f.get("disk") or {}
-            svc_diff = []
-            import services as _svc
-            for sv in _svc.all_services(ctx):
-                if sv["kind"] == "postgres" and (sv.get("planner") or {}) != prof["pg_hints"]:
-                    svc_diff.append(sv["name"])
-            txt = [f"host: {f['vcpus']} vCPU {f['cpu_model']}, {m['total_mb']} MB, {d.get('device')} {d.get('driver')} "
-                   f"({d.get('queues')} queues, {d.get('size_gib')} GiB), kernel {f['kernel']} - profiled {prof['ts']}",
-                   f"  storage: {ch['storage']} - QD1 {prof['read_qd1']['iops']} IOPS (p50 {prof['read_qd1']['p50_ms']} ms), "
-                   f"16 readers {prof['read_parallel']['iops']} IOPS ({ch['queue_scaling']}x)",
-                   f"  durability: {ch['durable_commit']}",
-                   f"  cpu: {ch['cpu']}",
-                   f"  memory: safe app budget {m['safe_budget_mb']} MB = {m['total_mb']} total - {m['platform_mb']} platform - "
-                   f"{m.get('other_workloads_mb', 0)} other workloads - "
-                   f"{m['page_cache_floor_mb']} page cache - {m['jobs_headroom_mb']} jobs - {m['kernel_margin_mb']} kernel; configured {budget} MB",
-                   f"  postgres planner (new services): {prof['pg_hints']}" + (f"; differs on: {', '.join(svc_diff)}" if svc_diff else "")]
-            if prof.get("changed_from"):
-                txt.append(f"  changed since {prof['changed_from']['ts']}: " + "; ".join(prof["changed_from"]["changes"]))
-            if f.get("cpu_vulnerabilities_reported"):
-                txt.append("  cpu vulnerabilities reported by the guest kernel: " + "; ".join(f"{k}: {v}" for k, v in f["cpu_vulnerabilities_reported"].items() if v.startswith("Vulnerable")))
-            emit(prof, "\n".join(txt))
-        elif c == "net":
-            import netintel
-            res = network_intel(ctx, force=True, probe=args.probe)
-            txt = [netintel.summary(res["snapshot"])]
-            for fam, r in ((res.get("probe") or {}).get("families") or {}).items():
-                hs = r.get("https") or {}
-                txt.append(f"  probe IPv{fam}: gateway {'ok' if (r.get('gateway_ping') or {}).get('ok') else 'NO'} · "
-                           f"dns {sum(1 for d in r.get('dns', []) if d['ok'])}/{len(r.get('dns', []))} · "
-                           f"https {'ok ' + str(hs.get('tls_ms')) + ' ms' if hs.get('ok') else 'FAIL ' + str(hs.get('error'))} · "
-                           f"1500-byte packets {'pass' if (r.get('full_size_packets') or {}).get('ok') else 'LOST'} · src {r.get('source_address')}")
-            if (res.get("probe") or {}).get("dependencies"):
-                txt.append(netintel.dependency_summary(res["probe"]["dependencies"]))
-            txt += [f"  [{x['severity']}] {x['title']}: {x['detail']} -> {x['next']}" for x in res["findings"]] or ["  no findings"]
-            emit(res, "\n".join(txt))
-            return 1 if any(x["severity"] in ("critical", "high") for x in res["findings"]) else 0
-        elif c == "capacity":
-            emit(capacity(ctx))
-        elif c == "dashboard":
-            emit({"written": str(dashboard(ctx))})
-        elif c == "mcp":
-            if not args.words:
-                return cmd_mcp(ctx, role)
-            r = mcp_remote_command(ctx, args, role, who)
-            emit(r, mcp_remote_human(r))
-        elif c == "console":
-            import console
-            if args.list or args.revoke:
-                if ROLES[role] < ROLES["admin"]:
-                    raise PctlError("listing or revoking sessions needs the admin role")
-                if args.revoke:
-                    n = console.revoke_tokens(ctx.run, args.revoke)
-                    ctx.event("console.revoked", sessions=n, which=args.revoke)
-                    emit({"revoked": n}); return 0
-                emit(console.list_tokens(ctx.run)); return 0
-            if ROLES[role] < ROLES[args.role]:
-                raise PctlError(f"a {args.role} console session needs the {args.role} role")
-            tok = console.mint_token(ctx.run, args.role)
-            ctx.event("console.session", role=args.role)
-            lp = args.local_port or args.port
-            alt = 17070 if lp == 7070 else lp + 10000
-            print(f"{PRODUCT['console']} for {instance_identity(ctx.p)['name']} ({args.role} session, valid 12 h). On your computer, open a tunnel and keep it open:\n"
-                  f"  ssh -N -L {lp}:127.0.0.1:{args.port} <user>@<this-host>\n"
-                  f"Then open:\n  http://127.0.0.1:{lp}/#k={tok}\n"
-                  f"If ssh says 'cannot listen to port: {lp}' (taken or reserved on your computer, common on Windows),\n"
-                  f"use another local port, e.g. -L {alt}:127.0.0.1:{args.port}, and open http://127.0.0.1:{alt}/#k=... instead.")
-        elif c == "serve":
-            import console, intel
-            cdir = LIB_DIR.parent / "console" if (LIB_DIR.parent / "console").is_dir() else Path(f"/usr/local/share/{PRODUCT['id']}/console")
-            hosts = {f"127.0.0.1:{args.port}", f"localhost:{args.port}"} | set(ctx.p.get("console_hosts", []))
-            return console.serve(sys.modules[__name__], intel, port=args.port, idle=args.idle, console_dir=cdir, allowed_hosts=hosts)
-        elif c == "broker":         # root half of the console (paas-console-broker.service); the front is unprivileged
-            import console, intel
-            return console.serve_broker(sys.modules[__name__], intel, idle=args.idle,
-                                        allowed_hosts=set(ctx.p.get("console_hosts", [])))
-        elif c == "secrets-restore":
-            emit(secrets_restore(ctx))
-        elif c == "actions":
-            emit(list_actions(ctx), "\n".join(f"{a['id']}  {a['kind']} {a['app']}/{a['env']}  requested by {a['by']}  "
-                                               f"{int(ACTION_TTL - (now() - a['ts']))}s left" for a in list_actions(ctx)) or "no pending actions")
-        elif c == "confirm":
-            with locked(ctx):
-                emit(confirm_action(ctx, args.id))
-        elif c == "secrets":
-            data = sys.stdin.buffer.read()
-            app_, _, env_ = args.scope.partition("/")
-            validate_target(app_, env_)
-            vals = parse_dotenv(data)  # validate before encrypting
-            if vals.get("PAAS_SCOPE", args.scope) != args.scope:
-                raise PctlError("PAAS_SCOPE in input does not match --scope")
-            if "PAAS_SCOPE" not in vals:
-                data = f"PAAS_SCOPE={args.scope}\n".encode() + data
-            recips = [l.strip() for l in Path(args.recipients).read_text().splitlines()
-                      if l.strip() and not l.startswith("#")]
-            native_age_recipients(recips)            # native keys only, one kind (see the function)
-            run(["age", *sum((["-r", r] for r in recips), []), "-o", args.out], input=data, binary=True)
-            emit({"written": args.out, "keys": len(parse_dotenv(data)) - 1, "recipients": len(recips)})
-        return 0
-    except BlockingIOError:
-        print("pctl: another pctl operation holds the lock; retry shortly", file=sys.stderr)
-        return 75
-    except PctlError as e:
-        log("error", str(e))
-        if sys.stderr.isatty():
-            print(f"pctl: {e}" + (f"\nhint: {e.hint}" if e.hint else ""), file=sys.stderr)
-        return 1
+
+def _human(c: str, data) -> str | None:
+    return _cli()._human(c, data)
+
+
+def _human_situation(d: dict) -> str:
+    return _cli()._human_situation(d)
+
+
+def mcp_remote_human(r: dict) -> str:
+    return _cli().mcp_remote_human(r)
+
+
+def build_command(*a, **kw) -> None:
+    return _cli().build_command(*a, **kw)
+
+
+def users_command(*a, **kw) -> None:
+    return _cli().users_command(*a, **kw)
+
+
+def repo_command(*a, **kw) -> None:
+    return _cli().repo_command(*a, **kw)
+
+
+def __getattr__(name: str):
+    if name in ("HELP", "EXAMPLES"):
+        return getattr(_cli(), name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 if __name__ == "__main__":

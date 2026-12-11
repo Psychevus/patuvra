@@ -83,7 +83,13 @@ def host(st: dict) -> str | None:
 
 
 def ready(st: dict) -> bool:
-    return bool(host(st) and isinstance(st.get("password"), dict) and isinstance(st.get("totp"), dict))
+    """On, and someone can sign in: an account with a way in (users.py; the owner's password and code from before
+    accounts count), or single sign-on that lets the organisation's people join."""
+    if not host(st):
+        return False
+    import users
+    db = users.load(legacy=st)
+    return users.any_way_in(db) or bool(db["sso"].get("enabled") and db["sso"].get("join_role"))
 
 
 def configure(st: dict, host_name: str | None = None, role: str | None = None) -> dict:
@@ -198,7 +204,8 @@ def _rt_load(run_dir: Path, now: float) -> dict:
     return {"fails": [f for f in rt.get("fails", []) if now - f[0] < keep],
             "blocked": {c: t for c, t in (rt.get("blocked") or {}).items() if t > now},
             "closed_until": rt.get("closed_until", 0) if rt.get("closed_until", 0) > now else 0,
-            "last_step": int(rt.get("last_step", 0))}
+            # the last accepted code step per account: a code works once (the owner's was "last_step")
+            "steps": {str(k): int(v) for k, v in (rt.get("steps") or {"owner": int(rt.get("last_step", 0))}).items()}}
 
 
 def _rt_save(run_dir: Path, rt: dict) -> None:
@@ -210,8 +217,9 @@ def _rt_save(run_dir: Path, rt: dict) -> None:
     os.replace(tmp, p)
 
 
-def attempt(run_dir: Path, st: dict, client: str, password: str, code: str, now: float | None = None) -> dict:
-    """One sign-in attempt. {"ok": True} or {"ok": False, "error", "retry_after"?}."""
+def guarded(run_dir: Path, client: str, check, now: float | None = None) -> dict:
+    """One sign-in attempt of any kind under the failure limits. check(rt) returns {"ok": True, ...} or
+    {"ok": False, "error"}; it may record the code step it accepted in rt["steps"]."""
     now = time.time() if now is None else now
     client = (client or "unknown")[:64]
     with _locked(run_dir):
@@ -222,13 +230,10 @@ def attempt(run_dir: Path, st: dict, client: str, password: str, code: str, now:
         if client in rt["blocked"]:
             return {"ok": False, "retry_after": int(rt["blocked"][client] - now),
                     "error": "too many failures from this address; try again later"}
-        pw_ok = verify_password(st.get("password") or {}, password or "")
-        step = match_step((st.get("totp") or {}).get("secret", ""), code or "", now, rt["last_step"]) \
-            if st.get("totp") else None
-        if pw_ok and step is not None:
-            rt["last_step"] = step
+        res = check(rt)
+        if res.get("ok"):
             _rt_save(run_dir, rt)
-            return {"ok": True}
+            return res
         rt["fails"].append([now, client])
         mine = sum(1 for t, c in rt["fails"] if c == client and now - t < PER_CLIENT[1])
         total = sum(1 for t, _ in rt["fails"] if now - t < OVERALL[1])
@@ -237,7 +242,22 @@ def attempt(run_dir: Path, st: dict, client: str, password: str, code: str, now:
         if total >= OVERALL[0]:
             rt["closed_until"] = now + OVERALL[2]
         _rt_save(run_dir, rt)
-        return {"ok": False, "error": "wrong password or code", "failures": {"address": mine, "total": total}}
+        return {**res, "ok": False, "failures": {"address": mine, "total": total}}
+
+
+def attempt(run_dir: Path, st: dict, client: str, password: str, code: str, now: float | None = None) -> dict:
+    """The owner's password and code from weblogin.json (before accounts existed)."""
+    now = time.time() if now is None else now
+
+    def check(rt):
+        pw_ok = verify_password(st.get("password") or {}, password or "")
+        step = match_step((st.get("totp") or {}).get("secret", ""), code or "", now, rt["steps"].get("owner", 0)) \
+            if st.get("totp") else None
+        if pw_ok and step is not None:
+            rt["steps"]["owner"] = step
+            return {"ok": True}
+        return {"ok": False, "error": "wrong password or code"}
+    return guarded(run_dir, client, check, now)
 
 
 def limits(run_dir: Path, now: float | None = None) -> dict:
@@ -252,4 +272,4 @@ def limits(run_dir: Path, now: float | None = None) -> dict:
 def unlock(run_dir: Path) -> None:
     with _locked(run_dir):
         rt = _rt_load(run_dir, time.time())
-        _rt_save(run_dir, {"fails": [], "blocked": {}, "closed_until": 0, "last_step": rt["last_step"]})
+        _rt_save(run_dir, {"fails": [], "blocked": {}, "closed_until": 0, "steps": rt["steps"]})

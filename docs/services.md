@@ -51,8 +51,10 @@ identity, so changing one is a new, health-gated release. Previews never get the
 role, copied `cron.job` rows switched off); it is left out of backups and `paas-db-jobs` and dropped with the
 preview.
 
-**An app rollback is not a schema rollback.** Rolling an app back never touches its database. A release
-that ran an irreversible migration needs a forward fix or a restore, and Data says so instead of pretending.
+**An app rollback is not a schema rollback.** Rolling an app back never touches its database. Each deploy
+records the schema and the migration ledgers of its databases, and a rollback to a release that ran on another
+schema waits for a person to confirm it (the watchdog holds instead of rolling back): [rollback.md](rollback.md).
+A release that ran an irreversible migration needs a forward fix or a restore.
 
 ## Backups, drills, recovery
 - **Backup** (`pctl service backup NAME`; nightly with the platform backup):

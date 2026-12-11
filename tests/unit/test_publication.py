@@ -78,10 +78,21 @@ class TestOpenItems(unittest.TestCase):
         keys = [l for l in text("release-signers").splitlines() if l.strip() and not l.lstrip().startswith("#")]
         self.assertTrue(keys, "release-signers lists no key: installations could only upgrade with --unsigned (docs/upgrade.md)")
 
+    @unittest.skipUnless(RELEASE, "release gate: set PAAS_RELEASE=1")
+    def test_the_vm_gate_passed_on_this_very_tree(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("evidence", ROOT / "tools" / "release" / "evidence.py")
+        ev = importlib.util.module_from_spec(spec); spec.loader.exec_module(ev)
+        version = ev.tree_version(ROOT)
+        self.assertEqual(ev.problems(ev.load(version, ROOT), version, ROOT), [], "docs/release-gate.md")
+
     def test_release_signers_lines_are_allowed_signers(self):
         for line in text("release-signers").splitlines():
             if line.strip() and not line.lstrip().startswith("#"):
-                self.assertRegex(line, r"^\S+ (ssh-ed25519|sk-ssh-ed25519@openssh.com|ecdsa-sha2-nistp256|sk-ecdsa-sha2-nistp256@openssh.com) [A-Za-z0-9+/=]+$")
+                # principal, then optionally valid-after/valid-before/namespaces (docs/release-keys.md, rotation), the key
+                opt = r'(?:valid-after|valid-before|namespaces)="[^"\s]*"'
+                self.assertRegex(line, rf"^\S+ (?:{opt}(?:,{opt})* )?(ssh-ed25519|sk-ssh-ed25519@openssh.com|"
+                                       r"ecdsa-sha2-nistp256|sk-ecdsa-sha2-nistp256@openssh.com) [A-Za-z0-9+/=]+$")
 
 
 class TestBootstrap(unittest.TestCase):

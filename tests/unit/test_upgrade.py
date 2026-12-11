@@ -32,6 +32,7 @@ set -e
 cd "$(dirname "$0")/.."
 sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' pctl/pctl.py > "$PAAS_VAR/installed-version"
 if grep -q BREAK pctl/pctl.py; then touch "$PAAS_VAR/broken"; else rm -f "$PAAS_VAR/broken"; fi
+if grep -q MIGRATE pctl/pctl.py; then echo "format = 2" >> "$PAAS_ETC/platform.toml"; echo new > "$PAAS_ETC/added"; fi
 """
 
 
@@ -146,6 +147,25 @@ class Upgrade(unittest.TestCase):
         self.assertEqual((self.installed(), self.git("describe", "--tags")), ("0.1.0", "v0.1.0"))
         self.assertFalse((self.var / "broken").exists())
         self.assertNotIn("next@test", (self.etc / "release_signers").read_text())
+
+    def test_going_back_puts_the_configuration_back_as_it_was(self):
+        # the newer version rewrote platform.toml and added a file before it failed: the older one must not see them
+        self.trust()
+        (self.etc / "secret.key").write_text("k"); (self.etc / "secret.key").chmod(0o600)
+        self.release("0.4.0", "release", extra="BREAK = True\nMIGRATE = True\n")
+        self.git("checkout", "-q", "v0.1.0")
+        r = self.upgrade("--to", "v0.4.0")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("restored", r.stdout)
+        self.assertEqual((self.etc / "platform.toml").read_text(), "[platform]\n")
+        self.assertFalse((self.etc / "added").exists())
+        self.assertEqual((self.etc / "secret.key").stat().st_mode & 0o777, 0o600)
+        self.assertEqual(self.installed(), "0.1.0")
+        failed = list((self.var / "upgrades").glob("*.failed.tgz"))
+        self.assertEqual(len(failed), 1)                               # what the failed version left, for a post-mortem
+        names = subprocess.run(["tar", "-tzf", str(failed[0])], capture_output=True, text=True).stdout
+        self.assertIn("paas/added", names)
+        self.assertEqual([p.name for p in self.etc.parent.iterdir()], ["paas"])   # no staging directory left over
 
     def test_going_back_does_not_ask_the_older_preflight(self):
         # an older preflight that does not know the newer version's state (here: refuses once 0.4.0 ran)

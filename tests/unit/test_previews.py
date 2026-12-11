@@ -268,6 +268,40 @@ class Gate(unittest.TestCase):
         self.assertIn('probe(ctx, host, spec["meta"]["health_path"], gate=new_route.get("gate"))', src)
         self.assertIn('probe(ctx, r["hosts"][0], "/", timeout=3, gate=r.get("gate"))', src)
 
+    def test_boot_counts_an_app_whose_root_answers_400(self):
+        # A media server answers 400 on "/" through the edge: the edge still stamps its release, so after a
+        # reboot it is serving. The boot check read the header from 2xx answers only and reported it as down.
+        import http.server
+        import threading
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                media = self.headers.get("Host") == "media.example.com"
+                self.send_response(400 if media else 200)
+                self.send_header("X-Paas-Release", "m1" if media else "s1")
+                self.end_headers()
+
+            def log_message(self, *a):
+                pass
+
+        srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        saved, events = pctl.routes_table, []
+        try:
+            self.ctx.p["proxy_url"] = f"http://127.0.0.1:{srv.server_address[1]}"
+            self.assertEqual(pctl.probe(self.ctx, "media.example.com", "/"), (400, "m1"))
+            pctl.routes_table = lambda ctx: {
+                "media/production": {"hosts": ["media.example.com"], "release": "m1"},
+                "shop/production": {"hosts": ["shop.example.com"], "release": "s1"},
+                "gone/production": {"hosts": ["gone.example.com"], "release": "other"}}
+            self.ctx.event = lambda ev, **kw: events.append((ev, kw))
+            res = pctl.boot_convergence(self.ctx, wait=1.5)
+            self.assertEqual((res["serving"], res["not_serving"]), (2, ["gone/production"]))
+        finally:
+            pctl.routes_table = saved
+            srv.shutdown()
+            srv.server_close()
+
     def test_only_the_pass_opens_a_preview(self):
         cfg, routes = self.routes()
         mine = [r for r in routes if r.get("match") and "pr-7--shop.example.com" in r["match"][0].get("host", [])]

@@ -1,5 +1,110 @@
 # Changelog
 
+## 0.17.0 (2026-12-11)
+* **Builds without a Dockerfile.** A server build of a commit with no Dockerfile is built from a recipe: Next.js,
+  Nuxt, SvelteKit, Astro, React Router and Remix, NestJS, Angular, Vite and other Node.js apps (npm, pnpm, Yarn,
+  Bun), Django, FastAPI, Flask and other Python apps (uv, Poetry, pip), Go, Rust and static sites. The recipe reads
+  files and never runs them, and writes an ordinary Dockerfile: every base image pinned by digest, dependencies
+  installed from the lockfile in frozen mode, development dependencies left behind, the app run as uid 10001 with
+  a health probe that works in its image. The Dockerfile is in the build log, in Bridge > Launch and in
+  `pctl build recipe APP`; `--eject DIR` writes it for the repository to take over. `builder = "auto"` (the
+  default) keeps building a repository's own Dockerfile; `[autodeploy.recipe]` sets the start or build command.
+  docs/recipes.md.
+* Bridge > Launch proposes a build on this server for a public repository without a Dockerfile, and shows the
+  recipe, its evidence and the Dockerfile it writes. `pctl init` writes that Dockerfile into the repository
+  instead of the old, unpinned templates, which are gone.
+* `tools/recipes/pins.py` shows which pinned base images and tools are behind (`--write` updates them).
+* **Repositories on any Git host.** `[autodeploy] repo` takes a repository on GitLab, Gitea, Forgejo, Codeberg,
+  Bitbucket or any Git server: public over https, private over SSH with a read-only ed25519 deploy key that belongs
+  to that one app. `pctl repo connect APP URL` (and Bridge > Launch) makes the key, says where to add it on that
+  host, and pins the host's SSH key in a list of its own: the published keys of GitHub, GitLab and Bitbucket ship
+  with Patuvra, Codeberg's are checked against its published fingerprints, and any other host is trusted only
+  after an admin compares its fingerprint. Every fetch uses only that key and those host keys, without an agent or
+  user SSH config. `pctl repo key|check|trust|forget-key` manage them. Links in Bridge go to the right host.
+  docs/repositories.md.
+* Bridge > Launch reads public repositories from any host (still only public addresses, now also without
+  following redirects) and private ones over SSH, and builds them on this server.
+
+* **Team accounts.** Bridge has accounts with their own role (read, deploy, admin), invitations by link, and three
+  ways to sign in: passkeys (WebAuthn, phishing-resistant, up to 10 per person), single sign-on with any OpenID
+  Connect provider (Google Workspace, Microsoft Entra ID, Okta, Keycloak, Authentik, Zitadel and others), and a
+  password with a one-time code. Access > People invites, changes roles, resets a lost sign-in, turns accounts
+  off and removes them; Access > Your account adds passkeys and changes the password; sessions show who holds them
+  and every change is an event. `pctl users` does the same on the server. docs/team.md.
+* Single sign-on uses the authorization code flow with PKCE, a nonce and state bound to one sign-in, and ID tokens
+  checked against the provider's keys (RS256, ES256, EdDSA). An identity opens an account only when it is already
+  linked, follows an invitation, or has a verified address at one of the organisation's domains (for Google, a
+  Workspace account of that domain); `--join-role` lets the organisation's people join without an invitation. An
+  address alone never takes over an account that signs in another way.
+* Passkeys, signatures, CBOR and the QR code for authenticator apps are implemented with the Python standard library
+  and checked against OpenSSL and a software authenticator in the tests. Every kind of sign-in shares the existing
+  limits per address and overall.
+* The owner's password and code from earlier versions keep working: that sign-in becomes the account `owner`, with
+  the email address set by `pctl users set owner --email ...`.
+* Bitbucket's SSH host moved to `ssh.bitbucket.org` on 2026-12-10 (same host keys); `git@bitbucket.org:` addresses
+  are rewritten to it.
+
+* **Rollbacks know your database.** Each deploy records the schema of every PostgreSQL database it is bound to and
+  the migration ledgers it finds (Prisma, Django, Alembic, Rails, golang-migrate, Knex, Drizzle, Flyway, Sequelize,
+  TypeORM, `pctl service migrate`). A rollback to a release that ran on another schema names what changed and
+  waits for a person (`--schema-changed-ok`, or the box in Bridge); the watchdog holds instead of rolling back on
+  its own and alerts (`rollback.held`). A release that fails after migrating is reported (`deploy.schema_changed`).
+  docs/rollback.md.
+* **Security: the console's broker no longer takes the front's word for where a request came from.** The
+  unprivileged front passes the visitor's connection itself; the broker reads the listener and the WireGuard peer
+  address from the kernel. Before, a front that had been taken over could have claimed an admin device's address.
+  docs/threat-model.md, review #3.
+* Who may run which `pctl` command, action and flag is decided in one table before anything runs; anything not
+  listed needs admin (`pctl mcp` treated unknown subcommands as read).
+* Fixed: an upgrade that failed and went back left `/etc/paas` as the newer version had changed it. Going back now
+  restores it exactly as it was before the upgrade; what the failed version left is kept beside the copy.
+* **A release gate on real machines.** `poc/release-gate.sh` runs, on fresh VMs against one exact tree: the
+  installation on Ubuntu 24.04 and Debian 12, the acceptance suite (now T01-T38), the fault matrix judged against
+  what each failure is promised, a reboot, and an upgrade from the previous release of a server in use, under load,
+  including a failed upgrade that has to go back. The outcome is `release/evidence/<version>.json`, bound to the tree
+  by a digest; the publication check refuses a release without it. docs/release-gate.md.
+* `tools/bench/footprint.py` measures the platform's own memory (PSS per component: Docker, the proxy, the
+  platform's services; apps reported apart), the same way every time; the release gate records it on a fresh
+  install. docs/footprint.md.
+* `pctl report` prints what a bug or beta report needs to know about a server (system, kernel, virtualisation,
+  memory, Docker, build and edge setup, counts of apps, services and findings) and nothing that identifies it.
+  The beta programme and its "Beta report" issue form: docs/beta.md.
+* The command line moved from pctl.py into cli.py and the table of who may run what into roles.py; every name
+  stays available from pctl.py and the commands, options and help texts are unchanged.
+* **Signed, reproducible release files.** `tools/release/attest.py` makes, from a signed tag and without the network,
+  the source archive, a CycloneDX SBOM of everything an installation runs or fetches (each pinned image with its
+  digest, restic and age with their SHA-256, the unpinned system packages marked as such), the release gate's
+  evidence and an in-toto/SLSA provenance statement, byte for byte the same on any machine; the maintainer signs
+  their checksums with the release key and `tools/release/verify.sh` checks them. Release keys may carry
+  `valid-after`/`valid-before`; the rotation policy, a standby key and the steps after a compromise are in
+  docs/release-keys.md.
+* The documentation was checked against the code: docs/architecture.md describes the platform as it is now, and a
+  test keeps every link working and every `pctl` command a page names real.
+* **What 1.0 will promise.** docs/interfaces.md now says what "stable", "additive", "experimental" and "internal"
+  each guarantee, which upgrade paths are tested, that everything Patuvra writes stays readable across 1.x, and what
+  is not covered. The 0.17 interfaces are listed, and a test keeps every row's stability one the promise defines.
+* Fixed (found by the release gate): stopping Docker also stopped `paas-routes`, and starting Docker did not bring
+  it back, so a container that restarted on a new address kept a stale route until the next watchdog pass. The
+  watcher now stays up and reconnects to Docker by itself.
+* Fixed: `tools/release/attest.py` needed Python 3.11.4 or later; it now unpacks with the same refusals on Debian 12's
+  Python 3.11.2 (found by the release gate).
+* Fixed: when no terminal reads stderr (scripts, CI, agents), a refused command's JSON error line now carries its
+  hint, such as `--schema-changed-ok` for a held rollback.
+* Fixed (found by the release gate): a restic process that died while holding a lock blocked every later backup,
+  restore and drill until someone ran `restic unlock` by hand. The nightly backup now clears such stale locks first
+  (never a live one), and every restic command Patuvra runs waits up to 5 minutes for another one's lock instead of
+  failing at once.
+* While Docker is stopped (not restarted), an app that writes to stdout pauses once its 64 KB log pipe is full and
+  resumes when Docker is back, a documented limit of Docker's live-restore. The fault matrix now promises exactly
+  that for a stopped daemon (the proxy loses nothing), and docs/architecture.md says so.
+* `pctl guide` and the installer's last message give the exact command that switches automation on, with the
+  directory the server was installed from; `install.sh --finish` says which command fixes what it refuses.
+
+## 0.16.5 (2026-12-11)
+* Fixed: after a reboot, an app whose `/` answers with a 4xx status through the front door (a media server, an
+  API) was reported as "not serving" in the boot story, although it was up. The check read the release header
+  from successful answers only; it now reads it from every answer the app itself gives.
+
 ## 0.16.4 (2026-12-11)
 * Fixed: `pctl plan` listed an environment switched off in Git (`enabled = false`) as a deploy, although reconcile
   skips it. It now shows `none` with `skipped: switched off`.

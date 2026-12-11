@@ -42,7 +42,7 @@ pctl.Ctx = lambda path=None: real(conf)
 mr.configure(pctl, pctl.Ctx(), enabled=True, host_name="mcp.example.org", bridge="https://bridge.example.org", role="deploy", who="interop")
 broker = console.Broker(pctl, None, set())
 cfg = broker.front_config()
-srv = ThreadingHTTPServer(("127.0.0.1", 443), console._http_handler(broker.handle, lambda: cfg, REPO / "console", lambda: None,
+srv = ThreadingHTTPServer(("127.0.0.1", 443), console._http_handler(lambda req, conn=None: broker.handle(req), lambda: cfg, REPO / "console", lambda: None,
                                                                  lambda *a: None))
 sctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
 sctx.load_cert_chain(CERTS + "/cert.pem", CERTS + "/key.pem")

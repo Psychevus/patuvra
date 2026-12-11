@@ -13,8 +13,9 @@ ProtectSystem=full
 # home directories stay hidden; signer facts come from a cache written by root-run jobs
 ProtectHome=yes
 Environment=PAAS_SANDBOXED=1
-# the only /etc paths the console may write: encrypted integration credentials and the tunnel token
-ReadWritePaths=/etc/paas/integrations /etc/paas/keys/tunnel /etc/paas/services
+# the only /etc paths the console may write: encrypted integration credentials, the tunnel token, deploy keys,
+# accounts of people who sign in on the web (users/) and service definitions
+ReadWritePaths=/etc/paas/integrations /etc/paas/keys/tunnel /etc/paas/keys/deploy -/etc/paas/keys/users /etc/paas/services
 PrivateTmp=yes
 PrivateDevices=yes
 ProtectKernelTunables=yes

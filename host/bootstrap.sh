@@ -203,7 +203,7 @@ if [[ ${PAAS_AGENT_USER:-1} == 1 ]] && ! id $AGENT_USER >/dev/null 2>&1; then
   passwd -l $AGENT_USER >/dev/null; bump "user $AGENT_USER (paas-ops)"
 fi
 install_file "$REPO_DIR/host/maintenance.sh" $LIB/maintenance.sh 0755 || true
-install -d -m 0700 /etc/paas/integrations /etc/paas/keys/tunnel /etc/paas/services   # console ReadWritePaths (must exist)
+install -d -m 0700 /etc/paas/integrations /etc/paas/keys/tunnel /etc/paas/keys/deploy /etc/paas/keys/users /etc/paas/services   # console ReadWritePaths (must exist)
 for f in "$REPO_DIR"/docs/{operating-model,architecture,product,roadmap,report,baseline,interfaces}.md "$REPO_DIR"/docs/runbooks/*.md; do
   [[ -f $f ]] || continue
   install_file "$f" "$SHARE/docs/${f#"$REPO_DIR"/docs/}" 0644 || true   # readable context for operators

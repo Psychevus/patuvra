@@ -179,9 +179,11 @@ If WireGuard itself breaks, `pctl access disable` removes the interface, its lis
 firewall rules. Nothing else depends on it.
 
 ## Web sign-in (opt-in, public)
-For an owner whose phone already runs another VPN (Android and iOS allow one at a time), Bridge can take a
-password and an authenticator code on one public host name. It is off until the owner turns it on, and the
-other providers do not change.
+For an owner whose phone already runs another VPN (Android and iOS allow one at a time), and for a team, Bridge
+can be signed in to on one public host name. It is off until the owner turns it on, and the other providers do
+not change. Each person has an account with a passkey, single sign-on or a password and an authenticator code:
+see [team accounts and single sign-on](team.md). This section describes the address itself and the owner's
+password and code.
 
 ```
 browser ── HTTPS ──▶ Cloudflare (TLS, rate limit on the sign-in path) ── tunnel (outbound only) ──▶
@@ -222,7 +224,8 @@ connection, so the origin's limits below work per address; Cloudflare's own rate
   event.
 
 What it does not protect against, honestly:
-- a phished password *and* a phished live code (TOTP is not phishing-resistant; passkeys would be);
+- a phished password *and* a phished live code (TOTP is not phishing-resistant; a passkey is, see
+  [team.md](team.md));
 - malware on the phone that holds the authenticator;
 - a compromise of Cloudflare, which terminates TLS.
 
@@ -234,6 +237,7 @@ ssh -t root@<host> pctl access web setup     # in YOUR terminal: password twice,
 pctl access web status                       # host, role, failures in the last hour, live sessions
 pctl access web off                          # closes it at once and ends every web session
 pctl access web unlock                       # clears blocks after failures
+pctl users invite you@example.com --role admin   # an account with a passkey or single sign-on (docs/team.md)
 ```
 The public name also needs a tunnel route to `unix:/run/paas-console-public/http.sock` and a proxied
 CNAME to the tunnel. Anything else on the tunnel gets 404.

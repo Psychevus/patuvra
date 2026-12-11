@@ -10,6 +10,10 @@
 #   poc/install-test.sh --acceptance  afterwards run the acceptance suite (poc/e2e.sh) in the same sandbox
 #   poc/install-test.sh --browser     and after that Bridge's browser journeys (tests/browser, implies --acceptance)
 #   poc/install-test.sh --destroy     only remove the VM and its directory
+#   poc/install-test.sh --faults      after the acceptance suite: the fault matrix and a reboot (implies --acceptance)
+#   poc/install-test.sh --upgrade-from TREE   instead of the install test: the previous release (TREE: a directory or
+#                                     a .tar.gz of that release's files) installed and in use, upgraded to this tree
+#                                     (poc/upgrade-test-guest.sh)
 # PAAS_POC_OS=debian12 runs the same test on Debian 12 instead of Ubuntu 24.04.
 # INSTALL_TEST_ONLY and INSTALL_TEST_KEEP are passed through to the guest script. Logs (and screenshots of the
 # browser journeys) are copied to $PAAS_TEST_LOGS (default /var/log/paas-install-test) before the VM is removed.
@@ -29,11 +33,14 @@ IMG=ubuntu-24.04-server-cloudimg-amd64.img
 [[ $PAAS_POC_OS == debian12 ]] && IMG=debian-12-generic-amd64.qcow2
 # Reuse an already verified cloud image instead of downloading it again.
 if [[ -z ${PAAS_POC_IMAGES:-} && -f /var/lib/paas-poc/images/$IMG ]]; then export PAAS_POC_IMAGES=/var/lib/paas-poc/images; fi
-KEEP=0 REUSE=0 ACCEPT=0 DESTROY=0 BROWSER=0
-for a in "$@"; do case $a in
+KEEP=0 REUSE=0 ACCEPT=0 DESTROY=0 BROWSER=0 FAULTS=0 FROM=""
+while (($#)); do case $1 in
   --keep) KEEP=1 ;; --reuse) REUSE=1 ;; --acceptance) ACCEPT=1 ;; --destroy) DESTROY=1 ;; --browser) ACCEPT=1 BROWSER=1 ;;
-  *) echo "unknown option: $a" >&2; exit 2 ;;
-esac; done
+  --faults) ACCEPT=1 FAULTS=1 ;;
+  --upgrade-from) [[ $# -ge 2 && -e $2 ]] || { echo "--upgrade-from needs the previous release's tree" >&2; exit 2; }; FROM=$(realpath "$2"); shift ;;
+  *) echo "unknown option: $1" >&2; exit 2 ;;
+esac; shift; done
+[[ -z $FROM || $ACCEPT == 0 ]] || { echo "--upgrade-from runs on its own (not with --acceptance, --faults or --browser)" >&2; exit 2; }
 [[ $EUID == 0 ]] || { echo "run as root" >&2; exit 1; }
 LOGS=${PAAS_TEST_LOGS:-/var/log/paas-install-test}
 destroy() {
@@ -95,14 +102,23 @@ done
 [[ $up == 1 ]] || { echo "the VM did not come up; last console lines:" >&2; tail -n 20 "$D/vm/console.log" >&2 || true; exit 1; }
 T1=$(date +%s)
 POC_SSH_CONFIG=$D/ssh/config "$REPO/poc/sync.sh"
+install -d -m 0700 "$D/logs"
 set +e
-$S "sudo INSTALL_TEST_ONLY='${INSTALL_TEST_ONLY:-}' INSTALL_TEST_KEEP='${INSTALL_TEST_KEEP:-}' bash /opt/platform/poc/install-test-guest.sh"
-rc=$?
+if [[ -n $FROM ]]; then
+  # the previous release's files, as published (a directory, e.g. a git archive, or its .tar.gz)
+  if [[ -d $FROM ]]; then tar -C "$FROM" --exclude=.git -czf - .; else cat "$FROM"; fi \
+    | $S 'sudo rm -rf /opt/previous && sudo mkdir -p /opt/previous && sudo tar -xzf - -C /opt/previous && sudo chown -R root:root /opt/previous'
+  $S "sudo bash /opt/platform/poc/upgrade-test-guest.sh"
+  rc=$?
+  $S 'sudo tar -C /var/lib/paas-test -czf - upgrade 2>/dev/null' > "$D/logs/upgrade-test.tgz" 2>/dev/null || true
+else
+  $S "sudo INSTALL_TEST_ONLY='${INSTALL_TEST_ONLY:-}' INSTALL_TEST_KEEP='${INSTALL_TEST_KEEP:-}' bash /opt/platform/poc/install-test-guest.sh"
+  rc=$?
+  $S 'sudo tar -C /var/lib/paas-test -czf - install 2>/dev/null' > "$D/logs/install-test.tgz" 2>/dev/null || true
+fi
 set -e
 T2=$(date +%s)
-install -d -m 0700 "$D/logs"
-$S 'sudo tar -C /var/lib/paas-test -czf - install 2>/dev/null' > "$D/logs/install-test.tgz" 2>/dev/null || true
-echo "timings: vm_boot=$((T1 - T0))s test=$((T2 - T1))s; guest logs: $D/logs/install-test.tgz"
+echo "timings: vm_boot=$((T1 - T0))s test=$((T2 - T1))s; guest logs in $D/logs"
 if [[ $ACCEPT == 1 ]]; then
   echo "== acceptance suite (fresh disk, same sandbox) =="
   set +e
@@ -113,6 +129,14 @@ if [[ $ACCEPT == 1 ]]; then
       | tee "$D/logs/browser.log"; rc3=${PIPESTATUS[0]}
     $S 'sudo tar -C /var/lib/paas-test -czf - ui 2>/dev/null' > "$D/logs/browser-shots.tgz" 2>/dev/null || true
     [[ $rc2 == 0 ]] && rc2=$rc3
+  fi
+  if [[ $FAULTS == 1 ]]; then
+    echo "== fault matrix (seeded apps, after the acceptance suite) =="
+    $S 'sudo python3 -I /opt/platform/tests/reliability/matrix.py --out /var/lib/paas-test/faults'; rc4=$?
+    $S 'sudo tar -C /var/lib/paas-test -czf - faults 2>/dev/null' > "$D/logs/faults.tgz" 2>/dev/null || true
+    echo "== reboot =="
+    PAAS_POC_DIR=$D "$REPO/poc/reboot-test.sh"; rc5=$?
+    [[ $rc2 == 0 ]] && rc2=$rc4; [[ $rc2 == 0 ]] && rc2=$rc5
   fi
   set -e
   [[ $rc == 0 ]] && rc=$rc2

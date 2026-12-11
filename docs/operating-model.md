@@ -14,11 +14,9 @@ An AI agent can investigate everything and change nothing on its own: MCP `rollb
 a request (`pctl actions`) that only a human with the deploy role can execute
 (`sudo pctl confirm <id>`, valid 15 min, single use). Verified by acceptance tests T26 and T32.
 
-an AI coding agent keeps root on the host while Patuvra is being built. Accountability comes from the
-operations trail ([runbooks/operations-trail.md](runbooks/operations-trail.md)):
-* auditd records every command from login sessions;
-* etckeeper keeps /etc history;
-* `host/checkpoint.sh` runs before anything disruptive.
+On the host itself, accountability comes from the operations trail: auditd records every command from login
+sessions and watches the platform's configuration, etckeeper keeps the history of /etc (key material excluded), and
+`host/checkpoint.sh` runs before anything disruptive.
 
 Approval is still required for:
 * destructive or irreversible operations;

@@ -70,8 +70,6 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-REPO_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]*:([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+?)(\.git)?$")
-PUBLIC_REPO_RE = re.compile(r"^https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+?)(\.git)?$")   # no key at all
 BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 IMAGE_RE = re.compile(r"^ghcr\.io/([a-z0-9][a-z0-9-]*)/([a-z0-9][a-z0-9._/-]*)$")
 SERVICE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_.-]*$")
@@ -80,14 +78,14 @@ DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 TREE_LABEL = "paas.tree"
 SOURCE_LABEL = "org.opencontainers.image.source"
 REVISION_LABEL = "org.opencontainers.image.revision"
-KEYS = {"repo", "branch", "image", "service", "envs", "require_ci", "build_env", "build", "dockerfile", "context",
-        "check_target", "build_timeout", "workflow", "events", "previews"}
+KEYS = {"repo", "forge", "branch", "image", "service", "envs", "require_ci", "build_env", "build", "builder", "dockerfile",
+        "context", "check_target", "recipe", "build_timeout", "workflow", "events", "previews"}
 PULL_REF = re.compile(r"^refs/pull/([0-9]{1,6})/(head|merge)\Z")
 PREVIEW_TTL_HOURS = 72
 PREVIEW_ACTIVE = ("waiting-for-build", "building", "build-failed", "deploying", "live", "failed", "error")
 WORKFLOW_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,99}\.ya?ml\Z")
 INTAKE_EVENTS = ("push", "workflow_dispatch", "workflow_run")
-SERVER_KEYS = {"dockerfile", "context", "check_target", "build_timeout"}
+SERVER_KEYS = {"builder", "dockerfile", "context", "check_target", "recipe", "build_timeout"}
 LOCAL_REGISTRY = "127.0.0.1:5000"
 WAIT_WARN = 3600          # a branch head with no image after an hour: the CI build most likely failed
 MANIFEST_TYPES = ", ".join(("application/vnd.oci.image.index.v1+json", "application/vnd.oci.image.manifest.v1+json",
@@ -108,11 +106,12 @@ def validate(app: str, raw: dict, paas: dict) -> dict:
     extra = set(raw) - KEYS
     if extra:
         raise AutodeployError(f"{app}: [autodeploy] unknown keys {sorted(extra)}")
-    repo, branch, image = str(raw.get("repo", "")), str(raw.get("branch", "main")), str(raw.get("image", ""))
-    m = REPO_RE.match(repo) or PUBLIC_REPO_RE.match(repo)
-    if not m:
-        raise AutodeployError(f"{app}: autodeploy repo must look like ssh-alias:Owner/repo.git (deploy key) or "
-                              "https://github.com/Owner/repo.git (public repository)")
+    import gitrepo
+    branch, image = str(raw.get("branch", "main")), str(raw.get("image", ""))
+    try:
+        rp = gitrepo.parse(str(raw.get("repo", "")), raw.get("forge"))
+    except gitrepo.RepoError as e:
+        raise AutodeployError(f"{app}: autodeploy repo: {e}") from e
     if not BRANCH_RE.match(branch) or ".." in branch or branch.endswith((".lock", "/")):
         raise AutodeployError(f"{app}: invalid autodeploy branch {branch!r}")
     if image and not IMAGE_RE.match(image):
@@ -125,6 +124,9 @@ def validate(app: str, raw: dict, paas: dict) -> dict:
     build = str(raw.get("build", "github"))
     if build not in ("github", "server"):
         raise AutodeployError(f"{app}: autodeploy build must be \"server\" (build here) or \"github\" (CI builds)")
+    if not rp["github"] and build != "server":
+        raise AutodeployError(f"{app}: {rp['name']} is not on GitHub, so it is built on this server: set build = "
+                              "\"server\" (images from CI are accepted with GitHub's identity tokens only)")
     server = {}
     if build == "server":
         if image:
@@ -133,12 +135,15 @@ def validate(app: str, raw: dict, paas: dict) -> dict:
             raise AutodeployError(f"{app}: autodeploy require_ci waits for GitHub Actions; a server build runs its "
                                   "checks itself (check_target)")
         try:
-            server = _builder().validate(app, raw)
+            server = _builder().validate(app, raw, paas)
         except _builder().BuildError as e:
             raise AutodeployError(str(e)) from e
     elif set(raw) & SERVER_KEYS:
         raise AutodeployError(f"{app}: autodeploy {', '.join(sorted(set(raw) & SERVER_KEYS))} need build = \"server\"")
     if raw.get("previews"):
+        if not rp["github"]:
+            raise AutodeployError(f"{app}: autodeploy previews follow GitHub pull requests; {rp['name']} is on "
+                                  f"{gitrepo.FORGE_NAMES[rp['forge']]}")
         if build != "server":
             raise AutodeployError(f"{app}: autodeploy previews are built on this server: they need build = \"server\"")
         if not isinstance((paas.get("env") or {}).get("preview"), dict):
@@ -169,11 +174,12 @@ def validate(app: str, raw: dict, paas: dict) -> dict:
     if any(e in off for e in envs):
         raise AutodeployError(f"{app}: autodeploy envs include {', '.join(e for e in envs if e in off)}, switched off "
                               f"with enabled = false; drop it from envs, or switch it back on")
-    return {"repo": repo, "branch": branch, "image": image, "service": service, "envs": [str(e) for e in envs],
+    return {"repo": rp["url"], "branch": branch, "image": image, "service": service, "envs": [str(e) for e in envs],
             "source": "server" if build == "server" else "ghcr" if image else "intake", **server,
             "require_ci": bool(raw.get("require_ci", False)),
             "build_env": bool(raw.get("build_env", False)), "previews": bool(raw.get("previews", False)), **pins,
-            "github": f"{m.group(1)}/{m.group(2)}", "source_url": f"https://github.com/{m.group(1)}/{m.group(2)}"}
+            "github": rp["github"], "source_url": rp["web"], "repo_name": rp["name"], "forge": rp["forge"],
+            "git": {k: rp[k] for k in ("transport", "host", "port", "host_key", "forge", "web", "name")} | {"app": app}}
 
 
 def _sync(pctl, ctx) -> str:
@@ -239,29 +245,48 @@ def decide(rec: dict, commit: str, digest: str | None, retry: bool = False) -> s
 
 
 # ------------------------------------------------------------------------------------------------- git
-def _git_env(ctx) -> dict:
-    cfg = str(ctx.p.get("autodeploy_ssh_config") or "/root/.ssh/config")
+def _git_env(ctx, remote: dict | None = None) -> dict:
+    """git's environment: nothing from root's git config, no prompt. A repository read over SSH with the app's own
+    deploy key (gitrepo.py) gets an ssh with that key and this server's known_hosts only; an SSH alias of earlier
+    releases keeps root's SSH config."""
+    import gitrepo
+    if remote and remote.get("transport") == "ssh":
+        ssh = gitrepo.git_ssh(ctx, gitrepo.key_path(ctx, remote["app"]))
+    else:
+        cfg = str(ctx.p.get("autodeploy_ssh_config") or "/root/.ssh/config")
+        ssh = f"ssh -F {cfg} -o BatchMode=yes -o ConnectTimeout=20"
     return {"PATH": "/usr/bin:/bin", "HOME": str(ctx.state), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-            "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
-            "GIT_SSH_COMMAND": f"ssh -F {cfg} -o BatchMode=yes -o ConnectTimeout=20"}
+            "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_SSH_COMMAND": ssh}
 
 
-def _git(ctx, *args: str, timeout: int = 120) -> str:
+def _git(ctx, *args: str, timeout: int = 120, remote: dict | None = None) -> str:
+    """git, hardened. `remote` (cfg["git"]) when the command talks to the app's repository: its deploy key and host
+    key are checked first, and a failure is said as what to do."""
+    import gitrepo
     base = ["git", "-c", "core.symlinks=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never",
             "-c", "protocol.ssh.allow=always", "-c", "protocol.file.allow=always", "-c", "protocol.https.allow=always",
             "-c", "credential.helper=", "-c", "http.followRedirects=false"]
-    p = subprocess.run(base + list(args), env=_git_env(ctx), capture_output=True, text=True, timeout=timeout)
+    if remote and remote.get("transport") == "ssh":
+        try:
+            gitrepo.ready(ctx, remote)
+        except gitrepo.RepoError as e:
+            raise AutodeployError(str(e)) from e
+        if not gitrepo.key_path(ctx, remote["app"]).exists():
+            raise AutodeployError(f"{remote['app']} has no deploy key yet: pctl repo key {remote['app']} makes it, "
+                                  f"then add it to {remote.get('name') or 'the repository'} as a read-only deploy key")
+    p = subprocess.run(base + list(args), env=_git_env(ctx, remote), capture_output=True, text=True, timeout=timeout)
     if p.returncode != 0:
         verb = args[2] if args[0] == "-C" else args[0]
-        raise AutodeployError(f"git {verb} failed: {(p.stderr or p.stdout).strip()[-300:]}")
+        err = (p.stderr or p.stdout).strip()
+        raise AutodeployError(f"git {verb} failed: {gitrepo.explain(err, remote) if remote else err[-300:]}")
     return p.stdout
 
 
 def branch_head(ctx, cfg: dict) -> str:
-    out = _git(ctx, "ls-remote", "--", cfg["repo"], f"refs/heads/{cfg['branch']}")
+    out = _git(ctx, "ls-remote", "--", cfg["repo"], f"refs/heads/{cfg['branch']}", remote=cfg.get("git"))
     sha = out.split()[0] if out.strip() else ""
     if not HEX40.match(sha):
-        raise AutodeployError(f"branch {cfg['branch']} not found in {cfg['github']}")
+        raise AutodeployError(f"branch {cfg['branch']} not found in {cfg.get('repo_name') or cfg['github']}")
     return sha
 
 
@@ -273,7 +298,7 @@ def tree_of(ctx, app: str, cfg: dict, commit: str) -> tuple[str, str]:
         _git(ctx, "init", "--quiet", "--bare", str(cache))
     ref = f"refs/autodeploy/{cfg['branch']}"
     _git(ctx, "-C", str(cache), "fetch", "--quiet", "--depth=1", "--no-tags", "--", cfg["repo"],
-         f"+refs/heads/{cfg['branch']}:{ref}", timeout=300)
+         f"+refs/heads/{cfg['branch']}:{ref}", timeout=300, remote=cfg.get("git"))
     got = _git(ctx, "-C", str(cache), "rev-parse", ref).strip()
     if got != commit:                                        # moved between ls-remote and fetch: next run
         raise AutodeployError(f"{cfg['branch']} moved while fetching ({commit[:12]} -> {got[:12]}); next run takes it")
@@ -685,7 +710,7 @@ def check_app(pctl, ctx, app: str, cfg: dict, *, dry_run: bool = False, retry: b
         else:
             local, named = bring_in(ctx, app, cfg, digest, tree, creds)
             origin = f"{cfg['image']}@{digest}"
-        msg = (f"{app}: {commit[:12]} from {cfg['github']} {cfg['branch']}: {subject}\n\n"
+        msg = (f"{app}: {commit[:12]} from {cfg.get('repo_name') or cfg['github']} {cfg['branch']}: {subject}\n\n"
                f"Autodeploy-Commit: {commit}\nAutodeploy-Tree: {tree}\nAutodeploy-Image: {origin}\n")
         state_commit = commit_state(pctl, ctx, app, cfg["service"], local, msg)
         _sync(pctl, ctx)
@@ -778,7 +803,7 @@ def save_previews(pctl, ctx, app: str, recs: dict) -> dict:
 def remote_refs(ctx, cfg: dict) -> dict[str, str]:
     """Every ref of the repository with its commit, in one ls-remote."""
     out = {}
-    for line in _git(ctx, "ls-remote", "--", cfg["repo"], timeout=120).splitlines():
+    for line in _git(ctx, "ls-remote", "--", cfg["repo"], timeout=120, remote=cfg.get("git")).splitlines():
         sha, _, ref = line.partition("\t")
         if HEX40.match(sha) and ref:
             out[ref.strip()] = sha
@@ -806,7 +831,7 @@ def pull_head(ctx, app: str, cfg: dict, n: int, commit: str) -> tuple[str, str, 
         _git(ctx, "init", "--quiet", "--bare", str(cache))
     ref = f"refs/autodeploy/pr-{int(n)}"
     _git(ctx, "-C", str(cache), "fetch", "--quiet", "--depth=1", "--no-tags", "--", cfg["repo"],
-         f"+refs/pull/{int(n)}/head:{ref}", timeout=300)
+         f"+refs/pull/{int(n)}/head:{ref}", timeout=300, remote=cfg.get("git"))
     got = _git(ctx, "-C", str(cache), "rev-parse", ref).strip()
     if got != commit:
         raise AutodeployError(f"pull request #{n} moved while fetching ({commit[:12]} -> {got[:12]}); next run takes it")
@@ -1002,6 +1027,8 @@ def report(pctl, ctx, cfg: dict, rec: dict, http=None) -> None:
                 if e.get("state") in STATE_MAP and posted.get(f"{rec['app']}/{env}/{rec['commit']}", {}).get("state") != e["state"]]
         if not todo:
             return
+        if not cfg.get("github"):                  # GitHub deployments exist on GitHub only
+            return
         o, r = cfg["github"].split("/")
         jwt = integrations.github_jwt(gh)
         code, inst = http("GET", f"https://api.github.com/repos/{o}/{r}/installation",
@@ -1142,7 +1169,7 @@ def status(pctl, ctx) -> dict:
         lt = last_by_app.get(app) or {}
         if lt.get("state") == "error":                 # the latest run could not check this app
             rec = {**rec, "error": lt.get("detail")} if rec else {"state": "error", "detail": lt.get("detail")}
-        row = {"app": app, "repo": cfg.get("github"), "branch": cfg.get("branch"), "image": cfg.get("image"),
+        row = {"app": app, "repo": cfg.get("repo_name") or cfg.get("github"), "forge": cfg.get("forge"), "web": cfg.get("source_url"), "branch": cfg.get("branch"), "image": cfg.get("image"),
                "source": cfg.get("source"), "require_ci": cfg.get("require_ci"), "build_env": cfg.get("build_env"), "envs_order": cfg.get("envs"),
                "run_url": rec.get("run_url"), "actor": rec.get("actor"), "tree": rec.get("tree"), "digest": rec.get("digest"),
                **{k: rec.get(k) for k in ("state", "commit", "subject", "detail", "since", "updated", "envs", "error")}}

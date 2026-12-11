@@ -55,6 +55,9 @@ Everything else: [docs/install.md](docs/install.md).
 | | |
 |---|---|
 | **Deploys from Git** | A push reaches production by itself. The server builds the commit in a throwaway VM (or a hardened container), or takes an image from CI. Only signed desired state is accepted. |
+| **No Dockerfile needed** | Next.js, Nuxt, SvelteKit, Astro, Remix, Vite, Django, FastAPI, Flask, Go, Rust and static sites build as they are. The Dockerfile Patuvra writes is shown in full, pins every base image by digest and runs the app as an ordinary user; take it over with one command. |
+| **Any Git host** | GitHub, GitLab, Gitea, Forgejo, Codeberg, Bitbucket or your own server. Private repositories are read with a read-only key per app and a pinned host key. |
+| **Team accounts** | Invite people by email with a role (read, deploy, admin). They sign in with a passkey, single sign-on through Google Workspace, Microsoft Entra ID, Okta, Keycloak or any OpenID Connect provider, or a password and a one-time code. Every action is recorded under the person's name. |
 | **Releases that cannot break the site** | A new version must pass its health check before any visitor sees it. The switch is atomic, the proxy is not reloaded, open connections stay open. One step back to the previous release, also offline. |
 | **Previews** | Every pull request can get its own private environment and address. |
 | **Live traffic** | Requests, errors and the slowest 5% per app, from the proxy's own log: no agent, no external service. |
@@ -105,11 +108,11 @@ privately as described there.
 | Topic | Where |
 |---|---|
 | Install, remove, upgrade | [install](docs/install.md), [upgrade](docs/upgrade.md) |
-| Launch an app, push-to-deploy | [onboarding](docs/onboarding.md), [autodeploy](docs/autodeploy.md) |
+| Launch an app, push-to-deploy | [onboarding](docs/onboarding.md), [autodeploy](docs/autodeploy.md), [builds without a Dockerfile](docs/recipes.md), [repositories on any Git host](docs/repositories.md) |
 | Ready-made apps, Compose import | [catalog](docs/catalog.md), [compose import](docs/compose-import.md) |
 | Domains, tunnel, direct HTTPS | [domains](docs/domains.md), [network](docs/network.md) |
-| Signing in to Bridge | [access](docs/access.md) |
-| Databases and caches | [services](docs/services.md) |
+| Signing in to Bridge, team accounts | [access](docs/access.md), [team accounts and single sign-on](docs/team.md) |
+| Databases and caches, rollbacks and your data | [services](docs/services.md), [rollbacks](docs/rollback.md) |
 | Backups and restore | [backup and restore](docs/runbooks/backup-restore.md), [vault](docs/vault.md) |
 | Alerts on your phone | [notifications](docs/notifications.md) |
 | When something breaks | [troubleshooting](docs/runbooks/troubleshooting.md), [incidents](docs/runbooks/incident.md), [situation](docs/situation.md) |
@@ -120,7 +123,7 @@ privately as described there.
 ## Limits today
 
 - One server, Ubuntu 24.04 or Debian 12 on x86_64.
-- Pre-release (0.16.4): the interfaces in [docs/interfaces.md](docs/interfaces.md) are kept stable, everything
+- Pre-release (0.17.0): the interfaces in [docs/interfaces.md](docs/interfaces.md) are kept stable, everything
   else may change before 1.0.
 - With direct HTTPS alone, wildcard routes are not served ([docs/network.md](docs/network.md)).
 
@@ -138,7 +141,7 @@ pctl/        control plane (Python standard library only): CLI, reconcile, deplo
 console/     Bridge web console (no build step, no third-party JavaScript)
 edge/        proxy (Caddy) compose file
 host/        bootstrap, systemd units, maintenance, checkpoints, benchmarks
-templates/   app scaffolding (Dockerfiles, CI workflow)
+templates/   CI workflow and the ready-made app catalog
 examples/    a sample desired-state repository
 poc/         disposable test VM and sample apps
 tests/       unit, acceptance, browser, reliability (fault injection), realistic workloads

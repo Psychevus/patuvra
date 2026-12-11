@@ -121,6 +121,12 @@ first_app() {
   curl -fsS -H "Host: $APP_HOST" http://127.0.0.1:8080/ | seen -q '"version": "v1"'
 }
 
+footprint() {   # the platform's own memory with one app, measured the same way on every run (tools/bench/footprint.py)
+  python3 -I "$P/tools/bench/footprint.py" --label "fresh install, one app, $(. /etc/os-release; echo "$ID $VERSION_ID")" \
+    --out "$OUT/footprint.json" >/dev/null
+  cat "$OUT/footprint.json"
+}
+
 # ---------------------------------------------------------------- direct HTTPS
 ingress_plan() {
   local p; p=$(pctl ingress); echo "$p"
@@ -548,6 +554,7 @@ step "setup --apply: repository, signing key, registry" setup_apply
 step "installer --finish switches automation on"    finish
 step "guide after setup"                            guide_after_setup
 step "first app from a signed commit"               first_app
+step "footprint with one app (measured, not judged)" footprint
 step "ingress plan"                                 ingress_plan
 step "ingress --apply (own CA)"                     ingress_apply
 step "ingress serves HTTPS and redirects HTTP"      https_served

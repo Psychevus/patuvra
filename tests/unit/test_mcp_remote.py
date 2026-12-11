@@ -351,7 +351,7 @@ class Front(unittest.TestCase):
         from http.server import ThreadingHTTPServer
         seen = []
 
-        def call(req):
+        def call(req, conn=None):
             seen.append(req["path"])
             return 401, b"{}", {"type": "application/json", "headers": {"WWW-Authenticate": "Bearer x", "X-Evil": "1",
                                                                          "Location": "a\r\nSet-Cookie: x=1"}}

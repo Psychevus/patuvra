@@ -112,8 +112,8 @@ CONSOLE_NAME=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); impor
 # ------------------------------------------------------------------ finish
 if [[ $MODE == finish ]]; then
   [[ -f $CONF ]] || die "$CONF does not exist: run the install first"
-  grep -qE '^domain = "example\.com"' "$CONF" && die "$CONF still has the example domain: set domain = \"...\" first"
-  grep -qE '^repo_url = ".*[:/]OWNER/' "$CONF" && die "$CONF still has the example state repository: set repo_url first (Readiness: signing)"
+  grep -qE '^domain = "example\.com"' "$CONF" && die "the platform domain is still example.com: put yours in $CONF (domain = \"your-domain.tld\"), then run this again"
+  grep -qE '^repo_url = ".*[:/]OWNER/' "$CONF" && die "desired state has no repository yet. Set it up first:  sudo pctl setup   (shows the plan; then --apply)"
   step "Switching automation on"
   PAAS_MODE=production PAAS_ENABLE_TIMERS=1 PAAS_ENABLE_CONSOLE=1 PAAS_MANAGE_UFW=0 "$HERE/host/bootstrap.sh"
   say; /usr/local/sbin/pctl status || true
@@ -238,7 +238,8 @@ $PRODUCT_NAME is installed. Nothing is deployed yet and automation is still off.
    (a Cloudflare Tunnel, or direct HTTPS with `sudo pctl ingress`), automation, a first app, backups.
      pctl readiness           the stricter list: what production still lacks
      pctl doctor              anything that needs attention, with the reason and the next step
-3. When the state repository is set:  sudo ./install.sh --finish     (switches automation on)
+3. When the state repository is set, switch automation on:
+     cd $HERE && sudo ./install.sh --finish
 
 Upgrade later:                sudo ./install.sh --upgrade   (newest signed release; goes back by itself if it fails)
 Remove everything again:      sudo host/uninstall.sh        (keeps your data unless --purge-data)

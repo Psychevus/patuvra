@@ -1,6 +1,8 @@
 [Unit]
 Description=PaaS route address watcher (re-addresses live routes when Docker restarts a container)
-Requires=docker.service
+# Wants, not Requires: a stop of docker would stop this watcher too, and a start of docker would not bring it
+# back (measured in the release gate: routes stayed stale after `systemctl stop docker`). It reconnects by itself.
+Wants=docker.service
 After=docker.service
 
 [Service]

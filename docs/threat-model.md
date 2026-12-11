@@ -36,10 +36,10 @@ Internet | Cloudflare edge | tunnel | Caddy | app network | container | kernel/h
 | 9 | Secret leakage via env/inspect/logs/Git/AI output | files on tmpfs only, 0400, mapped uid; never env; redaction in pctl/MCP output | T03, T15, T20 |
 | 10 | Secrets lost on reboot -> outage | `ExecStartPre=pctl secrets-restore` before dockerd | reboot test |
 | 11 | Bad release takes site down | health gate + proxy verification + no retry of failed releases + auto-rollback on crash loop | T04-T06, T13 |
-| 12 | AI agent performs destructive action | MCP mutations need operator flag + explicit confirm; roadmap: non-root operator user, sudo allow-list, deny hooks | T20 (partial) |
+| 12 | AI agent performs destructive action | agents run as their own account with the read role (sudo rule for `pctl` only); MCP mutations only create a request a person confirms; one role table decides before anything runs (roles.py) | T26, T32, test_roles |
 | 13 | Backup theft | restic encryption; host keys excluded; offline recovery identity | T16 |
 | 14 | Ransomware deletes backups | append-only server (PoC) / R2 bucket lock + token without config rights (prod) | T16 |
-| 15 | Supply chain of the platform itself | Docker repo key fingerprint pinned; restic SHA256 pinned (GPG-verified once); images pinned by digest; pctl has zero third-party deps | bootstrap |
+| 15 | Supply chain of the platform itself | releases are signed tags checked against keys the server already trusts; every image pinned by digest, restic and age by SHA-256, Docker's repository key by fingerprint; the SBOM lists every pin (a test fails on a pin it does not know); release files are reproducible from the tag and signed (docs/release-keys.md); key rotation through two releases, a standby key for compromise | test_release_signing, test_upgrade, release gate |
 | 16 | Drift / manual tampering | reconcile converges; `pctl drift` + `pctl audit` (unmanaged containers, public ports) | T18 |
 
 ## Remote MCP (0.16)
@@ -81,6 +81,17 @@ Internet | Cloudflare edge | tunnel | Caddy | app network | container | kernel/h
 8. **Cloudflare is a hard dependency** for DNS and ingress (documented break-glass direct mode).
 9. **Provider has guest access.** qemu-guest-agent runs without RPC restrictions; the provider
    (and anyone who compromises the provider panel) can execute commands in the VM.
+
+## Review #3 (2026-12-11): the root broker and who may run what
+
+Scope: the console's front/broker split, every authorization path of the broker (loopback, tunnel, WireGuard,
+web sign-in, remote MCP), and the role checks of every `pctl` command and action.
+
+| ID | Sev | Finding | Fix (verified by) |
+|---|---|---|---|
+| R3-1 | high | The broker took the listener (`via`) and the WireGuard peer address from the front's request. The front parses HTTP from the internet and is the process the split exists to contain: had it been taken over, it could have said that a request came from an admin's WireGuard device and received an admin session, or presented a tunnel request as one from SSH. | The front now passes the visitor's connection itself (SCM_RIGHTS). The broker reads the listener and the peer address from the kernel (`console.origin_of`) and refuses a request from the front without one. The front cannot open INET sockets (`RestrictAddressFamilies=AF_UNIX`), and the WireGuard listener is bound to the interface, so these values cannot be made up. (`tests/unit/test_broker_origin.py`: real sockets, a forged device claim gets 403, a real device connection gets its session, end to end through the front) |
+| R3-2 | medium | Role checks for actions and flags lived inside each command. `pctl mcp` treated an unknown subcommand as read. A new action could ship without a check. | One table decides before any command runs: `pctl.required_role` with `ACTION_ROLE` and `MCP_ROLE`. Anything not listed needs admin. The commands keep their own checks as a second line. (`tests/unit/test_roles.py` resolves every command and action of the real parser against the full list of what read and deploy may do) |
+| R3-3 | low | The local registry (127.0.0.1:5000) has no authentication, so any local account can read app images and push blobs. Deploys are pinned by digest, so a push cannot change what runs. | Open: limit the registry port to root and the intake's user with an nftables owner match, after a build-VM and intake test round on a real host. |
 
 ## Independent review (2026-12-01) and fixes
 A read-only reviewer audited commit 3461c3e. All findings were confirmed against the code and

@@ -205,12 +205,16 @@ T16() { docker inspect poc-rest >/dev/null 2>&1 || docker run -d --name poc-rest
   rm -f "$mp"/a "$mp"/b "$mp"/c; local lost; lost=$(get hello.poc.test /files | jq -c .)
   (set -a; . /etc/paas/backup.env; restic restore latest --tag paas --include "$mp" --target / -q)
   local after; after=$(get hello.poc.test /files | jq -c .)
-  local n0 n1 ao
+  local n0 n1 ao fo locks
   n0=$( (set -a; . /etc/paas/backup.env; restic snapshots --tag paas --json) | jq length)
-  ao=$( (set -a; . /etc/paas/backup.env; restic forget latest --tag paas 2>&1) | grep -m1 -oE '403 Forbidden|denied' )
+  # restic's whole answer first, then grep: a reader that leaves early (grep -m1) kills restic with SIGPIPE
+  # while it holds the exclusive lock of forget, and that lock then blocks every later restic command
+  fo=$( (set -a; . /etc/paas/backup.env; restic forget latest --tag paas 2>&1) || true)
+  ao=$(grep -m1 -oE '403 Forbidden|denied' <<<"$fo")
   n1=$( (set -a; . /etc/paas/backup.env; restic snapshots --tag paas --json) | jq length)
-  check T16 "backup $b in $((t1 - t0)) ms; restore-test $rt; verify=$vf; data loss $lost -> restored identical=$([[ $before == "$after" ]] && echo yes); delete with backup credential: '$ao', snapshots $n0 -> $n1" \
-    bash -c "[[ '$before' == '$after' && '$lost' == '{}' && $vf == true && '$rt' == *'\"ok\":true'* && '$ao' == '403 Forbidden' && $n0 == $n1 ]]"; }
+  locks=$( (set -a; . /etc/paas/backup.env; restic list locks --no-lock) | wc -l)
+  check T16 "backup $b in $((t1 - t0)) ms; restore-test $rt; verify=$vf; data loss $lost -> restored identical=$([[ $before == "$after" ]] && echo yes); delete with backup credential: '$ao', snapshots ${n0:-none} -> ${n1:-none}, locks left $locks" \
+    bash -c "[[ '$before' == '$after' && '$lost' == '{}' && $vf == true && '$rt' == *'\"ok\":true'* && '$ao' == '403 Forbidden' && '$n0' -ge 1 && '$n0' == '$n1' && $locks == 0 ]]"; }
 
 T17() { # registry outage: rollback still works (images local); new image fails cleanly
   # production never builds: v4 comes from the loopback registry (pushed by the VM-built seed)
@@ -542,7 +546,7 @@ T33() { # CLI reliability + intelligence
   iv=$(pctl validate demo --repo "$tmp/patuvra" >/dev/null 2>&1; echo $?)
   rm -rf "$tmp"
   check T33 "help=$h unknown=$u json=$j doctor=$d explain=$e dryrun-unchanged=$dr diff-changes=$df signals-releases=$sg init=$it generated-manifest-valid=$iv" \
-    bash -c "[[ $h == 0 && $u == 2 && $j == ok && $d == ok && $e != none && $e != unknown && $dr == yes && $sg -ge 1 && $it == nextjs:4 && $iv == 0 ]]"; }
+    bash -c "[[ $h == 0 && $u == 2 && $j == ok && $d == ok && $e != none && $e != unknown && $dr == yes && $sg -ge 1 && $it == nextjs:5 && $iv == 0 ]]"; }
 
 T34() { # zero-reload release switches: a rollback and a roll-forward swap per-route files, never reload
   # the proxy; keep-alive clients (like cloudflared) and new connections see no resets and no 502s
@@ -556,6 +560,56 @@ T34() { # zero-reload release switches: a rollback and a roll-forward swap per-r
   check T34 "live routing=$lv; 2 release switches under load -> proxy reloads=$n; keep-alive $(jq -c '{requests,errors,resets}' "$OUT/t34k.json"); new connections $(jq -c '{requests,errors,resets}' "$OUT/t34n.json")" \
     bash -c "[[ $lv == 1 && $n == 0 && $(jq '.errors + (.resets // 0)' "$OUT/t34k.json") == 0 && $(jq '.errors + (.resets // 0)' "$OUT/t34n.json") == 0 ]]"; }
 
+T37() { # the broker believes the kernel, not the front: a front that lies about where a request came from gets nothing
+  if ! systemctl is-enabled -q paas-console.socket 2>/dev/null; then pass T37 "console not enabled on this host (skipped)"; return; fi
+  systemctl start paas-console-broker.socket >/dev/null 2>&1
+  local probe='import json, socket, sys
+def ask(marker, fds):
+    s = socket.socket(socket.AF_UNIX); s.settimeout(10); s.connect("/run/paas-console/broker.sock")
+    socket.send_fds(s, [marker], fds) if fds else s.sendall(marker)
+    req = {"method": "POST", "path": "/api/session/access", "query": {}, "headers": {"Host": "127.0.0.1:7070"},
+           "cf": False, "body": "", "via": "wg", "peer": "10.66.0.2"}
+    d = json.dumps(req).encode(); s.sendall(len(d).to_bytes(4, "big") + d)
+    buf = b""
+    while True:
+        c = s.recv(65536)
+        if not c: break
+        buf += c
+    return json.loads(buf[4:]) if len(buf) > 4 else {"code": "closed"}
+a, b = socket.socketpair()
+for name, marker, fds in (("nofd", b"-", []), ("ownsocket", b"F", [a.fileno()])):
+    r = ask(marker, fds); print(name + "=" + str(r.get("code")) + ("_unverifiable" if "not verifiable" in str(r.get("body")) else ""))'
+  local out; out=$(setpriv --reuid=paas-console --regid=paas-console --clear-groups python3 -I -c "$probe" 2>&1 | tr '\n' ' '; true)
+  check T37 "as the front's user, claiming an admin device over WireGuard: $out" \
+    bash -c "[[ '$out' == *'nofd=403_unverifiable'* && '$out' == *'ownsocket=403_unverifiable'* ]]"; }
+
+T38() { # a rollback is held when the database changed since the target release ran (docs/rollback.md)
+  local r=() s=t38pg url proj PG r1 r2 x
+  docker rm -f paas-svc-$s >/dev/null 2>&1; docker network rm paas-svc-$s >/dev/null 2>&1
+  docker volume rm paas-svc-$s-data >/dev/null 2>&1; rm -rf /var/lib/paas/services/$s /etc/paas/services/$s
+  pctl service create postgres $s --memory 160m >/dev/null 2>&1
+  commit "t38: bound to t38pg" bash -c "mkdir -p apps/t38 && sed 's/APP_NAME: other/APP_NAME: t38/' apps/other/compose.yaml > apps/t38/compose.yaml && printf 'name = \"t38\"\nroute_service = \"web\"\nport = 8080\nhealth_path = \"/healthz\"\n[env.production]\nhosts = [\"t38.poc.test\"]\n[bindings.DATABASE_URL]\nservice = \"$s\"\nkind = \"postgres\"\n' > apps/t38/paas.toml"
+  pctl reconcile >/dev/null 2>&1; r1=$(active_rel t38 production)
+  proj=$(jq -r .project /var/lib/paas/apps/t38/production/active.json 2>/dev/null); url=$(cat "/run/paas/secrets/$proj/DATABASE_URL" 2>/dev/null)
+  PG=$(docker inspect -f '{{.Config.Image}}' paas-svc-$s)
+  r+=("recorded=$(jq -r --arg r "$r1" 'select(.release == $r and .result == "active" and .data != null) | .data | keys | join(",")' /var/lib/paas/apps/t38/production/history.jsonl 2>/dev/null | tail -1)")
+  # the next release ships a migration: a new table and a ledger row, as a migration tool would leave them
+  docker run --rm -i --network paas-svc-$s --user 70 --entrypoint psql "$PG" -X -q -At "$url" \
+    -c "CREATE TABLE widgets(id int primary key); CREATE TABLE schema_migrations(version text primary key); INSERT INTO schema_migrations VALUES ('20261211_widgets');" >/dev/null 2>&1
+  commit "t38: second release" sed -i 's/APP_NAME: t38/APP_NAME: t38-two/' apps/t38/compose.yaml
+  pctl reconcile >/dev/null 2>&1; r2=$(active_rel t38 production)
+  r+=("released=$([[ -n $r1 && -n $r2 && $r1 != "$r2" ]] && echo yes || echo no)")
+  x=$(pctl rollback t38 production --dry-run 2>&1); r+=("dryrun=$([[ $x == *'CHANGED since that release ran'* ]] && echo warns || echo silent)")
+  x=$(pctl rollback t38 production 2>&1); r+=("plain=$([[ $x == *'--schema-changed-ok'* && $(active_rel t38 production) == "$r2" ]] && echo held || echo NOT_HELD)")
+  r+=("event=$(grep -c '"rollback.schema"' /var/lib/paas/events.jsonl)")
+  pctl rollback t38 production --schema-changed-ok >/dev/null 2>&1; r+=("decided=$([[ $(active_rel t38 production) == "$r1" ]] && echo back || echo stayed)")
+  commit "remove t38" git rm -rq apps/t38; pctl reconcile >/dev/null 2>&1
+  pctl destroy t38 production --yes >/dev/null 2>&1
+  pctl service backup $s >/dev/null 2>&1                    # a purge needs a fresh backup (deletion protection)
+  pctl service delete $s --confirm $s --purge >/dev/null 2>&1
+  r+=("cleaned=$(( $(docker volume ls -q | grep -c "paas-svc-$s") + $(ls -d /etc/paas/services/$s 2>/dev/null | wc -l) ))")
+  check T38 "${r[*]}" bash -c "[[ '${r[*]}' == 'recorded=DATABASE_URL released=yes dryrun=warns plain=held event='[1-9]*' decided=back cleaned=0' ]]"; }
+
 # Background timers would act on the platform while these tests break it on purpose: pause the
 # active ones for the run (and let a job already running finish), then start them again on exit.
 PAUSED=$(systemctl list-units 'paas-*.timer' --state=active --plain --no-legend 2>/dev/null | awk '{print $1}' | xargs)
@@ -566,6 +620,6 @@ if [[ -n $PAUSED ]]; then
   trap resume_timers EXIT; trap 'exit 130' INT TERM
 fi
 
-for t in T01 T02 T03 T04 T05 T06 T07 T08 T09 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21 T22 T23 T24 T25 T26 T27 T28 T29 T30 T31 T32 T33 T34 T35 T36; do run "$t"; done
+for t in T01 T02 T03 T04 T05 T06 T07 T08 T09 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21 T22 T23 T24 T25 T26 T27 T28 T29 T30 T31 T32 T33 T34 T35 T36 T37 T38; do run "$t"; done
 echo "=== $( [[ $FAILS == 0 ]] && echo ALL PASSED || echo "$FAILS FAILED") ==="
 exit $((FAILS > 0))

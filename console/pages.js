@@ -241,31 +241,63 @@ function catalogSection() {
     h("p", { class: "muted" }, "Reviewed images, pinned by digest. Fetch copies one into this server's registry and checks every part; it then runs from here, private until you publish it."),
     d ? h("div", { class: "catalog" }, d.apps.map(catalogCard)) : h("div", { class: "panel", style: "padding:16px" }, h("div", { class: "skeleton" }))];
 }
+const isSsh = (u) => /^(ssh:\/\/|[A-Za-z0-9_][A-Za-z0-9._-]*@[^:/\s]+:)/.test(u);
 function repoSource() {
-  const url = h("input", { class: "input", value: W.url, placeholder: "https://github.com/owner/repository", "aria-label": "Repository URL", spellcheck: "false", autocomplete: "off" });
+  const url = h("input", { class: "input", value: W.url, placeholder: "https://gitlab.com/group/app  or  git@github.com:owner/app.git", "aria-label": "Repository address", spellcheck: "false", autocomplete: "off" });
   const ref = h("input", { class: "input", value: W.ref, placeholder: "default branch", "aria-label": "Branch or tag", spellcheck: "false" });
   const sub = h("input", { class: "input", value: W.subdir, placeholder: "repository root", "aria-label": "Sub-directory", spellcheck: "false" });
-  const run = h("button", { class: "btn primary", disabled: W.busy || !isAdmin(), title: isAdmin() ? null : needAdmin }, W.busy ? "Reading the repository…" : "Analyse");
-  const ghConnected = IG.data && IG.data.providers.find((p) => p.id === "github" && p.connected);
-  run.addEventListener("click", async () => {
-    W.url = url.value.trim(); W.ref = ref.value.trim(); W.subdir = sub.value.trim(); W.busy = true; W.error = null; render();
+  const app = h("input", { class: "input", value: W.app || "", placeholder: "shop", "aria-label": "App name", spellcheck: "false", autocomplete: "off" });
+  const ssh = isSsh(W.url);
+  const appField = h("div", { class: "field", hidden: !ssh || null }, h("label", null, "App name ", h("small", null, "its deploy key is made for this name")), app);
+  // the name follows the address until a person types one of their own
+  let named = !!W.app;
+  app.addEventListener("input", () => { named = !!app.value.trim(); });
+  url.addEventListener("input", () => { appField.hidden = !isSsh(url.value.trim()); if (!named) app.value = suggestName(url.value.trim(), sub.value.trim()); });
+  const run = h("button", { class: W.conn ? "btn" : "btn primary", disabled: W.busy || !isAdmin(), title: isAdmin() ? null : needAdmin }, W.busy ? "Reading the repository…" : "Analyse");
+  const go = async (fingerprint) => {
+    W.url = url.value.trim(); W.ref = ref.value.trim(); W.subdir = sub.value.trim(); W.app = app.value.trim();
+    W.busy = true; W.error = null; render();
     try {
-      const source = W.url.startsWith("/") ? { type: "path", path: W.url } : { type: "url", url: W.url, ref: W.ref, subdir: W.subdir };   // paths: test VM only
+      if (isSsh(W.url)) {          // a private repository: the app's deploy key, and a host key this server trusts
+        W.conn = await api("/api/repo/connect", { method: "POST", body: JSON.stringify({ app: W.app, url: W.url, ...(fingerprint ? { fingerprint } : {}) }) });
+        if (W.conn.state !== "ok") { W.busy = false; render(); return; }
+      } else W.conn = null;
+      const source = W.url.startsWith("/") ? { type: "path", path: W.url } : { type: "url", url: W.url, ref: W.ref, subdir: W.subdir, ...(isSsh(W.url) ? { app: W.app } : {}) };   // paths: test VM only
       W.analysis = await api("/api/onboarding/analyze", { method: "POST", body: JSON.stringify({ source }) });
-      W.opts = { name: suggestName(W.url, W.subdir), environments: ["production"], memory: W.analysis.sizing.memory };
-      W.step = 1;
+      W.opts = { name: isSsh(W.url) ? W.app : suggestName(W.url, W.subdir), environments: ["production"], memory: W.analysis.sizing.memory };
+      W.step = 1; W.conn = null;
     } catch (e) { W.error = e.hint || e.message; }
     W.busy = false; render();
-  });
+  };
+  run.addEventListener("click", () => go());
   url.addEventListener("keydown", (e) => { if (e.key === "Enter") run.click(); });
   setTimeout(() => url.focus(), 0);
   return [h("div", { class: "panel pad" },
-    h("div", { class: "field" }, h("label", null, "Public repository"), url),
+    h("div", { class: "field" }, h("label", null, "Repository address ", h("small", null, "GitHub, GitLab, Gitea, Forgejo, Codeberg, Bitbucket or your own Git server")), url),
+    appField,
     h("div", { class: "row2" }, h("div", { class: "field" }, h("label", null, "Branch or tag ", h("small", null, "optional")), ref),
       h("div", { class: "field" }, h("label", null, "Sub-directory ", h("small", null, "for monorepos")), sub)),
+    W.conn ? connectPanel(W.conn, go) : null,
     h("div", { class: "actions" }, run)),
-    h("div", { class: "aside" }, icon("shield"), h("div", null, h("b", null, "Private repositories"), h("p", null, ghConnected ? "GitHub is connected: private repositories appear here once installed." : "Connect GitHub with a read-only app in Integrations to import private repositories."),
-      ghConnected ? null : h("a", { href: "#/integrations" }, "Open Integrations")))];
+    h("div", { class: "aside" }, icon("shield"), h("div", null, h("b", null, "Private repositories"),
+      h("p", null, "Give the SSH address (git@host:owner/app.git). This server makes a deploy key for the app; you add it to the repository with read access only. The private half never leaves this server.")))];
+}
+function connectPanel(c, go) {
+  if (c.state === "host") return h("div", { class: "aside warn" }, icon("alert"), h("div", null,
+    h("b", null, `This server does not know ${c.host_key} yet`),
+    h("p", null, "Compare its key with the fingerprint its admin publishes (for your own server: ssh-keygen -lf on its host key). Trust it only if they match."),
+    h("ul", { class: "fps" }, c.keys.map((k) => h("li", null, h("code", null, k.fingerprint), h("small", null, ` ${k.type}`),
+      h("button", { class: "btn", onclick: () => go(k.fingerprint) }, "It matches: trust it"))))));
+  if (c.state === "key") return h("div", { class: "aside" }, icon("key"), h("div", null,
+    h("b", null, `Add ${W.app}'s deploy key to ${c.repo.name}`),
+    h("p", null, c.key.how),
+    h("pre", { class: "code keyline" }, c.key.public_key),
+    h("div", { class: "actions" },
+      h("button", { class: "btn ghost", onclick: () => navigator.clipboard && navigator.clipboard.writeText(c.key.public_key).then(() => toast("ok", "Copied", "the public key")) }, icon("copy"), "Copy"),
+      c.key.add_url ? h("a", { class: "btn", href: c.key.add_url, target: "_blank", rel: "noopener noreferrer" }, "Open deploy keys") : null,
+      h("button", { class: "btn primary", onclick: () => go() }, "Check again")),
+    h("small", { class: "muted" }, `Fingerprint ${c.key.fingerprint}. Not readable yet: ${c.error}`)));
+  return null;
 }
 const suggestName = (url, sub) => ((sub || "").split("/").filter(Boolean).pop() || (url.split("/").pop() || "app").replace(/\.git$/, "")).toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^[^a-z]+/, "").slice(0, 31) || "app";
 const KIND = { secret: ["Secrets", "bad", "Encrypted, delivered as files in /run/secrets"], config: ["Configuration", "", "Plain values"],
@@ -332,7 +364,11 @@ function stageConfigure() {
     return h("label", { class: "check" }, r, h("span", null, text)); };
   const how = bs ? h("div", { class: "field" }, h("label", null, "How it is built"),
     h("div", { class: "checks" }, radio("server", `On this server, from every push to ${bs.branch}`, !sb.ok), radio("ci", "By GitHub Actions")),
-    h("small", { class: "why" }, sb.ok ? `No CI and no keys: ${sb.why}. Each push to ${bs.branch} is built and deployed by itself.` : `Not on this server: ${sb.why}.`)) : null;
+    h("small", { class: "why" }, sb.ok ? `No CI and no keys: ${sb.why}. Each push to ${bs.branch} is built and deployed by itself.` : `Not on this server: ${sb.why}.`),
+    bs.builder === "recipe" && a.recipe && !a.recipe.error ? h("details", { class: "file" },
+      h("summary", null, `No Dockerfile needed: built with the ${a.recipe.label} recipe`),
+      h("p", { class: "muted" }, `Read from ${a.recipe.evidence.join(", ")}. Every base image is pinned by digest; the app runs as an ordinary user with files it cannot change.`),
+      h("pre", null, a.recipe.dockerfile)) : null) : null;
   const ownerField = !bs || o.build === "ci" ? h("div", { class: "field" }, h("label", null, "Image owner"), owner) : h("div");
   return [h("div", { class: "panel pad" },
     h("div", { class: "row2" }, h("div", { class: "field" }, h("label", null, "App name"), name), ownerField),
@@ -468,7 +504,7 @@ function cxSource() {
   const count = h("small", { class: "cx-count" });
   const sample = h("button", { class: "btn ghost", type: "button", onclick: () => { ta.value = CX_SAMPLE; IM.file = ""; sync(); ta.focus(); } }, "Show an example");
   const name = h("input", { class: "input", value: IM.name || "", placeholder: "from the file name or the first service", "aria-label": "App name", spellcheck: "false", autocomplete: "off" });
-  const run = h("button", { class: "btn primary", disabled: !isAdmin() || !IM.text.trim() || null, title: isAdmin() ? null : needAdmin }, "Read the file");
+  const run = h("button", { class: W.conn ? "btn" : "btn primary", disabled: !isAdmin() || !IM.text.trim() || null, title: isAdmin() ? null : needAdmin }, "Read the file");
   const sync = () => { IM.text = ta.value; const n = new Blob([IM.text]).size; count.textContent = n ? `${fmtBytes(n)} of 64 KB` : "";
     count.className = `cx-count ${n > 65536 ? "over" : ""}`; run.disabled = !isAdmin() || !IM.text.trim() || n > 65536; sample.hidden = !!IM.text; };
   ta.addEventListener("input", sync);

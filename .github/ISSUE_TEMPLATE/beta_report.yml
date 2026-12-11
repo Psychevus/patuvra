@@ -1,0 +1,56 @@
+name: Beta report
+description: You installed or used Patuvra on your own server (docs/beta.md)
+labels: [beta]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for testing. **Security problems do not belong here**: report them privately (SECURITY.md).
+        `pctl report` leaves out names and addresses; read what you paste anyway.
+  - type: textarea
+    id: report
+    attributes:
+      label: Output of `sudo pctl report`
+      render: json
+    validations:
+      required: true
+  - type: input
+    id: provider
+    attributes:
+      label: Provider and plan
+      description: The kind of server, e.g. "a 4 GB cloud VPS", "Proxmox at home". Naming the provider helps; it is optional.
+  - type: checkboxes
+    id: scenarios
+    attributes:
+      label: Scenarios you did on this server
+      options:
+        - label: 1. Installed on a fresh server with the one-command installer
+        - label: 2. Deployed a ready-made app, a repository with a Dockerfile, and one without
+        - label: 3. Connected a private repository (GitLab, Gitea or GitHub) and pushed a change
+        - label: 4. Added PostgreSQL, deployed a schema change, tried a rollback
+        - label: 5. Invited a second person; signed in with a passkey
+        - label: 6. Rebooted; every app came back
+        - label: 7. Backed up and restored (a volume, or pctl service drill)
+        - label: 8. Upgraded to a newer release
+  - type: textarea
+    id: what
+    attributes:
+      label: What went wrong, or was confusing
+      description: Each problem with what you did, what you expected and what happened. "Nothing" is a useful answer too.
+    validations:
+      required: true
+  - type: dropdown
+    id: severity
+    attributes:
+      label: The worst problem was
+      options:
+        - nothing went wrong
+        - cosmetic or confusing
+        - a step failed but there was a way around it
+        - a step failed with no way around it, or data was at risk
+    validations:
+      required: true
+  - type: input
+    id: days
+    attributes:
+      label: Days the server has run Patuvra with a real app (0 if none)

@@ -41,6 +41,8 @@ STATIC = {"/": ("index.html", "text/html; charset=utf-8"),
           "/ask.js": ("ask.js", "text/javascript; charset=utf-8"),
           "/app.css": ("app.css", "text/css; charset=utf-8"),
           "/icon.svg": ("icon.svg", "image/svg+xml"),
+          "/people.js": ("people.js", "text/javascript; charset=utf-8"),
+          "/sso/callback": ("index.html", "text/html; charset=utf-8"),          # single sign-on comes back here
           "/bridge-sans.woff2": ("bridge-sans.woff2", "font/woff2")}   # Inter, OFL (bridge-sans.OFL.txt)
 # form-action allows exactly one target: the GitHub App manifest flow posts a form to github.com
 CSP = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; "
@@ -54,7 +56,7 @@ def token_file(run_dir: Path) -> Path:
 
 
 def mint_token(run_dir: Path, role: str, ttl: int = TOKEN_TTL, email: str | None = None,
-               device: str | None = None, web: bool = False) -> str:
+               device: str | None = None, web: bool = False, user: str | None = None) -> str:
     assert role in ("read", "deploy", "admin")
     import fcntl
     path = token_file(run_dir)
@@ -67,13 +69,15 @@ def mint_token(run_dir: Path, role: str, ttl: int = TOKEN_TTL, email: str | None
             data = {k: v for k, v in json.loads(path.read_text()).items() if v["exp"] > time.time()}
         if email or device:   # reuse a live session for the same identity and role instead of piling up tokens (BR-08)
             for k, v in data.items():
-                if (v.get("email"), v.get("device")) == (email, device) and v["role"] == role and v["exp"] - time.time() > 600:
+                if (v.get("email"), v.get("device"), v.get("user")) == (email, device, user) and v["role"] == role \
+                        and v["exp"] - time.time() > 600:
                     return k
         tok = secrets.token_urlsafe(32)
         tid = secrets.token_hex(4)
         data[tok] = {"role": role, "exp": time.time() + ttl, "id": tid, "created": int(time.time()),
                      **({"email": email} if email else {}),
-                     **({"device": device} if device else {}), **({"web": True} if web else {})}
+                     **({"device": device} if device else {}), **({"web": True} if web else {}),
+                     **({"user": user} if user else {})}
         tmp = path.with_name(f".tokens.{secrets.token_hex(4)}.tmp")
         tmp.write_text(json.dumps(data))
         os.chmod(tmp, 0o600)
@@ -90,7 +94,7 @@ def list_tokens(run_dir: Path) -> list[dict]:
     with contextlib.suppress(OSError, ValueError):
         return [{"id": v["id"], "role": v["role"], "email": v.get("email"), "device": v.get("device"),
                  "web": bool(v.get("web")), "expires": int(v["exp"]), "created": v.get("created"),
-                 "via": session_via(v)}
+                 "via": session_via(v), "user": v.get("user") or ("owner" if v.get("web") else None)}
                 for v in json.loads(token_file(run_dir).read_text()).values() if v["exp"] > time.time()]
     return []
 
@@ -311,7 +315,8 @@ class Api:
             raise self.p.PctlError("type the app/environment to confirm")
         with self.p.locked(ctx, blocking=False):
             ctx.actor = who
-            return {"result": self.p.rollback(ctx, app, env, body.get("to") or None, reason="console")}
+            return {"result": self.p.rollback(ctx, app, env, body.get("to") or None, reason="console",
+                                              schema_changed_ok=bool(body.get("schema_changed_ok")))}
 
     # ------------------------------------------------------------ Ask Bridge (pctl/ask.py)
     def _ask(self):
@@ -555,6 +560,26 @@ class Api:
         ig = self._ig()
         return ig.connect(self.p, ctx, "github", ig.github_exchange(str(body.get("code", ""))), who)
 
+    # ------------------------------------------------------------ repositories
+    def repo_connect(self, body, who):
+        """One step of connecting a repository (admin): the app's deploy key, the host's key to compare, then a
+        read with ls-remote. Nothing about the app changes until it is launched."""
+        import gitrepo
+        ctx = self.ctx()
+        app, url = str(body.get("app", "")), str(body.get("url", ""))
+        if not self.p.NAME_RE.match(app):
+            raise self.p.PctlError("app name: lowercase letters, digits and '-', starting with a letter (max 31)")
+        try:
+            r = gitrepo.inspect(ctx, app, url, body.get("fingerprint") or None)
+        except gitrepo.RepoError as e:
+            raise self.p.PctlError(str(e))
+        if r.get("key", {}).get("made"):
+            ctx.event("repo.key_made", app=app, fingerprint=r["key"]["fingerprint"], by=who)
+        if r.get("trusted"):
+            ctx.event("repo.host_trusted", host=r["trusted"]["host"], fingerprints=r["trusted"]["fingerprints"],
+                      how=r["trusted"]["how"], by=who)
+        return r
+
     # ------------------------------------------------------------ onboarding
     def ob_analyze(self, body, who):
         """Clone a public repository into a private temp dir, analyse it statically, delete it.
@@ -581,12 +606,19 @@ class Api:
             shutil.copytree(path, root, symlinks=True, ignore=shutil.ignore_patterns("node_modules", ".next", ".git"))
             src["url"] = f"path:{path}"
         elif src.get("type") == "url":
+            url, app = str(src.get("url", "")), str(src.get("app", "") or "")
             try:
-                root = ob.fetch_public_repo(str(src.get("url", "")), str(src.get("ref", "") or ""))
+                if re.match(r"^(ssh://|[A-Za-z0-9_][A-Za-z0-9._-]*@)", url):     # private: the app's deploy key
+                    if not self.p.NAME_RE.match(app):
+                        raise self.p.PctlError("a private repository needs the app's name first (its deploy key)")
+                    root = ob.fetch_private_repo(ctx, app, url, str(src.get("ref", "") or ""))
+                else:
+                    root = ob.fetch_public_repo(url, str(src.get("ref", "") or ""))
             except ob.SourceError as e:
                 raise self.p.PctlError(str(e))
         else:
-            raise self.p.PctlError("supported sources: a public https repository URL (GitHub import after connecting GitHub)")
+            raise self.p.PctlError("supported sources: a repository address (https for a public one, SSH with a deploy "
+                                   "key for a private one) or a ready-made app")
         try:
             sub = str(src.get("subdir", "") or "").strip("/")
             if sub and (not re.fullmatch(r"[\w./-]{1,200}", sub) or ".." in sub.split("/")):
@@ -597,8 +629,9 @@ class Api:
             monorepo = [str(p.parent.relative_to(root)) for p in sorted(root.glob("*/*/package.json"))[:12] + sorted(root.glob("*/package.json"))[:12]
                         if "node_modules" not in str(p)] if not (target / "package.json").exists() else []
             a = ob.analyze(target)
-            if src.get("type") == "url":            # a build on this server needs the branch and a Dockerfile
-                a["build_source"] = ob.build_source(str(src["url"]), ob.clone_branch(root), sub, a["dockerfile"])
+            if src.get("type") == "url":            # a build on this server needs the branch, and a Dockerfile or a recipe
+                a["build_source"] = ob.build_source(str(src["url"]), ob.clone_branch(root), sub, a["dockerfile"],
+                                                    a.get("recipe"), app or None)
         finally:
             ob.cleanup(root)
         if a.get("build_source"):
@@ -882,6 +915,8 @@ FORWARD_HEADERS = ("Host", "Authorization", "Cf-Access-Jwt-Assertion", "Origin",
 PASS_HEADERS = ("WWW-Authenticate", "Location", "Pragma", "Retry-After", "Allow")
 PASS_TYPES = ("application/json", "text/plain; charset=utf-8")
 BODY_MAX = {"/api/integrations/connect": 16384, "/api/onboarding/apply": 65536, "/api/ask": 24576,
+            "/api/session/passkey/finish": 16384, "/api/session/invite/accept": 16384,
+            "/api/account/passkey/finish": 16384,
             "/mcp": 65536, "/oauth/token": 8192, "/oauth/register": 8192}
 BODY_DEFAULT = 4096
 BROKER_SOCKET = "/run/paas-console/broker.sock"
@@ -889,7 +924,7 @@ BROKER_SOCKET = "/run/paas-console/broker.sock"
 # types are refused before any handler runs.
 S, D, L = str, dict, list
 BODY_SCHEMA = {
-    "/api/rollback": {"app": S, "env": S, "confirm": S, "to": S},
+    "/api/rollback": {"app": S, "env": S, "confirm": S, "to": S, "schema_changed_ok": bool},
     "/api/approve": {"app": S, "env": S, "release": S},
     "/api/preview-link": {"app": S, "env": S},
     "/api/integrations/connect": {"provider": S, "fields": D},
@@ -899,6 +934,7 @@ BODY_SCHEMA = {
     "/api/integrations/github/start": {"origin": S, "org": S},
     "/api/integrations/github/finish": {"state": S, "code": S},
     "/api/onboarding/analyze": {"source": D},
+    "/api/repo/connect": {"app": S, "url": S, "fingerprint": S},
     "/api/onboarding/propose": {"id": S, "options": D},
     "/api/onboarding/apply": {"id": S, "options": D, "secrets": D},
     "/api/onboarding/approve": {"app": S, "env": S, "release": S},
@@ -909,7 +945,26 @@ BODY_SCHEMA = {
     "/api/services/backup": {"name": S},
     "/api/services/drill": {"name": S},
     "/api/session/access": {},
-    "/api/session/login": {"password": S, "code": S},
+    "/api/session/login": {"email": S, "password": S, "code": S},
+    "/api/session/passkey/begin": {},
+    "/api/session/passkey/finish": {"id": S, "credential": D},
+    "/api/session/sso/begin": {"invite": S},
+    "/api/session/sso/finish": {"code": S, "state": S},
+    "/api/session/invite": {"token": S},
+    "/api/session/invite/accept": {"token": S, "method": S, "name": S, "password": S, "code": S, "id": S,
+                                   "credential": D, "key_name": S},
+    "/api/people/invite": {"email": S, "role": S, "days": int, "name": S},
+    "/api/people/update": {"id": S, "role": S, "active": bool},
+    "/api/people/remove": {"id": S},
+    "/api/people/reset": {"id": S, "days": int},
+    "/api/people/revoke-invite": {"id": S},
+    "/api/people/sso": {"issuer": S, "client_id": S, "client_secret": S, "label": S, "domains": L, "join_role": S,
+                        "allow_unverified_email": bool},
+    "/api/people/sso-off": {},
+    "/api/account/passkey/begin": {},
+    "/api/account/passkey/finish": {"id": S, "credential": D, "name": S},
+    "/api/account/passkey/remove": {"id": S},
+    "/api/account/password": {"current": S, "password": S},
     "/api/session/logout": {},
     "/api/sessions/revoke": {"id": S},
     "/api/autodeploy/retry": {"app": S},
@@ -930,6 +985,11 @@ BODY_SCHEMA = {
     "/api/mcp/remote": {"enabled": bool, "host": S, "role": S, "bridge": S},
 }
 LONG_FIELDS = {("/api/import/propose", "text"): 64 * 1024, ("/api/import/apply", "text"): 64 * 1024}   # a Compose file
+
+
+def teamapi_paths() -> tuple[str, ...]:
+    import teamapi
+    return teamapi.SESSION_PATHS
 
 
 def check_body(path: str, body) -> str | None:
@@ -959,8 +1019,10 @@ class Broker:
     NEEDS = {"/api/rollback": "deploy", "/api/approve": "deploy", "/api/onboarding/approve": "deploy",
              "/api/preview-link": "deploy", "/api/autodeploy/retry": "deploy", "/api/ask": "read",
              "/api/actions/confirm": "deploy", "/api/actions/dismiss": "deploy",
-             "/api/mcp/decide": "read", "/api/mcp/revoke": "deploy"}   # decide: approving needs deploy (mcpremote)                               # else admin
-    GET_NEEDS = {"/api/sessions": "admin"}                                                          # else read
+             "/api/mcp/decide": "read", "/api/mcp/revoke": "deploy",   # decide: approving needs deploy (mcpremote)
+             "/api/account/passkey/begin": "read", "/api/account/passkey/finish": "read",
+             "/api/account/passkey/remove": "read", "/api/account/password": "read"}                 # else admin
+    GET_NEEDS = {"/api/sessions": "admin", "/api/people": "admin"}                                  # else read
 
     def __init__(self, pctl, intel, allowed_hosts: set[str], wg_state=None, web_state=None):
         import access
@@ -983,6 +1045,7 @@ class Broker:
         self.allowed_hosts = (set(allowed_hosts) | {h.lower() for h in conf.get("console_hosts", [])} | self.wg_hosts
                               | self.web_hosts)
         import mcpremote
+        import teamapi
         self.mcpremote, self.mcp = mcpremote, mcpremote.Remote(pctl)
         self._hosts = (set(self.allowed_hosts), {h.lower() for h in conf.get("console_hosts", [])} | self.web_hosts)
         self._mcp_load()
@@ -1000,12 +1063,14 @@ class Broker:
                     "/api/catalog": api.catalog, "/api/app/settings": api.settings,
                     "/api/platform/settings": api.platform_settings, "/api/import/status": api.import_status,
                     "/api/ask": api.ask_poll, "/api/ask/status": api.ask_status, "/api/actions": api.actions,
-                    "/api/session": None, "/api/sessions": None, "/api/mcp": None, "/api/mcp/request": None}
+                    "/api/session": None, "/api/sessions": None, "/api/mcp": None, "/api/mcp/request": None,
+                    "/api/people": None, "/api/account": None}
         self.POST = {"/api/rollback": api.rollback, "/api/approve": api.approve, "/api/preview-link": api.preview_link,
                      "/api/integrations/connect": api.ig_connect, "/api/integrations/check": api.ig_check,
                      "/api/integrations/disconnect": api.ig_disconnect, "/api/integrations/verify-lock": api.ig_verify_lock,
                      "/api/integrations/github/start": api.ig_github_start, "/api/integrations/github/finish": api.ig_github_finish,
                      "/api/onboarding/analyze": api.ob_analyze, "/api/onboarding/propose": api.ob_propose,
+                     "/api/repo/connect": api.repo_connect,
                      "/api/onboarding/apply": api.ob_apply, "/api/onboarding/approve": api.ob_approve,
                      "/api/domain": api.domain, "/api/backup": api.backup, "/api/vault": api.vault,
                      "/api/services/create": api.svc_create, "/api/services/backup": api.svc_backup,
@@ -1018,7 +1083,9 @@ class Broker:
                      "/api/ask": api.ask_start, "/api/ask/engine": api.ask_engine,
                      "/api/actions/confirm": api.action_confirm, "/api/actions/dismiss": api.action_dismiss,
                      "/api/mcp/decide": None, "/api/mcp/revoke": None, "/api/mcp/key": None,
-                     "/api/mcp/remote": None}
+                     "/api/mcp/remote": None,
+                     **{p: None for p in teamapi.PEOPLE_POST + teamapi.ACCOUNT_POST}}
+        self.team = teamapi.Team(self)
 
     def _mcp_load(self) -> None:
         """Remote MCP: its own name, nothing else answers there (docs/mcp.md). Re-read after Bridge turns it on or
@@ -1028,6 +1095,12 @@ class Broker:
         self.mcp_hosts = {mh} if mh else set()
         self.allowed_hosts = self._hosts[0] | self.mcp_hosts
         self.public_hosts = self._hosts[1] | self.mcp_hosts
+
+    def wg_ip(self) -> str | None:
+        """The address of the WireGuard listener (pctl access), re-read so that a change applies at once."""
+        with contextlib.suppress(Exception):
+            return self._wg_state().get("host_ip") or None
+        return None
 
     def front_config(self) -> dict:
         """What the unprivileged front needs to know (nothing secret)."""
@@ -1040,11 +1113,18 @@ class Broker:
         h = headers.get("Authorization", "")
         meta = check_token(self.run_dir, h[7:]) if h.startswith("Bearer ") else None
         if meta and claims and claims.get("web"):
-            # web sign-in host: only tokens from a web sign-in, never above the CURRENT configured role
-            if not meta.get("web"):
+            # web sign-in host: only tokens from a web sign-in, for an account that is still active, never above its
+            # CURRENT role or the host's (docs/team.md); a session from before accounts belongs to the owner
+            cur = None
+            if meta.get("web"):
+                import users
+                with contextlib.suppress(Exception):
+                    cur = users.role_now(users.load(legacy=self._web_state()), meta.get("user") or users.OWNER,
+                                         claims["role"])
+            if not cur:
                 meta = None
-            elif RANK[claims["role"]] < RANK[meta["role"]]:
-                meta = {**meta, "role": claims["role"]}
+            elif RANK[cur] < RANK[meta["role"]]:
+                meta = {**meta, "role": cur}
         elif meta and not claims:
             # loopback (SSH): only the CLI's own tokens; a token bound to a device, an Access identity or a web
             # sign-in stays on its own listener
@@ -1125,6 +1205,10 @@ class Broker:
                                      "via": session_via(meta), **({"web": True} if meta.get("web") else {})})
             if path == "/api/sessions":
                 return self.js(200, self._sessions(meta))
+            if path == "/api/people":
+                return self.js(200, self.team.people(meta, host))
+            if path == "/api/account":
+                return self.js(200, self.team.account(meta))
             if path in ("/api/mcp", "/api/mcp/request"):
                 try:
                     return self.js(200, self.mcp.status() if path == "/api/mcp"
@@ -1158,9 +1242,12 @@ class Broker:
         if why:
             return self.js(400, {"error": f"bad request: {why}"})
         if path == "/api/session/access" and claims and claims.get("web"):
-            return self.js(401, {"error": "sign in with your password and code", "login": True})
-        if path == "/api/session/login":
-            return self._web_login(headers, claims, via, parsed)
+            methods = {}
+            with contextlib.suppress(Exception):
+                methods = self.team.methods()
+            return self.js(401, {"error": "sign in first", "login": True, "methods": methods})
+        if path in teamapi_paths():
+            return self.team.session_post(path, parsed, headers, claims, via, host)
         if path == "/api/session/logout":
             meta = self._auth(headers, claims)
             if not meta:
@@ -1200,6 +1287,8 @@ class Broker:
                                  else f"this needs an {need} session: sudo pctl console --role {need}"})
         if path.startswith("/api/mcp/"):
             return self._mcp_post(path, parsed, meta, host)
+        if path.startswith(("/api/people/", "/api/account/")):
+            return self._team_post(path, parsed, meta, host, claims)
         try:
             return self.js(200, self.POST[path](parsed, f"console:{meta['id']}"))
         except BlockingIOError:
@@ -1207,10 +1296,27 @@ class Broker:
         except (KeyError, ValueError) as e:
             return self.js(400, {"error": f"bad request: {e}"})
         except pctl.PctlError as e:
-            return self.js(400, {"error": str(e), "hint": getattr(e, "hint", None)})
+            return self.js(409 if getattr(e, "check", None) else 400,
+                           {"error": str(e), "hint": getattr(e, "hint", None),
+                            **({"schema": e.check} if getattr(e, "check", None) else {})})
         except Exception as e:
             pctl.log("error", "console mutation failed", path=path, error=type(e).__name__)
             return self.js(500, {"error": "internal error (see journal)"})
+
+    def _team_post(self, path: str, body: dict, meta: dict, host: str, claims) -> tuple[int, bytes]:
+        """People (admin) and one's own account (docs/team.md)."""
+        import oidc
+        import users
+        import webauthn
+        who = f"user:{meta['user']}" if meta.get("user") else f"console:{meta['id']}"
+        try:
+            if path.startswith("/api/people/"):
+                return self.js(200, self.team.people_post(path, body, meta, who))
+            if not (claims and claims.get("web")):
+                return self.js(400, {"error": "passkeys and passwords belong to the web sign-in address"})
+            return self.js(200, self.team.account_post(path, body, meta, host, who))
+        except (users.UserError, oidc.OidcError, webauthn.WebAuthnError) as e:
+            return self.js(400, {"error": str(e)})
 
     def _mcp_post(self, path: str, body: dict, meta: dict, host: str = "") -> tuple[int, bytes]:
         """Bridge's side of remote MCP: approve or decline a sign-in, disconnect a client, make a connection key,
@@ -1256,7 +1362,13 @@ class Broker:
     def _sessions(self, meta: dict) -> dict:
         """Who holds a console session now, how sign-in is protected, and the recent sign-ins and failures."""
         pctl, wl = self.pctl, self.weblogin
-        rows = [{**t, "current": t["id"] == meta.get("id")} for t in list_tokens(self.run_dir)]
+        names = {}
+        with contextlib.suppress(Exception):
+            import users
+            names = {u["id"]: u.get("email") or u.get("name") or u["id"]
+                     for u in users.load(legacy=self._web_state())["users"].values()}
+        rows = [{**t, "current": t["id"] == meta.get("id"), **({"person": names.get(t["user"], t["user"])} if t.get("user") else {})}
+                for t in list_tokens(self.run_dir)]
         rows.sort(key=lambda t: (not t["current"], -(t.get("created") or 0)))
         web = {"on": False}
         with contextlib.suppress(Exception):
@@ -1264,35 +1376,9 @@ class Broker:
             if wl.ready(st):
                 web = {"on": True, "host": wl.host(st), "role": st.get("role", "admin"),
                        "session_minutes": wl.TTL.get(st.get("role", "admin"), 3600) // 60, **wl.limits(self.run_dir)}
-        kinds = ("console.session", "console.signin_failed", "console.revoked", "access.")
+        kinds = ("console.session", "console.signin_failed", "console.revoked", "access.", "user.")
         events = [e for e in pctl.read_events(pctl.Ctx(), 3000) if str(e.get("event", "")).startswith(kinds)][-40:][::-1]
         return {"sessions": rows, "web": web, "events": events}
-
-    def _web_login(self, headers: dict, claims, via: str, body: dict) -> tuple[int, bytes]:
-        """Password + code -> a web session (docs/access.md, "Web sign-in")."""
-        pctl, wl = self.pctl, self.weblogin
-        if not (claims and claims.get("web")):
-            return self.js(404, {"error": "not found"})
-        st = self._web_state()
-        if not wl.ready(st):
-            return self.js(503, {"error": "web sign-in is not set up yet: run `pctl access web setup` over SSH"})
-        # only Cloudflare can reach the tunnel listener, so its client address header is the client's
-        client = headers.get("Cf-Connecting-Ip", "")[:64] if via == "tunnel" else "loopback"
-        res = wl.attempt(self.run_dir, st, client or "unknown", str(body.get("password") or ""),
-                         str(body.get("code") or ""))
-        if not res["ok"]:
-            pctl.log("warn", "console: web sign-in refused", reason=res["error"][:60], **res.get("failures", {}))
-            with contextlib.suppress(Exception):
-                pctl.Ctx().event("console.signin_failed", via="web", reason=res["error"][:60],
-                                 closed=bool(res.get("closed")))
-            out = {"error": res["error"], **({"retry_after": res["retry_after"]} if res.get("retry_after") else {})}
-            return self.js(429 if res.get("retry_after") else 401, out)
-        role = claims["role"]
-        ttl = wl.TTL.get(role, 3600)
-        tok = mint_token(self.run_dir, role, ttl, web=True)
-        with contextlib.suppress(Exception):
-            pctl.Ctx().event("console.session", role=role, via="web")
-        return self.js(200, {"token": tok, "role": role, "expires_in": ttl})
 
     def warm_forever(self):  # keep diagnostics fresh while a console session is open (CPU only while in use)
         pctl = self.pctl
@@ -1329,6 +1415,54 @@ def _recv_frame(sock, limit: int) -> dict:
             raise ConnectionError("closed")
         buf += chunk
     return json.loads(bytes(buf))
+
+
+PUBLIC_SOCKET = "/run/paas-console-public/http.sock"     # paas-console-public.socket (the tunnel's listener)
+LOOPBACK_ADDRS = ("127.0.0.1", "::1", "::ffff:127.0.0.1")
+
+
+def _send_origin(sock, conn) -> None:
+    """Before the request: the visitor's connection itself (SCM_RIGHTS), so that the broker learns from the kernel
+    which listener accepted it and, on WireGuard, which address it came from. The front only relays it."""
+    if conn is not None:
+        socket.send_fds(sock, [b"F"], [conn.fileno()])
+    else:
+        sock.sendall(b"-")
+
+
+def _recv_origin(sock) -> int | None:
+    """The connection the front passed (a file descriptor the caller closes), or None."""
+    msg, fds, _flags, _addr = socket.recv_fds(sock, 1, 4)
+    if msg not in (b"F", b"-") or (msg == b"F") != (len(fds) == 1):
+        for fd in fds:
+            os.close(fd)
+        raise ValueError("bad origin marker")
+    return fds[0] if fds else None
+
+
+def origin_of(fd: int, wg_ip: str | None) -> tuple[str, str | None] | None:
+    """(via, peer) of a visitor's connection, read from the kernel: the tunnel's unix socket, a loopback listener,
+    or the WireGuard listener (bound to the interface, so the peer address is the device's tunnel address).
+    None for anything else. A front that is not trustworthy cannot choose these values (it cannot open INET
+    sockets: RestrictAddressFamilies=AF_UNIX), so a request it claims came from a device or from SSH is checked."""
+    s = socket.socket(fileno=os.dup(fd))
+    try:
+        if s.family == socket.AF_UNIX:
+            name = s.getsockname()
+            name = name.decode(errors="replace") if isinstance(name, bytes) else name
+            return ("tunnel", None) if name == PUBLIC_SOCKET else None
+        if s.family not in (socket.AF_INET, socket.AF_INET6) or s.type != socket.SOCK_STREAM:
+            return None
+        local, peer = s.getsockname()[0], s.getpeername()[0]
+        if local in LOOPBACK_ADDRS:
+            return "loopback", None
+        if wg_ip and local in (wg_ip, f"::ffff:{wg_ip}"):
+            return "wg", peer.removeprefix("::ffff:")
+        return None
+    except OSError:
+        return None
+    finally:
+        s.close()
 
 
 def _systemd_socket(family, kind, fallback):
@@ -1408,7 +1542,7 @@ def _http_handler(call, front_config, console_dir: Path, touch, log_line, via: s
                    "cf": any(self.headers.get(h) for h in CF_HEADERS), "body": body, "via": via,
                    **({"peer": self.client_address[0]} if via == "wg" and self.client_address else {})}
             try:
-                code, out, *rest = call(req)
+                code, out, *rest = call(req, self.connection)
             except (OSError, ValueError, ConnectionError):
                 return self.err(503, "console back end unavailable - retry in a moment")
             meta = rest[0] if rest and isinstance(rest[0], dict) else {}
@@ -1531,7 +1665,8 @@ def serve(pctl, intel, *, port: int = 7070, idle: int = 600, console_dir: Path, 
     broker = Broker(pctl, intel, allowed_hosts)
     cfg = broker.front_config()
     log = lambda path, status: sys.stderr.write(json.dumps({"msg": "console", "path": path, "status": status}) + "\n")
-    srv = _http_server(port, _http_handler(broker.handle, lambda: cfg, console_dir, lambda: None, log))
+    srv = _http_server(port, _http_handler(lambda req, conn=None: broker.handle(req), lambda: cfg, console_dir,
+                                           lambda: None, log))
     threading.Thread(target=broker.warm_forever, daemon=True).start()
     _idle_exit(srv, lambda: broker.last, idle)
     srv.serve_forever()
@@ -1543,10 +1678,11 @@ def serve_front(*, port: int = 7070, idle: int = 600, console_dir: Path, broker_
     serves the static console and relays API requests to the root broker over a unix socket. It never
     reads tokens, keys, state or the Docker socket; a bug here yields at most what a live session's
     token allows, never root (review BR-07). Imports nothing from pctl."""
-    def call(req):
+    def call(req, conn=None):
         with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
             s.settimeout(3700)                       # a backup verify may take long; the client holds the request
             s.connect(broker_path)
+            _send_origin(s, conn)
             _send_frame(s, req)
             resp = _recv_frame(s, 64 * 1024 * 1024)
         return int(resp["code"]), resp["body"].encode(), resp.get("meta") or {}
@@ -1559,6 +1695,7 @@ def serve_front(*, port: int = 7070, idle: int = 600, console_dir: Path, broker_
                 with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
                     s.settimeout(10)
                     s.connect(broker_path)
+                    _send_origin(s, None)
                     _send_frame(s, {"op": "config"})
                     cache["cfg"], cache["at"] = _recv_frame(s, REQ_MAX)["config"], time.time()
         return cache["cfg"]
@@ -1588,18 +1725,12 @@ def serve_front(*, port: int = 7070, idle: int = 600, console_dir: Path, broker_
     return 0
 
 
-def serve_broker(pctl, intel, *, idle: int = 600, allowed_hosts: set[str], path: str = BROKER_SOCKET,
-                 front_user: str = "paas-console") -> int:
-    """Root broker (paas-console-broker.service, socket-activated unix socket, group paas-console 0660).
-    Only the front's uid (or root) may talk to it (SO_PEERCRED), one framed JSON request per connection."""
-    import pwd
+def broker_handler(broker, pctl, allowed_uids: set[int], trusted_uids: frozenset = frozenset({0})):
+    """The broker's side of one connection from the front: who is calling (SO_PEERCRED), where the visitor's
+    connection came from (origin_of), one framed request, one framed answer. Only a trusted caller (root's own
+    tools) may state the origin without passing the connection."""
     import socketserver
     import struct
-    broker = Broker(pctl, intel, allowed_hosts)
-    try:
-        allowed_uids = {0, pwd.getpwnam(front_user).pw_uid}
-    except KeyError:
-        allowed_uids = {0}
 
     class Conn(socketserver.BaseRequestHandler):
         def handle(self):
@@ -1609,16 +1740,56 @@ def serve_broker(pctl, intel, *, idle: int = 600, allowed_hosts: set[str], path:
                 pctl.log("warn", "console broker: refused peer", uid=uid)
                 return
             self.request.settimeout(30)
+            fd = None
             try:
+                fd = _recv_origin(self.request)
                 req = _recv_frame(self.request, REQ_MAX)
+                if req.get("op") != "config" and (fd is not None or uid not in trusted_uids):
+                    # the front's word is not enough for where a request came from (review of BR-07): a front that
+                    # is not trustworthy could otherwise claim an admin device's WireGuard address
+                    found = origin_of(fd, broker.wg_ip()) if fd is not None else None
+                    if not found:
+                        pctl.log("warn", "console broker: request without a verifiable origin", claimed=str(req.get("via"))[:16])
+                        req = None
+                    else:
+                        if (req.get("via") or "loopback") != found[0] or (found[0] == "wg" and req.get("peer") != found[1]):
+                            pctl.log("warn", "console broker: the front's origin differs from the kernel's",
+                                     claimed=str(req.get("via"))[:16], seen=found[0])
+                        req = {**req, "via": found[0], "peer": found[1]}
+                        if found[1] is None:
+                            req.pop("peer", None)
             except (OSError, ValueError, ConnectionError):
                 return
+            finally:
+                if fd is not None:
+                    os.close(fd)
             self.request.settimeout(None)
+            if req is None:
+                with contextlib.suppress(OSError):
+                    _send_frame(self.request, {"code": 403, "body": json.dumps({"error": "request origin not verifiable"})})
+                return
             if req.get("op") == "config":
                 return _send_frame(self.request, {"config": broker.front_config()})
             code, body, *rest = broker.handle(req)
             with contextlib.suppress(OSError):
                 _send_frame(self.request, {"code": code, "body": body.decode(), **({"meta": rest[0]} if rest else {})})
+
+    return Conn
+
+
+def serve_broker(pctl, intel, *, idle: int = 600, allowed_hosts: set[str], path: str = BROKER_SOCKET,
+                 front_user: str = "paas-console") -> int:
+    """Root broker (paas-console-broker.service, socket-activated unix socket, group paas-console 0660).
+    Only the front's uid (or root) may talk to it (SO_PEERCRED), one framed JSON request per connection."""
+    import pwd
+    import socketserver
+    broker = Broker(pctl, intel, allowed_hosts)
+    try:
+        allowed_uids = {0, pwd.getpwnam(front_user).pw_uid}
+    except KeyError:
+        allowed_uids = {0}
+
+    Conn = broker_handler(broker, pctl, allowed_uids)
 
     class Srv(socketserver.ThreadingMixIn, socketserver.UnixStreamServer):
         daemon_threads = True

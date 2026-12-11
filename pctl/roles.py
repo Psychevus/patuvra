@@ -1,0 +1,90 @@
+"""Who may run what: the roles, how a caller's groups map to one, and the one table that decides, before anything
+runs, which role a command line needs (docs/access.md, docs/threat-model.md). Standard library only; pctl.py
+re-exports every name here.
+
+pctl runs as root. Non-root operators (humans or AI agents) reach it only through sudo; sudo sets SUDO_UID (not
+forgeable by the caller under env_reset/!setenv) and pctl maps the caller's groups to a role. File permissions
+(state 0700, keys 0400) back this up."""
+from __future__ import annotations
+
+import contextlib
+import grp
+import os
+import pwd
+
+ROLES = {"none": 0, "read": 1, "deploy": 2, "admin": 3}
+
+
+# full-sudo groups can become root anyway, so they are admins (not a weakening)
+GROUP_ROLE = (("paas-admin", "admin"), ("sudo", "admin"), ("admin", "admin"), ("wheel", "admin"),
+              ("paas-deploy", "deploy"), ("paas-ops", "read"))
+
+
+CMD_ROLE = {"version": "none", "init": "none", "status": "read", "releases": "read", "logs": "read", "plan": "read",
+            "drift": "read", "capacity": "read", "doctor": "read", "explain": "read", "signals": "read",
+            "diff": "read", "events": "read", "validate": "read", "audit": "read", "mcp": "read",
+            "deploy": "deploy", "rollback": "deploy", "approve": "deploy", "reconcile": "deploy",
+            "console": "read", "destroy": "admin", "edge": "admin", "boot": "admin", "backup": "admin",
+            "secrets": "admin", "secrets-restore": "admin", "watchdog": "admin", "metrics": "admin",
+            "dashboard": "admin", "serve": "admin", "broker": "admin", "routes": "deploy", "watch": "read", "net": "read", "host": "admin", "service": "admin", "actions": "read", "confirm": "deploy",
+            "automation": "read", "recovery-kit": "admin", "integrations": "read", "readiness": "read", "domain": "read", "context": "read", "situation": "read",
+            "access": "read", "vault": "read", "crypto": "read", "autodeploy": "read", "build": "read", "setup": "read",
+            "ingress": "read", "guide": "read", "notify": "read", "ask": "read", "catalog": "read", "config": "read", "import": "admin",
+            "repo": "read", "users": "read", "report": "read"}
+
+
+# A command whose actions need different roles lists them here; an action that is not listed needs admin, so a new
+# action is closed until someone decides otherwise (tests/unit/test_roles.py keeps the whole table in view).
+ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "vault": {"status": "read"},
+               "domain": {"status": "read"}, "integrations": {"list": "read"}, "automation": {"status": "read"},
+               "autodeploy": {"status": "read", "run": "deploy"},
+               "build": {"status": "read", "log": "read", "recipe": "read", "run": "deploy", "work": "deploy",
+                         "stop": "deploy", "reset-cache": "deploy"},
+               "catalog": {"list": "read"}, "config": {"show": "read"}, "repo": {"check": "read"},
+               "users": {"list": "read", "sso": "read"}, "routes": {"refresh": "deploy"}}
+
+
+MCP_ROLE = {"remote": "read", "status": "read", "grants": "read", "revoke": "deploy"}     # on, off, key: admin
+
+
+def required_role(args) -> str:
+    """The role a command line needs, decided before anything runs. The commands check again where they act
+    (defence in depth), but this is the one place that says who may run what."""
+    c = args.cmd
+    need = CMD_ROLE.get(c, "admin")
+    if c in ACTION_ROLE:
+        need = ACTION_ROLE[c].get(getattr(args, "action", None), "admin")
+    flags = {"users": args.cmd == "users" and args.action == "sso" and (args.target or "status") != "status",
+             "build": c == "build" and args.action == "recipe" and bool(args.eject),
+             "ingress": c == "ingress" and bool(args.apply or args.off),
+             "notify": c == "notify" and bool(args.set or args.off or args.test),
+             "setup": c == "setup" and bool(args.apply or args.move_signer),
+             "console": c == "console" and bool(args.list or args.revoke),
+             "ask": c == "ask" and bool(args.words) and args.words[0] == "engine"}
+    if flags.get(c):
+        need = "admin"
+    if c == "console" and ROLES[args.role] > ROLES[need]:
+        need = args.role                                    # a session of a role needs that role
+    if c == "mcp" and args.words:
+        w = args.words
+        need = MCP_ROLE.get(w[1] if w[0] == "remote" and len(w) > 1 else w[0], "admin")
+    return need
+
+
+def caller() -> tuple[str, str]:
+    """(role, name) of whoever invoked pctl."""
+    if os.geteuid() != 0:
+        return "none", pwd.getpwuid(os.getuid()).pw_name
+    sudo_uid = os.environ.get("SUDO_UID")
+    if not sudo_uid or sudo_uid == "0":
+        return "admin", "root"
+    pw = pwd.getpwuid(int(sudo_uid))
+    names = set()
+    for gid in os.getgrouplist(pw.pw_name, pw.pw_gid):
+        with contextlib.suppress(KeyError):
+            names.add(grp.getgrgid(gid).gr_name)
+    for group, role in GROUP_ROLE:
+        if group in names:
+            return role, pw.pw_name
+    return "none", pw.pw_name
+

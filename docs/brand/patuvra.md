@@ -2,9 +2,8 @@
 
 **Patuvra** is an infrastructure operating environment, published by **Psychevus**. It is available as
 Patuvra Community and Patuvra Pro; the edition line is not final. Website: psychevus.com/patuvra.
-Status: private development identity. Professional trademark clearance, at minimum EUIPO, DPMA, WIPO
-and USPTO in classes 9, 42 and 45, comes before any registration or launch
-(docs/research/2026-12-patuvra-clearance.md, private).
+Status: published under this name since 0.16.1. Professional trademark clearance, at minimum EUIPO, DPMA, WIPO
+and USPTO in classes 9, 42 and 45, comes before any registration.
 
 ## Name
 *Patuvra* is a coined name built on the Old Persian verb form **pātuv**, "may he protect". The word

@@ -1,0 +1,182 @@
+"""Rollbacks know what the database looked like when the target release ran (pctl/datastate.py).
+
+The measurement runs against a real PostgreSQL when its binaries are installed (Ubuntu: postgresql-16), so the
+schema queries and the ledger detection are tested as they run in production; the rollback decisions are tested
+with recorded states.
+"""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "pctl"))
+import datastate  # noqa: E402
+import services  # noqa: E402
+
+PG_BIN = next((p for p in sorted(Path("/usr/lib/postgresql").glob("*/bin"), reverse=True) if (p / "initdb").exists()), None) \
+    if Path("/usr/lib/postgresql").is_dir() else None
+
+
+class Postgres:
+    """A throwaway cluster on a unix socket; as root, it runs as nobody (initdb refuses root)."""
+
+    def __init__(self):
+        self.dir = tempfile.mkdtemp(prefix="pg-")
+        os.chmod(self.dir, 0o777)
+        self.port = 5400 + os.getpid() % 500
+        self.pre = ["setpriv", "--reuid", "65534", "--regid", "65534", "--clear-groups"] if os.geteuid() == 0 else []
+        data = f"{self.dir}/data"
+        self.run([str(PG_BIN / "initdb"), "-D", data, "-U", "postgres", "--auth=trust", "-E", "UTF8", "--no-instructions"])
+        self.run([str(PG_BIN / "pg_ctl"), "-D", data, "-o", f"-k {self.dir} -p {self.port} -c listen_addresses=''",
+                  "-l", f"{self.dir}/log", "-w", "start"])
+
+    def run(self, cmd):
+        subprocess.run(self.pre + cmd, check=True, capture_output=True, env={**os.environ, "LC_ALL": "C"})
+
+    def q(self, sql, db="postgres"):
+        p = subprocess.run(["psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-h", self.dir, "-p", str(self.port), "-U", "postgres",
+                            "-d", db, "-At", "-F", "\t"], input=sql, text=True, capture_output=True)
+        if p.returncode:
+            raise RuntimeError(p.stderr)
+        return p.stdout.strip()
+
+    def stop(self):
+        with_ok = subprocess.run(self.pre + [str(PG_BIN / "pg_ctl"), "-D", f"{self.dir}/data", "-m", "immediate", "stop"],
+                                 capture_output=True)
+        shutil.rmtree(self.dir, ignore_errors=True)
+        return with_ok
+
+
+@unittest.skipUnless(PG_BIN and shutil.which("psql"), "needs PostgreSQL's server binaries (postgresql-16)")
+class RealDatabase(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.pg = Postgres()
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.pg.stop()
+
+    def setUp(self):
+        self.db = f"t{time.time_ns() % 10**9}"
+        self.pg.q(f"CREATE DATABASE {self.db}")
+
+    def m(self):
+        return datastate.measure_db(lambda sql: self.pg.q(sql, self.db), services.FP_SCHEMA)
+
+    def test_a_prisma_migration_is_seen_and_named(self):
+        self.pg.q("""CREATE TABLE _prisma_migrations (id text PRIMARY KEY, migration_name text, finished_at timestamptz,
+                     rolled_back_at timestamptz);
+                     CREATE TABLE "user" (id serial PRIMARY KEY, email text);
+                     INSERT INTO _prisma_migrations VALUES ('a', '20261201_init', now(), NULL);""", self.db)
+        a = self.m()
+        self.assertEqual(a["ledgers"]["Prisma"]["count"], 1)
+        self.assertEqual(datastate.compare({"db": a}, {"db": a})["state"], "same")
+        self.pg.q("""ALTER TABLE "user" RENAME COLUMN email TO email_address;
+                     INSERT INTO _prisma_migrations VALUES ('b', '20261210_rename_email', now(), NULL);""", self.db)
+        b = self.m()
+        r = datastate.compare({"db": {**a, "service": "pg", "database": self.db}}, {"db": {**b, "service": "pg", "database": self.db}})
+        self.assertEqual(r["state"], "changed")
+        self.assertTrue(any("tables and columns" in c for c in r["changes"]), r)
+        self.assertTrue(any("20261210_rename_email" in c for c in r["changes"]), r)
+
+    def test_data_alone_is_not_a_schema_change(self):
+        self.pg.q("CREATE TABLE note (id serial PRIMARY KEY, body text)", self.db)
+        a = self.m()
+        self.pg.q("INSERT INTO note (body) SELECT 'x' FROM generate_series(1, 500)", self.db)
+        self.assertEqual(datastate.compare({"db": a}, {"db": self.m()})["state"], "same")
+
+    def test_django_and_a_table_that_only_shares_a_ledger_name(self):
+        self.pg.q("""CREATE TABLE django_migrations (id serial PRIMARY KEY, app text, name text, applied timestamptz);
+                     INSERT INTO django_migrations (app, name, applied) VALUES ('shop', '0001_initial', now());
+                     CREATE TABLE migrations (id serial PRIMARY KEY, note text);""", self.db)   # not TypeORM's
+        got = self.m()["ledgers"]
+        self.assertEqual(got["Django"]["tail"], ["shop.0001_initial"])
+        self.assertNotIn("TypeORM", got)
+
+    def test_an_index_counts_as_a_change(self):
+        self.pg.q("CREATE TABLE item (id serial PRIMARY KEY, sku text)", self.db)
+        a = self.m()
+        self.pg.q("CREATE INDEX item_sku ON item (sku)", self.db)
+        r = datastate.compare({"db": a}, {"db": self.m()})
+        self.assertEqual(r["state"], "changed")
+        self.assertIn("indexes", r["changes"][0])
+
+
+import pctl  # noqa: E402
+
+
+class RollbackDecisions(unittest.TestCase):
+    """rollback(): same schema goes ahead, a changed one needs a person, the watchdog holds."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = self.tmp.name
+        conf = Path(t) / "platform.toml"
+        conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\nrepo_dir = "{t}/repo"\n'
+                        'memory_budget = "1g"\ndomain = "poc.test"\n')
+        self.ctx = pctl.Ctx(conf)
+        self.old, self.new = "a" * 64, "b" * 64
+        edir = self.ctx.env_dir("shop", "production")
+        edir.mkdir(parents=True)
+        (edir / "active.json").write_text(f'{{"release": "{self.new}", "previous": "{self.old}"}}')
+        then = {"db": {"service": "pg", "database": "shop_production", "schema": "s1", "sections": {"columns": [1, "x"]},
+                       "ledgers": {"Prisma": {"count": 1, "digest": "d1", "tail": ["1_init"]}}}}
+        with open(edir / "history.jsonl", "w") as f:
+            f.write(pctl.json.dumps({"release": self.old, "result": "active", "data": then}) + "\n")
+            f.write(pctl.json.dumps({"release": self.new, "result": "active"}) + "\n")
+        self.then = then
+        self.saved = (pctl.load_release, pctl.deploy, datastate.measure)
+        pctl.load_release = lambda ctx, app, env, rid: {"release": rid, "violations": [], "meta": {"bindings": {"db": {}}}}
+        self.deployed = []
+        pctl.deploy = lambda ctx, spec, **kw: self.deployed.append(spec["release"]) or "deployed"
+
+    def tearDown(self):
+        pctl.load_release, pctl.deploy, datastate.measure = self.saved
+        self.tmp.cleanup()
+
+    def now_is(self, state):
+        datastate.measure = lambda p, ctx, spec: state
+
+    def changed(self):
+        return {"db": {**self.then["db"], "schema": "s2", "sections": {"columns": [2, "y"]},
+                       "ledgers": {"Prisma": {"count": 2, "digest": "d2", "tail": ["1_init", "2_drop_email"]}}}}
+
+    def test_same_schema_goes_ahead(self):
+        self.now_is(self.then)
+        self.assertEqual(pctl.rollback(self.ctx, "shop", "production"), "deployed")
+        self.assertEqual(self.deployed, [self.old])
+
+    def test_a_changed_schema_needs_a_person(self):
+        self.now_is(self.changed())
+        with self.assertRaises(pctl.RollbackHeld) as e:
+            pctl.rollback(self.ctx, "shop", "production")
+        self.assertIn("2_drop_email", str(e.exception))
+        self.assertIn("--schema-changed-ok", e.exception.hint)
+        self.assertEqual(self.deployed, [])
+        self.assertEqual(pctl.rollback(self.ctx, "shop", "production", schema_changed_ok=True), "deployed")
+
+    def test_the_watchdog_holds_instead_of_guessing(self):
+        self.now_is(self.changed())
+        with self.assertRaises(pctl.RollbackHeld) as e:
+            pctl.rollback(self.ctx, "shop", "production", reason="watchdog")
+        self.assertIn("not rolled back", str(e.exception))
+        self.assertEqual(self.deployed, [])
+
+    def test_unknown_and_no_database_go_ahead(self):
+        self.now_is(None)                                    # no PostgreSQL binding
+        self.assertEqual(pctl.rollback(self.ctx, "shop", "production", reason="watchdog"), "deployed")
+        hist = self.ctx.env_dir("shop", "production") / "history.jsonl"
+        hist.write_text(pctl.json.dumps({"release": self.old, "result": "active"}) + "\n" +
+                        pctl.json.dumps({"release": self.new, "result": "active"}) + "\n")
+        self.now_is(self.changed())                          # recorded before 0.17: nothing to compare with
+        self.assertEqual(pctl.rollback(self.ctx, "shop", "production", reason="watchdog"), "deployed")
+
+
+if __name__ == "__main__":
+    unittest.main()

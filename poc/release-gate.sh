@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# The release gate: every test that needs real machines, on fresh VMs, against this exact tree, with one evidence
+# file at the end (docs/release-gate.md). A release is published only with that file (tools/release/evidence.py
+# check, run by PAAS_RELEASE=1 tests/unit/test_publication.py).
+#
+#   sudo poc/release-gate.sh --previous TREE     TREE: the previous release's files (a directory or a .tar.gz,
+#                                                e.g. git archive v0.16.4 | gzip > prev.tgz)
+#   sudo poc/release-gate.sh --previous TREE --only upgrade     one group again: ubuntu, debian or upgrade
+#
+# Groups, each on its own fresh VM (poc/install-test.sh; SSH 127.0.0.1:47222, never the ports of a live build VM):
+#   ubuntu   install test, acceptance suite, fault matrix, reboot          (Ubuntu 24.04)
+#   debian   install test, acceptance suite                                (Debian 12)
+#   upgrade  the previous release in use, upgraded under load; a failed upgrade goes back
+# Before each group it waits while a build of this host's own apps runs (the build VM needs the memory) and gives
+# up after an hour. Results: /var/log/paas-release-gate/<version>-<digest>/ and release/evidence/<version>.json.
+set -euo pipefail
+REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+EVPY="$REPO/tools/release/evidence.py"
+PREV="" ONLY=""
+while (($#)); do case $1 in
+  --previous) [[ $# -ge 2 && -e $2 ]] || { echo "--previous needs the previous release's tree" >&2; exit 2; }; PREV=$(realpath "$2"); shift ;;
+  --only) [[ $# -ge 2 ]] || { echo "--only needs ubuntu, debian or upgrade" >&2; exit 2; }; ONLY=$2; shift ;;
+  *) echo "unknown option: $1" >&2; exit 2 ;;
+esac; shift; done
+[[ $EUID == 0 ]] || { echo "run as root" >&2; exit 1; }
+[[ -e /dev/kvm ]] || { echo "/dev/kvm missing: the gate needs a host with (nested) KVM" >&2; exit 1; }
+[[ -n $PREV || $ONLY == ubuntu || $ONLY == debian ]] || { echo "--previous is needed for the upgrade test" >&2; exit 2; }
+if [[ -d $REPO/.git ]] && [[ -n $(git -C "$REPO" status --porcelain --untracked-files=no) ]]; then
+  echo "the tree has uncommitted changes: the evidence would not match any commit" >&2; exit 1
+fi
+VERSION=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "$REPO/pctl/pctl.py" | head -1)
+DIGEST=$(python3 -I "$EVPY" digest "$REPO")
+EV=/var/log/paas-release-gate/$VERSION-${DIGEST:0:12}
+install -d -m 0700 "$EV"
+echo "release gate for $VERSION (tree ${DIGEST:0:12}); results in $EV"
+
+export PAAS_POC_DIR=/var/lib/paas-install-test PAAS_POC_UNIT=paas-install-test-vm PAAS_POC_SSH_PORT=47222
+
+quiet_host() {   # wait while this host builds its own apps: the build VM needs the memory
+  local waited=0
+  while systemctl is-active -q paas-build-vm 2>/dev/null || [[ -n $(ls -A /var/lib/paas-build/queue 2>/dev/null) ]]; do
+    ((waited == 0)) && echo "  a build of this host's apps is running or queued: waiting"
+    sleep 30; waited=$((waited + 30))
+    ((waited < 3600)) || { echo "  still building after an hour: stopping the gate" >&2; exit 1; }
+  done
+}
+rec() {   # rec SUITE RC LOGFILE
+  python3 -I "$EVPY" record --suite "$1" --rc "$2" --log "$3" > "$EV/$1.json"
+  python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); print("  %-18s %-6s %d passed, %d failed" % (r["suite"], "ok" if r["ok"] else "FAILED", r["passed"], r["failed"]))' "$EV/$1.json"
+}
+part() {  # part LOG FROM-MARKER TO-MARKER: the lines between two section markers of poc/install-test.sh
+  awk -v a="$2" -v b="$3" 'index($0, a) == 1 {on = 1; next} b != "" && index($0, b) == 1 {on = 0} on' "$1"
+}
+rc_of() { local f=$1; [[ -s $f ]] || { echo 1; return; }; grep -qE '^(FAIL|=== [0-9]+ FAILED)' "$f" && echo 1 || echo 0; }
+
+group() {   # group NAME OS-SUFFIX ARGS...
+  local name=$1 os=$2; shift 2
+  [[ -z $ONLY || $ONLY == "$name" ]] || return 0
+  quiet_host
+  echo "== $name: poc/install-test.sh $* =="
+  local log="$EV/$name.log" rc
+  set +e; PAAS_TEST_LOGS="$EV/vm-logs" "$REPO/poc/install-test.sh" "$@" 2>&1 | tee "$log"; rc=${PIPESTATUS[0]}; set -e
+  if [[ $name == upgrade ]]; then rec upgrade "$rc" "$log"; return 0; fi
+  awk '/^== acceptance suite/{exit} {print}' "$log" > "$EV/install-$os.log"
+  part "$log" "== acceptance suite" "== fault matrix" > "$EV/acceptance-$os.log"
+  rec "install-$os" "$(rc_of "$EV/install-$os.log")" "$EV/install-$os.log"
+  local tgz; tgz=$(ls -t "$EV"/vm-logs/*/install-test.tgz 2>/dev/null | head -1)        # the footprint, as measured
+  install -d -m 0700 "$EV/measure"
+  [[ -n $tgz ]] && tar -xzf "$tgz" -O install/footprint.json > "$EV/measure/footprint-$os.json" 2>/dev/null \
+    || rm -f "$EV/measure/footprint-$os.json"
+  rec "acceptance-$os" "$(rc_of "$EV/acceptance-$os.log")" "$EV/acceptance-$os.log"
+  if [[ $name == ubuntu ]]; then
+    part "$log" "== fault matrix" "== reboot" > "$EV/faults-$os.log"; rec "faults-$os" "$(rc_of "$EV/faults-$os.log")" "$EV/faults-$os.log"
+    part "$log" "== reboot" "" > "$EV/reboot-$os.log"; rec "reboot-$os" "$(rc_of "$EV/reboot-$os.log")" "$EV/reboot-$os.log"
+  fi
+  # the run's exit code has the last word: when it failed outside any counted step, no record of the group passes
+  if [[ $rc != 0 ]]; then
+    echo "  poc/install-test.sh exited $rc"
+    python3 -I - "$rc" "$EV"/*-"$os".json <<'PY'
+import json, sys
+rc, files = sys.argv[1], sys.argv[2:]
+recs = [(f, json.load(open(f))) for f in files]
+if all(r["ok"] for _, r in recs):
+    for f, r in recs:
+        r.update(ok=False, failures=r["failures"] + [f"poc/install-test.sh exited {rc}"])
+        json.dump(r, open(f, "w"))
+PY
+  fi
+}
+
+group ubuntu ubuntu --faults
+PAAS_POC_OS=debian12 group debian debian --acceptance
+group upgrade - --upgrade-from "$PREV"
+
+shopt -s nullglob; recs=("$EV"/*.json); meas=(); for m in "$EV"/measure/*.json; do meas+=(--measure "$m"); done; shopt -u nullglob
+install -d "$REPO/release/evidence"
+rc=0; python3 -I "$EVPY" seal --version "$VERSION" --root "$REPO" --out "$REPO/release/evidence/$VERSION.json" "${meas[@]}" "${recs[@]}" || rc=$?
+cp "$REPO/release/evidence/$VERSION.json" "$EV/evidence.json"
+echo "evidence: $REPO/release/evidence/$VERSION.json (commit it with the release)"
+exit $rc

@@ -182,11 +182,23 @@ class BuildOnThisServer(unittest.TestCase):
         a["build_source"] = ob.build_source("https://github.com/Acme/shop", "main", "", a["dockerfile"])
         return a
 
-    def test_build_source_needs_github_a_branch_and_a_dockerfile(self):
+    def test_build_source_needs_a_repository_a_branch_and_a_dockerfile_or_a_recipe(self):
         d = {"present": True}
+        gh = {"forge": "github", "name": "Acme/shop", "github": "Acme/shop"}
         self.assertEqual(ob.build_source("https://github.com/Acme/shop.git", "trunk", "apps/web", d),
-                         {"repo": "https://github.com/Acme/shop.git", "branch": "trunk", "dockerfile": "apps/web/Dockerfile", "context": "apps/web"})
-        self.assertIsNone(ob.build_source("https://gitlab.com/Acme/shop", "main", "", d))
+                         {"repo": "https://github.com/Acme/shop.git", "branch": "trunk", "dockerfile": "apps/web/Dockerfile",
+                          "context": "apps/web", "builder": "dockerfile", **gh})
+        recipe = {"label": "Vite (static, served by Caddy)"}
+        self.assertEqual(ob.build_source("https://github.com/Acme/shop", "main", "", {"present": False}, recipe),
+                         {"repo": "https://github.com/Acme/shop.git", "branch": "main", "context": ".", "builder": "recipe",
+                          "recipe": "Vite (static, served by Caddy)", **gh})
+        lab = ob.build_source("https://gitlab.com/acme/web/shop", "main", "", d)
+        self.assertEqual((lab["forge"], lab["name"], lab["github"]), ("gitlab", "gitlab.com/acme/web/shop", None))
+        private = ob.build_source("git@gitlab.com:acme/shop.git", "main", "", d, app="shop")
+        self.assertEqual((private["repo"], private["key_app"]), ("git@gitlab.com:acme/shop.git", "shop"))
+        self.assertNotIn("key_app", lab)
+        self.assertIsNone(ob.build_source("https://github.com/Acme/shop", "main", "", {"present": False}, {"error": "x"}))
+        self.assertIsNone(ob.build_source("github-acme:Acme/shop.git", "main", "", d))  # root's own ssh alias: not from Bridge
         self.assertIsNone(ob.build_source("https://github.com/Acme/shop", None, "", d))        # a tag: nothing to follow
         self.assertIsNone(ob.build_source("https://github.com/Acme/shop", "main", "", {"present": False}))
 
@@ -238,6 +250,43 @@ class BuildOnThisServer(unittest.TestCase):
         import autodeploy, tomllib
         doc = tomllib.loads(paas)
         self.assertEqual(autodeploy.validate("shop", doc["autodeploy"], doc)["source"], "server")
+
+    def test_without_a_dockerfile_the_recipe_is_shown_with_its_evidence(self):
+        (self.root / "Dockerfile").unlink()
+        a = ob.analyze(self.root)
+        self.assertEqual(a["recipe"]["label"], "Next.js (standalone server)")
+        self.assertEqual(a["port"], 3000)
+        self.assertIn("FROM docker.io/library/node:24-trixie-slim@sha256:", a["recipe"]["dockerfile"])
+        build = next(c for c in a["claims"] if c["kind"] == "build")
+        self.assertIn("built with the Next.js (standalone server) recipe", build["text"])
+        self.assertIn("pnpm-lock.yaml", build["evidence"])
+        self.assertEqual(ob.build_source("https://github.com/Acme/shop", "main", "", a["dockerfile"], a["recipe"])["builder"],
+                         "recipe")
+
+    def test_no_dockerfile_and_nothing_to_build_says_why(self):
+        empty = Path(self.tmp.name) / "empty"
+        empty.mkdir()
+        (empty / "notes.txt").write_text("x")
+        a = ob.analyze(empty)
+        self.assertIn("no recipe fits", a["recipe"]["error"])
+        self.assertIsNone(ob.build_source("https://github.com/Acme/shop", "main", "", a["dockerfile"], a["recipe"]))
+
+    @unittest.skipIf(ROOT_WITHOUT_SYSTEMD, "root without systemd as init (run as a normal user, or on a systemd host)")
+    def test_proposal_without_a_dockerfile_builds_the_recipe(self):
+        (self.root / "Dockerfile").unlink()
+        ob.server_builds = lambda ctx: {"ok": True, "why": "a throwaway VM"}
+        a = ob.analyze(self.root)
+        a["build_source"] = ob.build_source("https://github.com/Acme/shop", "main", "", a["dockerfile"], a["recipe"])
+        pr = ob.propose(pctl, self.ctx, a, {"name": "shop"})
+        self.assertTrue(pr["validation"]["ok"], pr["validation"])
+        paas, compose = pr["files"]["apps/shop/paas.toml"], pr["files"]["apps/shop/compose.yaml"]
+        self.assertNotIn("dockerfile =", paas)
+        self.assertIn("built with the Next.js (standalone server) recipe", paas)
+        self.assertIn('test: ["CMD", "node", "-e"', compose)
+        import autodeploy, tomllib
+        doc = tomllib.loads(paas)
+        cfg = autodeploy.validate("shop", doc["autodeploy"], doc)
+        self.assertEqual((cfg["builder"], cfg["recipe"]), ("auto", {"port": 3000}))
 
     @unittest.skipIf(ROOT_WITHOUT_SYSTEMD, "root without systemd as init (run as a normal user, or on a systemd host)")
     def test_without_the_build_vm_ci_builds_and_the_reason_is_shown(self):

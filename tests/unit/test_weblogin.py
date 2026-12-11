@@ -153,10 +153,14 @@ class BrokerWebSignIn(unittest.TestCase):
         self.real_ctx = pctl.Ctx
         pctl.Ctx = lambda path=None: self.real_ctx(conf)
         self.st = fast_state(self.HOST)
+        import users
+        self.users, self.saved_users = users, users.STATE
+        users.STATE = Path(t) / "users" / "users.json"
         self.b = console.Broker(pctl, None, {"127.0.0.1:7070"}, wg_state=lambda: {}, web_state=lambda: self.st)
 
     def tearDown(self):
         pctl.Ctx = self.real_ctx
+        self.users.STATE = self.saved_users
         os.environ.pop("PAAS_CONFIG", None)
         self.tmp.cleanup()
 
@@ -172,7 +176,9 @@ class BrokerWebSignIn(unittest.TestCase):
         return self.req("/api/session/login", "POST", body={"password": password, "code": code})
 
     def test_page_asks_for_sign_in_and_a_good_sign_in_gives_a_web_session(self):
-        self.assertEqual(self.req("/api/session/access", "POST"), (401, {"error": "sign in with your password and code", "login": True}))
+        self.assertEqual(self.req("/api/session/access", "POST"),
+                         (401, {"error": "sign in first", "login": True,
+                                "methods": {"password": True, "passkey": False, "sso": None, "owner": True}}))
         code, out = self.login()
         self.assertEqual(code, 200, out)
         self.assertEqual((out["role"], out["expires_in"]), ("admin", 3600))
@@ -237,7 +243,7 @@ class FrontOverTheTunnel(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         (Path(self.tmp.name) / "index.html").write_text("<!doctype html><title>t</title>")
-        handler = console._http_handler(lambda req: (200, b'{"ok": true}'), lambda: {"allowed_hosts": ["panel.example.org"]},
+        handler = console._http_handler(lambda req, conn=None: (200, b'{"ok": true}'), lambda: {"allowed_hosts": ["panel.example.org"]},
                                         Path(self.tmp.name), lambda: None, lambda p, s: None, via="tunnel")
         self.srv = ThreadingHTTPServer(("127.0.0.1", 0), handler)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()

@@ -14,7 +14,9 @@ credentials (age-encrypted in Git), state-repo deploy key.
 5. `pctl reconcile` (deploys everything from Git), `pctl audit`, `pctl status`.
 6. Start cloudflared with the same tunnel credentials: traffic moves, no DNS change.
 7. Stop the tunnel connector on the old host if it is still alive.
-Drill: quarterly on an hourly-billed VPS; record the measured RTO in docs/baseline.md.
+Drill: quarterly on an hourly-billed VPS; write down the measured time to recovery next to this runbook.
+`poc/backup-drill.sh` proves the restore half (a copy of the backups and the recovery kit, on a machine that
+has never seen this host) and Bridge's readiness check shows when it last passed.
 
 ## Off-server copy of the platform repository (until a private Git remote is approved)
 The platform repo lives only on this host. Recovery must not depend on it, so a verified

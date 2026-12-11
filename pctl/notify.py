@@ -29,6 +29,8 @@ EVENTS = {
     "preview.build_failed": ("Preview build failed", "default"),
     "upgrade.rolled_back": ("Upgrade went back", "high"), "notify.test": ("Test notification", "low"),
     "doctor.finding": ("Needs attention", "high"), "doctor.resolved": ("Resolved", "low"),
+    "rollback.held": ("Rollback waits for you: the database changed", "urgent"),
+    "deploy.schema_changed": ("A failed release changed the database", "urgent"),
 }
 TAGS = {"urgent": "rotating_light", "high": "warning", "default": "bell", "low": "white_check_mark"}
 

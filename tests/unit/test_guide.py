@@ -31,6 +31,9 @@ class TestGuide(unittest.TestCase):
         self.host = {"units": {}, "enabled": set(), "standalone": {"applicable": True, "steps": [{}] * 4, "todo": 4},
                      "ingress": {"ready": False, "facts": {"console": None}}, "backup": {"configured": False}}
         weblogin.STATE = Path(self.tmp.name) / "weblogin.json"
+        import users
+        self.addCleanup(setattr, users, "STATE", users.STATE)
+        users.STATE = Path(self.tmp.name) / "users.json"
 
         def run(cmd, check=True, timeout=None, **kw):
             out = ""
@@ -43,6 +46,8 @@ class TestGuide(unittest.TestCase):
         standalone.plan = lambda *a, **k: self.host["standalone"]
         ingress.plan = lambda *a, **k: self.host["ingress"]
         pctl.backup_status = lambda ctx: self.host["backup"]
+        self.addCleanup(setattr, guide, "INSTALL_RECORD", guide.INSTALL_RECORD)
+        guide.INSTALL_RECORD = Path(self.tmp.name) / "install.json"
 
     def tearDown(self):
         pctl.run, standalone.plan, ingress.plan, pctl.backup_status, weblogin.STATE = self.saved
@@ -92,7 +97,7 @@ class TestGuide(unittest.TestCase):
         self.assertEqual(s["visitors"]["detail"], "through the Cloudflare Tunnel")
 
     def test_browser_sign_in_is_done_only_when_published(self):
-        weblogin.STATE.write_text('{"host": "bridge.example.com", "enabled": true, "password": {}, "totp": {}}')
+        weblogin.STATE.write_text('{"host": "bridge.example.com", "enabled": true, "password": {"scrypt": "fixture"}, "totp": {"secret": "JBSWY3DPEHPK3PXP"}}')
         self.assertFalse(self.guide()[1]["signin"]["done"])            # set up, but no public path carries it
         self.host["ingress"] = {"ready": True, "facts": {"console": "bridge.example.com"}}
         g, s, text = self.guide()
@@ -106,6 +111,17 @@ class TestGuide(unittest.TestCase):
         standalone.plan = ingress.plan = boom
         g, s, _ = self.guide()
         self.assertEqual((s["state"]["done"], s["visitors"]["done"], g["next"]), (False, False, "state"))
+
+    def test_switching_automation_on_names_the_directory_installed_from(self):
+        _, s, _ = self.guide()
+        self.assertIn("in the directory you installed from", s["automation"]["next"][0])
+        guide.INSTALL_RECORD.write_text('{"checkout": "/opt/patuvra stable", "commit": "abc"}')
+        _, s, text = self.guide()
+        self.assertEqual(s["automation"]["next"], ["cd '/opt/patuvra stable' && sudo ./install.sh --finish"])
+        guide.INSTALL_RECORD.write_text('{"checkout": "relative/path"}')
+        self.assertIn("installed from", self.guide()[1]["automation"]["next"][0])
+        guide.INSTALL_RECORD.write_text("not json")
+        self.assertIn("installed from", self.guide()[1]["automation"]["next"][0])
 
     def test_the_command_is_registered_and_read_only(self):
         self.assertEqual(pctl.CMD_ROLE["guide"], "read")

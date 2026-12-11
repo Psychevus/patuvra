@@ -21,8 +21,11 @@ What it does, in order:
    running: only the control plane (`pctl`, the systemd units, the proxy configuration) is replaced. Timers and
    the console stay as they were; `/etc/paas/platform.toml` is never rewritten.
 6. Waits until the front door answers and every app environment that served before serves again. If that does
-   not happen within two minutes, it **goes back by itself**: the previous commit, its bootstrap, and a note of
-   why (exit code 1, event `upgrade.rolled_back`). A success is recorded as `upgrade.succeeded` and in
+   not happen within two minutes, it **goes back by itself**: the previous commit, `/etc/paas` exactly as it
+   was before step 5 (what the failed version left there is kept beside the copy as `<time>-<commit>.failed.tgz`),
+   its bootstrap, and a note of why (exit code 1, event `upgrade.rolled_back`). Data your apps wrote in the
+   meantime is not touched; a release that changes your apps' databases is a separate matter
+   ([rollback.md](rollback.md)). A success is recorded as `upgrade.succeeded` and in
    `pctl version` ("installed from v0.14.0 ...").
 
 ## An installation from another tree or under another name
@@ -78,16 +81,11 @@ sudo ./install.sh --yes                           # re-runs that version's steps
 pctl doctor
 ```
 
-The configuration from just before the upgrade is in `/var/lib/paas/upgrades/<time>-<commit>.etc-paas.tgz`.
+The configuration from just before the upgrade is in `/var/lib/paas/upgrades/<time>-<commit>.etc-paas.tgz`, and
+the one the failed version left in `<time>-<commit>.failed.tgz` next to it.
 
 ## For maintainers: publishing a release
 
-```bash
-git config gpg.format ssh
-git config user.signingkey ~/.ssh/release_ed25519      # a key listed in release-signers
-# bump VERSION in pctl/pctl.py and the CHANGELOG, commit, then:
-git tag -s v0.14.0 -m "Patuvra 0.14.0"
-git push origin main v0.14.0
-```
-
-Keep the release key off the servers that run the platform, ideally on a hardware key.
+A release needs the VM release gate's evidence for its exact tree ([release-gate.md](release-gate.md)), a signed
+tag, and the signed release files; [release-keys.md](release-keys.md) has the steps, how keys rotate, and what to do
+when one is compromised. Keep the release keys off the servers that run the platform, ideally on a hardware key.

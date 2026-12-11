@@ -2,13 +2,14 @@
 // Bridge without a server: the real console files, the API answered from recorded fixtures (capture_api.py).
 //
 //   node tests/browser/mock_console.js --fixtures DIR [--out /tmp/bridge-shots] [--pages "#/,#/apps,#/apps/a/b>[>c,#/>a>click:.ask-chip"]
-//        [--sizes 1440x900,390x844] [--dark] [--scale 1] [--theme light|dark] [--gate connect|login] [--font FAMILY] [--dump SELECTOR]
+//        [--sizes 1440x900,390x844] [--dark] [--scale 1] [--theme light|dark] [--gate connect|login|invite] [--font FAMILY] [--dump SELECTOR]
 //        [--now 2026-12-10T00:14:59Z]
 //
 // --now fixes the page's clock, so "2 min ago" reads the same on every run; without it the file `now` in the
 // fixtures folder is used when there is one (tests/browser/demo_fixtures.py writes it).
 //
-// --gate shows the screen before a session instead of the pages: connect (no token, on loopback) or login
+// --gate shows the screen before a session instead of the pages: connect (no token, on loopback), login, or invite
+// (an invitation link; the fixture answers POST /api/session/invite)
 // (web sign-in offered by the server).
 //
 // Screenshots every page at desktop and phone width, and reports text that overflows its box or overlaps its
@@ -127,8 +128,8 @@ const PROBE = () => {
     const serve = (route) => {
       const url = route.request().url();
       const p = new URL(url).pathname;
-      if (p === "/api/session/access" && opt("gate") === "login")
-        return route.fulfill({ status: 401, contentType: "application/json", body: JSON.stringify({ error: "sign in", login: true }) });
+      if (p === "/api/session/access" && opt("gate") === "login")    // the fixture's sign-in methods when it has them
+        return route.fulfill({ status: 401, contentType: "application/json", body: INDEX[p] ? answer(url)[1] : JSON.stringify({ error: "sign in", login: true }) });
       if (p.startsWith("/api/")) {
         const [status, body] = answer(url);
         return route.fulfill({ status, contentType: "application/json", body });
@@ -151,7 +152,8 @@ const PROBE = () => {
     page.on("pageerror", (e) => errors.push(String(e) + (e.stack ? " @ " + e.stack.split("\n").slice(1, 3).join(" <- ").replace(/\s+/g, " ") : "")));
     page.on("console", (m) => { if (m.type() === "error" && !/Failed to load resource/.test(m.text())) errors.push(m.text()); });
     if (opt("gate")) {
-      await page.goto(opt("gate") === "login" ? "http://bridge.test/" : "http://127.0.0.1/");
+      await page.goto(opt("gate") === "login" ? "http://bridge.test/" : opt("gate") === "invite"
+        ? "http://bridge.test/#/invite/mock-invitation-token-0123456789" : "http://127.0.0.1/");
       await page.waitForTimeout(700);
       const name = `${w}-gate-${opt("gate")}`;
       await page.screenshot({ path: path.join(OUT, `${name}.png`), fullPage: true });

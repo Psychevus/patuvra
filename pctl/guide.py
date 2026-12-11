@@ -18,6 +18,19 @@ def _safe(fn, fallback):
         return {**fallback, "unknown": str(e)[:160]}
 
 
+INSTALL_RECORD = Path("/var/lib/paas/install.json")      # written by install.sh: where it ran from
+
+
+def finish_command(pctl) -> str:
+    """The exact command that switches automation on, from the checkout this server was installed from."""
+    rec = _safe(lambda: pctl.read_json(INSTALL_RECORD, {}) or {}, {})
+    where = rec.get("checkout") if isinstance(rec, dict) else None
+    if isinstance(where, str) and where.startswith("/") and "\n" not in where:
+        import shlex
+        return f"cd {shlex.quote(where)} && sudo ./install.sh --finish"
+    return "sudo ./install.sh --finish   # in the directory you installed from"
+
+
 def _when(run) -> str:
     return str((run.get("ts") or run.get("at") or "recorded") if isinstance(run, dict) else run)[:40]
 
@@ -61,14 +74,14 @@ def steps(pctl, ctx, conf_path: Path) -> dict:
         {"id": "automation", "title": "The server follows desired state by itself",
          "done": timers, "needs": "state",
          "detail": "reconcile, watchdog, backups and audits run on their timers" if timers else "timers are off",
-         "next": ["sudo ./install.sh --finish   # in the directory you installed from"]},
+         "next": [finish_command(pctl)]},
         {"id": "app", "title": "A first app is running",
          "done": apps > 0, "needs": "state",
          "detail": f"{apps} app environment{'s' if apps != 1 else ''} active" if apps else "nothing deployed yet",
          "next": ["ssh -L 7070:127.0.0.1:7070 root@<this server>   # on your computer, keep it open",
                   f"pctl console                                   # on the server: prints a one-time link to {console}",
                   f"# in {console}: Launch, paste your repository's address, follow the five steps",
-                  "# a public GitHub repository with a Dockerfile is built on this server on every push, no CI needed"
+                  "# built on this server from GitHub, GitLab, Gitea or any Git host; no Dockerfile needed for common stacks"
                   if builds.get("ok") else f"# builds: GitHub Actions (this server cannot build: {builds.get('why')}; docs/autodeploy.md)",
                   f"# or start with a ready-made app: {console} > Launch > Ready-made apps (Uptime Kuma, Gitea)"]},
         {"id": "signin", "title": f"{console} opens in a browser without the SSH forward", "optional": True,

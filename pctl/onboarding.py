@@ -90,27 +90,53 @@ def _public_host(host: str) -> bool:
 def fetch_public_repo(url: str, ref: str = "", workdir: Path | None = None) -> Path:
     """Shallow, blob-limited clone of a PUBLIC https repository into a private temp dir. No hooks, no
     symlinks, no submodules, no credentials, and only public addresses (no SSRF into this host)."""
-    m = re.fullmatch(r"https://([a-z0-9.-]+\.[a-z]{2,})/([\w.-]+)/([\w.-]+?)(?:\.git)?/?", url or "")
-    if not m:
-        raise SourceError("use an https URL like https://github.com/owner/repo")
-    addr = _public_addr(m.group(1))
+    import gitrepo
+    try:
+        rp = gitrepo.parse(url)
+    except gitrepo.RepoError as e:
+        raise SourceError(str(e)) from e
+    if rp["transport"] != "https" or rp["port"] not in (None, 443):
+        raise SourceError("use an https URL like https://github.com/owner/repo (a private repository: its SSH address)")
+    addr = _public_addr(rp["host"])
     if not addr:
         raise SourceError("that host does not resolve to a public address")
+    env = {"GIT_ALLOW_PROTOCOL": "https"}
+    pin = f"{rp['host']}:443:{'[' + addr + ']' if ':' in addr else addr}"
+    return _clone(rp["url"], ref, workdir, env, ["-c", "http.followRedirects=false", "-c", f"http.curloptResolve={pin}",
+                                                 "-c", "protocol.https.allow=always"])
+
+
+def fetch_private_repo(ctx, app: str, url: str, ref: str = "", workdir: Path | None = None) -> Path:
+    """The same clone over SSH with the app's own deploy key, from a host whose key this server trusts."""
+    import gitrepo
+    try:
+        rp = gitrepo.parse(url)
+        if rp["transport"] != "ssh":
+            raise SourceError("an SSH address like git@host:owner/repo.git")
+        gitrepo.ready(ctx, rp)
+    except gitrepo.RepoError as e:
+        raise SourceError(str(e)) from e
+    key = gitrepo.key_path(ctx, app)
+    if not key.exists():
+        raise SourceError(f"{app} has no deploy key yet: make it first, then add it to the repository")
+    return _clone(rp["url"], ref, workdir, {"GIT_ALLOW_PROTOCOL": "ssh", "GIT_SSH_COMMAND": gitrepo.git_ssh(ctx, key)},
+                  ["-c", "protocol.ssh.allow=always"], explain=lambda e: gitrepo.explain(e, rp))
+
+
+def _clone(url: str, ref: str, workdir: Path | None, extra_env: dict, extra_cfg: list[str], explain=None) -> Path:
     if ref and not re.fullmatch(r"[\w./-]{1,100}", ref):
         raise SourceError("invalid branch or tag")
     base = Path(tempfile.mkdtemp(prefix="paas-import-", dir=str(workdir) if workdir else None))
     os.chmod(base, 0o700)
     dst = base / "src"
     env = {"PATH": "/usr/bin:/bin", "HOME": str(base), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
-           "GIT_TERMINAL_PROMPT": "0", "GIT_ALLOW_PROTOCOL": "https", "LC_ALL": "C"}
-    pin = f"{m.group(1)}:443:{'[' + addr + ']' if ':' in addr else addr}"
+           "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", **extra_env}
     base_cfg = ["git", "-c", "core.symlinks=false", "-c", "core.hooksPath=/dev/null", "-c", "submodule.recurse=false",
-                "-c", "http.followRedirects=false", "-c", f"http.curloptResolve={pin}", "-c", "protocol.allow=never",
-                "-c", "protocol.https.allow=always"]
+                "-c", "protocol.allow=never", "-c", "credential.helper=", *extra_cfg]
     # no checkout: list the tree and materialise only small files (review BR-06: a blob filter does not
     # stop a checkout from downloading every file, so the disk could be filled)
     cmd = base_cfg + ["clone", "--quiet", "--depth", "1", "--filter=blob:limit=512k", "--no-checkout",
-                      "--no-tags", "--single-branch"] + (["--branch", ref] if ref else []) + [url, str(dst)]
+                      "--no-tags", "--single-branch"] + (["--branch", ref] if ref else []) + ["--", url, str(dst)]
     try:
         p = subprocess.run(cmd, capture_output=True, text=True, timeout=90, env=env)
     except subprocess.TimeoutExpired:
@@ -118,7 +144,8 @@ def fetch_public_repo(url: str, ref: str = "", workdir: Path | None = None) -> P
         raise SourceError("the repository took too long to fetch (90 s)")
     if p.returncode != 0:
         shutil.rmtree(base, ignore_errors=True)
-        raise SourceError("could not clone: " + (p.stderr.strip().splitlines() or ["unknown error"])[-1][:200])
+        err = p.stderr.strip()
+        raise SourceError("could not clone: " + (explain(err) if explain else (err.splitlines() or ["unknown error"])[-1][:200]))
     try:
         _materialise(base_cfg, dst, env)
     except Exception:
@@ -169,16 +196,36 @@ def clone_branch(root: Path) -> str | None:
     return None
 
 
-GITHUB_URL = re.compile(r"https://github\.com/([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+?)(?:\.git)?/?")
-
-
-def build_source(url: str, branch: str | None, sub: str, docker: dict) -> dict | None:
-    """What a build on this server needs from the analysis: a public GitHub repository, a branch, a Dockerfile."""
-    m = GITHUB_URL.fullmatch(url or "")
-    if not m or not branch or not (docker or {}).get("present"):
+def build_source(url: str, branch: str | None, sub: str, docker: dict, recipe: dict | None = None,
+                 app: str | None = None) -> dict | None:
+    """What a build on this server needs from the analysis: a repository on any Git host (public over https, or
+    private over SSH with the app's deploy key), a branch, and either a Dockerfile or a recipe that fits."""
+    import gitrepo
+    try:
+        rp = gitrepo.parse(url)
+    except gitrepo.RepoError:
         return None
-    return {"repo": f"https://github.com/{m.group(1)}/{m.group(2)}.git", "branch": branch,
-            "dockerfile": f"{sub}/Dockerfile" if sub else "Dockerfile", "context": sub or "."}
+    own = bool((docker or {}).get("present"))
+    if not branch or rp["transport"] == "ssh-alias" or not (own or (recipe and not recipe.get("error"))):
+        return None
+    out = {"repo": rp["url"], "branch": branch, "context": sub or ".", "forge": rp["forge"], "name": rp["name"],
+           "github": rp["github"], **({"key_app": app} if rp["transport"] == "ssh" else {})}
+    if own:
+        return {**out, "builder": "dockerfile", "dockerfile": f"{sub}/Dockerfile" if sub else "Dockerfile"}
+    return {**out, "builder": "recipe", "recipe": recipe["label"]}
+
+
+def recipe_of(root: Path) -> dict:
+    """The recipe a repository without a Dockerfile is built with, as the analysis shows it (or why none fits)."""
+    import recipes
+    try:
+        plan = recipes.plan(recipes.DirTree(root))
+    except (recipes.RecipeError, OSError, ValueError) as e:
+        return {"error": str(e)}
+    return {"label": plan["label"], "stack": plan["stack"], "framework": plan["framework"], "port": plan["port"],
+            "health_path": plan["health_path"], "probe": plan["probe"], "evidence": plan["evidence"],
+            "warnings": plan.get("warnings", []), "images": recipes.images(plan),
+            "dockerfile": plan["files"]["Dockerfile"]}
 
 
 def server_builds(ctx) -> dict:
@@ -439,17 +486,28 @@ def analyze(root: Path) -> dict:
         claim("env", plural(len(pub), "build-time public variable"), [", ".join(pub[:5])],
               "values are baked into the JavaScript bundle: set them in CI, never put secrets there")
     docker = dockerfile_review(_read(root / "Dockerfile"))
+    recipe = None
     if docker["present"]:
         claim("build", "builds with your Dockerfile", ["Dockerfile"] + docker["good"][:2],
               "; ".join(docker["issues"]) or None)
     else:
-        claim("build", f"no Dockerfile: {P} adds a tested template for this framework", [])
-    port = docker.get("expose") or det["port"]
+        recipe = recipe_of(root)
+        if recipe.get("error"):
+            claim("build", "no Dockerfile, and no recipe fits", [], recipe["error"])
+        else:
+            claim("build", f"no Dockerfile needed: built with the {recipe['label']} recipe", recipe["evidence"][:4],
+                  "; ".join(recipe["warnings"]) or None)
+            if not any(c["kind"] == "health" and c["evidence"] for c in claims):
+                health = recipe["health_path"]            # no health route of its own: the recipe probes the page
+                claims[:] = [c for c in claims if c["kind"] != "health"]
+                claim("health", f"no health endpoint found: {P} will probe {health}", [],
+                      "add a fast route that does not touch the database, so a slow DB never blocks a release")
+    port = docker.get("expose") or (recipe["port"] if recipe and not recipe.get("error") else det["port"])
     sizing = size_recommendation(fw, nxt, bool(longlived or streams), bool(db))
     return {"framework": fw, "label": FRAMEWORK_LABEL.get(fw, fw), "port": port, "health_path": health,
             "package_manager": pm, "node": node, "nextjs": nxt, "claims": claims, "env": env,
             "database": db, "migrations": migrations, "long_lived": bool(longlived or streams),
-            "dockerfile": docker, "sizing": sizing, "warnings": det.get("warnings", []),
+            "dockerfile": docker, "recipe": recipe, "sizing": sizing, "warnings": det.get("warnings", []),
             "db_portability": db_portability(root), "platform_contract": platform_contract(root)}
 
 
@@ -622,6 +680,9 @@ def propose(pctl, ctx, analysis: dict, opts: dict) -> dict:
     owner = re.sub(r"[^a-z0-9-]", "", (opts.get("owner") or "your-github-user").lower()) or "your-github-user"
     image = opts.get("image") or f"ghcr.io/{owner}/{name}@{pctl.UNBUILT}"       # CI pins the real digest
     src, builds = analysis.get("build_source"), None
+    if src and src.get("key_app") and name != src["key_app"]:
+        raise pctl.PctlError(f"the deploy key was made for {src['key_app']}: keep that name (or start again with "
+                             f"the new one, which makes a new key)")
     if src and not opts.get("image") and not analysis.get("catalog"):
         builds = server_builds(ctx)
         build_here = builds["ok"] and opts.get("build", "server") == "server"
@@ -631,7 +692,11 @@ def propose(pctl, ctx, analysis: dict, opts: dict) -> dict:
         image = f"127.0.0.1:5000/{name}@{pctl.UNBUILT}"
     fw, port, hp = analysis["framework"], int(opts.get("port") or analysis["port"]), opts.get("health_path") or analysis["health_path"]
     node_like = fw in ("nextjs", "node", "mcp-node")
-    probe = (f'["CMD", "node", "-e", "fetch(\'http://127.0.0.1:{port}{hp}\').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]'
+    recipe = (analysis.get("recipe") or {}) if build_here and src.get("builder") == "recipe" else {}
+    if recipe and port < 1024:
+        raise pctl.PctlError("port: an app built from a recipe runs as an ordinary user, so its port is 1024 or higher")
+    probe = (json.dumps(__import__("recipes").healthcheck(recipe, port, hp)) if recipe else
+             f'["CMD", "node", "-e", "fetch(\'http://127.0.0.1:{port}{hp}\').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]'
              if node_like else
              f'["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen(\'http://127.0.0.1:{port}{hp}\', timeout=3)"]'
              if fw.startswith(("python", "mcp-python")) else
@@ -646,15 +711,17 @@ def propose(pctl, ctx, analysis: dict, opts: dict) -> dict:
             raise pctl.PctlError(f"{k} looks like a secret: set it as a secret, not as plain configuration")
         env_lines.append(f"      {k}: {json.dumps(v)}")
     tmpfs = ['"/tmp:size=64m,uid=10001,gid=10001"'] + (['"/app/.next/cache:size=256m,uid=10001,gid=10001"'] if fw == "nextjs" else [])
-    compose = "\n".join([
+    compose = "\n".join([x for x in [
         f"# {name}: {analysis['label']} - generated by {P} onboarding (edit freely; Git is the source of truth)",
         "services:", "  web:", f"    image: {image}", '    user: "10001:10001"', "    read_only: true",
         f"    tmpfs: [{', '.join(tmpfs)}]",
-        "    environment:", f"      PORT: \"{port}\"", "      NODE_ENV: production" if node_like else "      PYTHONUNBUFFERED: \"1\"",
+        "    environment:", f"      PORT: \"{port}\"",
+        "      NODE_ENV: production" if (recipe.get("stack") == "node" if recipe else node_like) else
+        "      PYTHONUNBUFFERED: \"1\"" if (recipe.get("stack") == "python" if recipe else True) else None,
         *env_lines,
         "    healthcheck:", f"      test: {probe}", "      interval: 15s", "      start_interval: 1s", "      start_period: 20s",
         "      timeout: 3s", "      retries: 3",
-        f"    stop_grace_period: {'35s' if analysis['long_lived'] else '15s'}", ""])
+        f"    stop_grace_period: {'35s' if analysis['long_lived'] else '15s'}", ""] if x is not None])
     secrets = [e["name"] for e in analysis["env"] if e["kind"] == "secret"]
     paas = "\n".join([f'name = "{name}"', 'route_service = "web"', f"port = {port}", f'health_path = "{hp}"', "",
                       "[defaults]", f'memory = "{mem}"', f"cpus = {analysis['sizing']['cpus']}", "wait_timeout = 90",
@@ -665,7 +732,10 @@ def propose(pctl, ctx, analysis: dict, opts: dict) -> dict:
     if build_here:
         paas += "\n".join(["[autodeploy]   # every push to this branch is built on this server and deployed",
                             f'repo = "{src["repo"]}"', f'branch = "{src["branch"]}"', 'build = "server"',
-                            f'dockerfile = "{src["dockerfile"]}"', f'context = "{src["context"]}"']
+                            *([f'dockerfile = "{src["dockerfile"]}"'] if src.get("dockerfile") else
+                              [f'# no Dockerfile: built with the {src.get("recipe")} recipe '
+                               f'(`{PRODUCT["cli"]} build recipe {name}` shows the Dockerfile it writes)']),
+                            f'context = "{src["context"]}"']
                            + (["previews = true   # each pull request gets its own preview"] if "preview" in envs else []) + [""])
         import autodeploy
         import tomllib
@@ -728,13 +798,21 @@ def propose(pctl, ctx, analysis: dict, opts: dict) -> dict:
                       + ("each build runs in a throwaway hardened container, which shares this server's kernel: weaker "
                          "than the build VM (docs/autodeploy.md)" if ctr else
                          "the first build also prepares the build VM, allow 10 to 15 minutes")})
+    elif src and not src.get("github") and not opts.get("image"):
+        risks.append({"level": "high", "text": f"{src['name']} is not on GitHub, so it can only be built on this "
+                      f"server ({builds['why'] if builds and not builds['ok'] else 'chosen: CI'}); CI images are "
+                      "accepted with GitHub's identity tokens only"})
     elif src and builds and not builds["ok"] and not opts.get("image"):
         risks.append({"level": "medium", "text": f"this server cannot build images ({builds['why']}): "
                       f"GitHub Actions builds them instead ({PRODUCT['cli']} init adds the workflow)"})
     elif analysis.get("build_source") is None and not opts.get("image") and not analysis.get("catalog") \
             and not analysis["dockerfile"].get("present"):
-        risks.append({"level": "medium", "text": f"no Dockerfile in the repository yet: `{PRODUCT['cli']} init` in it adds a tested one "
-                      "for this framework; commit it, then this server (or CI) builds the app"})
+        why = (analysis.get("recipe") or {}).get("error")
+        risks.append({"level": "medium", "text": (f"no Dockerfile, and {why}: add a Dockerfile" if why else
+                      f"no Dockerfile in the repository yet: `{PRODUCT['cli']} init` in it writes the recipe's Dockerfile; "
+                      "commit it, then CI builds the app")})
+    if recipe:
+        risks += [{"level": "low", "text": f"recipe: {w}"} for w in recipe.get("warnings", [])]
     if analysis.get("catalog"):
         e = analysis["catalog"]
         if not catalog.present(e):

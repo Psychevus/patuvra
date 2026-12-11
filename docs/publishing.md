@@ -17,7 +17,8 @@ selectively without rewriting every commit. A fresh history has none of it by co
 
 ## How
 1. Settle the open items in docs/licensing.md, "Before publication" (contact addresses, licensor, repository URL,
-   release key). `PAAS_RELEASE=1 python3 -m unittest tests/unit/test_publication.py` passes only when they are.
+   release key), and run the VM release gate on the commit to publish ([release-gate.md](release-gate.md)).
+   `PAAS_RELEASE=1 python3 -m unittest tests/unit/test_publication.py` passes only when both are done.
 2. Write the words that must never appear (this installation's IP addresses, domains, the owner's name) into a
    file **outside** the repository, one per line.
 3. Build the public repository:

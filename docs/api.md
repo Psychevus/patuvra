@@ -6,8 +6,8 @@ the published name (`pctl ingress --console`, the Cloudflare Tunnel). Code: `pct
 
 ## Sessions and roles
 Every call carries a session token: `Authorization: Bearer <token>`. A token comes from
-`sudo pctl console [--role read|deploy|admin]` (printed once, as a link), a web sign-in (password and one-time
-code), or a registered WireGuard device. Tokens expire; `GET /api/session` says when.
+`sudo pctl console [--role read|deploy|admin]` (printed once, as a link), a web sign-in by an account (a passkey,
+a password and one-time code, or single sign-on: [team.md](team.md)), or a registered WireGuard device. Tokens expire; `GET /api/session` says when.
 
 | Role | May |
 |---|---|
@@ -25,6 +25,8 @@ every response passes the same redaction as the logs. Errors look like
 |---|---|---|
 | `GET /api/session` | | role, expiry, how the session was opened, product names |
 | `GET /api/sessions` | | open sessions (admin) |
+| `GET /api/people` | | accounts, open invitations, single sign-on and the web sign-in address (admin); never a hash, secret or key |
+| `GET /api/account` | | the signed-in person's own account: name, email, role, ways to sign in, passkeys |
 | `GET /api/overview` | | host, apps and their health, capacity, recent events and findings |
 | `GET /api/deployments` | | every app's automatic deploys: commit, build, per-environment state |
 | `GET /api/app` | `app`, `env` | one environment: releases, containers, routes, history |
@@ -76,7 +78,8 @@ every response passes the same redaction as the logs. Errors look like
 ## Changing (role admin)
 | Endpoint | Body | Does |
 |---|---|---|
-| `POST /api/onboarding/analyze` | `source`: `{"type": "url", "url", "ref", "subdir"}` or `{"type": "catalog", "id"}` | reads a public repository (never runs it) or a ready-made app; the answer's `id` names it for an hour |
+| `POST /api/repo/connect` | `app`, `url`, `fingerprint` (optional) | one step of connecting a repository: makes the app's deploy key, returns an unknown SSH host's fingerprints to compare (`state: "host"`; send the one that matches as `fingerprint`), the key to add (`state: "key"`) or the branches once it reads (`state: "ok"`) |
+| `POST /api/onboarding/analyze` | `source`: `{"type": "url", "url", "ref", "subdir", "app"}` or `{"type": "catalog", "id"}` | reads a repository (never runs it) or a ready-made app: https from any public host, or SSH with `app`'s deploy key after `/api/repo/connect`; the answer's `id` names it for an hour |
 | `POST /api/onboarding/propose` | `id`, `options` | `compose.yaml` and `paas.toml`, policy check, capacity, risk and the path to production; writes nothing |
 | `POST /api/onboarding/apply` | `id`, `options`, `secrets` | commits and signs the proposal (local state repository only) and starts reconcile |
 | `POST /api/ask/engine` | `engine`: `cloud` or `off` | switches Ask Bridge on or off; `cloud` needs an AI provider in Integrations and sends questions and the data they need to it |
@@ -101,14 +104,37 @@ every response passes the same redaction as the logs. Errors look like
 | `POST /api/services/drill` | `name` | restores a service's backup into a scratch copy and compares it |
 | `POST /api/sessions/revoke` | `id` | ends a session |
 | `POST /api/mcp/key` | `name`, `role`, `days` | a remote MCP connection key for clients that send a header instead of signing in; shown once |
+| `POST /api/people/invite` | `email`, `role`, `days`, `name` | an invitation link (shown once; it works once, 1 to 14 days) |
+| `POST /api/people/update` | `id`, `role`, `active` | changes an account's role or turns it off (which ends its sessions); never the last active admin, never your own |
+| `POST /api/people/remove` | `id` | removes an account and ends its sessions |
+| `POST /api/people/reset` | `id`, `days` | clears every way the account signs in, ends its sessions and returns a link to set new ones |
+| `POST /api/people/revoke-invite` | `id` | the invitation's link stops working |
+| `POST /api/people/sso` | `issuer`, `client_id`, `client_secret`, `label`, `domains`, `join_role`, `allow_unverified_email` | turns single sign-on on after reading the provider's discovery document; an empty `client_secret` keeps the stored one |
+| `POST /api/people/sso-off` | | turns single sign-on off |
 | `POST /api/mcp/remote` | `enabled`, `host`, `role`, `bridge` | turns remote MCP on or off, as `pctl mcp remote on/off`; `bridge` must be an address this console answers on and the one the request came in on; routes the host through the tunnel when Cloudflare is connected |
 
 ## Sign-in (no session yet)
 | Endpoint | Body | Does |
 |---|---|---|
 | `POST /api/session/access` | | exchanges a registered WireGuard device or a verified Cloudflare Access identity for a session |
-| `POST /api/session/login` | `password`, `code` | web sign-in; rate-limited |
+| `POST /api/session/login` | `email`, `password`, `code` | web sign-in with a password and a code from an authenticator app; rate-limited |
+| `POST /api/session/passkey/begin` | | WebAuthn request options and the id of their single-use challenge |
+| `POST /api/session/passkey/finish` | `id`, `credential` | signs in with the passkey's assertion (`navigator.credentials.get`, binary fields base64url) |
+| `POST /api/session/sso/begin` | `invite` (optional) | the provider's sign-in address (state, nonce, PKCE); with `invite`, the account the invitation makes |
+| `POST /api/session/sso/finish` | `code`, `state` | what the provider sent back to `/sso/callback`: exchanged and checked here, then a session |
+| `POST /api/session/invite` | `token` | what an invitation is for, with the passkey creation options and an authenticator secret and QR code to enrol |
+| `POST /api/session/invite/accept` | `token`, `method` (`passkey` or `password`), `name`, `id`, `credential`, `key_name`, `password`, `code` | makes the account (or, after a reset, gives it new ways in) and signs in |
 | `POST /api/session/logout` | | ends this session |
+
+Every sign-in attempt above, including an unknown invitation link, counts towards the web sign-in limits.
+
+## Your own account (any role, web sign-in only)
+| Endpoint | Body | Does |
+|---|---|---|
+| `POST /api/account/passkey/begin` | | WebAuthn creation options for one more passkey |
+| `POST /api/account/passkey/finish` | `id`, `credential`, `name` | registers it |
+| `POST /api/account/passkey/remove` | `id` | removes a passkey (never the account's last way in) |
+| `POST /api/account/password` | `current`, `password` | changes the password (the code stays the same) |
 
 ## Stability
 Paths and body keys listed here are stable; answers only gain fields (docs/interfaces.md). Anything not listed is

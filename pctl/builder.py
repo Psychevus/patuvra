@@ -64,6 +64,8 @@ LOCAL_REGISTRY = "127.0.0.1:5000"
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
 REL_PATH = re.compile(r"^(?!/)(?!.*(?:^|/)\.\.(?:/|$))[A-Za-z0-9._/@+-]{1,200}$")
+RECIPE_DIR = "recipe"             # in the build's work folder, beside src/: a recipe's Dockerfile and files
+RECIPE_CTX = "recipe"             # the named build context its Dockerfile copies from (recipes.RECIPE)
 TARGET_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,62}$")
 ENV_NAME = re.compile(r"^[A-Z][A-Z0-9_]*$")
 QUEUE_RE = re.compile(r"^[a-z0-9][a-z0-9-]{0,62}(?:--pr-[0-9]{1,6})?\Z")     # app, or app--pr-N for a preview
@@ -170,19 +172,55 @@ def _run(args: list[str], *, timeout: int = 600, check: bool = True, **kw) -> su
     return p
 
 
-def validate(app: str, raw: dict) -> dict:
-    """The build keys of an [autodeploy] table (autodeploy.validate calls this for build = "server")."""
-    dockerfile, context = str(raw.get("dockerfile", "Dockerfile")), str(raw.get("context", "."))
+BUILDERS = ("auto", "dockerfile", "recipe")
+
+
+def validate(app: str, raw: dict, paas: dict | None = None) -> dict:
+    """The build keys of an [autodeploy] table (autodeploy.validate calls this for build = "server").
+
+    builder = "auto" (the default) builds the repository's own Dockerfile when the commit has one at the context and a
+    recipe when it has none; "dockerfile" and "recipe" pick one. An explicit dockerfile key means "dockerfile". The
+    recipe listens on the app's port (paas.toml `port`); [autodeploy.recipe] may set start, build_command, output
+    and main (recipes.OVERRIDES)."""
+    import recipes
+    context = str(raw.get("context", "."))
+    builder = str(raw.get("builder", "dockerfile" if "dockerfile" in raw else "auto"))
+    if builder not in BUILDERS:
+        raise BuildError(f"{app}: autodeploy builder must be one of {', '.join(BUILDERS)}")
+    if "dockerfile" in raw and builder == "recipe":
+        raise BuildError(f"{app}: autodeploy builder = \"recipe\" writes its own Dockerfile: drop the dockerfile key")
+    dockerfile = str(raw["dockerfile"]) if "dockerfile" in raw else \
+        ("Dockerfile" if context == "." else f"{context}/Dockerfile")
     for name, v in (("dockerfile", dockerfile), ("context", context)):
         if v != "." and not REL_PATH.match(v):
             raise BuildError(f"{app}: autodeploy {name} must be a path inside the repository, got {v!r}")
     target = raw.get("check_target")
     if target is not None and not (isinstance(target, str) and TARGET_RE.match(target)):
         raise BuildError(f"{app}: autodeploy check_target must name a Dockerfile stage")
+    if target is not None and builder == "recipe":
+        raise BuildError(f"{app}: autodeploy check_target names a stage of your own Dockerfile; a recipe has none")
+    ov = raw.get("recipe", {})
+    if not isinstance(ov, dict):
+        raise BuildError(f"{app}: [autodeploy.recipe] must be a table")
+    extra = set(ov) - (recipes.OVERRIDES - {"port"})
+    if extra:
+        raise BuildError(f"{app}: [autodeploy.recipe] unknown keys {sorted(extra)} (it takes "
+                         f"{', '.join(sorted(recipes.OVERRIDES - {'port'}))}; the port is paas.toml's port)")
+    if ov and builder == "dockerfile":
+        raise BuildError(f"{app}: [autodeploy.recipe] needs builder = \"auto\" or \"recipe\"")
+    port = (paas or {}).get("port")
+    ov = {**ov, **({"port": port} if isinstance(port, int) and not isinstance(port, bool) else {})}
+    try:
+        ov = recipes.check_overrides(ov)
+    except recipes.RecipeError as e:
+        raise BuildError(f"{app}: [autodeploy.recipe] {e}" if "port" not in str(e) else
+                         f"{app}: a recipe runs the app as an ordinary user, so paas.toml port must be 1024 or "
+                         f"higher (it is {port})") from e
     t = raw.get("build_timeout", DEFAULTS["build_timeout_min"])
     if not isinstance(t, int) or isinstance(t, bool) or not 5 <= t <= 180:
         raise BuildError(f"{app}: autodeploy build_timeout is minutes, 5 to 180")
-    return {"dockerfile": dockerfile, "context": context, "check_target": target, "build_timeout": t}
+    return {"builder": builder, "dockerfile": dockerfile, "context": context, "check_target": target,
+            "recipe": ov, "build_timeout": t}
 
 
 def dotenv(env: dict) -> str:
@@ -195,23 +233,31 @@ def dotenv(env: dict) -> str:
     return "".join(out)
 
 
+def _ctxdir(c: dict) -> str:
+    return "src" if c["context"] == "." else f"src/{c['context']}"
+
+
 def build_command(job: dict, *, target: str | None = None) -> str:
-    """The buildx command run in the guest, in /work. Every value is quoted; paths were validated."""
+    """The buildx command run in the guest, in /work (the source in src/, a recipe's files in recipe/). Every value
+    is quoted; paths were validated."""
     c = job["cfg"]
-    df = f"src/{c['dockerfile']}"
-    ctxdir = "src" if c["context"] == "." else f"src/{c['context']}"
-    args = ["docker", "buildx", "build", "--progress=plain", "--platform", "linux/amd64", "-f", df,
-            "--build-arg", f"REVISION={job['commit']}"]
+    if job.get("recipe"):                       # the generated Dockerfile, and its files as the named context
+        args = ["docker", "buildx", "build", "--progress=plain", "--platform", "linux/amd64",
+                "-f", f"{RECIPE_DIR}/Dockerfile", "--build-context", f"{RECIPE_CTX}=/work/{RECIPE_DIR}"]
+    else:
+        args = ["docker", "buildx", "build", "--progress=plain", "--platform", "linux/amd64",
+                "-f", f"src/{c['dockerfile']}"]
+    args += ["--build-arg", f"REVISION={job['commit']}"]
     if c.get("build_env"):
         args += ["--secret", "id=buildenv,src=/work/buildenv"]
     if target:
-        return shlex.join(args + ["--target", target, "--output", "type=cacheonly", ctxdir])
+        return shlex.join(args + ["--target", target, "--output", "type=cacheonly", _ctxdir(c)])
     args += ["--provenance=false", "--sbom=false",
              "--label", f"paas.tree={job['tree']}",
              "--label", f"org.opencontainers.image.source={c['source_url']}",
              "--label", f"org.opencontainers.image.revision={job['commit']}",
              "--output", "type=oci,dest=/work/image.tar,compression=zstd,compression-level=3,force-compression=true",
-             ctxdir]
+             _ctxdir(c)]
     return shlex.join(args)
 
 
@@ -261,14 +307,21 @@ def request(ctx, app: str, cfg: dict, commit: str, tree: str, *, subject: str = 
         job = old
     else:
         job = {"app": app, "commit": commit, "tree": tree, "subject": subject[:120], "t": time.time(), "at": _now(),
-               "cfg": {k: cfg.get(k) for k in ("repo", "branch", "github", "source_url", "dockerfile", "context",
-                                               "check_target", "build_timeout", "build_env", "envs")}}
+               "cfg": job_cfg(cfg)}
         if key != app:
             job.update(queue=key, fetch_ref=fetch_ref, preview=key.split("--", 1)[1])
         _write(_queue_file(P, key), job)
     if kick:
         kick_worker()
     return job
+
+
+JOB_KEYS = ("repo", "git", "repo_name", "branch", "github", "source_url", "builder", "dockerfile", "context", "check_target", "recipe",
+            "build_timeout", "build_env", "envs")
+
+
+def job_cfg(cfg: dict) -> dict:
+    return {k: cfg.get(k) for k in JOB_KEYS}
 
 
 def kick_worker() -> None:
@@ -1019,12 +1072,13 @@ def ctr_command(job: dict, *, target: str | None = None, keep_mb: int | None = N
     """The script the container runs: unpack the source from stdin, then rootless BuildKit; the image (OCI, zstd) to
     stdout, the log to stderr. Every value is quoted; paths were validated."""
     c, w = job["cfg"], CTR_WORK
-    df = Path("src") / c["dockerfile"]
-    ctxdir = "src" if c["context"] == "." else f"src/{c['context']}"
+    df = Path(RECIPE_DIR) / "Dockerfile" if job.get("recipe") else Path("src") / c["dockerfile"]
     args = ["buildctl-daemonless.sh", "build", "--progress=plain", "--frontend=dockerfile.v0",
-            "--local", f"context={w}/{ctxdir}", "--local", f"dockerfile={w}/{df.parent}",
+            "--local", f"context={w}/{_ctxdir(c)}", "--local", f"dockerfile={w}/{df.parent}",
             "--opt", f"filename={df.name}", "--opt", "platform=linux/amd64",
             "--opt", f"build-arg:REVISION={job['commit']}"]
+    if job.get("recipe"):
+        args += ["--local", f"{RECIPE_CTX}={w}/{RECIPE_DIR}", "--opt", f"context:{RECIPE_CTX}=local:{RECIPE_CTX}"]
     if c.get("build_env"):
         args += ["--secret", f"id=buildenv,src={w}/buildenv"]
     if target:                                   # no output: the stage builds into the cache only
@@ -1184,9 +1238,11 @@ def check_config(config: bytes, job: dict) -> None:
 
 
 # ------------------------------------------------------------------------------------------------ a build
-def source_tar(ctx, app: str, job: dict, dest: Path, prefix: str = "") -> None:
-    """The commit's files as a tar, from the host's own fetch (the deploy key never leaves the host)."""
+def source_tar(ctx, app: str, job: dict, dest: Path) -> dict | None:
+    """The commit's files as a tar under src/, from the host's own fetch (the deploy key never leaves the host). With
+    no Dockerfile to build (builder auto or recipe), a recipe's files go in under recipe/ and its plan comes back."""
     import autodeploy as ad
+    import recipes
     cache = ad._dir(ctx) / "src" / f"{app}.git"
     if not (cache / "HEAD").exists():
         cache.mkdir(parents=True, exist_ok=True)
@@ -1197,20 +1253,51 @@ def source_tar(ctx, app: str, job: dict, dest: Path, prefix: str = "") -> None:
         if not FETCH_REF_RE.match(str(job["fetch_ref"])) or not QUEUE_RE.match(str(job.get("queue") or "")):
             raise BuildError(f"invalid preview request {job.get('queue')!r} {job.get('fetch_ref')!r}")
         ad._git(ctx, "-C", str(cache), "fetch", "--quiet", "--depth=1", "--no-tags", "--", job["cfg"]["repo"],
-                f"+{job['fetch_ref']}:refs/build/{job['queue']}", timeout=300)
+                f"+{job['fetch_ref']}:refs/build/{job['queue']}", timeout=300, remote=job["cfg"].get("git"))
     elif not have:
         ref = job.get("ref") or job["cfg"]["branch"]
         ad._git(ctx, "-C", str(cache), "fetch", "--quiet", "--depth=1", "--no-tags", "--", job["cfg"]["repo"],
-                f"+refs/heads/{ref}:refs/build/{ref}", timeout=300)
+                f"+refs/heads/{ref}:refs/build/{ref}", timeout=300, remote=job["cfg"].get("git"))
     got = ad._git(ctx, "-C", str(cache), "rev-parse", f"{job['commit']}^{{tree}}").strip()
     if got != job["tree"]:
         raise BuildError(f"commit {job['commit'][:12]} has tree {got[:12]}, expected {job['tree'][:12]}")
-    df = job["cfg"]["dockerfile"]
-    if subprocess.run(["git", "-C", str(cache), "cat-file", "-e", f"{job['commit']}:{df}"], capture_output=True,
-                      env=ad._git_env(ctx), timeout=30).returncode != 0:
-        raise BuildError(f"there is no {df} in {job['commit'][:12]}: add it, or set dockerfile in [autodeploy]")
-    ad._git(ctx, "-C", str(cache), "archive", "--format=tar", *([f"--prefix={prefix}"] if prefix else []), "-o",
-            str(dest), job["commit"], timeout=300)
+    c = job["cfg"]
+    builder = c.get("builder") or "dockerfile"            # a job queued before recipes existed named a Dockerfile
+    df = c["dockerfile"]
+    own = builder != "recipe" and subprocess.run(
+        ["git", "-C", str(cache), "cat-file", "-e", f"{job['commit']}:{df}"], capture_output=True,
+        env=ad._git_env(ctx), timeout=30).returncode == 0
+    if builder == "dockerfile" and not own:
+        raise BuildError(f"there is no {df} in {job['commit'][:12]}: add it, set dockerfile in [autodeploy], or "
+                         f"drop both to let a recipe build it (builder = \"auto\")")
+    plan = None
+    if not own:
+        if c.get("check_target"):
+            raise BuildError(f"check_target {c['check_target']!r} names a stage of {df}, which this commit does not "
+                             f"have; a recipe has no such stage")
+        try:
+            plan = recipes.plan(recipes.GitTree(cache, job["commit"], ad._git_env(ctx)), c["context"],
+                                c.get("recipe") or {})
+        except recipes.RecipeError as e:
+            raise BuildError(f"no Dockerfile at {df}, and {e}") from e
+    ad._git(ctx, "-C", str(cache), "archive", "--format=tar", "--prefix=src/", "-o", str(dest), job["commit"],
+            timeout=300)
+    if plan:
+        with tarfile.open(dest, "a") as tf:
+            for name, text in sorted(plan["files"].items()):
+                data = text.encode()
+                ti = tarfile.TarInfo(f"{RECIPE_DIR}/{name}")
+                ti.size, ti.mode, ti.mtime = len(data), 0o644, 0
+                tf.addfile(ti, io.BytesIO(data))
+    return plan
+
+
+def recipe_summary(plan: dict) -> dict:
+    """What a build record keeps of a recipe: enough for Bridge to say how the app was built."""
+    import recipes
+    return {"label": plan["label"], "stack": plan["stack"], "framework": plan["framework"], "port": plan["port"],
+            "evidence": plan["evidence"][:8], "warnings": plan.get("warnings", [])[:8],
+            "images": recipes.images(plan)}
 
 
 def _vm_build(ctx, P: Paths, job: dict, src: Path, img: Path, log, timeout: int, step) -> None:
@@ -1224,10 +1311,9 @@ def _vm_build(ctx, P: Paths, job: dict, src: Path, img: Path, log, timeout: int,
     wait_docker(ctx, P)
     step("vm", t, "sending the source")
     t = time.time()
-    guest(ctx, P, "sudo -n rm -rf /work && sudo -n install -d -o build -g build -m 0700 /work /work/src",
-          timeout=60, log=log)
-    with src.open("rb") as f:
-        guest(ctx, P, "tar -x -C /work/src --no-same-owner", stdin=f, timeout=300, log=log)
+    guest(ctx, P, "sudo -n rm -rf /work && sudo -n install -d -o build -g build -m 0700 /work", timeout=60, log=log)
+    with src.open("rb") as f:                         # src/ the commit, recipe/ a recipe's files when there is one
+        guest(ctx, P, "tar -x -C /work --no-same-owner", stdin=f, timeout=300, log=log)
     if job["cfg"].get("build_env"):
         env = ad.build_env_of(ctx, app, {"envs": job["cfg"]["envs"]})["env"]
         log.write(f"build variables: {', '.join(sorted(env)) or 'none'}\n".encode())
@@ -1285,6 +1371,7 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
     """One build, start to finish, in a fresh VM. Never raises: the record says what happened."""
     import autodeploy as ad
     import intake
+    import recipes
     P = Paths(ctx)
     app, commit = job["app"], job["commit"]
     rid = f"{commit[:12]}-{int(time.time())}"
@@ -1317,11 +1404,16 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
 
     with logf.open("ab") as log:
         os.chmod(logf, 0o600)
-        log.write(f"build of {app} {commit} (tree {job['tree']}) from {job['cfg']['github']}, {rec['at']}"
+        log.write(f"build of {app} {commit} (tree {job['tree']}) from {job['cfg'].get('repo_name') or job['cfg']['github']}, {rec['at']}"
                   f"{' in a container (build_isolation)' if mode == 'container' else ''}\n".encode())
         try:
             t = time.time()
-            source_tar(ctx, app, job, src, prefix="src/" if mode == "container" else "")
+            plan = source_tar(ctx, app, job, src)
+            if plan:
+                job = {**job, "recipe": recipe_summary(plan)}
+                rec["recipe"] = job["recipe"]
+                log.write(("\n" + recipes.describe(plan) + "\n\n--- the Dockerfile it wrote ---\n"
+                           + plan["files"]["Dockerfile"] + "--- end ---\n\n").encode())
             step("source", t, "starting the build container" if mode == "container" else "starting the build VM")
             need = memory_needed(ctx)
             if mem_available_mb() < need:
@@ -1474,21 +1566,20 @@ def run_once(pctl, ctx, app: str, cfg: dict, ref: str, log=print) -> dict:
     import autodeploy as ad
     if not ad.BRANCH_RE.match(ref) or ".." in ref:
         raise BuildError(f"invalid branch {ref!r}")
-    out = ad._git(ctx, "ls-remote", "--", cfg["repo"], f"refs/heads/{ref}")
+    out = ad._git(ctx, "ls-remote", "--", cfg["repo"], f"refs/heads/{ref}", remote=cfg.get("git"))
     commit = out.split()[0] if out.strip() else ""
     if not HEX40.match(commit):
-        raise BuildError(f"branch {ref} not found in {cfg['github']}")
+        raise BuildError(f"branch {ref} not found in {cfg.get('repo_name') or cfg['github']}")
     cache = ad._dir(ctx) / "src" / f"{app}.git"
     if not (cache / "HEAD").exists():
         cache.mkdir(parents=True, exist_ok=True)
         ad._git(ctx, "init", "--quiet", "--bare", str(cache))
     ad._git(ctx, "-C", str(cache), "fetch", "--quiet", "--depth=1", "--no-tags", "--", cfg["repo"],
-            f"+refs/heads/{ref}:refs/build/{ref}", timeout=300)
+            f"+refs/heads/{ref}:refs/build/{ref}", timeout=300, remote=cfg.get("git"))
     tree = ad._git(ctx, "-C", str(cache), "rev-parse", f"{commit}^{{tree}}").strip()
     subject = ad._git(ctx, "-C", str(cache), "log", "-1", "--format=%s", commit).strip()[:120]
     job = {"app": app, "commit": commit, "tree": tree, "subject": subject, "ref": ref, "t": time.time(), "at": _now(),
-           "cfg": {k: cfg.get(k) for k in ("repo", "branch", "github", "source_url", "dockerfile", "context",
-                                           "check_target", "build_timeout", "build_env", "envs")}}
+           "cfg": job_cfg(cfg)}
     P = Paths(ctx)
     log(f"building {app} {ref} at {commit[:12]} ({subject})")
     with worker_lock(P, wait=True):
@@ -1497,6 +1588,70 @@ def run_once(pctl, ctx, app: str, cfg: dict, ref: str, log=print) -> dict:
         rec = build(pctl, ctx, job, log_print=log)
     log(f"{rec['state']}: {rec.get('detail')}  (log: pctl build log {app} {commit[:12]})")
     return rec
+
+
+def recipe_for(ctx, app: str, cfg: dict, ref: str | None = None) -> dict:
+    """What a server build of a branch head would build, without building it: the repository's own Dockerfile, or
+    the recipe and the files it writes (`pctl build recipe`, Bridge). Reads files; runs nothing from the repository."""
+    import autodeploy as ad
+    import recipes
+    ref = ref or cfg["branch"]
+    if not ad.BRANCH_RE.match(ref) or ".." in ref:
+        raise BuildError(f"invalid branch {ref!r}")
+    out = ad._git(ctx, "ls-remote", "--", cfg["repo"], f"refs/heads/{ref}", remote=cfg.get("git"))
+    commit = out.split()[0] if out.strip() else ""
+    if not HEX40.match(commit):
+        raise BuildError(f"branch {ref} not found in {cfg.get('repo_name') or cfg['github']}")
+    cache = ad._dir(ctx) / "src" / f"{app}.git"
+    if not (cache / "HEAD").exists():
+        cache.mkdir(parents=True, exist_ok=True)
+        ad._git(ctx, "init", "--quiet", "--bare", str(cache))
+    ad._git(ctx, "-C", str(cache), "fetch", "--quiet", "--depth=1", "--no-tags", "--", cfg["repo"],
+            f"+refs/heads/{ref}:refs/build/{ref}", timeout=300, remote=cfg.get("git"))
+    tree = recipes.GitTree(cache, commit, ad._git_env(ctx))
+    builder = cfg.get("builder") or "dockerfile"
+    base = {"app": app, "ref": ref, "commit": commit, "builder": builder}
+    if builder != "recipe" and tree.has(cfg["dockerfile"]):
+        return {**base, "uses": "dockerfile", "dockerfile": cfg["dockerfile"]}
+    if builder == "dockerfile":
+        raise BuildError(f"there is no {cfg['dockerfile']} in {ref} ({commit[:12]})")
+    try:
+        plan = recipes.plan(tree, cfg["context"], cfg.get("recipe") or {})
+    except recipes.RecipeError as e:
+        raise BuildError(f"no Dockerfile at {cfg['dockerfile']}, and {e}") from e
+    return {**base, "uses": "recipe", **recipe_summary(plan), "health_path": plan["health_path"],
+            "files": plan["files"], "eject": recipes.eject(plan),
+            "healthcheck": recipes.healthcheck(plan, plan["port"], plan["health_path"])}
+
+
+def human_recipe(r: dict) -> str:
+    if r["uses"] == "dockerfile":
+        return f"{r['app']} {r['ref']} ({r['commit'][:12]}): built from the repository's own {r['dockerfile']}."
+    out = [f"{r['app']} {r['ref']} ({r['commit'][:12]}): no Dockerfile, built with the {r['label']} recipe.",
+           "Read from: " + "; ".join(r["evidence"]) + ".", f"Listens on port {r['port']}."]
+    out += [f"Note: {w}" for w in r["warnings"]]
+    out += ["Base images, pinned by digest:", *[f"  {i}" for i in r["images"]], ""]
+    for name, text in r["files"].items():
+        out += [f"--- {name} ---", text.rstrip("\n"), ""]
+    out.append(f"To keep these files in the repository instead: pctl build recipe {r['app']} --eject DIR, "
+               f"then commit them; the build uses your Dockerfile from then on.")
+    return "\n".join(out)
+
+
+def write_eject(r: dict, dest: Path) -> list[str]:
+    """Write a recipe's files as they would sit in the repository, into a new folder."""
+    if r["uses"] != "recipe":
+        raise BuildError("this app already builds from its own Dockerfile: there is nothing to eject")
+    if dest.exists() and any(dest.iterdir()):
+        raise BuildError(f"{dest} is not empty: eject writes into a new or empty folder")
+    dest.mkdir(parents=True, exist_ok=True)
+    out = []
+    for name, text in r["eject"].items():
+        f = dest / name
+        f.parent.mkdir(parents=True, exist_ok=True)
+        f.write_text(text)
+        out.append(str(f))
+    return out
 
 
 # ------------------------------------------------------------------------------------------------- status

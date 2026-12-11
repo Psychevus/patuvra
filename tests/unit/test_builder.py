@@ -503,6 +503,111 @@ class Import(unittest.TestCase):
             bd.import_image(p, "shop", "build-x", FakeRegistry(), self.dir)
 
 
+class Recipe(unittest.TestCase):
+    """No Dockerfile in the repository: the build writes one (recipes.py) and sends it beside the source."""
+
+    def test_builder_choice(self):
+        c = ad.validate("shop", SERVER, PAAS)
+        self.assertEqual((c["builder"], c["dockerfile"], c["recipe"]), ("auto", "Dockerfile", {"port": 3000}))
+        c = ad.validate("shop", {**SERVER, "context": "web", "recipe": {"start": "node srv.js"}}, PAAS)
+        self.assertEqual((c["builder"], c["dockerfile"], c["recipe"]),
+                         ("auto", "web/Dockerfile", {"start": "node srv.js", "port": 3000}))
+        self.assertEqual(ad.validate("shop", {**SERVER, "dockerfile": "D"}, PAAS)["builder"], "dockerfile")
+        self.assertEqual(ad.validate("shop", {**SERVER, "builder": "recipe"}, PAAS)["builder"], "recipe")
+        bad = [{**SERVER, "builder": "nixpacks"}, {**SERVER, "builder": "recipe", "dockerfile": "D"},
+               {**SERVER, "builder": "recipe", "check_target": "test"}, {**SERVER, "recipe": "node a.js"},
+               {**SERVER, "recipe": {"port": 8080}}, {**SERVER, "recipe": {"run": "x"}},
+               {**SERVER, "builder": "dockerfile", "recipe": {"start": "x"}}, {**SERVER, "recipe": {"start": "a\nb"}},
+               {"repo": SERVER["repo"], "builder": "recipe"}]
+        for raw in bad:
+            with self.subTest(raw=raw), self.assertRaises(ad.AutodeployError):
+                ad.validate("shop", raw, PAAS)
+        with self.assertRaisesRegex(ad.AutodeployError, "1024 or higher"):
+            ad.validate("shop", SERVER, {**PAAS, "port": 80})
+
+    def test_commands_take_the_generated_dockerfile_and_its_context(self):
+        j = {**job(context="web"), "recipe": {"label": "Vite"}}
+        cmd = shlex.split(bd.build_command(j))
+        self.assertEqual(cmd[cmd.index("-f") + 1], "recipe/Dockerfile")
+        self.assertEqual(cmd[cmd.index("--build-context") + 1], "recipe=/work/recipe")
+        self.assertEqual(cmd[-1], "src/web")
+        c = bd.ctr_command(j)
+        build = shlex.split(c.split("; ")[3])
+        self.assertIn(f"dockerfile={bd.CTR_WORK}/recipe", build)
+        self.assertIn("filename=Dockerfile", build)
+        self.assertIn(f"recipe={bd.CTR_WORK}/recipe", build)
+        self.assertIn("context:recipe=local:recipe", build)
+        self.assertIn(f"context={bd.CTR_WORK}/src/web", build)
+        self.assertNotIn("--build-context", bd.build_command(job()))
+
+    def repo(self, tmp: Path, files: dict) -> tuple[types.SimpleNamespace, dict]:
+        env = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1", "HOME": str(tmp)}
+        w = tmp / "w"
+        for rel, text in files.items():
+            (w / rel).parent.mkdir(parents=True, exist_ok=True)
+            (w / rel).write_text(text)
+        for a in (["init", "-q", "-b", "main"], ["add", "-A"],
+                  ["-c", "user.name=t", "-c", "user.email=t@example.com", "commit", "-qm", "x"]):
+            subprocess.run(["git", "-C", str(w), *a], check=True, env=env)
+        out = lambda *a: subprocess.run(["git", "-C", str(w), *a], capture_output=True, text=True, env=env).stdout.strip()
+        ctx = ctx_in(tmp)
+        cfg = {**ad.validate("shop", SERVER, PAAS), "repo": str(w)}
+        return ctx, {"app": "shop", "commit": out("rev-parse", "HEAD"), "tree": out("rev-parse", "HEAD^{tree}"),
+                     "cfg": bd.job_cfg(cfg)}
+
+    def test_source_tar_adds_the_recipe_beside_the_source(self):
+        with tempfile.TemporaryDirectory() as d:
+            ctx, j = self.repo(Path(d), {"index.html": "<p>hi", "assets/a.css": "x"})
+            plan = bd.source_tar(ctx, "shop", j, Path(d) / "s.tar")
+            with tarfile.open(Path(d) / "s.tar") as tf:
+                names = sorted(m.name for m in tf if m.isfile())
+            self.assertEqual(plan["stack"], "static")
+            self.assertEqual(plan["port"], 3000)                          # the app's port, not the recipe's default
+            self.assertEqual(names, ["recipe/Caddyfile", "recipe/Dockerfile", "recipe/Dockerfile.dockerignore",
+                                     "src/assets/a.css", "src/index.html"])
+            s = bd.recipe_summary(plan)
+            self.assertEqual((s["label"], s["port"]), ("Static site (served by Caddy)", 3000))
+            self.assertTrue(all("@sha256:" in i for i in s["images"]))
+
+    def test_own_dockerfile_wins_unless_the_recipe_is_asked_for(self):
+        with tempfile.TemporaryDirectory() as d:
+            ctx, j = self.repo(Path(d), {"index.html": "", "Dockerfile": "FROM scratch\n"})
+            self.assertIsNone(bd.source_tar(ctx, "shop", j, Path(d) / "s.tar"))
+            with tarfile.open(Path(d) / "s.tar") as tf:
+                self.assertNotIn("recipe/Dockerfile", tf.getnames())
+            j["cfg"]["builder"] = "recipe"
+            self.assertEqual(bd.source_tar(ctx, "shop", j, Path(d) / "t.tar")["stack"], "static")
+
+    def test_no_dockerfile_and_no_recipe_or_a_dockerfile_asked_for(self):
+        with tempfile.TemporaryDirectory() as d:
+            ctx, j = self.repo(Path(d), {"README.md": "x"})
+            with self.assertRaisesRegex(bd.BuildError, "no Dockerfile at Dockerfile, and no recipe fits"):
+                bd.source_tar(ctx, "shop", j, Path(d) / "s.tar")
+            j["cfg"].update(builder="dockerfile")
+            with self.assertRaisesRegex(bd.BuildError, "there is no Dockerfile"):
+                bd.source_tar(ctx, "shop", j, Path(d) / "s.tar")
+            j["cfg"].update(builder="auto", check_target="test")
+            with self.assertRaisesRegex(bd.BuildError, "check_target"):
+                bd.source_tar(ctx, "shop", j, Path(d) / "s.tar")
+
+    def test_a_job_queued_before_recipes_still_builds_its_dockerfile(self):
+        with tempfile.TemporaryDirectory() as d:
+            ctx, j = self.repo(Path(d), {"index.html": ""})
+            j["cfg"] = {k: v for k, v in j["cfg"].items() if k not in ("builder", "recipe")}
+            with self.assertRaisesRegex(bd.BuildError, "there is no Dockerfile"):
+                bd.source_tar(ctx, "shop", j, Path(d) / "s.tar")
+
+    def test_eject_writes_a_new_folder_only(self):
+        with tempfile.TemporaryDirectory() as d:
+            r = {"uses": "recipe", "eject": {"Dockerfile": "FROM x\n", ".patuvra/Caddyfile": ":8080\n"}}
+            out = bd.write_eject(r, Path(d) / "new")
+            self.assertEqual(sorted(Path(p).name for p in out), ["Caddyfile", "Dockerfile"])
+            with self.assertRaisesRegex(bd.BuildError, "not empty"):
+                bd.write_eject(r, Path(d) / "new")
+            with self.assertRaisesRegex(bd.BuildError, "own Dockerfile"):
+                bd.write_eject({"uses": "dockerfile"}, Path(d) / "other")
+
+
 class Queue(unittest.TestCase):
     def setUp(self):
         self.t = tempfile.TemporaryDirectory()

@@ -72,8 +72,11 @@ push ─► host reads the branch head (read-only deploy key, every minute) ─�
    ─► OCI archive back over SSH ─► each blob against its digest ─► loopback registry
    ─► autodeploy checks the manifest digest, platform and labels again ─► signed state commit ─► normal deploy
 ```
-- **Nothing to set up on GitHub.** The repository needs a Dockerfile and nothing else: no workflow, no secret, no
-  Actions minutes. GitHub only hosts the code.
+- **Nothing to set up on GitHub.** No workflow, no secret, no Actions minutes: GitHub only hosts the code.
+- **A Dockerfile is optional.** A commit with a Dockerfile is built from it. A commit without one is built from a
+  recipe: Next.js, Nuxt, SvelteKit, Astro, Remix, NestJS, Angular, Vite and other Node.js apps, Django, FastAPI,
+  Flask and other Python apps, Go, Rust and static sites ([recipes.md](recipes.md)). The recipe writes an ordinary
+  Dockerfile, shown in the build log and in `pctl build recipe APP`, with every base image pinned by digest.
 - **The build cannot reach the host.** The VM runs as the unprivileged user `paas-build` (only the `kvm` group), in
   the systemd unit `paas-build-vm` with no capabilities. The unit has a memory ceiling, and its CPU and I/O weight
   sit below the apps', so serving traffic keeps priority.
@@ -101,8 +104,8 @@ push ─► host reads the branch head (read-only deploy key, every minute) ─�
   new build.
 
 `pctl build status` shows the base, the VM, free memory, each app's queue and its last build. The other commands
-are `pctl build log APP [SHA]`, `pctl build setup [--refresh]` (admin), `pctl build stop` and
-`pctl build reset-cache APP`. Host options (in `[platform]`) are `build_vm_memory_mb`, `build_vm_cpus`,
+are `pctl build log APP [SHA]`, `pctl build recipe APP [--ref BRANCH] [--eject DIR]`, `pctl build setup [--refresh]`
+(admin), `pctl build stop` and `pctl build reset-cache APP`. Host options (in `[platform]`) are `build_vm_memory_mb`, `build_vm_cpus`,
 `build_vm_ssh_port`, `build_cache_gb`, `build_cache_keep_gb`, `build_memory_reserve_mb`, `build_base_max_days` and
 `build_timeout_min`.
 
@@ -170,7 +173,9 @@ never forks. If a server builds code you cannot vouch for, use one with KVM.
 
 ## Setting up an app
 1. **Read access to the repository.** A public repository needs nothing: `repo = "https://github.com/Owner/app.git"`.
-   A private one needs a read-only deploy key, with an alias in root's SSH config.
+   A private one, on GitHub, GitLab, Gitea, Forgejo, Bitbucket or any Git server, is read over SSH with a read-only
+   deploy key that belongs to the app: `sudo pctl repo connect app git@gitlab.com:owner/app.git` makes the key,
+   pins the host's SSH key and says where to add it ([repositories.md](repositories.md)).
 2. **The workflow (GitHub Actions builds only).** Copy `templates/github/deploy.yml` to `.github/workflows/deploy.yml` and
    `templates/github/ship.py` to `.github/deploy/ship.py`. Set `DEPLOY_URL` (this host's panel address),
    `DOCKERFILE` and `CI_WORKFLOW` (empty: no CI gate). Nothing to add to GitHub's secrets.
@@ -181,11 +186,14 @@ never forks. If a server builds code you cannot vouch for, use one with KVM.
 3. **The app's `paas.toml`:**
    ```toml
    [autodeploy]
-   repo = "github-app:Owner/app.git"   # the SSH alias and repository (public: "https://github.com/Owner/app.git")
+   repo = "git@github.com:Owner/app.git" # private, any Git host (public: "https://gitlab.com/owner/app.git")
+   forge = "gitea"                      # optional, self-hosted servers: github, gitlab, gitea, bitbucket or git
    branch = "main"
    build = "server"                     # build here on push (step 2 is then not needed)
-   dockerfile = "Dockerfile"            # build = "server": Dockerfile and context in the repository
-   context = "."
+   context = "."                        # build = "server": the folder that is built
+   builder = "auto"                     # build = "server", optional: the Dockerfile at the context, else a recipe;
+                                        # "dockerfile" or "recipe" picks one
+   dockerfile = "Dockerfile"            # build = "server", optional: another Dockerfile (means builder = "dockerfile")
    check_target = "test"                # build = "server", optional: a Dockerfile stage that must build first
    build_timeout = 30                   # build = "server": minutes, 5 to 180
    require_ci = true                    # GitHub Actions builds only: deploy after CI passed on the commit
@@ -197,10 +205,18 @@ never forks. If a server builds code you cannot vouch for, use one with KVM.
    envs = ["staging", "production"]     # optional; default: every environment that is not switched off
                                         # (enabled = false), in file order; a switched-off one is refused here
    service = "web"                      # optional; default: route_service
-   ```
-4. Push. The first run shows in Bridge > Deployments and on the commit in GitHub.
 
-Bridge > Launch writes all of this for a public GitHub repository with a Dockerfile when this server can build:
+   [autodeploy.recipe]                  # build = "server" without a Dockerfile, all optional (recipes.md)
+   start = "node dist/server.js"        # the command that runs the app
+   build_command = "npm run build:prod" # instead of the build script
+   ```
+4. Push. The first run shows in Bridge > Deployments (and, for GitHub, on the commit).
+
+Repositories outside GitHub are built on this server: GitHub Actions builds, `require_ci`, previews and GitHub
+deployment statuses rely on GitHub's own tokens and stay GitHub-only.
+
+Bridge > Launch writes all of this for a repository on any Git host (public over https, private over SSH), with or
+without a Dockerfile, when this server can build:
 the build VM (KVM, and `build_vm_memory_mb` + `build_memory_reserve_mb` of memory), or, opted in, a build container
 (`build_isolation = "container"`). The app's image starts as
 `127.0.0.1:5000/<app>@sha256:000…0` ("not built yet"; reconcile waits for it instead of failing), the next

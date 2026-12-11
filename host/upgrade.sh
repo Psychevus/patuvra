@@ -10,7 +10,7 @@
 #   5. checks the release out and runs its own installer steps (preflight, bootstrap); timers and the console
 #      stay as they were; apps keep running (only the control plane is replaced)
 #   6. waits until the front door and every app that served before serve again; otherwise it goes back to the
-#      previous commit, runs that bootstrap, and says so
+#      previous commit, puts /etc/paas back as it was before step 5, runs that bootstrap, and says so
 #
 # The second half (from step 5) always runs the TARGET's copy of this script, from a temporary file, so the
 # checkout can change under it. Its interface between versions: `upgrade.sh --continue` with the environment
@@ -202,8 +202,22 @@ if ((ok)); then
   exit 0
 fi
 
+restore_etc() {   # the configuration exactly as it was before: the newer version may have rewritten or added files
+  local base stage; base=$(basename "$ETC")
+  tar -C "$(dirname "$ETC")" -czf "$snap.failed.tgz" "$base" && chmod 0600 "$snap.failed.tgz" || true   # for the post-mortem
+  stage=$(mktemp -d "$(dirname "$ETC")/.$base.restore.XXXXXX") || return 1
+  if ! tar -C "$stage" -xpzf "$snap.etc-paas.tgz" || [[ ! -d $stage/$base ]]; then rm -rf "$stage"; return 1; fi
+  rm -rf "$ETC.upgrade-failed"; mv "$ETC" "$ETC.upgrade-failed" && mv "$stage/$base" "$ETC" || return 1
+  rm -rf "$ETC.upgrade-failed" "$stage"
+}
+
 step "Going back: $why"
 git -C "$HERE" -c advice.detachedHead=false checkout -q --detach "$FROM"
+if restore_etc; then
+  say "  restored $ETC from $snap.etc-paas.tgz (as $LABEL left it: $snap.failed.tgz)"
+else
+  say "  warn  could not restore $ETC from $snap.etc-paas.tgz; going back with the configuration as $LABEL left it" >&2
+fi
 if run_bootstrap back && { for _ in $(seq 1 "${PAAS_UPGRADE_WAIT:-60}"); do front_door && break; sleep 2; done; front_door; }; then
   record "$FROM" "$(git -C "$HERE" describe --tags --exact-match "$FROM" 2>/dev/null || echo "${FROM:0:12}")"
   event upgrade.rolled_back from="${FROM:0:12}" to="${TARGET:0:12}" release="$LABEL" reason="$why"

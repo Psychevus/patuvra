@@ -175,7 +175,7 @@ async function api(path, opts = {}) {
     }
     throw new Error("unauthorized");
   }
-  if (!res.ok) { const e = new Error((body && body.error) || `HTTP ${res.status}`); e.hint = body && body.hint; e.status = res.status; throw e; }
+  if (!res.ok) { const e = new Error((body && body.error) || `HTTP ${res.status}`); e.hint = body && body.hint; e.status = res.status; e.body = body; throw e; }
   return body;
 }
 
@@ -319,7 +319,7 @@ const appTarget = (r) => r[0] === "apps" && r[1] && r[2] ? JSON.stringify(r.slic
 function clearSession() {
   S.request?.abort();
   clearTimeout(S.timer);
-  S.request = S.token = S.role = S.data = S.app = S.deploys = S.activity = S.session = S.sessions = null;
+  S.request = S.token = S.role = S.data = S.app = S.deploys = S.activity = S.session = S.sessions = S.people = S.account = null;
   S.updated = S.deploysAt = S.activityAt = 0;
   S.warned = false;
   S.error = S.pageError = null;
@@ -352,7 +352,8 @@ async function refresh(silent = false) {
   if (page === "deployments" || Date.now() - (S.deploysAt || 0) > 60000) {
     panels.deploys = fetchPanel("/api/deployments");
   }
-  if (page === "access" && S.role === "admin") panels.sessions = fetchPanel("/api/sessions");
+  if (page === "access" && S.role === "admin") { panels.sessions = fetchPanel("/api/sessions"); panels.people = fetchPanel("/api/people"); }
+  if (page === "access" && S.web) panels.account = fetchPanel("/api/account");
   if (page === "access") panels.mcp = fetchPanel("/api/mcp");
   if (page === "authorize" && current[1] && !S.mcpDone) panels.mcpReq = fetchPanel(`/api/mcp/request?id=${encodeURIComponent(current[1])}`);
   if (page === "activity" && (!silent || Date.now() - S.activityAt > 30000)) {
@@ -373,7 +374,7 @@ async function refresh(silent = false) {
   } else {
     S.error = controller.signal.aborted ? new Error("The request timed out.") : read.overview.reason;
   }
-  for (const name of ["app", "deploys", "activity", "sessions", "mcp", "mcpReq", "actions"]) {
+  for (const name of ["app", "deploys", "activity", "sessions", "mcp", "mcpReq", "actions", "people", "account"]) {
     if (read[name]?.status === "fulfilled") S[name] = read[name].value;
   }
   if (read.mcpReq?.status === "rejected") S.mcpReqError = read.mcpReq.reason;
@@ -1411,7 +1412,7 @@ function liveCard(a) {
   return h("section", { class: "panel live-card", "aria-labelledby": "live-card-title" },
     h("div", { class: "live-head" }, h("h2", { id: "live-card-title" }, "What is live"), d ? pill(d.state, d) : null),
     h("div", { class: "dcommit" },
-      sha ? ghLink(d?.repo, `/commit/${encodeURIComponent(full || sha)}`, short(full || sha), "sha") : h("code", { class: "sha" }, short(a.active.release)),
+      sha ? ghLink(d, `/commit/${encodeURIComponent(full || sha)}`, short(full || sha), "sha") : h("code", { class: "sha" }, short(a.active.release)),
       h("span", { class: "grow subject" }, full ? d.subject || "Commit received" : sha ? `Commit from ${d?.branch || "Git"}` : src === "cli" ? "Manual release" : "Release"),
       h("span", { class: "muted" }, "since ", timeTag(a.active.since))),
     h("p", { class: "muted live-origin" }, liveOrigin(src, d)),
@@ -1445,7 +1446,8 @@ function rollbackFlow(a, r) {
   const want = `${a.app}/${a.env}`;
   const input = h("input", { class: "input", style: "width:100%", spellcheck: "false", "aria-label": `Type ${want} to confirm`, autocomplete: "off" });
   const go_ = h("button", { class: "btn primary", disabled: true }, icon("undo"), "Roll back");
-  input.addEventListener("input", () => { go_.disabled = input.value !== want; });
+  let schemaOk = false, needAck = false;
+  input.addEventListener("input", () => { go_.disabled = input.value !== want || (needAck && !schemaOk); });
   const diffBox = h("div", { style: "margin:10px 0" });
   diffPanel(a, a.active.release, r.rid).then((p) => diffBox.append(p));
   const close = overlay(h("div", { class: "modal", role: "dialog", "aria-label": "Confirm rollback" },
@@ -1456,9 +1458,22 @@ function rollbackFlow(a, r) {
   input.focus();
   go_.addEventListener("click", async () => {
     go_.disabled = true; go_.textContent = "Rolling back…";
-    try { const res = await api("/api/rollback", { method: "POST", body: JSON.stringify({ app: a.app, env: a.env, to: r.rid, confirm: want }) });
+    try { const res = await api("/api/rollback", { method: "POST", body: JSON.stringify({ app: a.app, env: a.env, to: r.rid, confirm: want, ...(schemaOk ? { schema_changed_ok: true } : {}) }) });
       close(); toast("ok", "Rollback complete", `${want} now serves ${short(r.rid)} (${res.result})`); refresh();
-    } catch (e) { close(); toast("bad", "Rollback failed", e.hint || e.message); refresh(); }
+    } catch (e) {
+      const sch = e.status === 409 && e.body && e.body.schema;
+      if (!sch) { close(); toast("bad", "Rollback failed", e.hint || e.message); refresh(); return; }
+      // the database changed since that release ran: the person decides, with the changes in front of them
+      needAck = true;
+      const ack = h("input", { type: "checkbox", id: "schema-ok" });
+      ack.addEventListener("change", () => { schemaOk = ack.checked; go_.disabled = !ack.checked || input.value !== want; });
+      diffBox.before(h("div", { class: "callout warn", role: "alert" },
+        h("b", null, "The database changed since this release ran"),
+        h("ul", null, sch.changes.map((c) => h("li", null, c))),
+        h("p", { class: "muted" }, "The older code will run on the database as it is now. If the change only added things, that usually works; if it renamed, removed or retyped something, fix forward instead or restore a backup first."),
+        h("label", { for: "schema-ok", class: "row" }, ack, "The older release works with the database as it is now")));
+      go_.replaceChildren(icon("undo"), "Roll back anyway"); go_.disabled = true;
+    }
   });
 }
 function containersTable(st) {
@@ -1572,7 +1587,7 @@ function settingsPanel(a) {
         ec.drain_seconds != null ? h("span", { class: "muted" }, ` · ${ec.drain_seconds} s for open requests to finish`) : null),
       h("dt", null, "File system"), h("dd", null, ec.read_only ? "Read-only, with a private /tmp in memory" : "Writable"),
       h("dt", null, "Outbound network"), h("dd", null, ec.egress === "none" ? "Sealed: no route out" : "Open"),
-      d ? [h("dt", null, "Source"), h("dd", null, ghLink(d.repo, `/tree/${encodeURIComponent(d.branch || "")}`, [d.repo, d.branch].filter(Boolean).join(" · ")),
+      d ? [h("dt", null, "Source"), h("dd", null, ghLink(d, `/tree/${encodeURIComponent(d.branch || "")}`, [d.repo, d.branch].filter(Boolean).join(" · ")),
         h("span", { class: "muted" }, d.source === "server" ? " · built and tested on this server" : " · image from the registry",
           d.previews_on ? " · a private preview for each pull request" : ""))] : null));
   const editable = !ec.preview;
@@ -1849,9 +1864,14 @@ function safeWebHref(value) {
   } catch { return null; }
 }
 
-function ghLink(repo, path, text, cls) {
-  if (!/^[\w.-]+\/[\w.-]+$/.test(repo || "")) return h("span", { class: cls }, text);
-  return h("a", { href: `https://github.com/${repo}${path}`, target: "_blank", rel: "noopener noreferrer", class: cls || "" }, text);
+// a commit or a branch on the repository's own host: GitHub, GitLab, Gitea/Forgejo and Bitbucket name them differently
+const FORGE_PATH = { gitlab: (p) => "/-" + p, gitea: (p) => p.replace(/^\/tree\//, "/src/branch/"),
+  bitbucket: (p) => p.replace(/^\/commit\//, "/commits/").replace(/^\/tree\//, "/src/") };
+function ghLink(row, path, text, cls) {
+  const web = row?.web || (/^[\w.-]+\/[\w.-]+$/.test(row?.repo || "") ? `https://github.com/${row.repo}` : "");
+  const href = safeWebHref(web) && web + (FORGE_PATH[row?.forge] || ((x) => x))(path);
+  if (!href || row?.forge === "git") return h("span", { class: cls }, text);
+  return h("a", { href, target: "_blank", rel: "noopener noreferrer", class: cls || "" }, text);
 }
 
 function pipeline(a) {
@@ -1914,7 +1934,7 @@ function deployHistory(a) {
       const src = (x.source || "").startsWith("git:") ? x.source.slice(4) : null, sha = appCommit(x.source);
       const k = x.result === "active" ? "ok" : x.result === "failed" ? "bad" : x.result === "blocked" ? "warn" : "idle";
       return h("tr", null, h("td", { title: x.ts }, ago(x.ts)), h("td", null, x.env), h("td", null, h("span", { class: `dpill ${k}` }, x.result === "active" ? "live" : x.result || "–")),
-        h("td", { class: "mono" }, sha ? ghLink(a.repo, `/commit/${sha}`, `${a.branch || "commit"} ${short(sha)}`)
+        h("td", { class: "mono" }, sha ? ghLink(a, `/commit/${sha}`, `${a.branch || "commit"} ${short(sha)}`)
           : src ? h("span", null, "state ", short(src)) : (x.source || "").startsWith("rollback:") ? "rollback" : x.source || "–"), h("td", null, x.seconds != null ? secs(x.seconds) : "–"), h("td", null, x.risk || "–"));
     })));
 }
@@ -1944,7 +1964,7 @@ function buildLog(app) {
       const build = res.build;
       keepFollowing ||= !!res.running;
       meta.textContent = res.running ? "Build running · following log" : build
-        ? `${queued(state) ? "Latest available log · " : ""}${short(build.sha)} · ${build.state}${build.seconds == null ? "" : " · " + secs(build.seconds)}${build.isolation === "container" ? " · in a container" : ""}`
+        ? `${queued(state) ? "Latest available log · " : ""}${short(build.sha)} · ${build.state}${build.seconds == null ? "" : " · " + secs(build.seconds)}${build.isolation === "container" ? " · in a container" : ""}${build.recipe ? ` · ${build.recipe.label} recipe` : ""}`
         : queued(state) ? "Waiting for the build to start" : "No build recorded";
       const log = res.log || "No log lines available.";
       if (box.textContent !== log) {
@@ -2015,7 +2035,7 @@ function previewList(a) {
           h("span", { class: "subject" }, p.subject || "Pull request")),
         h("div", { class: "muted preview-meta" },
           h("span", { class: `dpill ${kind}` }, h("i", { class: `dot ${kind === "run" ? "pulse" : ""}` }), label),
-          p.commit ? ghLink(a.repo, `/commit/${encodeURIComponent(p.commit)}`, short(p.commit), "mono sha") : null,
+          p.commit ? ghLink(a, `/commit/${encodeURIComponent(p.commit)}`, short(p.commit), "mono sha") : null,
           p.state === "live" && Number.isFinite(Date.parse(p.expires))
             ? h("time", { datetime: p.expires, title: fullTime(p.expires) }, "ends " + until(p.expires)) : null),
         p.state !== "live" && p.detail ? h("p", { class: "muted dwhy" }, p.detail) : null),
@@ -2063,11 +2083,11 @@ function deploymentCard(a) {
   return h("section", { class: "panel dcard", "aria-label": a.app },
     h("div", { class: "dhead" },
       h("div", { class: "grow" }, h("h2", null, target ? h("a", { href: appHref(a.app, target) }, a.app) : a.app),
-        h("div", { class: "muted deploy-source" }, icon("git"), ghLink(a.repo, `/tree/${encodeURIComponent(a.branch || "")}`, [a.repo, a.branch].filter(Boolean).join(" · ")),
+        h("div", { class: "muted deploy-source" }, icon("git"), ghLink(a, `/tree/${encodeURIComponent(a.branch || "")}`, [a.repo, a.branch].filter(Boolean).join(" · ")),
           h("span", { class: "source-name" }, source))),
       pill(a.state, a)),
     a.commit ? h("div", { class: "dcommit" },
-      ghLink(a.repo, `/commit/${encodeURIComponent(a.commit)}`, short(a.commit), "mono sha"),
+      ghLink(a, `/commit/${encodeURIComponent(a.commit)}`, short(a.commit), "mono sha"),
       h("span", { class: "grow subject" }, a.subject || "Commit received"),
       a.since ? h("span", { class: "muted" }, timeTag(a.since)) : null,
       run ? h("a", { href: run, target: "_blank", rel: "noopener noreferrer", class: "btn ghost" }, "View run") : null) : null,
@@ -2304,6 +2324,8 @@ function lazy(file, ready) {
 }
 const machineReady = () => lazy("machine.js", () => typeof machineSections === "function");
 const pagesReady = () => lazy("pages.js", () => typeof viewLaunch === "function");
+// accounts: the invitation page, People and your own account (people.js)
+const peopleReady = () => lazy("people.js", () => typeof teamPanels === "function");
 // Ask Bridge's panel (ask.js) loads on the first question
 function openAsk() { if (lazy("ask.js", () => typeof askDrawer === "function")) askDrawer(); else LAZY["ask.js"].then(() => typeof askDrawer === "function" && askDrawer()); }
 // a page from pages.js: its heading and a placeholder until the file is in, then the page itself
@@ -2409,7 +2431,7 @@ function serverSettingsEditor() {
 
 // ------------------------------------------------------------------ access: sessions and sign-ins
 const ROLE_NAME = { admin: "Admin", deploy: "Deploy", read: "Read-only" };
-const VIA_NAME = { web: "Web sign-in (password + code)", ssh: "Link made over SSH", wireguard: "WireGuard device", access: "Cloudflare Access" };
+const VIA_NAME = { web: "Web sign-in", ssh: "Link made over SSH", wireguard: "WireGuard device", access: "Cloudflare Access" };
 const isoOf = (sec) => new Date(sec * 1000).toISOString();
 async function endSessions(id, label) {
   try {
@@ -2434,11 +2456,13 @@ function viewAccess() {
     h("p", { class: "muted" }, "This browser keeps the session only in this tab, never on disk. ",
       S.role === "admin" ? "An admin session can change integrations and launch apps; deploy sessions can roll back and approve; read-only sessions only look."
         : "Only an admin session can see and end other sessions."));
-  if (S.role !== "admin") return [head, mine, agentsPanel()];
+  const team = peopleReady() ? teamPanels() : [h("div", { class: "panel pad" }, h("div", { class: "skeleton", style: "width:60%" }))];
+  if (S.role !== "admin") return [head, mine, ...team, agentsPanel()];
   const d = S.sessions;
   if (!d) return [head, mine, snapshotMessage(S.pageError ? "Sessions could not be loaded." : "Loading sessions…", !!S.pageError)];
   const others = d.sessions.filter((s) => !s.current);
-  const who = (s) => s.via === "wireguard" ? `${VIA_NAME.wireguard} · ${s.device}` : s.via === "access" ? `${VIA_NAME.access} · ${s.email}` : VIA_NAME[s.via] || s.via;
+  const who = (s) => s.via === "wireguard" ? `${VIA_NAME.wireguard} · ${s.device}` : s.via === "access" ? `${VIA_NAME.access} · ${s.email}`
+    : s.via === "web" && s.person ? `${s.person} · ${VIA_NAME.web}` : VIA_NAME[s.via] || s.via;
   const table = h("section", { class: "panel" },
     h("div", { class: "row panel-head" }, h("b", null, "Open sessions"), h("span", { class: "muted" }, plural(d.sessions.length, "session")), h("span", { class: "grow" }),
       h("button", { class: "btn", disabled: !others.length, onclick: () => confirmPlain("End all other sessions?",
@@ -2458,7 +2482,8 @@ function viewAccess() {
   const protection = h("section", { class: "panel" }, h("div", { class: "row panel-head" }, h("b", null, "How sign-in is protected")),
     h("dl", { class: "kv" },
       h("dt", null, "Web sign-in"), h("dd", null, w.on ? [`On at ${w.host}, as ${(ROLE_NAME[w.role] || w.role || "admin").toLowerCase()}`] : "Off: the console opens only with a link made over SSH or from a WireGuard device"),
-      w.on ? [h("dt", null, "Two factors"), h("dd", null, "A password and a 6-digit code from an authenticator app, both on every sign-in; each code works once")] : null,
+      w.on ? [h("dt", null, "Ways in"), h("dd", null, "A passkey (the device checks a PIN, fingerprint or face), or a password with a 6-digit code from an authenticator app, both on every sign-in, each code once",
+        S.people?.sso?.enabled ? `, or ${S.people.sso.label} single sign-on` : "")] : null,
       w.on ? [h("dt", null, "Session length"), h("dd", null, `${w.session_minutes} minutes, then sign in again`)] : null,
       w.on ? [h("dt", null, "Lockout"), h("dd", null, "5 failures from one address in 15 minutes block that address for an hour; 20 failures in an hour close web sign-in for an hour. SSH is never locked out.")] : null,
       w.on ? [h("dt", null, "Right now"), h("dd", null,
@@ -2467,7 +2492,7 @@ function viewAccess() {
       h("dt", null, "The server side"), h("dd", null, "Sessions live in server memory only and are checked on every request; the API answers nothing without one. Ending a session here takes effect at once.")));
   const recent = h("section", { class: "panel" }, h("div", { class: "row panel-head" }, h("b", null, "Recent sign-ins"),
     h("span", { class: "muted" }, "and refused attempts")), timeline((d.events || []).slice().reverse(), 30, true));
-  return [head, mine, agentsPanel(), table, protection, recent];
+  return [head, mine, ...team, agentsPanel(), table, protection, recent];
 }
 
 // ------------------------------------------------------------------ AI clients over remote MCP (docs/mcp.md)
@@ -2628,36 +2653,91 @@ function viewConnect() {
     h("p", { class: "muted" }, "Pick the smallest role that does the job. Any session can be ended early from the Access page."),
     S.accessError ? h("p", { class: "igerr" }, icon("alert"), `Signed in through Cloudflare Access, but no console session: ${S.accessError}`) : null);
 }
-// web sign-in (docs/access.md): password + the 6-digit code from an authenticator app, on the public host only
+// passkeys: WebAuthn options travel as JSON with binary fields in base64url (webauthn.py)
+const b64uBytes = (s) => Uint8Array.from(atob(s.replace(/-/g, "+").replace(/_/g, "/") + "===".slice((s.length + 3) % 4)), (c) => c.charCodeAt(0));
+const bytesB64u = (buf) => btoa(String.fromCharCode(...new Uint8Array(buf))).replace(/\+/g, "-").replace(/\//g, "_").replace(/=+$/, "");
+const passkeysWork = () => !!(window.PublicKeyCredential && navigator.credentials);
+async function passkeyGet(o) {
+  const c = await navigator.credentials.get({ publicKey: { ...o, challenge: b64uBytes(o.challenge),
+    allowCredentials: (o.allowCredentials || []).map((x) => ({ ...x, id: b64uBytes(x.id) })) } });
+  const r = c.response;
+  return { id: c.id, type: c.type, response: { clientDataJSON: bytesB64u(r.clientDataJSON), authenticatorData: bytesB64u(r.authenticatorData),
+    signature: bytesB64u(r.signature), userHandle: r.userHandle ? bytesB64u(r.userHandle) : null } };
+}
+async function passkeyCreate(o) {
+  const c = await navigator.credentials.create({ publicKey: { ...o, challenge: b64uBytes(o.challenge), user: { ...o.user, id: b64uBytes(o.user.id) },
+    excludeCredentials: (o.excludeCredentials || []).map((x) => ({ ...x, id: b64uBytes(x.id) })) } });
+  const r = c.response;
+  return { id: c.id, type: c.type, response: { clientDataJSON: bytesB64u(r.clientDataJSON), attestationObject: bytesB64u(r.attestationObject),
+    transports: r.getTransports ? r.getTransports() : [] } };
+}
+// what a browser says when a person closes the passkey sheet, in words a person uses
+const passkeyError = (x) => x?.name === "NotAllowedError" ? "The passkey request was cancelled or timed out." : x?.name === "InvalidStateError"
+  ? "This device already has a passkey for this account." : x?.message || String(x);
+async function post(path, body) {
+  const r = await fetch(path, { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body || {}) });
+  const b = await r.json().catch(() => ({}));
+  if (!r.ok) { const e = new Error(b.error || `HTTP ${r.status}`); e.status = r.status; throw e; }
+  return b;
+}
+function startSession(b) {
+  S.token = b.token; S.role = b.role; S.web = true; S.login = true; S.loginError = null; S.notice = null; S.warned = false;
+  S.session = { role: b.role, via: "web", web: true, expires: Math.floor(Date.now() / 1000) + (b.expires_in || 3600) };
+  sessionStorage.setItem("paas.token", b.token);
+  if (location.pathname !== "/") history.replaceState(null, "", "/#/");
+  else if (location.hash.startsWith("#/invite/")) history.replaceState(null, "", "/#/");
+  S.route = parse(); render(); route();
+}
+async function ssoBegin(invite) {
+  const b = await post("/api/session/sso/begin", invite ? { invite } : {});
+  location.assign(b.url);
+}
+// web sign-in (docs/team.md): a passkey, a password with a code from an authenticator app, or single sign-on
 function viewLogin() {
-  const pw = h("input", { class: "input", id: "login-pw", type: "password", autocomplete: "current-password", required: true, maxlength: "1024" });
-  const code = h("input", { class: "input", id: "login-code", type: "text", inputmode: "numeric", autocomplete: "one-time-code", pattern: "[0-9]{6}", maxlength: "6", required: true });
+  const m = S.methods || { password: true };
   const err = h("p", { class: "igerr", role: "alert", hidden: !S.loginError }, S.loginError || "");
-  const btn = h("button", { class: "btn primary", type: "submit" }, "Sign in");
-  const form = h("form", { class: "login", onsubmit: async (e) => {
-    e.preventDefault(); btn.disabled = true; err.hidden = true;
+  const fail = (x) => { S.loginError = x.message; err.textContent = S.loginError; err.hidden = false; };
+  const keyBtn = m.passkey && passkeysWork() ? h("button", { class: "btn primary wide", type: "button", onclick: async () => {
+    keyBtn.disabled = true; err.hidden = true;
     try {
-      const r = await fetch("/api/session/login", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ password: pw.value, code: code.value.replace(/\s/g, "") }) });
-      const b = await r.json().catch(() => ({}));
-      if (r.ok && b.token) {
-        S.token = b.token; S.role = b.role; S.web = true; S.loginError = null; S.notice = null; S.warned = false;
-        S.session = { role: b.role, via: "web", web: true, expires: Math.floor(Date.now() / 1000) + (b.expires_in || 3600) };
-        sessionStorage.setItem("paas.token", b.token); pw.value = ""; S.route = parse(); render(); route(); return;
-      }
-      S.loginError = b.error || `HTTP ${r.status}`;
-    } catch (x) { S.loginError = x.message; }
-    err.textContent = S.loginError; err.hidden = false; code.value = ""; btn.disabled = false; code.focus();
-  } },
-    h("div", { class: "field" }, h("label", { for: "login-pw" }, "Password"), pw),
-    h("div", { class: "field" }, h("label", { for: "login-code" }, "Code ", h("small", null, "from your authenticator app")), code),
-    err, btn);
-  setTimeout(() => pw.focus(), 0);
-  return gate([["key", "A password and a code from your authenticator app, both checked on the server."],
+      const beg = await post("/api/session/passkey/begin");
+      startSession(await post("/api/session/passkey/finish", { id: beg.id, credential: await passkeyGet(beg.options) })); return;
+    } catch (x) { fail({ message: x.status ? x.message : passkeyError(x) }); }
+    keyBtn.disabled = false;
+  } }, icon("key"), "Sign in with a passkey") : null;
+  const ssoBtn = m.sso ? h("button", { class: `btn ${keyBtn ? "" : "primary "}wide`, type: "button", onclick: async () => {
+    ssoBtn.disabled = true; try { await ssoBegin(); } catch (x) { fail(x); ssoBtn.disabled = false; }
+  } }, icon("shield"), `Continue with ${m.sso.label}`) : null;
+  let form = null;
+  if (m.password) {
+    const email = h("input", { class: "input", id: "login-email", type: "email", autocomplete: "username webauthn", maxlength: "320", spellcheck: "false" });
+    const pw = h("input", { class: "input", id: "login-pw", type: "password", autocomplete: "current-password", required: true, maxlength: "1024" });
+    const code = h("input", { class: "input", id: "login-code", type: "text", inputmode: "numeric", autocomplete: "one-time-code", pattern: "[0-9]{6}", maxlength: "6", required: true });
+    const btn = h("button", { class: `btn ${keyBtn || ssoBtn ? "" : "primary"}`, type: "submit" }, "Sign in");
+    form = h("form", { class: "login", onsubmit: async (e) => {
+      e.preventDefault(); btn.disabled = true; err.hidden = true;
+      try {
+        const b = await post("/api/session/login", { email: email.value.trim(), password: pw.value, code: code.value.replace(/\s/g, "") });
+        pw.value = ""; startSession(b); return;
+      } catch (x) { fail(x); }
+      code.value = ""; btn.disabled = false; code.focus();
+    } },
+      h("div", { class: "field" }, h("label", { for: "login-email" }, "Email ", m.owner ? h("small", null, "leave it empty for the owner set up over SSH") : null), email),
+      h("div", { class: "field" }, h("label", { for: "login-pw" }, "Password"), pw),
+      h("div", { class: "field" }, h("label", { for: "login-code" }, "Code ", h("small", null, "from your authenticator app")), code),
+      btn);
+    setTimeout(() => (keyBtn || email).focus(), 0);
+  } else setTimeout(() => (keyBtn || ssoBtn)?.focus(), 0);
+  const quick = [keyBtn, ssoBtn].filter(Boolean);
+  return gate([["key", "Passkeys stay on your device; this server keeps only their public half."],
     ["undo", "Sessions end after an hour or when you sign out."],
     ["shield", "Repeated failures close sign-in for a while; SSH always works."]],
-  h("h1", null, "Sign in"), h("p", { class: "lede" }, "Use the password and authenticator app set up on this server with ", h("code", null, "pctl access web setup"), "."),
-    S.notice ? h("p", { class: "notice", role: "status" }, icon("info"), S.notice) : null, form,
-    h("p", { class: "muted gate-note" }, "Sessions end after an hour or when you sign out. Repeated failures close sign-in for a while; SSH always works."));
+  h("h1", null, "Sign in"), h("p", { class: "lede" }, "Use the way you set up when you were invited."),
+    S.notice ? h("p", { class: "notice", role: "status" }, icon("info"), S.notice) : null,
+    quick.length ? h("div", { class: "login-quick" }, quick) : null,
+    quick.length && form ? h("div", { class: "login-or", role: "separator" }, h("span", null, "or with a password")) : null,
+    form, err,
+    h("p", { class: "muted" }, "No account yet? An admin sends you an invitation link."));
 }
 async function signOut() {
   try { await api("/api/session/logout", { method: "POST", body: "{}" }); } catch { /* the session may already be gone */ }
@@ -2677,7 +2757,8 @@ function render() {
   $(".skip-link").hidden = !S.token;
   if (!S.token) {
     delete root.dataset.view;
-    root.replaceChildren(S.login ? viewLogin() : viewConnect());
+    root.replaceChildren(S.invite ? (peopleReady() ? viewInvite(S.invite) : gate([], h("div", { class: "skeleton", style: "width:60%" })))
+      : S.login ? viewLogin() : viewConnect());
     document.title = APPNAME().join(" ");
     return;
   }
@@ -2789,12 +2870,23 @@ $(".skip-link").addEventListener("click", (e) => {
 window.addEventListener("hashchange", route);
 document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible" && S.token) refresh(true); });
 (async function boot() {
+  const invite = location.hash.match(/^#\/invite\/([\w-]{20,})$/);
+  if (invite) { S.invite = invite[1]; S.token = null; render(); return; }      // an invitation opens without a session
+  if (location.pathname === "/sso/callback") {                                    // back from the single sign-on provider
+    const q = new URLSearchParams(location.search);
+    history.replaceState(null, "", "/#/");
+    S.login = true;
+    try {
+      if (q.get("error")) throw new Error(q.get("error_description") || q.get("error"));
+      startSession(await post("/api/session/sso/finish", { code: q.get("code") || "", state: q.get("state") || "" })); return;
+    } catch (e) { S.loginError = `Single sign-on did not complete: ${e.message}`; }
+  }
   if (!S.token && !loopback) {   // behind Cloudflare Access
     try {
       const r = await fetch("/api/session/access", { method: "POST", headers: { "Content-Type": "application/json" }, body: "{}" });
       const b = await r.json().catch(() => ({}));
       if (r.ok && b.token) { S.token = b.token; S.role = b.role; sessionStorage.setItem("paas.token", b.token); }
-      else if (b.login) S.login = true;
+      else if (b.login) { S.login = true; S.methods = b.methods; }
       else S.accessError = b.error || `HTTP ${r.status}`;
     } catch (e) { S.accessError = e.message; }
   }
