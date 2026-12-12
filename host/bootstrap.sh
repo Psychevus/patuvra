@@ -175,7 +175,7 @@ while IFS= read -r f; do install_file "$f" "$SHARE/templates/${f#"$REPO_DIR"/tem
 if [[ $(readlink /usr/local/sbin/pctl 2>/dev/null) != $LIB/pctl.py ]]; then
   rm -f /usr/local/sbin/pctl; ln -s $LIB/pctl.py /usr/local/sbin/pctl; bump "pctl -> $LIB"
 fi
-for link in paas-console-front:console.py paas-routewatch:routewatch.py paas-intake:intake.py; do   # unprivileged console front; route watcher; image intake
+for link in paas-console-front:console.py paas-routewatch:routewatch.py paas-intake:intake.py paas-metrics-export:openmetrics.py; do   # unprivileged console front; route watcher; image intake
   if [[ $(readlink "/usr/local/sbin/${link%%:*}" 2>/dev/null) != $LIB/${link#*:} ]]; then
     rm -f "/usr/local/sbin/${link%%:*}"; ln -s "$LIB/${link#*:}" "/usr/local/sbin/${link%%:*}"; bump "${link%%:*} -> $LIB"
   fi
@@ -236,6 +236,11 @@ if [[ -e /etc/systemd/system/paas-ask.service || -d /var/lib/paas-ask ]]; then
 fi
 ((units_changed)) && systemctl daemon-reload
 systemctl is-enabled -q paas-boot.service 2>/dev/null || { systemctl enable -q paas-boot.service; bump "enable paas-boot"; }
+# the Docker guard (policy proxy in front of dockerd) and the broker's host-control helper: socket-activated; pctl
+# switches to the guard as soon as its socket exists (docs/docker-guard.md)
+for u in paas-docker-guard.socket paas-hostctl.socket; do
+  systemctl is-enabled -q "$u" 2>/dev/null && systemctl is-active -q "$u" || { systemctl enable -q --now "$u"; bump "enable $u"; }
+done
 systemctl is-enabled -q paas-routes.service 2>/dev/null || { systemctl enable -q --now paas-routes.service; bump "enable paas-routes"; }
 # push-to-deploy: the intake is socket-activated (reached only through the tunnel), autodeploy runs each minute and
 # as soon as an upload lands; with no [autodeploy] table anywhere both stay idle
@@ -263,7 +268,7 @@ if [[ ${PAAS_ENABLE_CONSOLE:-0} == 1 ]] || systemctl is-enabled -q paas-console.
   fi
 fi
 if [[ $ENABLE_TIMERS == 1 ]]; then
-  for t in reconcile watchdog metrics backup audit maintenance vault; do
+  for t in reconcile watchdog metrics backup audit maintenance vault jobs standby-ship standby-warm; do
     [[ " $paused " == *" $t "* ]] && { echo "[bootstrap] paas-$t.timer stays paused (pctl automation)"; continue; }
     systemctl is-enabled -q "paas-$t.timer" 2>/dev/null || { systemctl enable -q --now "paas-$t.timer"; bump "enable paas-$t.timer"; }
   done

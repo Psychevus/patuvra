@@ -54,6 +54,8 @@ every response passes the same redaction as the logs. Errors look like
 | `GET /api/platform/settings` | | the server settings Bridge may change (`pctl config`): value, default, bounds, whether `platform.toml` sets it, when a change takes effect |
 | `GET /api/ask/status` | | Ask Bridge: whether it is on (`cloud`) or `off`, the connected AI provider and model, the actions it can prepare |
 | `GET /api/ask` | `id` | one question in progress: `status` (`loading`, `thinking`, `writing`, `done`, `error`), the answer so far, the steps it took, a prepared action (`proposal`) |
+| `GET /api/canary` | `app` (optional) | running canaries: share of traffic, step, time left in the step, the live comparison against the previous release and the evidence of finished steps ([canary.md](canary.md)) |
+| `GET /api/jobs` | `app`, and `env` + `job` for its history | the scheduled jobs of the live releases: schedule, time zone, next run, last result, recent counts of failed, skipped and missed runs ([jobs.md](jobs.md)) |
 | `GET /api/actions` | | changes an agent (Ask Bridge, an MCP client) prepared that wait for a person, each valid for 15 minutes |
 | `GET /api/app/settings` | `app`, `env` | what Bridge can change for one environment (memory, CPUs, host names, private, variables), the state repository's version of it (`base`) and how a change is made (`mode`) |
 
@@ -65,6 +67,8 @@ every response passes the same redaction as the logs. Errors look like
 | `POST /api/onboarding/approve` | `app`, `env`, `release` | the same, from the launch screen |
 | `POST /api/preview-link` | `app`, `env` | a one-time link that opens a preview or private environment in this browser |
 | `POST /api/autodeploy/retry` | `app` | tries the current commit of an automatic deploy again |
+| `POST /api/canary` | `app`, `env`, `action` (`promote` or `abort`), `confirm` (the environment's name) | promotes a running canary now or retreats it: all traffic back to the previous release, the canary removed and marked failed ([canary.md](canary.md)) |
+| `POST /api/jobs/run` | `app`, `env`, `job`, `confirm` (the job's name) | runs a scheduled job now on the live release, as its own unit; the result lands in the job's history |
 | `POST /api/actions/confirm` | `id` | carries out a change an agent prepared (`pctl confirm`) |
 | `POST /api/actions/dismiss` | `id` | drops a prepared change |
 | `POST /api/mcp/decide` | `id`, `allow`, `role` (`read` or `deploy`) | answers an AI client's sign-in; the answer has the address to send the browser back to. Declining works from any session, allowing needs deploy or admin and never grants more than the session has |
@@ -90,6 +94,8 @@ every response passes the same redaction as the logs. Errors look like
 | `POST /api/platform/settings/apply` | `changes` | writes them to `platform.toml` through `pctl config set` (its own unit: the console cannot write /etc) |
 | `POST /api/app/settings/propose` | `app`, `env`, `changes` | the new `paas.toml`, its diff, the validator's findings, risks and memory needed; writes nothing |
 | `POST /api/app/settings/apply` | `app`, `env`, `changes`, `base` | commits and signs that `paas.toml` (standalone servers: state repository and signer on this host) and starts reconcile; refused when `base` is no longer the state repository's version |
+| `POST /api/env/clone/propose` | `app`, `from`, `env`, optional `hosts`, `private` (default true), `secrets` (`none`/`copy`), `data` | the new `paas.toml` with `[env.<env>]` copied from `from`, the files to commit, the validator's findings, risks, memory and what a data copy moves; writes nothing ([environments.md](environments.md)) |
+| `POST /api/env/clone/apply` | the same, plus `base` | admin; standalone servers: commits the clone (and the copied secrets file when asked), signed, and starts reconcile |
 | `POST /api/integrations/connect` | `provider`, `fields` | tests a credential with read-only calls, then stores it encrypted |
 | `POST /api/integrations/check` | `provider` | tests a stored credential again |
 | `POST /api/integrations/disconnect` | `provider`, `confirm` | forgets a credential |
@@ -105,7 +111,7 @@ every response passes the same redaction as the logs. Errors look like
 | `POST /api/sessions/revoke` | `id` | ends a session |
 | `POST /api/mcp/key` | `name`, `role`, `days` | a remote MCP connection key for clients that send a header instead of signing in; shown once |
 | `POST /api/people/invite` | `email`, `role`, `days`, `name` | an invitation link (shown once; it works once, 1 to 14 days) |
-| `POST /api/people/update` | `id`, `role`, `active` | changes an account's role or turns it off (which ends its sessions); never the last active admin, never your own |
+| `POST /api/people/update` | `id`, `role`, `active`, `apps` | changes an account's role, turns it off (which ends its sessions) or limits it to some apps (`{"shop": "deploy"}`; `{}` lifts it; ends its sessions); never the last active admin, never your own |
 | `POST /api/people/remove` | `id` | removes an account and ends its sessions |
 | `POST /api/people/reset` | `id`, `days` | clears every way the account signs in, ends its sessions and returns a link to set new ones |
 | `POST /api/people/revoke-invite` | `id` | the invitation's link stops working |

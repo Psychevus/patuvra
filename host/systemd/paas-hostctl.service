@@ -1,0 +1,17 @@
+[Unit]
+Description=Host control (runs only the systemctl/systemd-run calls Bridge is allowed, after checking each)
+Requires=paas-hostctl.socket
+After=paas-hostctl.socket
+
+[Service]
+# Root with D-Bus access by design: it starts the platform's own units. It accepts root peers only (the broker) and an
+# argv from a short list (pctl/hostctl.py); everything else is refused and logged.
+Type=simple
+ExecStart=/usr/local/sbin/pctl hostctl serve --idle 600
+UMask=0077
+NoNewPrivileges=yes
+ProtectHome=yes
+PrivateTmp=no
+RestrictAddressFamilies=AF_UNIX
+LockPersonality=yes
+MemoryMax=96M

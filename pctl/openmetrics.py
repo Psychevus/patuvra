@@ -1,0 +1,266 @@
+"""Prometheus / OpenMetrics export (docs/metrics-export.md).
+
+`pctl metrics collect` (paas-metrics.timer, every minute) writes one snapshot in the OpenMetrics text format to
+/run/paas-metrics/paas.prom. Two ways to scrape it:
+
+* paas-metrics-export.socket (opt-in, 127.0.0.1:9464): this file served at GET /metrics by a process with no
+  privileges at all (DynamicUser, no network beyond its socket, read-only file system). It never runs pctl.
+* node_exporter's textfile collector: `metrics_textfile_dir` in platform.toml copies the snapshot there.
+
+What it holds: the host (memory, disk, load, CPU seconds), every app environment (release, containers' health,
+restarts, memory, CPU seconds, throttling), the edge's golden signals per release over the last five minutes
+(requests, 5xx ratio, p50/p95/p99), deploys by result, scheduled jobs (last result, last success, duration),
+canaries (share), the Docker guard's refusals, backups (last good run) and Doctor's findings by severity.
+No secret, no environment value, no log line is ever exported.
+"""
+from __future__ import annotations
+
+import contextlib
+import json
+import os
+import re
+import socket
+import sys
+import time
+from pathlib import Path
+
+OUT_DIR = Path("/run/paas-metrics")
+OUT_FILE = "paas.prom"
+CONTENT_TYPE = "application/openmetrics-text; version=1.0.0; charset=utf-8"
+WINDOW_MIN = 5
+
+
+def _esc(v) -> str:
+    return str(v).replace("\\", "\\\\").replace("\n", "\\n").replace('"', '\\"')
+
+
+class Doc:
+    def __init__(self):
+        self.families: dict[str, dict] = {}
+
+    def add(self, name: str, kind: str, help_: str, value, labels: dict | None = None, unit: str = "") -> None:
+        if value is None:
+            return
+        if not re.fullmatch(r"[a-zA-Z_:][a-zA-Z0-9_:]*", name):
+            raise ValueError(name)
+        fam = self.families.setdefault(name, {"kind": kind, "help": help_, "unit": unit, "samples": []})
+        sample = name + ("_total" if kind == "counter" else "")
+        lab = ",".join(f'{k}="{_esc(v)}"' for k, v in sorted((labels or {}).items()) if v is not None)
+        val = float(value)
+        txt = "NaN" if val != val else str(int(val)) if val == int(val) and abs(val) < 1e15 else repr(val)
+        fam["samples"].append(f"{sample}{{{lab}}} {txt}" if lab else f"{sample} {txt}")
+
+    def text(self) -> str:
+        out = []
+        for name, f in self.families.items():
+            out.append(f"# TYPE {name} {f['kind']}")
+            if f["unit"]:
+                out.append(f"# UNIT {name} {f['unit']}")
+            out.append(f"# HELP {name} {_esc(f['help'])}")
+            out.extend(f["samples"])
+        out.append("# EOF")
+        return "\n".join(out) + "\n"
+
+
+def build(p, ctx, now: float | None = None) -> str:
+    now = now or time.time()
+    d = Doc()
+    d.add("paas_build_info", "gauge", "Platform version", 1, {"version": p.VERSION})
+    d.add("paas_snapshot_timestamp_seconds", "gauge", "When this snapshot was taken", round(now, 3), unit="seconds")
+    st = {}
+    with contextlib.suppress(Exception):
+        st = p.status(ctx)
+    host = st.get("host") or {}
+    if host:
+        d.add("paas_host_memory_total_bytes", "gauge", "Host memory", host.get("mem_total"), unit="bytes")
+        d.add("paas_host_memory_available_bytes", "gauge", "Host memory available", host.get("mem_available"), unit="bytes")
+        d.add("paas_host_disk_total_bytes", "gauge", "Root file system size", host.get("disk_total"), unit="bytes")
+        d.add("paas_host_disk_free_bytes", "gauge", "Root file system free", host.get("disk_free"), unit="bytes")
+        for i, w in enumerate(("1", "5", "15")):
+            d.add("paas_host_load", "gauge", "Load average", (host.get("load") or [None] * 3)[i], {"window": f"{w}m"})
+        d.add("paas_app_memory_committed_bytes", "gauge", "Memory reserved by app limits", host.get("committed_app_memory"),
+              unit="bytes")
+        d.add("paas_app_memory_budget_bytes", "gauge", "memory_budget of platform.toml", host.get("memory_budget"), unit="bytes")
+    with contextlib.suppress(Exception):
+        import metrics as _m
+        cpu = _m.host_cpu()
+        if cpu:
+            hz = os.sysconf("SC_CLK_TCK")
+            d.add("paas_host_cpu_busy_seconds", "counter", "CPU time not idle, all cores", round(cpu[0] / hz, 2), unit="seconds")
+            d.add("paas_host_cpu_seconds", "counter", "CPU time, all cores", round(cpu[1] / hz, 2), unit="seconds")
+    for a in st.get("apps") or []:
+        lab = {"app": a["app"], "env": a["env"]}
+        d.add("paas_release_info", "gauge", "The live release of an app environment", 1,
+              {**lab, "release": a["release"][:12], "source": a.get("source") or ""})
+        with contextlib.suppress(Exception):
+            since = p.dt.datetime.fromisoformat(a["since"].replace("Z", "+00:00")).timestamp()
+            d.add("paas_release_since_timestamp_seconds", "gauge", "When the live release went live", since, lab, unit="seconds")
+        d.add("paas_release_pending", "gauge", "A release waits for approval", 1 if a.get("pending") else 0, lab)
+        for c in a.get("containers") or []:
+            cl = {**lab, "container": c["name"]}
+            d.add("paas_container_healthy", "gauge", "1 when the container's health check passes",
+                  1 if (c.get("health") or "healthy") == "healthy" and c.get("state") == "running" else 0, cl)
+            d.add("paas_container_restarts", "counter", "Restarts since the container was created", c.get("restarts", 0), cl)
+            d.add("paas_container_memory_bytes", "gauge", "Memory in use (cgroup)", c.get("memory"), cl, unit="bytes")
+            cpu = c.get("cpu") or {}
+            if cpu:
+                d.add("paas_container_cpu_seconds", "counter", "CPU time used", round(cpu.get("usage_usec", 0) / 1e6, 3), cl,
+                      unit="seconds")
+                d.add("paas_container_cpu_throttled_seconds", "counter", "Time throttled by the CPU limit",
+                      round(cpu.get("throttled_usec", 0) / 1e6, 3), cl, unit="seconds")
+    _signals(p, ctx, d, now)
+    _history(p, ctx, d, st)
+    _jobs(p, ctx, d)
+    _canaries(p, ctx, d)
+    with contextlib.suppress(Exception):
+        import dockerguard
+        d.add("paas_docker_guard_refused", "counter", "Docker requests the guard refused",
+              dockerguard.stats(ctx.state).get("refused_total", 0))
+        d.add("paas_docker_guard_installed", "gauge", "1 when every Docker request passes the guard",
+              1 if dockerguard.installed() else 0)
+    with contextlib.suppress(Exception):
+        bs = p.read_json(ctx.state / p.BACKUP_STATUS, {}) or {}
+        last = (bs.get("run") or {})
+        if last.get("ok") and last.get("ts"):                     # backup_note(ctx, "run", ok=True, ...)
+            d.add("paas_backup_last_success_timestamp_seconds", "gauge", "Last backup that succeeded",
+                  p.dt.datetime.fromisoformat(str(last["ts"]).replace("Z", "+00:00")).timestamp(), unit="seconds")
+    with contextlib.suppress(Exception):
+        doc = p.read_json(ctx.state / "doctor-counts.json", {}) or {}
+        if doc and now - float(doc.get("ts", 0)) < 3 * 3600:      # written by the hourly audit
+            for s in ("critical", "high", "medium", "low", "info"):
+                d.add("paas_doctor_findings", "gauge", "Doctor's open findings (hourly audit)",
+                      (doc.get("counts") or {}).get(s, 0), {"severity": s})
+    return d.text()
+
+
+def _signals(p, ctx, d: Doc, now: float) -> None:
+    with contextlib.suppress(Exception):
+        import intel
+        store = p.signals_store(ctx, WINDOW_MIN + 1)
+        for key, r in (p.routes_table(ctx) or {}).items():
+            app, env = key.split("/", 1)
+            rels = intel.window_signals(store, set(r.get("hosts") or []), now - WINDOW_MIN * 60)
+            for rid, s in rels.items():
+                lab = {"app": app, "env": env, "release": rid[:12]}
+                d.add("paas_http_requests_5m", "gauge", "Requests through the edge in the last 5 minutes", s.get("requests", 0), lab)
+                if s.get("requests"):
+                    d.add("paas_http_error_ratio_5m", "gauge", "Share of 5xx answers in the last 5 minutes", s.get("error_rate"), lab)
+                    for q in ("p50", "p95", "p99"):
+                        d.add("paas_http_latency_5m_seconds", "gauge", "Edge latency quantile, last 5 minutes",
+                              round(s.get(f"{q}_ms", 0) / 1000, 4), {**lab, "quantile": q[1:]}, unit="seconds")
+
+
+def _history(p, ctx, d: Doc, st: dict) -> None:
+    for a in st.get("apps") or []:
+        counts: dict[str, int] = {}
+        with contextlib.suppress(Exception):
+            for rec in ctx.history(a["app"], a["env"]):
+                r = rec.get("result")
+                if r in ("active", "failed", "blocked", "rolled-back", "canary"):
+                    counts[r] = counts.get(r, 0) + 1
+        for r, n in sorted(counts.items()):
+            d.add("paas_deploys", "counter", "Deploy outcomes kept in the history", n,
+                  {"app": a["app"], "env": a["env"], "result": r})
+
+
+def _jobs(p, ctx, d: Doc) -> None:
+    with contextlib.suppress(Exception):
+        import jobs
+        for j in jobs.status(p, ctx, None):
+            lab = {"app": j["app"], "env": j["env"], "job": j["job"]}
+            last = j.get("last") or {}
+            if last:
+                for r in ("ok", "failed", "timeout", "skipped"):
+                    d.add("paas_job_last_result", "gauge", "1 for the result of the job's last run", 1 if last.get("result") == r else 0,
+                          {**lab, "result": r})
+                d.add("paas_job_last_duration_seconds", "gauge", "Length of the job's last run", last.get("seconds"), lab,
+                      unit="seconds")
+            rec = j.get("recent") or {}
+            d.add("paas_job_recent_failures", "gauge", "Failed or timed-out runs among the recent ones",
+                  rec.get("failed", 0), lab)
+            d.add("paas_job_recent_missed", "gauge", "Slots missed recently (server down)", rec.get("missed", 0), lab)
+
+
+def _canaries(p, ctx, d: Doc) -> None:
+    with contextlib.suppress(Exception):
+        import canary
+        for app, env, s in canary.all_running(p, ctx):
+            d.add("paas_canary_weight_percent", "gauge", "Share of traffic a running canary gets",
+                  s.get("weight"), {"app": app, "env": env, "release": s["release"][:12]})
+
+
+def write(p, ctx, text: str | None = None) -> Path:
+    text = text if text is not None else build(p, ctx)
+    out_dir = Path(os.environ.get("PAAS_METRICS_DIR") or OUT_DIR)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    os.chmod(out_dir, 0o755)
+    target = out_dir / OUT_FILE
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(text)
+    os.chmod(tmp, 0o644)
+    os.replace(tmp, target)
+    extra = (ctx.p.get("metrics_textfile_dir") or "").strip()
+    if extra and Path(extra).is_dir():
+        t2 = Path(extra) / f"{OUT_FILE}.tmp"
+        t2.write_text(text)
+        os.chmod(t2, 0o644)
+        os.replace(t2, Path(extra) / OUT_FILE)
+    return target
+
+
+# ---------------------------------------------------------------------------- the unprivileged server
+def serve(path: Path = OUT_DIR / OUT_FILE, *, port: int = 9464, idle: int = 300) -> int:
+    """GET /metrics -> the snapshot file. Socket-activated (paas-metrics-export.socket) or bound to loopback."""
+    fds = int(os.environ.get("LISTEN_FDS", "0")) if os.environ.get("LISTEN_PID") == str(os.getpid()) else 0
+    if fds:
+        srv = socket.socket(fileno=3)
+    else:
+        srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        srv.bind(("127.0.0.1", port))
+        srv.listen(16)
+    srv.settimeout(1.0)
+    last = time.time()
+    while True:
+        try:
+            c, _ = srv.accept()
+        except socket.timeout:
+            if idle and time.time() - last > idle:
+                return 0
+            continue
+        last = time.time()
+        with contextlib.suppress(OSError), c:
+            c.settimeout(5)
+            req = b""
+            while b"\r\n\r\n" not in req and len(req) < 8192:
+                chunk = c.recv(4096)
+                if not chunk:
+                    break
+                req += chunk
+            line = req.split(b"\r\n", 1)[0].decode("latin-1", "replace").split(" ")
+            if len(line) < 2 or line[0] not in ("GET", "HEAD") or line[1].split("?")[0] not in ("/metrics", "/"):
+                c.sendall(b"HTTP/1.1 404 Not Found\r\nContent-Length: 10\r\nConnection: close\r\n\r\nnot found\n")
+                continue
+            try:
+                body = path.read_bytes()
+                age = time.time() - path.stat().st_mtime
+            except OSError:
+                c.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 20\r\nConnection: close\r\n\r\nno snapshot yet\n\n\n\n\n")
+                continue
+            if age > 600:          # the timer stopped: say so instead of serving old numbers as current
+                c.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 18\r\nConnection: close\r\n\r\nsnapshot too old\n\n")
+                continue
+            head = (f"HTTP/1.1 200 OK\r\nContent-Type: {CONTENT_TYPE}\r\nContent-Length: {len(body)}\r\n"
+                    f"Cache-Control: no-store\r\nConnection: close\r\n\r\n").encode()
+            c.sendall(head + (body if line[0] == "GET" else b""))
+
+
+if __name__ == "__main__":         # python3 -I openmetrics.py serve [--port N] [--idle S]  (the unprivileged server)
+    import argparse
+    ap = argparse.ArgumentParser()
+    ap.add_argument("cmd", choices=["serve"])
+    ap.add_argument("--port", type=int, default=9464)
+    ap.add_argument("--idle", type=int, default=300)
+    ap.add_argument("--file", default=str(OUT_DIR / OUT_FILE))
+    a = ap.parse_args()
+    sys.exit(serve(Path(a.file), port=a.port, idle=a.idle))

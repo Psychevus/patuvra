@@ -1,0 +1,595 @@
+"""Scheduled jobs: commands an app runs on a timetable, declared in its paas.toml and shipped with its releases
+(docs/jobs.md).
+
+    [jobs.cleanup]
+    schedule = "*/15 * * * *"            # five-field cron, or @hourly @daily @weekly @monthly @yearly
+    command = ["node", "scripts/cleanup.js"]
+    timezone = "Europe/Berlin"           # optional, default UTC
+    service = "web"                      # optional, default route_service
+    envs = ["production"]                # optional, default every environment (never previews)
+    timeout = "10m"                      # optional, 10s .. 24h, default 10m
+    catch_up = true                      # optional: run once for the newest slot missed while the host was down
+
+What makes them different from a crontab next to the app:
+
+* **Part of the release.** The jobs of an environment are in its release spec, so they are signed, reviewed and
+  content-addressed like everything else: a rollback brings back the jobs the older code expects, and a job always
+  runs the exact image digest, configuration, secrets, network and limits of the release that is live when it
+  starts. A changed schedule is a new release (blue/green, no downtime).
+* **No shell, anywhere.** `command` is a list of arguments handed to the container as its argv. A string is
+  refused. Nothing on the host interprets it (a crontab or `sh -c` line built from an app's file is how a command
+  injection reaches the host).
+* **One at a time.** A job that is still running when its next slot comes is not started twice; the skip is
+  recorded. A run longer than its timeout is stopped.
+* **Evidence.** Every slot is accounted for: run (with exit code, seconds, release, the end of its output), skipped,
+  or missed because the host was down. Failures and missed runs raise alerts (`job.failed`, `job.missed`).
+* **Previews never run jobs**, as they never receive production secrets.
+
+The paas-jobs.timer runs `pctl jobs tick` every minute. A tick is idempotent per minute and starts each due run as
+its own transient systemd unit (`paas-job-<app>-<env>-<job>-<stamp>`), so a slow job never delays the next tick.
+"""
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import fcntl
+import json
+import os
+import re
+import secrets
+import shutil
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+JOB_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}\Z")
+JOB_KEYS = {"schedule", "command", "timezone", "service", "envs", "timeout", "catch_up"}
+RELEASE_KEYS = {"command", "service", "envs", "timeout", "previews"}
+RELEASE_TIMEOUT_MAX = 3600
+MAX_JOBS, MAX_ARGS, MAX_ARG = 20, 64, 4096
+TIMEOUT_DEFAULT, TIMEOUT_MIN, TIMEOUT_MAX = 600, 10, 86400
+OUTPUT_TAIL = 4000
+MAX_GAP = 24 * 60                # minutes looked back for missed slots after the host was down
+UNIT = "paas-job-{app}-{env}-{job}-{stamp}"
+
+
+class JobError(Exception):
+    pass
+
+
+# ------------------------------------------------------------------------------------------------ cron
+MONTHS = {m: i for i, m in enumerate(("jan", "feb", "mar", "apr", "may", "jun",
+                                      "jul", "aug", "sep", "oct", "nov", "dec"), 1)}
+DAYS = {d: i for i, d in enumerate(("sun", "mon", "tue", "wed", "thu", "fri", "sat"))}
+MACROS = {"@yearly": "0 0 1 1 *", "@annually": "0 0 1 1 *", "@monthly": "0 0 1 * *", "@weekly": "0 0 * * 0",
+          "@daily": "0 0 * * *", "@midnight": "0 0 * * *", "@hourly": "0 * * * *"}
+FIELDS = (("minute", 0, 59, {}), ("hour", 0, 23, {}), ("day of month", 1, 31, {}), ("month", 1, 12, MONTHS),
+          ("day of week", 0, 7, DAYS))
+
+
+class Cron:
+    """A five-field cron expression with the semantics of Vixie cron, which most people know: lists, ranges, steps,
+    month and day names, 0 or 7 for Sunday, and when both the day of month and the day of week are restricted, a day
+    matches when either does."""
+
+    def __init__(self, expr: str):
+        text = " ".join(str(expr or "").split())
+        if not text or len(text) > 200:
+            raise JobError("a schedule is needed, like \"*/15 * * * *\" or \"@daily\"")
+        if text.startswith("@"):
+            if text.lower() not in MACROS:
+                raise JobError(f"unknown schedule {text!r} (@hourly, @daily, @weekly, @monthly or @yearly; "
+                               "@reboot is not offered: a job runs on a timetable)")
+            text = MACROS[text.lower()]
+        parts = text.split(" ")
+        if len(parts) != 5:
+            raise JobError(f"schedule {expr!r}: five fields are needed (minute hour day-of-month month day-of-week)")
+        self.expr = " ".join(parts)
+        sets = [self._field(p, *f) for p, f in zip(parts, FIELDS)]
+        if 7 in sets[4]:
+            sets[4] = (sets[4] - {7}) | {0}
+        self.minute, self.hour, self.dom, self.month, self.dow = sets
+        self.dom_star, self.dow_star = parts[2] in ("*", "?"), parts[4] in ("*", "?")
+        if not any(self._day_ok(y, m, d) for y in (2024, 2025, 2026, 2027) for m in self.month for d in self.dom):
+            raise JobError(f"schedule {expr!r} never runs (no such day)")
+
+    @staticmethod
+    def _value(tok: str, name: str, lo: int, hi: int, names: dict) -> int:
+        t = tok.lower()
+        if t in names:
+            return names[t]
+        if not t.isdigit() or len(t) > 2:
+            raise JobError(f"{name}: {tok!r} is not a number" + (" or a name" if names else ""))
+        v = int(t)
+        if not lo <= v <= hi:
+            raise JobError(f"{name}: {v} is outside {lo}-{hi}")
+        return v
+
+    def _field(self, text: str, name: str, lo: int, hi: int, names: dict) -> frozenset:
+        out: set[int] = set()
+        for item in text.split(","):
+            if not item:
+                raise JobError(f"{name}: empty list item")
+            rng, _, step = item.partition("/")
+            if step:
+                if not step.isdigit() or not 1 <= int(step) <= hi - lo + 1:
+                    raise JobError(f"{name}: bad step {step!r}")
+            st = int(step) if step else 1
+            if rng in ("*", "?"):
+                a, b = lo, (6 if name == "day of week" else hi)
+            elif "-" in rng:
+                x, _, y = rng.partition("-")
+                a, b = self._value(x, name, lo, hi, names), self._value(y, name, lo, hi, names)
+                if a > b:
+                    raise JobError(f"{name}: range {rng!r} goes backwards")
+            else:
+                a = self._value(rng, name, lo, hi, names)
+                b = (6 if name == "day of week" else hi) if step else a
+            out.update(range(a, b + 1, st))
+        return frozenset(out)
+
+    def _day_ok(self, y: int, m: int, d: int) -> bool:
+        try:
+            date = dt.date(y, m, d)
+        except ValueError:
+            return False
+        dom_hit, dow_hit = d in self.dom, (date.isoweekday() % 7) in self.dow
+        if self.dom_star or self.dow_star:
+            return dom_hit and dow_hit
+        return dom_hit or dow_hit
+
+    def matches(self, t: dt.datetime) -> bool:
+        """Does this wall-clock minute (in the job's timezone) match?"""
+        return (t.minute in self.minute and t.hour in self.hour and t.month in self.month
+                and self._day_ok(t.year, t.month, t.day))
+
+
+def _tz(name: str | None):
+    if not name or name == "UTC":
+        return dt.timezone.utc
+    from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
+    try:
+        return ZoneInfo(name)
+    except (ZoneInfoNotFoundError, ValueError, TypeError) as e:
+        raise JobError(f"unknown time zone {name!r} (an IANA name like Europe/Berlin)") from e
+
+
+def _local(minute: int, tz) -> dt.datetime:
+    return dt.datetime.fromtimestamp(minute * 60, dt.timezone.utc).astimezone(tz)
+
+
+def slot_matches(cron: Cron, minute: int, tz) -> bool:
+    """minute = whole minutes since the epoch (UTC)."""
+    return cron.matches(_local(minute, tz))
+
+
+def next_slot(cron: Cron, after_minute: int, tz, horizon_days: int = 1462) -> int | None:
+    """The first matching minute after after_minute, skipping whole days and hours that cannot match."""
+    m, end = after_minute + 1, after_minute + horizon_days * 1440
+    while m <= end:
+        t = _local(m, tz)
+        if t.month not in cron.month or not cron._day_ok(t.year, t.month, t.day):
+            m += (24 * 60 - (t.hour * 60 + t.minute))      # next local midnight (DST: at worst an hour early)
+            continue
+        if t.hour not in cron.hour:
+            m += 60 - t.minute
+            continue
+        if t.minute in cron.minute:
+            return m
+        m += 1
+    return None
+
+
+def parse_duration(v, default: int = TIMEOUT_DEFAULT) -> int:
+    if v is None:
+        return default
+    if isinstance(v, bool):
+        raise JobError("timeout: a duration like \"90s\", \"10m\" or \"2h\"")
+    if isinstance(v, int):
+        secs = v
+    else:
+        m = re.fullmatch(r"\s*(\d{1,6})\s*([smh]?)\s*", str(v))
+        if not m:
+            raise JobError(f"timeout: {v!r} is not a duration like \"90s\", \"10m\" or \"2h\"")
+        secs = int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600}[m.group(2)]
+    if not TIMEOUT_MIN <= secs <= TIMEOUT_MAX:
+        raise JobError(f"timeout: {secs} s is outside {TIMEOUT_MIN} s - 24 h")
+    return secs
+
+
+# ------------------------------------------------------------------------------------------ the manifest
+def check(paas: dict, compose: dict | None, env: str) -> tuple[dict, list[str]]:
+    """The jobs of one environment, normalised for the release spec, and what is wrong with the declaration.
+    A preview never has jobs. Problems are policy violations: the release is refused, nothing half-applies."""
+    raw = paas.get("jobs")
+    if raw is None:
+        return {}, []
+    if not isinstance(raw, dict):
+        return {}, ["jobs: a table of [jobs.NAME] sections"]
+    if len(raw) > MAX_JOBS:
+        return {}, [f"jobs: at most {MAX_JOBS} per app"]
+    services = set((compose or {}).get("services") or {})
+    declared_envs = {e for e in (paas.get("env") or {}) if e != "preview"}
+    out, bad = {}, []
+    for name, j in sorted(raw.items()):
+        where = f"jobs.{name}"
+        if not JOB_NAME_RE.match(str(name)):
+            bad.append(f"{where}: a job name is lowercase letters, digits and '-' (at most 31)")
+            continue
+        if not isinstance(j, dict):
+            bad.append(f"{where}: a table is expected")
+            continue
+        extra = sorted(set(j) - JOB_KEYS)
+        if extra:
+            bad.append(f"{where}: keys not allowed: {extra}")
+            continue
+        try:
+            cmd = j.get("command")
+            if isinstance(cmd, str):
+                raise JobError("command is a list of arguments, like [\"node\", \"jobs/cleanup.js\"]: a single string "
+                               "would need a shell, and no shell is used")
+            if not isinstance(cmd, list) or not 1 <= len(cmd) <= MAX_ARGS or \
+                    not all(isinstance(a, str) and 0 < len(a) <= MAX_ARG and "\x00" not in a for a in cmd):
+                raise JobError(f"command: a list of 1 to {MAX_ARGS} non-empty strings")
+            cron = Cron(j.get("schedule"))
+            tzname = j.get("timezone") or "UTC"
+            if not isinstance(tzname, str):
+                raise JobError("timezone: an IANA name like Europe/Berlin")
+            _tz(tzname)
+            svc = j.get("service") or paas.get("route_service")
+            if not isinstance(svc, str) or (services and svc not in services):
+                raise JobError(f"service {svc!r} is not in compose.yaml")
+            envs = j.get("envs")
+            if envs is not None and (not isinstance(envs, list) or not all(isinstance(e, str) for e in envs) or not envs):
+                raise JobError("envs: a list of environment names")
+            for e in envs or []:
+                if e not in declared_envs:
+                    raise JobError(f"envs: no environment {e!r} in paas.toml" + (" (previews never run jobs)" if e == "preview" else ""))
+            timeout = parse_duration(j.get("timeout"))
+            if "catch_up" in j and not isinstance(j["catch_up"], bool):
+                raise JobError("catch_up: true or false")
+        except JobError as e:
+            bad.append(f"{where}: {e}")
+            continue
+        if envs is not None and env not in envs:
+            continue
+        out[name] = {"schedule": cron.expr, "timezone": tzname, "command": list(cmd), "service": svc,
+                     "timeout": timeout, "catch_up": bool(j.get("catch_up", False))}
+    return out, bad
+
+
+# ------------------------------------------------------------------------------------------------ state
+def _jdir(ctx, app: str, env: str) -> Path:
+    return ctx.env_dir(app, env) / "jobs"
+
+
+def history(p, ctx, app: str, env: str, job: str, n: int = 20) -> list[dict]:
+    f = _jdir(ctx, app, env) / f"{job}.jsonl"
+    out = []
+    with contextlib.suppress(OSError):
+        for line in f.read_text(errors="replace").splitlines()[-max(1, n):]:
+            with contextlib.suppress(ValueError):
+                out.append(json.loads(line))
+    return out
+
+
+def _record(p, ctx, app: str, env: str, job: str, rec: dict) -> dict:
+    f = _jdir(ctx, app, env) / f"{job}.jsonl"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    p.rotate_history(f, max_bytes=512_000, keep_lines=500)
+    rec = {"ts": p.iso(), "job": job, **rec}
+    p.append_jsonl(f, rec)
+    return rec
+
+
+def live_jobs(p, ctx, app: str, env: str) -> tuple[dict | None, dict]:
+    """(the live release's spec, its jobs) of an environment."""
+    act = ctx.active(app, env)
+    if not act or p.PREVIEW_RE.match(env):
+        return None, {}
+    spec = p.read_json(ctx.release_dir(app, env, act["release"]) / "spec.json") or {}
+    if spec.get("release") != act["release"] or not spec.get("env_config", {}).get("enabled", True):
+        return None, {}
+    return spec, dict((spec.get("meta") or {}).get("jobs") or {})
+
+
+# ------------------------------------------------------------------------------------------------- tick
+def _launch_unit(p, app: str, env: str, job: str, minute: int, trigger: str, timeout: int) -> str:
+    """Start one run as a transient systemd unit: its own cgroup, journal, timeout and lifetime."""
+    unit = UNIT.format(app=app, env=env, job=job, stamp=dt.datetime.fromtimestamp(minute * 60, dt.timezone.utc)
+                       .strftime("%Y%m%d%H%M"))
+    pctl_bin = os.environ.get("PAAS_PCTL_BIN", "/usr/local/sbin/pctl")
+    cmd = ["systemd-run", "--no-block", "--collect", "--quiet", f"--unit={unit}",
+           f"--description=scheduled job {app}/{env}/{job}",
+           "--property=After=docker.service", "--property=Requires=docker.service",
+           f"--property=RuntimeMaxSec={timeout + 120}", "--property=NoNewPrivileges=yes",
+           "--property=ProtectHome=yes", "--property=PrivateTmp=yes", "--property=UMask=0077",
+           "--setenv=DOCKER_CONFIG=/etc/paas/docker", "--setenv=HOME=/var/lib/paas",
+           pctl_bin, "jobs", "exec", app, env, job, "--slot", str(minute), "--trigger", trigger]
+    r = p.run(cmd, check=False, timeout=30)
+    if r.returncode != 0:
+        raise JobError(f"systemd-run refused {unit}: {(r.stderr or '').strip()[:200]}")
+    return unit
+
+
+def _launch_inline(p, app: str, env: str, job: str, minute: int, trigger: str, timeout: int) -> str:
+    """Without systemd (development hosts): a detached child process."""
+    cmd = [sys.executable, str(Path(p.__file__).resolve()), "jobs", "exec", app, env, job,
+           "--slot", str(minute), "--trigger", trigger]
+    subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+                     start_new_session=True)
+    return f"pid:{app}/{env}/{job}"
+
+
+def default_launcher():
+    return _launch_unit if shutil.which("systemd-run") and Path("/run/systemd/system").is_dir() else _launch_inline
+
+
+def tick(p, ctx, now: float | None = None, launch=None) -> dict:
+    """One pass of paas-jobs.timer: start what is due this minute, account for minutes the host missed."""
+    now = p.now() if now is None else now
+    launch = launch or default_launcher()
+    minute = int(now // 60)
+    sfile = ctx.state / "jobs" / "tick.json"
+    sfile.parent.mkdir(parents=True, exist_ok=True)
+    out = {"minute": minute, "started": [], "missed": [], "errors": []}
+    with open(sfile.with_suffix(".lock"), "a") as lk:
+        fcntl.flock(lk, fcntl.LOCK_EX)
+        last = (p.read_json(sfile, {}) or {}).get("minute")
+        if isinstance(last, int) and last >= minute:
+            out["already"] = True                      # the timer fired twice in a minute: nothing to do
+            return out
+        gap_from = minute - 1 if not isinstance(last, int) else max(last, minute - 1 - MAX_GAP)
+        for app, env in p.all_active(ctx):
+            try:
+                spec, jobs = live_jobs(p, ctx, app, env)
+            except Exception as e:                      # noqa: BLE001 - one broken environment never stops the rest
+                out["errors"].append(f"{app}/{env}: {type(e).__name__}: {e}"[:200])
+                continue
+            for name, j in sorted(jobs.items()):
+                try:
+                    cron, tz = Cron(j["schedule"]), _tz(j.get("timezone"))
+                    missed = [m for m in range(gap_from + 1, minute) if slot_matches(cron, m, tz)]
+                    due = slot_matches(cron, minute, tz)
+                    if missed:
+                        _record(p, ctx, app, env, name, {"result": "missed", "slots": len(missed),
+                                                         "first": p.iso(missed[0] * 60), "last": p.iso(missed[-1] * 60),
+                                                         "release": spec["release"]})
+                        ctx.event("job.missed", app=app, env=env, job=name, slots=len(missed),
+                                  since=p.iso(missed[0] * 60), catch_up=bool(j.get("catch_up")) and not due)
+                        out["missed"].append(f"{app}/{env}/{name}: {len(missed)}")
+                    if due or (missed and j.get("catch_up")):
+                        slot = minute if due else missed[-1]
+                        launch(p, app, env, name, slot, "schedule" if due else "catch-up", int(j["timeout"]))
+                        out["started"].append(f"{app}/{env}/{name}")
+                except Exception as e:                  # noqa: BLE001
+                    out["errors"].append(f"{app}/{env}/{name}: {e}"[:200])
+        p.write_atomic(sfile, json.dumps({"minute": minute, "at": p.iso(now)}))
+    return out
+
+
+def check_release(paas: dict, compose: dict | None, env: str, preview: bool) -> tuple[dict | None, list[str]]:
+    """The release step of one environment (docs/jobs.md, "Release command"): a command run once on a new release's
+    image, with its secrets and network, after the images are on the host and before anything starts or switches.
+    It is where a database migration goes. A failure stops the deploy and the release keeps serving."""
+    raw = paas.get("release")
+    if raw is None:
+        return None, []
+    if not isinstance(raw, dict):
+        return None, ["release: a [release] table with command = [...]"]
+    extra = sorted(set(raw) - RELEASE_KEYS)
+    if extra:
+        return None, [f"release: keys not allowed: {extra}"]
+    try:
+        cmd = raw.get("command")
+        if isinstance(cmd, str):
+            raise JobError("command is a list of arguments, like [\"npx\", \"prisma\", \"migrate\", \"deploy\"]: no "
+                           "shell is used")
+        if not isinstance(cmd, list) or not 1 <= len(cmd) <= MAX_ARGS or \
+                not all(isinstance(a, str) and 0 < len(a) <= MAX_ARG and "\x00" not in a for a in cmd):
+            raise JobError(f"command: a list of 1 to {MAX_ARGS} non-empty strings")
+        svc = raw.get("service") or paas.get("route_service")
+        if not isinstance(svc, str) or (compose and svc not in (compose.get("services") or {})):
+            raise JobError(f"service {svc!r} is not in compose.yaml")
+        envs = raw.get("envs")
+        declared = {e for e in (paas.get("env") or {}) if e != "preview"}
+        if envs is not None and (not isinstance(envs, list) or not envs or not all(isinstance(e, str) for e in envs)):
+            raise JobError("envs: a list of environment names")
+        for e in envs or []:
+            if e not in declared:
+                raise JobError(f"envs: no environment {e!r} in paas.toml")
+        if "previews" in raw and not isinstance(raw["previews"], bool):
+            raise JobError("previews: true or false")
+        timeout = parse_duration(raw.get("timeout"))
+        if timeout > RELEASE_TIMEOUT_MAX:
+            raise JobError("timeout: at most 1h (a deploy waits for it)")
+    except JobError as e:
+        return None, [f"release: {e}"]
+    if preview and not raw.get("previews", False):
+        return None, []
+    if not preview and envs is not None and env not in envs:
+        return None, []
+    return {"command": list(cmd), "service": svc, "timeout": timeout}, []
+
+
+def run_release_step(p, ctx, spec: dict, rdir, runner=None) -> dict:
+    """Run a release's step and wait for it: {"ok", "exit", "seconds", "output"}. Never raises for the app's own
+    failure; the deploy decides what a failure means."""
+    rs = spec["meta"]["release_step"]
+    runner = runner or p.run
+    run_id = secrets.token_hex(4)
+    project = spec["project"]
+    ov = ctx.run / "jobs" / f"{project}.release.{run_id}.json"
+    ov.parent.mkdir(parents=True, exist_ok=True)
+    p.write_atomic(ov, json.dumps({"services": {rs["service"]: {
+        "healthcheck": {"disable": True}, "restart": "no", "labels": {"paas.job": "release", "paas.job.run": run_id}}}}))
+    cname = f"paas-release-{spec['app']}-{spec['env']}-{run_id}"
+    base = p.compose_cmd(project, rdir)
+    cmd = [*base[:2], "--progress", "quiet", *base[2:], "-f", str(ov), "run", "--rm", "--no-deps", "-T",
+           "--name", cname, rs["service"], *rs["command"]]
+    t0 = time.monotonic()
+    try:
+        r = runner(cmd, check=False, timeout=int(rs["timeout"]))
+        code, output = r.returncode, (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
+    except subprocess.TimeoutExpired as e:
+        code = 124
+        output = ((e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""))
+        output += f"\n(stopped after {rs['timeout']} s)"
+        runner(["docker", "stop", "--time", "10", cname], check=False, timeout=60)
+        runner(["docker", "rm", "-f", cname], check=False, timeout=60)
+    finally:
+        with contextlib.suppress(OSError):
+            ov.unlink()
+    return {"ok": code == 0, "exit": code, "seconds": round(time.monotonic() - t0, 2),
+            "output": p.tail_text(p.redact(output), OUTPUT_TAIL)}
+
+
+# -------------------------------------------------------------------------------------------------- run
+def _job_override(spec: dict, job: str, j: dict, run_id: str) -> dict:
+    """What a job's container changes from its service: no health check (a job is not a server, and an unhealthy
+    container would draw the watchdog), never restarted, labelled as a job so the watchdog and drift leave it alone."""
+    return {"services": {j["service"]: {"healthcheck": {"disable": True}, "restart": "no",
+                                        "labels": {"paas.job": job, "paas.job.run": run_id}}}}
+
+
+def execute(p, ctx, app: str, env: str, job: str, *, slot: int | None = None, trigger: str = "manual",
+            runner=None) -> dict:
+    """Run one job now on the live release, wait for it, record the result. One run of a job at a time."""
+    p.validate_target(app, env)
+    if not JOB_NAME_RE.match(job or ""):
+        raise JobError(f"invalid job name {job!r}")
+    spec, jobs = live_jobs(p, ctx, app, env)
+    if not spec:
+        raise JobError(f"{app}/{env}: nothing live (or a preview: previews never run jobs)")
+    j = jobs.get(job)
+    if not j:
+        raise JobError(f"{app}/{env}: no job {job!r} in the live release" +
+                       (f" (it has: {', '.join(sorted(jobs))})" if jobs else ""))
+    runner = runner or p.run
+    jd = _jdir(ctx, app, env)
+    jd.mkdir(parents=True, exist_ok=True)
+    slot_iso = p.iso(slot * 60) if slot is not None else None
+    lock = open(jd / f".{job}.lock", "a")
+    try:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            rec = _record(p, ctx, app, env, job, {"result": "skipped", "why": "the previous run is still going",
+                                                  "slot": slot_iso, "trigger": trigger, "release": spec["release"]})
+            if p.once_per(ctx, app, env, f"job-skip:{job}", 3600):
+                ctx.event("job.skipped", app=app, env=env, job=job, why="previous run still going")
+            return rec
+        run_id = secrets.token_hex(4)
+        rdir = ctx.release_dir(app, env, spec["release"])
+        project = spec["project"]
+        sdir = ctx.run / "secrets" / project
+        if (spec.get("secrets_sha256") or (spec.get("meta") or {}).get("bindings")) and not sdir.is_dir():
+            p.materialize_secrets(ctx, p.load_release(ctx, app, env, spec["release"]))   # after a reboot, before restore
+        ov = ctx.run / "jobs" / f"{project}.{job}.{run_id}.json"
+        ov.parent.mkdir(parents=True, exist_ok=True)
+        p.write_atomic(ov, json.dumps(_job_override(spec, job, j, run_id)))
+        cname = f"paas-job-{app}-{env}-{job}-{run_id}"
+        base = p.compose_cmd(project, rdir)
+        cmd = [*base[:2], "--progress", "quiet", *base[2:], "-f", str(ov), "run", "--rm", "--no-deps", "-T",
+               "--name", cname, j["service"], *j["command"]]          # quiet: only the job's own output is recorded
+        t0 = time.monotonic()
+        timed_out = False
+        try:
+            r = runner(cmd, check=False, timeout=int(j["timeout"]))
+            code, output = r.returncode, (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
+        except subprocess.TimeoutExpired as e:
+            timed_out, code = True, 124
+            output = ((e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""))
+            runner(["docker", "stop", "--time", "10", cname], check=False, timeout=60)
+            runner(["docker", "rm", "-f", cname], check=False, timeout=60)
+        finally:
+            with contextlib.suppress(OSError):
+                ov.unlink()
+        secs = round(time.monotonic() - t0, 2)
+        result = "ok" if code == 0 else ("timeout" if timed_out else "failed")
+        rec = _record(p, ctx, app, env, job, {
+            "result": result, "exit": code, "seconds": secs, "slot": slot_iso, "trigger": trigger,
+            "release": spec["release"], "run": run_id, "output": p.tail_text(p.redact(output), OUTPUT_TAIL)})
+        if result != "ok":
+            ctx.event("job.failed", app=app, env=env, job=job, exit=code, seconds=secs, release=spec["release"],
+                      timed_out=timed_out, trigger=trigger, error=p.tail_text(p.redact(output), 300))
+        return rec
+    finally:
+        lock.close()
+
+
+# ---------------------------------------------------------------------------------------------- reading
+def status(p, ctx, app: str | None = None, now: float | None = None) -> list[dict]:
+    """Every job of every live environment: schedule, next run, the last result, and the counts of recent runs."""
+    now = p.now() if now is None else now
+    minute = int(now // 60)
+    out = []
+    for a, env in p.all_active(ctx):
+        if app and a != app:
+            continue
+        spec, jobs = live_jobs(p, ctx, a, env)
+        for name, j in sorted(jobs.items()):
+            hist = history(p, ctx, a, env, name, 50)
+            runs = [h for h in hist if h.get("result") in ("ok", "failed", "timeout")]
+            last = runs[-1] if runs else None
+            try:
+                nxt = next_slot(Cron(j["schedule"]), minute, _tz(j.get("timezone")))
+            except JobError:
+                nxt = None
+            out.append({"app": a, "env": env, "job": name, "schedule": j["schedule"], "timezone": j.get("timezone"),
+                        "command": j["command"], "service": j["service"], "timeout": j["timeout"],
+                        "catch_up": j.get("catch_up", False), "release": spec["release"],
+                        "next_run": p.iso(nxt * 60) if nxt is not None else None,
+                        "last": ({k: last.get(k) for k in ("ts", "result", "exit", "seconds", "trigger", "release")}
+                                 if last else None),
+                        "recent": {"ok": sum(h["result"] == "ok" for h in runs),
+                                   "failed": sum(h["result"] in ("failed", "timeout") for h in runs),
+                                   "skipped": sum(h.get("result") == "skipped" for h in hist),
+                                   "missed": sum(int(h.get("slots") or 0) for h in hist if h.get("result") == "missed")}})
+    return out
+
+
+def findings(p, ctx, now: float | None = None) -> list[dict]:
+    """Doctor: a job whose last run failed or timed out, and jobs that missed slots in the last day."""
+    import intel
+    now = p.now() if now is None else now
+    out = []
+    for r in status(p, ctx, now=now):
+        key, name = f"{r['app']}/{r['env']}", r["job"]
+        last = r["last"]
+        cmd = f"pctl jobs history {r['app']} {r['env']} {name}"
+        if last and last["result"] in ("failed", "timeout"):
+            out.append(intel.finding(
+                "medium", f"{key}: scheduled job {name} failed",
+                [f"last run {last['ts']}: " + (f"stopped after its timeout ({r['timeout']} s)" if last["result"] == "timeout"
+                                                else f"exit {last.get('exit')} after {last.get('seconds')} s"),
+                 f"{r['recent']['failed']} of the last {r['recent']['ok'] + r['recent']['failed']} runs failed",
+                 f"next run {r['next_run'] or 'not scheduled'}"],
+                [{"text": "The job's code, its data or a service it needs; its output says which", "confidence": "medium"}],
+                [intel.act(cmd, "safe", "its output and exit code"),
+                 intel.act(f"sudo pctl jobs run {r['app']} {r['env']} {name}", "changes-state", "run it again now")],
+                subject=key))
+        recent_missed = [h for h in history(p, ctx, r["app"], r["env"], name, 50)
+                         if h.get("result") == "missed" and now - p.parse_iso(h["ts"]) < 86400]
+        if recent_missed:
+            n = sum(int(h.get("slots") or 0) for h in recent_missed)
+            out.append(intel.finding(
+                "low", f"{key}: scheduled job {name} missed {n} run{'s' if n != 1 else ''}",
+                [f"the server or its timer was down when they were due (last record {recent_missed[-1]['ts']})",
+                 "catch_up = true runs the newest missed slot once" if not r.get("catch_up") else "catch_up is on"],
+                actions=[intel.act(cmd), intel.act("systemctl status paas-jobs.timer")], subject=key))
+    return out
+
+
+def human(rows: list[dict]) -> str:
+    if not rows:
+        return "no scheduled jobs in any live release ([jobs.NAME] in paas.toml, docs/jobs.md)"
+    lines = []
+    for r in rows:
+        last = r["last"]
+        lines.append(f"{r['app']}/{r['env']}/{r['job']}  {r['schedule']} ({r['timezone']})  next {r['next_run'] or '-'}  "
+                     + (f"last {last['result']} {last.get('seconds')} s at {last['ts']}" if last else "never ran")
+                     + (f"  [{r['recent']['failed']} failed, {r['recent']['missed']} missed recently]"
+                        if r["recent"]["failed"] or r["recent"]["missed"] else ""))
+    return "\n".join(lines)

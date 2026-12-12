@@ -1829,3 +1829,18 @@ tr.dim td { opacity: .55; }
 .callout ul { margin: 6px 0 8px 18px; padding: 0; }
 .callout li { overflow-wrap: anywhere; }
 .callout label.row { gap: 8px; align-items: center; margin-top: 6px; }
+/* scheduled jobs (app page, Jobs tab) */
+.jobs-table td { white-space: nowrap; }
+.job-name { background: none; border: 0; padding: 0; color: var(--text); font: inherit; font-weight: 500; cursor: pointer; }
+.job-name:hover, .job-name:focus-visible { text-decoration: underline; text-underline-offset: 3px; }
+
+.canary-card { margin-bottom: 14px; }
+.canary-meter { margin: 0 14px; height: 4px; }
+.canary-meter i { background: var(--accent); }
+
+/* People: an account limited to some apps */
+.apps-note { font-size: 12px; margin-left: 6px; }
+.scope-list { list-style: none; margin: 8px 0 4px; padding: 0; display: grid; gap: 6px; max-height: 50vh; overflow: auto; }
+.scope-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 6px 2px; border-bottom: 1px solid var(--line); }
+.scope-row label { display: inline-flex; align-items: center; gap: 8px; font-family: var(--mono, ui-monospace, monospace); font-size: 13px; }
+.scope-row .seg[hidden] { display: none; }

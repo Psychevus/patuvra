@@ -1,0 +1,9 @@
+[Unit]
+Description=PaaS: keep the standby's databases replaying (timer)
+
+[Timer]
+OnCalendar=minutely
+AccuracySec=5s
+
+[Install]
+WantedBy=timers.target

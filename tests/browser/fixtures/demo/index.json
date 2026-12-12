@@ -54,5 +54,10 @@
  "/api/signals?app=shop&env=staging&minutes=60": "api-signals-app-shop-env-staging-minutes-60.json",
  "/api/signals?app=status&env=production&minutes=60": "api-signals-app-status-env-production-minutes-60.json",
  "/api/situation": "api-situation.json",
- "/api/traffic?minutes=30": "api-traffic-minutes-30.json"
+ "/api/traffic?minutes=30": "api-traffic-minutes-30.json",
+ "/api/jobs?app=shop": "api-jobs-app-shop.json",
+ "/api/jobs?app=shop&env=production&job=cleanup": "api-jobs-hist.json",
+ "/api/canary?app=shop": "api-canary-app-shop.json",
+ "/api/canary?app=blog": "api-canary-none.json",
+ "/api/canary?app=status": "api-canary-none.json"
 }

@@ -17,8 +17,11 @@ per process and overstate the total.
 | platform | `paas-routes`, `paas-intake`, `paas-edge-relay`, the console front and broker while they run, `cloudflared`, the local registry container and its shim |
 | apps | every app and database container with its shim: reported, never part of the platform total |
 
-The timers (reconcile, watchdog, metrics, audit, backup, autodeploy) run for seconds and hold nothing between runs;
-the peak of each one's last run comes from systemd (`MemoryPeak`). The console starts on the first request and
+The timers (reconcile, watchdog, metrics, audit, backup, autodeploy, jobs, maintenance, vault, the standby's ship
+and warm) run for seconds and hold nothing between runs. At the end of each run pctl reads its unit's cgroup
+`memory.peak` (every process of the run, children such as restic or rsync included) and keeps the last and the
+largest per unit in `/var/lib/paas/footprint/unit-peaks.json`; systemd forgets a oneshot unit's accounting when it
+stops, so reading `MemoryPeak` afterwards gives nothing. The console starts on the first request and
 exits after 10 idle minutes, so it is counted only while it runs.
 
 The result is the median and the maximum of six samples ten seconds apart, the platform total with and without the

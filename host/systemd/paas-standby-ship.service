@@ -1,0 +1,21 @@
+[Unit]
+Description=PaaS: ship WAL, volumes, configuration and state to the warm standby
+ConditionPathExists=/etc/paas/standby.json
+After=docker.service paas-boot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pctl standby ship
+TimeoutStartSec=3h
+Nice=10
+IOSchedulingClass=idle
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+Environment=DOCKER_CONFIG=/etc/paas/docker
+Environment=HOME=/var/lib/paas

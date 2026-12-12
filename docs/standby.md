@@ -1,0 +1,68 @@
+# Warm standby: a second server that takes over
+
+Replicas and point-in-time recovery protect against a process or a mistake. A **warm standby** protects against
+losing the machine: a second server, installed with the same version, that keeps up with this one and takes over in
+minutes with at most about a minute of database writes lost.
+
+```
+# on the standby (a fresh install of the same version)
+sudo pctl standby accept --primary-key 'ssh-ed25519 AAAA… paas-standby' --from 203.0.113.10
+# on the primary
+sudo pctl standby pair standby.example.org [--port 22]      # prints the line above and the standby's host key
+sudo pctl service pitr main on                               # for every PostgreSQL service you want kept warm
+sudo pctl standby ship --force                               # then paas-standby-ship.timer every minute
+# on the standby
+sudo pctl standby status                                     # what arrived, how far each database has replayed
+sudo pctl standby promote --plan                             # the steps and anything that blocks them
+sudo pctl standby promote --confirm PROMOTE [--force]        # take over
+```
+
+## What travels, and how often
+
+| What | How often | Why |
+|---|---|---|
+| Each PostgreSQL service's WAL archive and base backups (docs/pitr.md) | every minute | the standby's engine replays it as it arrives |
+| Volumes labelled for backup (app data), Valkey data, the local image registry | every 15 minutes | apps start on the standby with their files and the images built here |
+| `/etc/paas` (configuration, keys), the platform state (releases, active pointers, service records), the state repository of a standalone server | every 15 minutes | the standby starts exactly what runs here |
+| A heartbeat (the primary's time, version and what it shipped) | every run | the standby knows how fresh it is; promote refuses while it is fresh |
+
+Shipping is `rsync` over SSH with a key of its own (`/etc/paas/keys/standby/`), the standby's host key pinned at
+pairing (compare the fingerprint `pair` prints with `ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub` on the
+standby). On the standby that key may only **write into** `/var/lib/paas-standby/incoming`, only **from the
+primary's address**: `restrict,from="…",command="rrsync -wo …"`. It cannot read anything back, run a command, open a
+tunnel or write anywhere else; symlinks arrive defused (rrsync's munging) and are put back only at promote. A failed
+or late copy is a Doctor finding on the primary (high for WAL and the heartbeat).
+
+**The standby holds everything the primary holds**, keys included (it must, to take over): secure it like the primary.
+
+## Warm, not cold
+
+`paas-standby-warm.timer` (every minute, on the standby) keeps one recovering engine per PostgreSQL service with PITR
+on: built once from the newest base backup, then fed every new WAL segment. It has no network, a read-only root and
+the archive read-only; it answers read-only queries (`hot_standby`), so `pctl standby status` can say how far it has
+replayed. A takeover does not restore anything: it ends recovery.
+
+## Promote
+
+`pctl standby promote --confirm PROMOTE`:
+
+1. refuses while the primary's heartbeat is younger than 3 minutes (two servers serving the same names split the
+   data), unless `--force`; refuses when nothing has arrived or a database has no recovering engine;
+2. ends recovery on each engine (`pg_promote`): the engine's data becomes the service's data volume;
+3. keeps this server's own `/etc/paas` aside, then puts the shipped configuration, state, state repository and
+   volumes in place (symlinks as the primary had them); starts the image registry when one was shipped;
+4. turns archiving on again with a fresh archive, starts the services and the apps (`boot`), and takes a first
+   base backup, so this server has a recovery window of its own from then on.
+
+Then: `pctl reconcile`, point DNS or the tunnel at this server, and **keep the old primary off**: if it comes back
+with its old data it must not serve again (fence it: stop its services, or keep it off the network).
+
+## Limits
+
+* Database writes since the last shipped segment are lost (at most about a minute while anything is written); files
+  in volumes since the last 15-minute copy.
+* A PostgreSQL service without point-in-time recovery, and a Supabase plane, are not kept warm: promote names them,
+  and they come back from their nightly backups.
+* One standby per primary; the standby does not serve while it is a standby.
+* Proven between two Docker daemons and a real SSH hop in `tests/realistic/standby_e2e.py` (pairing, shipping,
+  write-only key, warm replay, follow, refusals, promote with every row and the volume's files, links and owners).

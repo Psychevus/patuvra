@@ -1,0 +1,36 @@
+[Unit]
+Description=Prometheus/OpenMetrics export (serves the minutely snapshot file; no privileges)
+Requires=paas-metrics-export.socket
+
+[Service]
+# Serves /run/paas-metrics/paas.prom (written by paas-metrics.timer) at GET /metrics. It never runs pctl and can
+# read nothing else: a throwaway user, no network of its own, a read-only file system.
+Type=simple
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/paas-metrics-export serve --idle 300
+DynamicUser=yes
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+PrivateUsers=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=48M
+TasksMax=8

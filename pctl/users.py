@@ -163,7 +163,7 @@ def public(u: dict) -> dict:
             "passkeys": [{"id": k["id"], "name": k.get("name") or "Passkey", "created": k.get("created"),
                           "last_used": k.get("last_used"), "synced": bool(k.get("backed_up"))}
                          for k in u.get("passkeys") or []],
-            "sso": bool(u.get("sso")), "reset_pending": bool(u.get("reset_pending"))}
+            "sso": bool(u.get("sso")), "reset_pending": bool(u.get("reset_pending")), "apps": dict(u.get("apps") or {})}
 
 
 def public_invite(h: str, inv: dict) -> dict:
@@ -371,8 +371,33 @@ def set_role(db: dict, ident: str, role: str) -> dict:
     role = norm_role(role)
     if role != "admin":
         _guard_last_admin(db, u)
+    else:
+        u.pop("apps", None)               # an admin administers the whole server
     u["role"] = role
     return u
+
+
+def set_apps(db: dict, ident: str, apps) -> dict:
+    """Limit an account to some apps, each with its role there ({} lifts the limit; appscope.py)."""
+    import appscope
+    u = find(db, ident)
+    if not u:
+        raise UserError(f"no account {ident!r}")
+    try:
+        lim = appscope.normalize(apps, u["role"])
+    except appscope.ScopeError as e:
+        raise UserError(str(e)) from None
+    if lim:
+        u["apps"] = lim
+    else:
+        u.pop("apps", None)
+    return u
+
+
+def apps_now(db: dict, uid: str) -> dict:
+    """The apps a session of this account is limited to right now ({} = not limited)."""
+    u = db["users"].get(uid) or {}
+    return dict(u.get("apps") or {}) if u.get("role") != "admin" else {}
 
 
 def set_active(db: dict, ident: str, on: bool) -> dict:

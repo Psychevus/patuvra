@@ -111,6 +111,29 @@ class RealDatabase(unittest.TestCase):
 import pctl  # noqa: E402
 
 
+class LedgerEdges(unittest.TestCase):
+    """Ledger changes that keep the same count, and a ledger that disappears, are named as what they are."""
+    BASE = {"service": "pg", "database": "shop", "schema": "s1", "sections": {}}
+
+    def led(self, entries):
+        return {"count": len(entries), "digest": datastate._digest(entries), "tail": entries[-datastate.TAIL:]}
+
+    def test_rewritten_ledger_with_the_same_count(self):
+        then = {"db": {**self.BASE, "ledgers": {"Prisma": self.led(["001_init", "002_users"])}}}
+        now = {"db": {**self.BASE, "ledgers": {"Prisma": self.led(["001_init", "002_users_v2"])}}}
+        r = datastate.compare(then, now)
+        self.assertEqual(r["state"], "changed")
+        self.assertIn("Prisma migrations rewritten since (002_users_v2)", r["changes"][0])
+        self.assertNotIn("applied since: 0", " ".join(r["changes"]))
+
+    def test_a_ledger_that_is_gone(self):
+        then = {"db": {**self.BASE, "ledgers": {"Knex": self.led(["a", "b", "c"])}}}
+        now = {"db": {**self.BASE, "ledgers": {}}}
+        r = datastate.compare(then, now)
+        self.assertEqual(r["state"], "changed")
+        self.assertIn("the Knex migration ledger is gone (it had 3 entries)", r["changes"][0])
+
+
 class RollbackDecisions(unittest.TestCase):
     """rollback(): same schema goes ahead, a changed one needs a person, the watchdog holds."""
 

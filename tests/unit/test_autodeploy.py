@@ -108,6 +108,20 @@ class ComposeEdit(unittest.TestCase):
         self.assertIn(f"  worker:\n    image: {LOCAL}\n", out)
         self.assertIn("shop@sha256:0000", out)
 
+    def test_also_services_run_the_same_image(self):
+        out = ad.set_image(COMPOSE, "web", LOCAL, ["worker"])
+        self.assertEqual(out.count(f"image: {LOCAL}"), 2)
+        with self.assertRaises(ad.AutodeployError):
+            ad.set_image(COMPOSE, "web", LOCAL, ["worker", "db"])           # every listed service must be there
+        c = ad.validate("shop", {**GOOD, "also": ["worker"]}, PAAS)
+        self.assertEqual(c["also"], ["worker"])
+        self.assertNotIn("also", ad.validate("shop", GOOD, PAAS))           # unchanged config for everyone else
+        for bad in (["web"], ["a b"], "worker", ["w", "w"], [f"w{i}" for i in range(9)]):
+            with self.subTest(bad=bad), self.assertRaises(ad.AutodeployError):
+                ad.validate("shop", {**GOOD, "also": bad}, PAAS)
+        toml = ad.preview_toml("shop", {**c, "github": "Acme/shop"}, {"pr": 4, "commit": "a" * 40, "expires": "x"}, "img@sha256:1")
+        self.assertIn('images = { "web" = "img@sha256:1", "worker" = "img@sha256:1" }', toml)
+
     def test_missing_or_ambiguous(self):
         with self.assertRaises(ad.AutodeployError):
             ad.set_image(COMPOSE, "db", LOCAL)
@@ -299,7 +313,7 @@ class Flow(unittest.TestCase):
         ad.ghcr_token = lambda creds, path: "tok"
         ad.ghcr_digest = lambda image, tag, token: self.head["digest"] if tag == f"tree-{self.head['tree']}" else None
         ad.bring_in = lambda ctx, app, cfg, digest, tree, creds: (self.brought.append(digest) or LOCAL, COMMIT)
-        ad.commit_state = lambda pctl_, ctx, app, service, ref, msg: "f" * 40
+        ad.commit_state = lambda pctl_, ctx, app, service, ref, msg, also=(): "f" * 40
         ad._creds = lambda ctx: None
         ad.report = lambda *a, **k: None
 

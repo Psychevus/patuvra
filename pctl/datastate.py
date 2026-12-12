@@ -20,7 +20,8 @@ Before a rollback, the database as it is now is compared with what the target re
 * changed: a rollback by hand needs an explicit "yes, the schema changed" (`--schema-changed-ok`, or the box in
   Bridge), and the watchdog does not roll back on its own but alerts: an outage is visible, data written by code
   that misreads its schema may not be;
-* unknown (recorded before 0.17, or not measurable): treated like changed for the watchdog, and shown as unknown.
+* unknown (recorded before 0.17, or not measurable): the rollback goes ahead, by hand and by the watchdog, and
+  says that it could not compare (docs/rollback.md, the table "Before a rollback").
 A deploy that fails its health check after its containers changed the schema is reported too: the previous
 release keeps serving, now on the changed schema.
 """
@@ -126,9 +127,17 @@ def compare(then: dict | None, now: dict | None) -> dict:
                 changes.append(f"{where}: {tool} migrations started ({led['count']} applied)")
                 continue
             new = [e for e in led["tail"] if e not in set(was["tail"])]
-            gone = led["count"] < was["count"]
-            changes.append(f"{where}: {tool} migrations " + (f"went back from {was['count']} to {led['count']}" if gone else
-                           f"applied since: {', '.join(new[-5:]) or led['count'] - was['count']}"))
+            if led["count"] < was["count"]:
+                what = f"went back from {was['count']} to {led['count']}"
+            elif led["count"] == was["count"]:
+                # same number of entries, different ledger: an entry was edited, replaced or rolled back and re-run
+                what = "rewritten since" + (f" ({', '.join(new[-5:])})" if new else "")
+            else:
+                what = f"applied since: {', '.join(new[-5:]) or led['count'] - was['count']}"
+            changes.append(f"{where}: {tool} migrations {what}")
+        for tool, was in (old.get("ledgers") or {}).items():
+            if tool not in (cur.get("ledgers") or {}):
+                changes.append(f"{where}: the {tool} migration ledger is gone (it had {was['count']} entries)")
     if unknown and not any("schema changed" in c or "migrations" in c for c in changes):
         return {"state": "unknown", "changes": changes}
     return {"state": "changed" if changes else "same", "changes": changes}

@@ -937,7 +937,10 @@ function serviceCard(s) {
     proofStep(dr && dr.ok ? "done" : dr ? "broken" : "open", "Restore proven",
       dr ? (dr.ok ? `${ago(dr.ts)} · ${rows.toLocaleString()} ${pg ? "rows" : "keys"} ${(dr.proved || []).includes("content") ? "identical in content" : "matched"} in ${secs(dr.seconds)}`
         : `Failed ${ago(dr.ts)}: ${failedWhat(dr)}`)
-        : b ? "not yet: a backup that was never restored is a hope" : "needs a backup first", b ? btn("drill", "Prove restore") : null));
+        : b ? "not yet: a backup that was never restored is a hope" : "needs a backup first", b ? btn("drill", "Prove restore") : null),
+    s.kind === "postgres" ? proofStep(hl.pitr?.window?.from ? "done" : "open", "Any second recoverable",
+      hl.pitr?.window?.from ? `${hl.pitr.window.from.slice(0, 16).replace("T", " ")} → ${hl.pitr.window.to ? hl.pitr.window.to.slice(0, 16).replace("T", " ") : "now"} UTC · ${hl.pitr.keep_days} days kept · restore: pctl service pitr ${s.name} restore --to TIME`
+        : `off: nightly backups only · pctl service pitr ${s.name} on (restarts the engine once)`) : null);
   const c = hl.connections || {}, memLimit = hl.memory_limit || 0;
   const vit = h("div", { class: "svc-vitals" },
     h("div", null, h("small", null, "Memory"), h("b", null, Number.isFinite(parseSize(hl.memory_used)) ? fmtBytes(parseSize(hl.memory_used)) : (hl.memory_used || "–")), h("span", { class: "muted" }, ` of ${fmtBytes(memLimit)}`)),

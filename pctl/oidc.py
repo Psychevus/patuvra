@@ -246,11 +246,13 @@ def identity(conf: dict, claims: dict) -> dict:
     if verified is None and urllib.parse.urlsplit(claims["iss"]).hostname == "login.microsoftonline.com":
         # Microsoft Entra ID sends no email_verified; its optional claim xms_edov says the domain's owner verified it
         verified = claims.get("xms_edov") in (True, "true", "1", 1) or None
-    verified = verified is True or verified == "true" or (verified is None and conf.get("allow_unverified_email"))
+    vouched = verified is True or verified == "true"                      # the provider itself says so
+    verified = vouched or (verified is None and conf.get("allow_unverified_email"))
     if not (isinstance(email, str) and "@" in email):
-        email, verified = None, False
+        email, verified, vouched = None, False, False
     hd = claims.get("hd")
     return {"iss": claims["iss"], "sub": claims["sub"], "email": email, "email_verified": bool(verified),
+            "email_vouched": bool(vouched),
             "name": str(claims.get("name") or "")[:80], "hd": hd.lower() if isinstance(hd, str) else None}
 
 
@@ -258,7 +260,9 @@ def domain_allowed(conf: dict, who: dict) -> bool:
     """Does the organisation vouch for this identity's address? Its domain is one of the configured ones, and for
     Google the account belongs to that Workspace domain (the hd claim): a personal Google account created with a work
     address carries no hd and keeps working after its owner leaves the organisation."""
-    email = who.get("email") if who.get("email_verified") else None
+    # only an address the provider itself vouches for: --allow-unverified-email may open an invitation for the
+    # invited address, never take over an existing account or join by domain
+    email = who.get("email") if who.get("email_vouched", who.get("email_verified")) and who.get("email_verified") else None
     if not email:
         return False
     domain = email.rpartition("@")[2].lower()

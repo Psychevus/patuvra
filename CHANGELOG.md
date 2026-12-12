@@ -1,5 +1,84 @@
 # Changelog
 
+## 0.18.0 (2026-12-11)
+
+* **Warm standby.** `pctl standby pair` on this server and `pctl standby accept` on a second one: every minute the
+  databases' WAL, every 15 minutes the app volumes, images, configuration and state go over SSH to a write-only
+  endpoint (pinned host key, pinned source address). The standby keeps each PostgreSQL service replaying, read-only,
+  and `pctl standby promote --confirm PROMOTE` takes over in minutes with at most about a minute of writes lost. It
+  refuses while the primary is still heard from. Doctor reports a standby that falls behind. (docs/standby.md)
+* **Point-in-time recovery for PostgreSQL.** `pctl service pitr main on` archives every WAL segment (at most about a
+  minute behind) and takes nightly base backups into a volume of its own that also rides the nightly host backup.
+  `pctl service pitr main restore --to 2026-12-11T20:15:00Z` rebuilds the service as it was at that second in a
+  throw-away engine with no network, proves it, and only when asked copies one database back, beside the live one
+  or in its place with the current one kept. Bridge shows the window. (docs/pitr.md)
+* **Clone an environment.** `pctl env clone shop production staging [--data] [--secrets copy]`, or Settings > Clone
+  environment in Bridge: a new environment with the same settings, private by default under its own host name, its own
+  databases and roles. Secrets only when asked (the same ciphertext, nothing decrypted). With `--data` its databases
+  and volumes start as copies of the source's, once, when its first release creates them; a seed never writes into
+  existing data and switches the copy's database schedules off. A signed commit on a standalone server, otherwise the
+  files and diff to commit. (docs/environments.md)
+* **Bring an app over from Fly.io, Render, Heroku, Dokku, Kamal, Railway or Netlify.** Launch reads the deploy file
+  the repository already has (fly.toml, render.yaml, app.json + Procfile, config/deploy.yml, railway.json/toml,
+  netlify.toml) and carries over the port, health check, start, build and release commands, workers, cron jobs,
+  instance counts, memory, volumes, domains, plain variables, secret names and databases (as bound services). It
+  shows what carries over, what changes and what is left out before anything is written. `pctl convert PATH`.
+  (docs/migrate.md)
+* **Replicas.** `replicas = 3` in an environment runs three copies of the routed service behind the edge (least
+  connections, a copy that refuses connections is skipped for 10 s, requests retried on another copy). Deploys,
+  canaries, capacity admission, the watchdog and Doctor count every copy; the live route files keep switches and
+  re-addressing reload-free. (docs/replicas.md)
+* **Release command.** `[release] command = ["npx", "prisma", "migrate", "deploy"]` runs once for every new release,
+  on its own image with its secrets and limits, after the images are on the host and before anything starts or
+  traffic moves. A failure starts nothing, keeps the previous release serving and marks the release failed, with the
+  output in its history. (docs/jobs.md, "Release command")
+* **Workers on the same image.** `[autodeploy] also = ["worker"]` puts each new image into the other services that run
+  it (a Procfile's worker, a queue consumer), in the same signed state commit and in previews.
+* **Per-app access.** An account can be limited to some apps, each with its own role (`pctl users apps
+  kim@example.com shop=deploy blog=read`, or Access > People > Limit to some apps). A limited account sees its apps
+  and nothing else of the server; the broker checks the limit on every request and refuses anything not on a short
+  list of app pages and actions. (docs/team.md)
+* **Prometheus / OpenMetrics export.** A snapshot every minute: host, every live release and container, the edge's
+  golden signals per release, deploys, jobs, canaries, the Docker guard, backups and Doctor. It is served on
+  127.0.0.1:9464 by an unprivileged socket-activated server (opt-in), copied to node_exporter's textfile directory
+  if asked, or printed by `pctl metrics export`. Starter alert rules in docs/metrics-export.md.
+* **Canary releases judged on evidence.** `strategy = "canary"` sends a sticky share of real traffic to a new
+  release (`canary_steps = [10, 50]`), compares it every 30 seconds with the release it would replace (5xx rate and
+  p95 from the edge's own access log) and steps up, promotes, or retreats on its own. A regression or unhealthy
+  containers retreat at once; thin evidence is marked as such; every step's evidence stays in the history.
+  `pctl canary status|promote|abort`, a canary card in Bridge, `paas_canary=always` to opt in. (docs/canary.md)
+* **Docker guard.** Every Docker request of the platform now passes a policy proxy with a fixed floor that no
+  configuration, signed state or Bridge action can lower: no privileged containers, host namespaces, devices,
+  unconfined security profiles, host paths outside the directories the platform renders or platform.toml grants,
+  bind-backed volumes, ports published beyond loopback, swarm, plugins or BuildKit sessions. Refusals answer 403
+  with the reason and Doctor reports them as high. `pctl docker-guard status`. (docs/docker-guard.md)
+* **The Bridge broker can no longer reach host root.** Its unit mounts the guard over `/run/docker.sock`, hides
+  containerd and systemd's bus, and runs with `ProtectSystem=strict`; its systemctl and systemd-run calls go
+  through `paas-hostctl`, which runs only a short list (threat model R4-1).
+* **Scheduled jobs.** `[jobs.NAME]` in an app's `paas.toml` runs a command on a cron schedule (five fields or
+  `@daily` and friends, any IANA time zone), in the environments it names, never in previews. Jobs are part of the
+  release: signed and reviewed with it, run on the live release's image digest with its secrets, network and limits,
+  and brought back by a rollback. The command is a list of arguments and no shell interprets it. A run that is
+  still going is never started twice (`skipped`), a run past its `timeout` is stopped, and every slot is recorded:
+  ok, failed, timeout, skipped, or missed while the server was down (`catch_up = true` runs the newest missed slot
+  once). `job.failed` and `job.missed` reach notifications. `pctl jobs list|history|run`, Bridge > an environment >
+  Jobs (with Run now for deploy sessions, the job's name typed), `GET /api/jobs`, `POST /api/jobs/run`.
+  `paas-jobs.timer` ticks every minute and starts each run as its own systemd unit. docs/jobs.md.
+* A job's container carries its release's labels but is not one of its services: health, container counts,
+  revival and drift ignore it (`containers(..., jobs=False)`); tearing a release down stops its jobs.
+* Single sign-on: `--allow-unverified-email` now only lets an address open the invitation sent to it. Linking an
+  existing account or joining by domain needs the provider's own `email_verified` (or Entra's `xms_edov`), so a
+  self-service directory cannot take over the owner's account by registering its address.
+* Rollbacks: a migration ledger with the same number of entries but different contents is reported as "rewritten",
+  no longer as "applied since: 0", and a ledger table that disappeared is reported as a change.
+* The README and docs/product.md quote the measured memory (267 MB with the Docker engine, 115 MB without, Ubuntu
+  24.04, one app, release evidence 0.17.0) instead of an estimate.
+* Timer memory: each platform timer records the memory peak of its own run from its cgroup before systemd drops
+  the unit's accounting, so `tools/bench/footprint.py` and the release evidence report them (they were empty in
+  0.17.0). docs/footprint.md.
+* Fixed: `tools/release/attest.py` on Windows computed another tree digest for an exported tree (paths with
+  `\`), so it refused the release evidence; paths are now always written with "/".
+
 ## 0.17.0 (2026-12-11)
 * **Builds without a Dockerfile.** A server build of a commit with no Dockerfile is built from a recipe: Next.js,
   Nuxt, SvelteKit, Astro, React Router and Remix, NestJS, Angular, Vite and other Node.js apps (npm, pnpm, Yarn,

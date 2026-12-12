@@ -27,10 +27,13 @@ EVENTS = {
     "autodeploy.awaiting_approval": ("Release waits for approval", "default"),
     "autodeploy.deployed": ("New version live", "low"), "preview.deployed": ("Preview ready", "low"),
     "preview.build_failed": ("Preview build failed", "default"),
-    "upgrade.rolled_back": ("Upgrade went back", "high"), "notify.test": ("Test notification", "low"),
+    "upgrade.rolled_back": ("Upgrade went back", "high"), "job.failed": ("Scheduled job failed", "high"),
+    "job.missed": ("Scheduled job missed", "default"), "notify.test": ("Test notification", "low"),
     "doctor.finding": ("Needs attention", "high"), "doctor.resolved": ("Resolved", "low"),
     "rollback.held": ("Rollback waits for you: the database changed", "urgent"),
     "deploy.schema_changed": ("A failed release changed the database", "urgent"),
+    "deploy.canary_started": ("Canary started", "low"), "deploy.canary_aborted": ("Canary retreated", "high"),
+    "deploy.canary_promoted": ("Canary promoted", "low"),
 }
 TAGS = {"urgent": "rotating_light", "high": "warning", "default": "bell", "low": "white_check_mark"}
 

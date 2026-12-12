@@ -1,0 +1,9 @@
+[Unit]
+Description=Prometheus/OpenMetrics export of the platform (loopback; opt-in: systemctl enable --now paas-metrics-export.socket)
+
+[Socket]
+ListenStream=127.0.0.1:9464
+Accept=no
+
+[Install]
+WantedBy=sockets.target

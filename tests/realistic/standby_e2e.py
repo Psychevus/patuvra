@@ -1,0 +1,283 @@
+#!/usr/bin/env python3
+"""Warm standby between two Docker daemons and a real SSH hop (docs/standby.md).
+
+    sudo python3 tests/realistic/standby_e2e.py --standby-docker unix:///tmp/d2/docker.sock [--image REF]
+
+The primary is this host's Docker daemon; the standby is a second daemon (its own data root, `--bridge none`), so
+nothing is shared but what the platform ships. Shipping goes over SSH to a throw-away sshd on 127.0.0.1:47333 whose
+only entry for the shipping key is the forced write-only rsync `pctl standby accept` writes. Needs rsync (with rrsync),
+openssh-server and the postgres image in both daemons. One line of JSON per check, exit 1 on any failure:
+
+  pair        a key of its own, the standby's host key pinned, the accept line forced to `rrsync -wo` from one address
+  ship        WAL, base backups, a backup-labelled volume, configuration and state arrive; a heartbeat too
+  write-only  the shipping key cannot read anything back from the standby, nor run a command
+  warm        the standby builds a recovering engine from the newest base (no network, archive read-only) and it
+              serves read-only queries with the primary's rows
+  follow      rows written on the primary after that reach the standby with the next ship and replay
+  refuse      promote refuses while the primary's heartbeat is fresh, and without the typed PROMOTE
+  promote     with --force: the engine is promoted, configuration, state and the volume are in place (its symlink
+              as the primary had it), and the service starts on the standby from the shipped record with every row,
+              writable
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import time
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "pctl"))
+import pctl  # noqa: E402
+import pitr  # noqa: E402
+import services as svc  # noqa: E402
+import standby as sb  # noqa: E402
+
+RESULTS: list[dict] = []
+NAME, PORT = "sbe2e", 47333
+VOL = "paas.shop.production.media"
+
+
+def check(name: str, ok: bool, **detail) -> None:
+    RESULTS.append({"check": name, "ok": bool(ok), **detail})
+    print(json.dumps(RESULTS[-1], default=str), flush=True)
+
+
+_real_run = pctl.run
+
+
+def run(args, **kw):            # json-file instead of journald (no journald in this container)
+    a = list(args)
+    if a[:2] == ["docker", "run"] and "--log-driver" in a:
+        i = a.index("--log-driver")
+        a[i + 1] = "json-file"
+        if "--log-opt" in a:
+            j = a.index("--log-opt")
+            del a[j:j + 2]
+    return _real_run(a, **kw)
+
+
+pctl.run = run
+
+
+def sh(*a, **k):
+    return subprocess.run(list(a), capture_output=True, text=True, **k)
+
+
+class Side:
+    """Run the platform's code against one of the two Docker daemons."""
+    def __init__(self, host: str | None):
+        self.host = host
+
+    def __enter__(self):
+        self.old = os.environ.get("DOCKER_HOST")
+        if self.host:
+            os.environ["DOCKER_HOST"] = self.host
+        else:
+            os.environ.pop("DOCKER_HOST", None)
+
+    def __exit__(self, *a):
+        if self.old is None:
+            os.environ.pop("DOCKER_HOST", None)
+        else:
+            os.environ["DOCKER_HOST"] = self.old
+
+
+def cleanup(standby_host: str):
+    for host in (None, standby_host):
+        with Side(host):
+            for c in (svc.container(NAME), f"paas-svc-{NAME}-pitr", sb.warm_name(NAME)):
+                sh("docker", "rm", "-f", c)
+            for v in sh("docker", "volume", "ls", "-q", "--filter", f"label=paas.service-name={NAME}").stdout.split() + [VOL]:
+                sh("docker", "volume", "rm", "-f", v)
+            sh("docker", "network", "rm", f"paas-svc-{NAME}")
+
+
+def ctx_for(tmp: Path, name: str):
+    d = tmp / name
+    (d / "etc" / "keys").mkdir(parents=True)
+    conf = d / "platform.toml"
+    conf.write_text(f'[platform]\nstate_dir = "{d}/state"\nrun_dir = "{d}/run"\nrepo_dir = "{d}/repo"\n'
+                    f'domain = "example.test"\nmemory_budget = "4g"\nage_identity = "{d}/etc/keys/host.agekey"\n')
+    c = pctl.Ctx(conf)
+    c.events = []
+    c.event = lambda kind, **kv: c.events.append((kind, kv))
+    return c
+
+
+def sshd(tmp: Path) -> subprocess.Popen:
+    d = tmp / "sshd"
+    d.mkdir()
+    sh("ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(d / "host"), check=True)
+    (d / "authorized_keys").write_text("")
+    cfg = d / "sshd_config"
+    cfg.write_text(f"Port {PORT}\nListenAddress 127.0.0.1\nHostKey {d}/host\nAuthorizedKeysFile {d}/authorized_keys\n"
+                   f"PermitRootLogin prohibit-password\nPasswordAuthentication no\nStrictModes no\nPidFile {d}/pid\n"
+                   "UsePAM no\n")
+    Path("/run/sshd").mkdir(exist_ok=True)
+    pr = subprocess.Popen(["/usr/sbin/sshd", "-D", "-e", "-f", str(cfg)], stderr=subprocess.DEVNULL)
+    time.sleep(1)
+    return pr
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--standby-docker", default="unix:///tmp/d2/docker.sock")
+    ap.add_argument("--image", default="mirror.gcr.io/library/postgres:17-alpine")
+    ap.add_argument("--busybox", default="mirror.gcr.io/library/busybox:1.37")
+    a = ap.parse_args()
+    S = a.standby_docker
+    tmp = Path(tempfile.mkdtemp(prefix="paas-standby-e2e-"))
+    prim, stby = ctx_for(tmp, "primary"), ctx_for(tmp, "standby")
+    incoming = tmp / "incoming"
+    cleanup(S)
+    daemon = sshd(tmp)
+    try:
+        # ---------------------------------------------------------------- the primary: a service with PITR, a volume
+        cat = svc.CATALOG["postgres"]
+        rec = {"name": NAME, "kind": "postgres", "image": a.image, "version": cat["version"], "major": cat["major"],
+               "memory": "256m", "cpus": 1.0, "network": f"paas-svc-{NAME}", "subnet": "172.30.202.0/24", "ip": "172.30.202.10",
+               "volume": f"paas-svc-{NAME}-data", "container": svc.container(NAME), "protected": True, "created": pctl.iso(),
+               "by": "e2e", "databases": {}, "mode": "store"}
+        labels = ["--label", "paas.platform=true", "--label", "paas.stateful=postgres", "--label", f"paas.service-name={NAME}"]
+        sh("docker", "network", "create", "--internal", "--subnet", rec["subnet"], *labels, rec["network"], check=True)
+        sh("docker", "volume", "create", *labels, rec["volume"], check=True)
+        sh("docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{rec['volume']}:/d",
+           "--entrypoint", "chown", a.image, "70:70", "/d", check=True)
+        init = ("set -e; initdb -D /var/lib/postgresql/data -U postgres --auth-local=trust --auth-host=scram-sha-256 "
+                "--pwfile=/dev/stdin -E UTF8 --no-locale --data-checksums >/dev/null; "
+                "printf '%s' \"$HBA\" > /var/lib/postgresql/data/pg_hba.conf")
+        sh("docker", "run", "--rm", "-i", "--network", "none", "--user", "70:70", "--cap-drop", "ALL", "-e", f"HBA={svc.PG_HBA}",
+           "-v", f"{rec['volume']}:{cat['data']}", "--entrypoint", "sh", a.image, "-c", init, input="adminpw\n", check=True)
+        svc.save(pctl, prim, rec)
+        svc.start(pctl, prim, NAME)
+        X = lambda sql, db="postgres", c=None: svc._exec(pctl, {"container": c or rec["container"], "kind": "postgres"}, sql, db=db)  # noqa: E731
+        X('CREATE ROLE "shop_production" LOGIN; CREATE DATABASE "shop_production" OWNER "shop_production";')
+        cur = svc.load(prim, NAME)
+        cur["databases"]["shop_production"] = {"role": "shop_production", "created": pctl.iso(), "checks": []}
+        svc.save(pctl, prim, cur)
+        pitr.enable(svc, pctl, prim, NAME, who="e2e")
+        X('SET ROLE "shop_production"; CREATE TABLE orders (id serial PRIMARY KEY, total int);'
+          'INSERT INTO orders (total) SELECT g FROM generate_series(1, 300) g;', db="shop_production")
+        X("SELECT pg_switch_wal();")
+        pctl.ensure_volume(VOL, {"paas.app": "shop", "paas.env": "production", "paas.backup": "true"})
+        sh("docker", "run", "--rm", "--network", "none", "-v", f"{VOL}:/v", a.busybox, "sh", "-c",
+           "mkdir -p /v/img && echo logo > /v/img/logo.svg && chown -R 10001:10001 /v/img && ln -s img/logo.svg /v/current",
+           check=True)
+        (Path(prim.p["age_identity"]).parent.parent / "platform-marker").write_text("from the primary\n")
+
+        # ---------------------------------------------------------------- pair and accept
+        r = sb.pair(pctl, prim, "127.0.0.1", PORT)
+        acc = sb.accept(pctl, r["public_key"], "127.0.0.1", incoming=incoming, authorized=tmp / "sshd" / "authorized_keys")
+        line = (tmp / "sshd" / "authorized_keys").read_text()
+        check("pair", r["public_key"].startswith("ssh-ed25519 ") and 'from="127.0.0.1"' in line and "-wo " + str(incoming) in line
+              and line.startswith("restrict,") and (sb.key_dir(prim) / "known_hosts").read_text().count("\n") == 1,
+              fingerprint=r["host_key_fingerprint"], accept=acc["incoming"])
+
+        # ---------------------------------------------------------------- ship
+        for _ in range(20):
+            if json.loads(X(pitr.ARCHIVER_SQL).strip())["archived"] >= 2:
+                break
+            time.sleep(1)
+        s1 = sb.ship(pctl, prim, force=True)
+        t_ship = time.time()
+        got = sorted(str(p.relative_to(incoming)) for p in incoming.glob("*/*") if p.is_dir()) + sorted(
+            str(p.relative_to(incoming)) for p in incoming.glob("*") if p.is_dir())
+        check("ship", not s1["failed"] and s1["heartbeat"] and (incoming / "wal" / NAME / "base").is_dir() and
+              (incoming / "volumes" / VOL / "img" / "logo.svg").is_file() and (incoming / "etc" / "platform-marker").is_file()
+              and (incoming / "state" / "services" / NAME / "service.json").is_file()
+              and not (incoming / "etc" / "keys" / "standby").exists(),
+              shipped=s1["shipped"], failed=s1["failed"], dirs=got[:12])
+
+        ssh = sb.ssh_command(prim, sb.load_conf(prim))
+        pull = sh("rsync", "-a", "-e", " ".join(ssh), f"root@127.0.0.1:etc/", str(tmp / "pulled") + "/")
+        cmd = sh(*ssh, "root@127.0.0.1", "id")
+        check("write-only", pull.returncode != 0 and not (tmp / "pulled" / "platform-marker").exists() and
+              "uid=" not in cmd.stdout, pull=(pull.stderr or "").strip()[-120:], command=(cmd.stdout + cmd.stderr).strip()[-120:])
+
+        # ---------------------------------------------------------------- the standby keeps warm
+        with Side(S):
+            w = sb.warm(svc, pctl, stby, incoming=incoming)
+            rows = None
+            for _ in range(60):
+                try:
+                    rows = X("SELECT count(*) FROM orders", db="shop_production", c=sb.warm_name(NAME)).strip()
+                    if rows == "300":
+                        break
+                except pctl.PctlError:
+                    pass
+                time.sleep(1)
+            insp = json.loads(sh("docker", "inspect", sb.warm_name(NAME)).stdout)[0]
+            mounts = {m["Destination"]: m["RW"] for m in insp["Mounts"]}
+            ro = sh("docker", "exec", sb.warm_name(NAME), "psql", "-U", "postgres", "-d", "shop_production", "-c",
+                    "INSERT INTO orders (total) VALUES (1)")
+        check("warm", rows == "300" and insp["HostConfig"]["NetworkMode"] == "none" and mounts.get("/archive") is False
+              and "read-only transaction" in ro.stderr, state=w.get(NAME), rows=rows)
+
+        X('SET ROLE "shop_production"; INSERT INTO orders (total) SELECT g FROM generate_series(301, 420) g;', db="shop_production")
+        X("SELECT pg_switch_wal();")
+        for _ in range(20):
+            if json.loads(X(pitr.ARCHIVER_SQL).strip())["failed"] == 0 and len(pitr.segments(pitr._mount(pctl, rec))) >= 3:
+                break
+            time.sleep(1)
+        time.sleep(max(0, 62 - (time.time() - t_ship)))     # the timer a minute later: WAL is due, the bulk waits
+        s2 = sb.ship(pctl, prim)
+        with Side(S):
+            sb.warm(svc, pctl, stby, incoming=incoming)
+            for _ in range(60):
+                rows = X("SELECT count(*) FROM orders", db="shop_production", c=sb.warm_name(NAME)).strip()
+                if rows == "420":
+                    break
+                time.sleep(1)
+            st = sb.standby_status(svc, pctl, stby, incoming=incoming)
+        check("follow", rows == "420" and st["services"][NAME]["in_recovery"] and st["heartbeat"]["age"] < 60 and
+              s2["shipped"] == [f"wal/{NAME}"], rows=rows, shipped=s2["shipped"], status=st["services"], heartbeat=st["heartbeat"])
+
+        # ---------------------------------------------------------------- promote
+        with Side(S):
+            refusals = []
+            for kw in ({"confirm": "PROMOTE"}, {"confirm": "yes", "force": True}):
+                try:
+                    sb.promote(svc, pctl, stby, incoming=incoming, etc=tmp / "standby-etc", start=False, **kw)
+                    refusals.append(None)
+                except sb.StandbyError as e:
+                    refusals.append(str(e)[:90])
+        check("refuse", all(refusals), got=refusals)
+
+        X('SET ROLE "shop_production"; INSERT INTO orders (total) VALUES (999);', db="shop_production")
+        X("SELECT pg_switch_wal();")
+        time.sleep(3)
+        sb.ship(pctl, prim, force=True)
+        sh("docker", "stop", "-t", "30", rec["container"])  # the primary goes down
+        with Side(S):
+            sb.warm(svc, pctl, stby, incoming=incoming)
+            for _ in range(60):
+                if X("SELECT count(*) FROM orders", db="shop_production", c=sb.warm_name(NAME)).strip() == "421":
+                    break
+                time.sleep(1)
+            (tmp / "standby-etc").mkdir()
+            pr = sb.promote(svc, pctl, stby, "PROMOTE", force=True, incoming=incoming, etc=tmp / "standby-etc", start=False)
+            started = svc.start(pctl, stby, NAME, wait=120)
+            final = X("SELECT count(*), max(total) FROM orders", db="shop_production").strip()
+            X('SET ROLE "shop_production"; INSERT INTO orders (total) VALUES (1000);', db="shop_production")
+            after = X("SELECT count(*) FROM orders", db="shop_production").strip()
+            link = sh("docker", "run", "--rm", "--network", "none", "-v", f"{VOL}:/v:ro", a.busybox, "sh", "-c",
+                      "readlink /v/current; cat /v/current; stat -c %u /v/img/logo.svg").stdout.split()
+            marker = (tmp / "standby-etc" / "platform-marker").read_text().strip()
+        check("promote", final == "421\t999" and after == "422" and link == ["img/logo.svg", "logo", "10001"] and
+              marker == "from the primary" and started.get("name") == NAME,
+              steps=pr["steps"], rows=final, link=link)
+    finally:
+        daemon.terminate()
+        cleanup(S)
+    bad = [r["check"] for r in RESULTS if not r["ok"]]
+    print(json.dumps({"passed": len(RESULTS) - len(bad), "failed": bad}))
+    return 1 if bad else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

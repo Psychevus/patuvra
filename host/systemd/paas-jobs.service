@@ -1,0 +1,20 @@
+[Unit]
+Description=PaaS: start the scheduled jobs that are due (each run is its own paas-job-* unit)
+Requires=docker.service
+After=docker.service paas-boot.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pctl jobs tick
+TimeoutStartSec=2min
+Nice=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+Environment=DOCKER_CONFIG=/etc/paas/docker
+Environment=HOME=/var/lib/paas

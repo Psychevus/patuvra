@@ -1,0 +1,21 @@
+[Unit]
+Description=PaaS: replay the WAL the primary shipped into the standby's recovering engines
+ConditionPathExists=/var/lib/paas-standby/incoming/heartbeat
+Requires=docker.service
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/pctl standby warm
+TimeoutStartSec=6h
+Nice=5
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+RestrictSUIDSGID=yes
+Environment=DOCKER_CONFIG=/etc/paas/docker
+Environment=HOME=/var/lib/paas

@@ -1,0 +1,41 @@
+{
+ "body": {
+  "canaries": [
+   {
+    "app": "shop",
+    "env": "production",
+    "release": "c4f1999999999999999999999999999999999999999999999999999999999999",
+    "previous": "ea2129ba41c1ed7d6c74b5537a5d605286a082880f84c745c7d2af6cf3147fca",
+    "weight": 10,
+    "steps": [
+     10,
+     50
+    ],
+    "step": 0,
+    "step_seconds": 300,
+    "step_left": 184,
+    "started": "2026-12-11T19:52:00Z",
+    "now": {
+     "canary": {
+      "requests": 212,
+      "error_rate": 0.0,
+      "p50_ms": 38,
+      "p95_ms": 91,
+      "p99_ms": 140
+     },
+     "stable": {
+      "requests": 1904,
+      "error_rate": 0.0011,
+      "p50_ms": 36,
+      "p95_ms": 88,
+      "p99_ms": 150
+     },
+     "verdict": "ok",
+     "reason": "error rate and p95 within thresholds"
+    },
+    "evidence": []
+   }
+  ]
+ },
+ "status": 200
+}

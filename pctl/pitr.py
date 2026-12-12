@@ -1,0 +1,487 @@
+"""Point-in-time recovery for managed PostgreSQL services (docs/pitr.md).
+
+Turned on per service (`pctl service pitr NAME on`): the engine archives every finished WAL segment (at least once a
+minute while anything is written: archive_timeout) into a second volume of its own, `paas-svc-<name>-wal`, mounted
+at /wal, and a base backup is taken now and then every night before the platform backup. That volume is labelled for
+the nightly host backup, so the archive also leaves the host (restic).
+
+Recovery never runs on the live engine. `pctl service pitr NAME restore --to TIME` rebuilds the service as it was at
+TIME in a throw-away engine (its own volume, no network, the archive mounted read-only, archiving off), proves it
+(every database's tables and rows, the last transaction replayed) and then, only when asked:
+
+* `--database DB`: copies that database back into the live service beside the current one, as DB_at_<stamp>;
+* `--database DB --replace --confirm DB`: the live DB becomes DB_before_<stamp> (kept, connections off) and the
+  recovered copy takes its name. A failed copy puts everything back as it was.
+
+The throw-away engine and its volume are removed afterwards (`--keep` leaves them for a look)."""
+from __future__ import annotations
+
+import contextlib
+import datetime as dt
+import json
+import os
+import re
+import shutil
+import time
+from pathlib import Path
+
+ARCHIVE_DIR, BASE_DIR, MOUNT = "archive", "base", "/wal"
+# an already archived segment with the same bytes is success (a crash between copy and Postgres noting it); a
+# different one is a failure Postgres retries and reports, never an overwrite. The copy is synced before it appears
+# under its real name, so a segment in the archive is always complete.
+ARCHIVE_COMMAND = ("if [ -f /wal/archive/%f ]; then cmp -s %p /wal/archive/%f; else cp %p /wal/archive/.%f.tmp && "
+                   "sync /wal/archive/.%f.tmp && mv /wal/archive/.%f.tmp /wal/archive/%f; fi")
+SETTINGS = {"archive_mode": "on", "archive_command": ARCHIVE_COMMAND, "archive_timeout": "60"}
+HBA_LINE = "local   replication postgres                 trust"
+WAL_RE = re.compile(r"^[0-9A-F]{24}(\.partial)?$")
+BACKUP_FILE_RE = re.compile(r"^[0-9A-F]{24}\.[0-9A-F]{8}\.backup$")
+BASE_RE = re.compile(r"^[0-9]{8}T[0-9]{6}Z$")
+DB_RE = re.compile(r"^[a-z][a-z0-9_]{0,40}$")
+DEFAULT_KEEP_DAYS, MAX_KEEP_DAYS = 7, 35
+
+
+class PitrError(Exception):
+    pass
+
+
+def volume(name: str) -> str:
+    return f"paas-svc-{name}-wal"
+
+
+def on(svc: dict) -> bool:
+    return bool((svc.get("pitr") or {}).get("on")) and svc.get("kind") == "postgres"
+
+
+def run_extra(svc: dict) -> tuple[list[str], dict]:
+    """What the engine's container gets when PITR is on: the archive volume and the archiving settings."""
+    if not on(svc):
+        return [], {}
+    return ["-v", f"{volume(svc['name'])}:{MOUNT}"], dict(SETTINGS)
+
+
+def parse_time(text: str) -> dt.datetime:
+    """An ISO 8601 time with a zone (2026-12-11T20:15:00Z, ...+03:30); a time without one is refused, not guessed."""
+    t = str(text or "").strip()
+    try:
+        v = dt.datetime.fromisoformat(t.replace("Z", "+00:00"))
+    except ValueError as e:
+        raise PitrError(f"--to: an ISO time with its zone, such as 2026-12-11T20:15:00Z, not {t!r}") from e
+    if v.tzinfo is None:
+        raise PitrError("--to: give the time zone too (Z for UTC, or +03:30); a bare time would be guessed")
+    return v.astimezone(dt.timezone.utc)
+
+
+def iso(t: dt.datetime) -> str:
+    return t.astimezone(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def stamp(t: dt.datetime | None = None) -> str:
+    return (t or dt.datetime.now(dt.timezone.utc)).strftime("%Y%m%dT%H%M%SZ")
+
+
+# ------------------------------------------------------------------------------------------ the archive on disk
+def _mount(p, svc: dict) -> str:
+    info = json.loads(p.run(["docker", "volume", "inspect", volume(svc["name"])]).stdout)[0]
+    labels = info.get("Labels") or {}
+    if labels.get("paas.service-name") != svc["name"]:
+        raise PitrError(f"volume {volume(svc['name'])} does not belong to service {svc['name']}")
+    return info["Mountpoint"]
+
+
+def bases(root: str) -> list[dict]:
+    """Finished base backups, oldest first (a base without its record is unfinished and ignored)."""
+    out = []
+    d = os.path.join(root, BASE_DIR)
+    with contextlib.suppress(FileNotFoundError):
+        for n in sorted(os.listdir(d)):
+            rec = os.path.join(d, n, "backup.json")
+            if BASE_RE.match(n) and os.path.isfile(rec) and not os.path.islink(rec):
+                with contextlib.suppress(ValueError, OSError):
+                    out.append({"id": n, **json.loads(Path(rec).read_text())})
+    return out
+
+
+def segments(root: str) -> list[tuple[str, float, int]]:
+    out = []
+    d = os.path.join(root, ARCHIVE_DIR)
+    with contextlib.suppress(FileNotFoundError):
+        for e in os.scandir(d):
+            if WAL_RE.match(e.name) and e.is_file(follow_symlinks=False):
+                st = e.stat(follow_symlinks=False)
+                out.append((e.name, st.st_mtime, st.st_size))
+    return sorted(out)
+
+
+def cleanup_names(names: list[str], keep_from: str) -> list[str]:
+    """Archive files older than `keep_from` (a WAL file name), compared on log and segment like pg_archivecleanup:
+    the timeline is not part of the order. Timeline history files are always kept."""
+    if not WAL_RE.match(keep_from or ""):
+        return []
+    cut = keep_from[8:24]
+    return [n for n in names if (WAL_RE.match(n) or BACKUP_FILE_RE.match(n)) and n[8:24] < cut]
+
+
+def prune(root: str, keep_days: int, now: float | None = None) -> dict:
+    """Base backups older than keep_days (the newest always stays), then the archive older than the oldest kept base."""
+    now = time.time() if now is None else now
+    bs = bases(root)
+    gone = []
+    for b in bs[:-1]:
+        if now - float(b.get("done_epoch") or 0) > keep_days * 86400:
+            shutil.rmtree(os.path.join(root, BASE_DIR, b["id"]), ignore_errors=True)
+            gone.append(b["id"])
+    kept = [b for b in bs if b["id"] not in gone]
+    removed = []
+    if kept:
+        arch = os.path.join(root, ARCHIVE_DIR)
+        with contextlib.suppress(FileNotFoundError):
+            for n in cleanup_names(sorted(os.listdir(arch)), kept[0].get("start_wal", "")):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(os.path.join(arch, n))
+                    removed.append(n)
+    return {"bases_removed": gone, "segments_removed": len(removed)}
+
+
+def window(root: str) -> dict:
+    """The span a restore can reach: from the end of the oldest finished base backup to the newest archived segment
+    (plus whatever the live engine has not archived yet, which only the live engine has)."""
+    bs, segs = bases(root), segments(root)
+    return {"from": bs[0]["done"] if bs else None,
+            "to": dt.datetime.fromtimestamp(segs[-1][1], dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ") if segs and bs else None,
+            "bases": len(bs), "segments": len(segs), "bytes": sum(s[2] for s in segs) +
+            sum(int(b.get("bytes") or 0) for b in bs)}
+
+
+# ------------------------------------------------------------------------------------------ turn on / off
+def enable(svcmod, p, ctx, name: str, keep_days: int = DEFAULT_KEEP_DAYS, who: str = "cli") -> dict:
+    svc = svcmod.load(ctx, name)
+    if not svc:
+        raise PitrError(f"no service {name!r}")
+    if svc["kind"] != "postgres":
+        raise PitrError("point-in-time recovery is for postgres services (a Supabase plane is restored from its backups)")
+    if not isinstance(keep_days, int) or not 1 <= keep_days <= MAX_KEEP_DAYS:
+        raise PitrError(f"--keep-days: 1 to {MAX_KEEP_DAYS}")
+    if svc.get("stopped"):
+        raise PitrError(f"{name} is stopped: start it first")
+    vol = init_volume(svcmod, p, name, svc["image"])
+    _hba(svcmod, p, svc)
+    was = (svc.get("pitr") or {}).get("on")
+    svc["pitr"] = {"on": True, "keep_days": keep_days, "since": (svc.get("pitr") or {}).get("since") or p.iso(), "by": who}
+    svcmod.save(p, ctx, svc)
+    restarted = False
+    if not was or "archive_mode=on" not in " ".join(_container_cmd(p, svc)):
+        _recreate(svcmod, p, ctx, svc)              # archive_mode needs a restart: a clean shutdown, seconds
+        restarted = True
+    first = base_backup(svcmod, p, ctx, name)
+    ctx.event("service.pitr_on", service=name, keep_days=keep_days, restarted=restarted, by=who)
+    return {"service": name, "on": True, "keep_days": keep_days, "restarted": restarted, "base": first,
+            "volume": vol}
+
+
+def init_volume(svcmod, p, name: str, image: str) -> str:
+    """The archive volume, labelled for the host backup, with its two folders owned by the engine's uid."""
+    vol = volume(name)
+    if p.run(["docker", "volume", "inspect", vol], check=False).returncode != 0:
+        p.run(["docker", "volume", "create", "--label", "paas.platform=true", "--label", "paas.stateful=postgres-wal",
+               "--label", f"paas.service-name={name}", "--label", "paas.backup=true", vol])
+    uid = svcmod.CATALOG["postgres"]["uid"]
+    p.run(["docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "--cap-add", "DAC_OVERRIDE",
+           "--cap-add", "FOWNER", "-v", f"{vol}:/w", "--entrypoint", "sh", image, "-c",
+           f"mkdir -p /w/{ARCHIVE_DIR} /w/{BASE_DIR} && chown {uid}:{uid} /w /w/{ARCHIVE_DIR} /w/{BASE_DIR} && chmod 700 /w"])
+    return vol
+
+
+def disable(svcmod, p, ctx, name: str, who: str = "cli") -> dict:
+    svc = svcmod.load(ctx, name)
+    if not svc or not on(svc):
+        raise PitrError(f"{name}: point-in-time recovery is not on")
+    svc["pitr"] = {**svc["pitr"], "on": False, "off_since": p.iso(), "off_by": who}
+    svcmod.save(p, ctx, svc)
+    _recreate(svcmod, p, ctx, svc)
+    ctx.event("service.pitr_off", service=name, by=who)
+    return {"service": name, "on": False, "volume_kept": volume(name),
+            "note": f"the archive stays in {volume(name)} until you remove the volume; nightly backups still cover the service"}
+
+
+def _container_cmd(p, svc: dict) -> list[str]:
+    r = p.run(["docker", "inspect", "-f", "{{json .Config.Cmd}}", svc["container"]], check=False)
+    with contextlib.suppress(ValueError):
+        return json.loads(r.stdout or "[]") or []
+    return []
+
+
+def _recreate(svcmod, p, ctx, svc: dict) -> None:
+    p.run(["docker", "stop", "-t", "120", svc["container"]], check=False)     # a clean shutdown checkpoint
+    p.run(["docker", "rm", "-f", svc["container"]], check=False)
+    svcmod.start(p, ctx, svc["name"], wait=180)
+
+
+def _hba(svcmod, p, svc: dict) -> None:
+    """pg_basebackup speaks the replication protocol over the local socket; app roles never get it."""
+    data = svcmod.CATALOG["postgres"]["data"]
+    p.run(["docker", "exec", "-u", str(svcmod.CATALOG["postgres"]["uid"]), svc["container"], "sh", "-c",
+           f"grep -q '^local[[:space:]]*replication[[:space:]]*postgres' {data}/pg_hba.conf || "
+           f"sed -i '1a {HBA_LINE}' {data}/pg_hba.conf"])
+    svcmod._exec(p, svc, "SELECT pg_reload_conf();")
+
+
+# ------------------------------------------------------------------------------------------ base backups
+def base_backup(svcmod, p, ctx, name: str) -> dict:
+    svc = svcmod.load(ctx, name)
+    if not svc or not on(svc):
+        raise PitrError(f"{name}: point-in-time recovery is not on (pctl service pitr {name} on)")
+    t0 = time.time()
+    sid = stamp()
+    start_wal = svcmod._exec(p, svc, "SELECT pg_walfile_name(pg_current_wal_lsn());").strip()
+    dest = f"{MOUNT}/{BASE_DIR}/{sid}"
+    r = p.run(["docker", "exec", svc["container"], "pg_basebackup", "-h", "/var/run/postgresql", "-U", "postgres",
+               "-D", dest, "-Ft", "-z", "-X", "fetch", "--checkpoint=fast", "--no-password",
+               "-l", f"paas {sid}"], check=False, timeout=6 * 3600)
+    if r.returncode != 0:
+        p.run(["docker", "exec", svc["container"], "rm", "-rf", dest], check=False)
+        ctx.event("service.pitr_failed", service=name, stage="base", error=(r.stderr or "")[-300:])
+        raise PitrError(f"{name}: base backup failed: {(r.stderr or '').strip()[-300:]}")
+    svcmod._exec(p, svc, "SELECT pg_switch_wal();")   # the base's end reaches the archive now, not in a minute
+    done = dt.datetime.now(dt.timezone.utc)
+    size = 0
+    with contextlib.suppress(Exception):
+        root = _mount(p, svc)
+        for f in os.scandir(os.path.join(root, BASE_DIR, sid)):
+            size += f.stat(follow_symlinks=False).st_size
+    rec = {"start_wal": start_wal, "done": iso(done), "done_epoch": done.timestamp(), "bytes": size,
+           "seconds": round(time.time() - t0, 1), "version": svc.get("version")}
+    p.run(["docker", "exec", "-i", svc["container"], "sh", "-c", f"cat > {dest}/backup.json.tmp && mv {dest}/backup.json.tmp "
+           f"{dest}/backup.json"], input=json.dumps(rec))
+    svc = svcmod.load(ctx, name)
+    svc["pitr"]["last_base"] = {"id": sid, **rec}
+    svcmod.save(p, ctx, svc)
+    return {"id": sid, **rec}
+
+
+def maintain(svcmod, p, ctx, name: str, max_age_h: float = 20) -> dict:
+    """Nightly, before the host backup: a new base backup when the newest is older than max_age_h, then pruning."""
+    svc = svcmod.load(ctx, name)
+    if not svc or not on(svc) or svc.get("stopped"):
+        return {"skipped": True}
+    root = _mount(p, svc)
+    bs = bases(root)
+    made = None
+    if not bs or time.time() - float(bs[-1].get("done_epoch") or 0) > max_age_h * 3600:
+        made = base_backup(svcmod, p, ctx, name)
+    pr = prune(root, int(svc["pitr"].get("keep_days") or DEFAULT_KEEP_DAYS))
+    return {"base": made, **pr}
+
+
+# ------------------------------------------------------------------------------------------ status
+ARCHIVER_SQL = ("SELECT json_build_object('archived', archived_count, 'last_archived', last_archived_wal, "
+                "'last_archived_time', last_archived_time, 'failed', failed_count, 'last_failed', last_failed_wal, "
+                "'last_failed_time', last_failed_time) FROM pg_stat_archiver;")
+
+
+def status(svcmod, p, ctx, name: str) -> dict:
+    svc = svcmod.load(ctx, name)
+    if not svc:
+        raise PitrError(f"no service {name!r}")
+    out = {"service": name, "on": on(svc), **{k: (svc.get("pitr") or {}).get(k) for k in ("keep_days", "since")}}
+    if not on(svc):
+        return out
+    with contextlib.suppress(Exception):
+        root = _mount(p, svc)
+        out["window"] = window(root)
+        out["bases"] = [{k: b.get(k) for k in ("id", "done", "bytes", "seconds")} for b in bases(root)]
+    with contextlib.suppress(Exception):
+        out["archiver"] = json.loads(svcmod._exec(p, svc, ARCHIVER_SQL).strip())
+    out["findings"] = findings(out)
+    return out
+
+
+def findings(st: dict) -> list[dict]:
+    out = []
+    if not st.get("on"):
+        return out
+    a = st.get("archiver") or {}
+    if a.get("last_failed_time") and (not a.get("last_archived_time") or a["last_failed_time"] > a["last_archived_time"]):
+        out.append({"severity": "high", "title": "WAL archiving is failing",
+                    "observations": [f"last failure {a['last_failed_time']} on {a.get('last_failed')}"],
+                    "why": "Point-in-time recovery stops at the last archived segment, and the engine keeps every "
+                           "unarchived segment on its own disk until archiving works again.",
+                    "action": f"pctl service pitr {st['service']} (status); check the free space of the volume"})
+    w = st.get("window") or {}
+    bs = st.get("bases") or []
+    if not bs:
+        out.append({"severity": "medium", "title": "No base backup for point-in-time recovery",
+                    "observations": ["the archive has no finished base backup to replay it on"],
+                    "why": "Without a base backup the archived WAL cannot be replayed.",
+                    "action": f"pctl service pitr {st['service']} base"})
+    elif bs and time.time() - dt.datetime.fromisoformat(bs[-1]["done"].replace("Z", "+00:00")).timestamp() > 2 * 86400:
+        out.append({"severity": "medium", "title": "Base backup older than two days",
+                    "observations": [f"newest base {bs[-1]['done']}"],
+                    "why": "A restore replays every segment since the base: the older it is, the longer a restore takes.",
+                    "action": f"pctl service pitr {st['service']} base (the nightly backup takes one)"})
+    return out
+
+
+# ------------------------------------------------------------------------------------------ restore
+def _pick_base(bs: list[dict], target: dt.datetime) -> dict:
+    ok = [b for b in bs if b.get("done") and dt.datetime.fromisoformat(b["done"].replace("Z", "+00:00")) <= target]
+    if not ok:
+        first = bs[0]["done"] if bs else None
+        raise PitrError(f"no base backup finished before {iso(target)}" + (f"; the earliest point is {first}" if first else
+                                                                          "; take one: pctl service pitr NAME base"))
+    return ok[-1]
+
+
+def restore(svcmod, p, ctx, name: str, to: str, database: str | None = None, replace: bool = False,
+            confirm: str = "", keep: bool = False, who: str = "cli", timeout: int = 3 * 3600) -> dict:
+    svc = svcmod.load(ctx, name)
+    if not svc or not on(svc):
+        raise PitrError(f"{name}: point-in-time recovery is not on")
+    target = parse_time(to)
+    if target > dt.datetime.now(dt.timezone.utc) + dt.timedelta(seconds=5):
+        raise PitrError(f"--to {iso(target)} is in the future")
+    if database is not None:
+        if not DB_RE.match(database) or database not in (svc.get("databases") or {}):
+            raise PitrError(f"{name} has no database {database!r} (pctl service show {name})")
+        if replace and confirm != database:
+            raise PitrError(f"--replace: type the database name to confirm (--confirm {database})")
+    elif replace:
+        raise PitrError("--replace needs --database")
+    root = _mount(p, svc)
+    base = _pick_base(bases(root), target)
+    cat = svcmod.CATALOG["postgres"]
+    uid, data = cat["uid"], cat["data"]
+    sid = stamp()
+    tvol, tname = f"paas-svc-{name}-pitr-{sid.lower()}", f"paas-svc-{name}-pitr"
+    mem = p.parse_size(svc["memory"])       # recovery needs at least the live engine's connection and worker settings
+    committed, budget = p.committed_memory(ctx), p.parse_size(ctx.p["memory_budget"])
+    if committed + mem > budget:
+        raise PitrError(f"a recovery engine needs {p.fmt_bytes(mem)}; {p.fmt_bytes(max(0, budget - committed))} of the "
+                        "memory budget is free")
+    p.run(["docker", "rm", "-f", tname], check=False)
+    t0 = time.time()
+    labels = ["--label", "paas.platform=true", "--label", f"paas.service-name={name}", "--label", "paas.pitr=true"]
+    p.run(["docker", "volume", "create", *labels, tvol])
+    res = {"service": name, "target": iso(target), "base": base["id"], "base_done": base["done"]}
+    try:
+        p.run(["docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{tvol}:/d",
+               "--entrypoint", "chown", svc["image"], f"{uid}:{uid}", "/d"])
+        p.run(["docker", "run", "--rm", "--network", "none", "--user", f"{uid}:{uid}", "--cap-drop", "ALL",
+               "-v", f"{tvol}:{data}", "-v", f"{volume(name)}:{MOUNT}:ro", "--entrypoint", "sh", svc["image"], "-c",
+               f"chmod 700 {data} && tar -xzf {MOUNT}/{BASE_DIR}/{base['id']}/base.tar.gz -C {data} && "
+               f"touch {data}/recovery.signal && rm -f {data}/postmaster.pid"], timeout=6 * 3600)
+        settings = {**svcmod.pg_settings(svcmod.mb(p, svc["memory"]), svc.get("planner")),
+                    "archive_mode": "off", "listen_addresses": "", "restore_command": f"cp {MOUNT}/{ARCHIVE_DIR}/%f %p",
+                    "recovery_target_time": target.strftime("%Y-%m-%d %H:%M:%S+00"), "recovery_target_action": "promote",
+                    "recovery_target_inclusive": "true"}
+        args = [x for k, v in settings.items() for x in ("-c", f"{k}={v}")]
+        p.run(["docker", "run", "-d", "--name", tname, "--network", "none", "--user", f"{uid}:{uid}", "--read-only",
+               "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", str(mem), "--memory-swap", str(mem),
+               "--pids-limit", "256", *labels, "--tmpfs", f"/var/run/postgresql:uid={uid},gid={uid},mode=0700",
+               "--tmpfs", "/tmp", "--shm-size", "64m", "-v", f"{tvol}:{data}", "-v", f"{volume(name)}:{MOUNT}:ro",
+               svc["image"], "postgres", *args])
+        eng = {"name": f"{name}-pitr", "container": tname, "kind": "postgres"}
+        deadline = time.time() + timeout
+        while True:
+            running = p.run(["docker", "inspect", "-f", "{{.State.Running}}", tname], check=False).stdout.strip()
+            if running != "true":
+                log = p.run(["docker", "logs", "--tail", "40", tname], check=False)
+                text = (log.stdout or "") + (log.stderr or "")
+                if "recovery ended before configured recovery target was reached" in text:
+                    w = window(root)
+                    raise PitrError(f"the archive does not reach {iso(target)}: it ends about {w.get('to')} (the live "
+                                    "engine archives a segment at least once a minute while anything is written)")
+                key = [ln for ln in text.splitlines() if re.search(r"\b(FATAL|PANIC|ERROR):", ln)] or text.strip().splitlines()[-4:]
+                raise PitrError("the recovery engine stopped: " + " | ".join(key[-4:])[-600:])
+            with contextlib.suppress(Exception):
+                if svcmod._exec(p, eng, "SELECT pg_is_in_recovery();", timeout=20).strip() == "f":
+                    break
+            if time.time() > deadline:
+                raise PitrError(f"recovery did not finish within {timeout} s")
+            time.sleep(1)
+        res["replayed_until"] = (svcmod._exec(p, eng, "SELECT coalesce(to_char(pg_last_xact_replay_timestamp() AT TIME "
+                                                      "ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS\"Z\"'), '')").strip() or None)
+        res["seconds_to_recover"] = round(time.time() - t0, 1)
+        res["databases"] = {}
+        for db in sorted(svc.get("databases") or {}):
+            with contextlib.suppress(Exception):
+                counts = svcmod.table_counts(p, eng, db)
+                res["databases"][db] = {"tables": len(counts), "rows": sum(int(v or 0) for v in counts.values())}
+        if database:
+            res["copy"] = _copy_back(svcmod, p, ctx, svc, eng, database, replace, sid)
+        res["ok"] = True
+        ctx.event("service.pitr_restored", service=name, target=res["target"], base=base["id"], database=database,
+                  replace=replace, by=who)
+        return res
+    except Exception as e:
+        ctx.event("service.pitr_failed", service=name, stage="restore", target=iso(target), error=str(e)[:300])
+        raise
+    finally:
+        if not keep:
+            p.run(["docker", "rm", "-f", tname], check=False)
+            p.run(["docker", "volume", "rm", "-f", tvol], check=False)
+        else:
+            res["kept"] = {"container": tname, "volume": tvol}
+
+
+def _copy_back(svcmod, p, ctx, svc: dict, eng: dict, db: str, replace: bool, sid: str) -> dict:
+    """The recovered database into the live service: beside the current one, or in its place (the current one kept)."""
+    role = (svc["databases"][db] or {}).get("role")
+    if not role or not DB_RE.match(role):
+        raise PitrError(f"{db}: its role is not recorded")
+    when = sid[:13].lower()                         # 20261211t2015
+    q = svcmod._q
+    X = lambda sql, d="postgres": svcmod._exec(p, svc, sql, db=d, timeout=600)  # noqa: E731
+    new = f"{db}_at_{when}"[:60] if not replace else db
+    old = f"{db}_before_{when}"[:60] if replace else None
+    for n in filter(None, (new if not replace else None, old)):
+        if X(f"SELECT 1 FROM pg_database WHERE datname = '{n}'").strip():
+            raise PitrError(f"a database {n} already exists in {svc['name']}")
+    t0 = time.time()
+    if replace:
+        X(f"ALTER DATABASE {q(db)} WITH ALLOW_CONNECTIONS false;")
+        X(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db}' AND pid <> pg_backend_pid();")
+        X(f"ALTER DATABASE {q(db)} RENAME TO {q(old)};")
+    try:
+        # owned by the superuser until the copy is whole: the app's role cannot connect to half a database
+        X(f"CREATE DATABASE {q(new)} TEMPLATE template0; REVOKE ALL ON DATABASE {q(new)} FROM PUBLIC;")
+        try:
+            _, moved, _ = svcmod._pipe(["docker", "exec", eng["container"], "pg_dump", "-U", "postgres", "-Fc", "-d", db],
+                                       ["docker", "exec", "-i", svc["container"], "pg_restore", "-U", "postgres", "-d", new,
+                                        "--exit-on-error", "--single-transaction"], timeout=6 * 3600)
+        except svcmod.ServiceError as e:
+            raise PitrError(f"copying {db} back failed: {e}") from e
+        X(f"ALTER DATABASE {q(new)} OWNER TO {q(role)}; GRANT CONNECT, TEMPORARY ON DATABASE {q(new)} TO {q(role)};")
+    except Exception:
+        X(f"DROP DATABASE IF EXISTS {q(new)} WITH (FORCE);")
+        if replace:
+            X(f"ALTER DATABASE {q(old)} RENAME TO {q(db)};")
+            X(f"ALTER DATABASE {q(db)} WITH ALLOW_CONNECTIONS true;")
+        raise
+    cur = svcmod.load(ctx, svc["name"])
+    copies = cur.setdefault("pitr", {}).setdefault("copies", [])
+    copies.append({"database": old or new, "of": db, "kind": "before" if replace else "recovered", "ts": p.iso()})
+    svcmod.save(p, ctx, cur)
+    return {"database": db, "into": new, "kept_as": old, "bytes": moved, "seconds": round(time.time() - t0, 1),
+            "note": (f"{old} keeps what {db} held before (connections off); drop it when you are sure: "
+                     f"pctl service pitr {svc['name']} drop {old} --confirm {old}") if replace else
+                    (f"{new} sits beside {db}; the app still uses {db}. Its role may read it; drop it when done: "
+                     f"pctl service pitr {svc['name']} drop {new} --confirm {new}")}
+
+
+def drop(svcmod, p, ctx, name: str, copy: str, confirm: str, who: str = "cli") -> dict:
+    """Remove a database that a restore left beside the live ones (only those: never a bound database)."""
+    svc = svcmod.load(ctx, name)
+    if not svc:
+        raise PitrError(f"no service {name!r}")
+    copies = (svc.get("pitr") or {}).get("copies") or []
+    if copy not in {c["database"] for c in copies}:
+        raise PitrError(f"{copy} is not a database a restore made in {name}")
+    if copy in (svc.get("databases") or {}):
+        raise PitrError(f"{copy} is bound by an app")
+    if confirm != copy:
+        raise PitrError(f"type its name to confirm (--confirm {copy})")
+    svcmod._exec(p, svc, f"DROP DATABASE IF EXISTS {svcmod._q(copy)} WITH (FORCE);", timeout=600)
+    svc["pitr"]["copies"] = [c for c in copies if c["database"] != copy]
+    svcmod.save(p, ctx, svc)
+    ctx.event("service.pitr_copy_dropped", service=name, database=copy, by=who)
+    return {"service": name, "dropped": copy}

@@ -1,0 +1,38 @@
+[Unit]
+Description=Docker guard (every container request is checked against a fixed policy floor)
+Requires=paas-docker-guard.socket
+After=paas-docker-guard.socket docker.socket
+
+[Service]
+# Parses each Docker API request, refuses what would leave the container boundary, relays the rest to dockerd.
+# It needs dockerd's socket (root-owned) and a state file for its refusals, nothing else.
+Type=simple
+ExecStart=/usr/local/sbin/pctl docker-guard serve --idle 900
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ReadWritePaths=/var/lib/paas
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=96M
+TasksMax=256
+Restart=on-failure

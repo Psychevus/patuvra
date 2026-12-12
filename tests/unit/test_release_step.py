@@ -1,0 +1,80 @@
+"""The release command inside a deploy (pctl.deploy, docs/jobs.md "Release command"): it runs after the images are on
+the host and before anything starts; a failure tears the new release down, marks it failed (not retried by itself),
+records the output, and nothing is started or switched. Docker, Caddy and the host are stubbed."""
+import json
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "pctl"))
+import jobs  # noqa: E402
+import pctl  # noqa: E402
+
+
+class Deploy(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        conf = t / "platform.toml"
+        conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\nrepo_dir = "{t}/repo"\ndomain = "x.test"\n')
+        self.ctx = pctl.Ctx(conf)
+        self.events, self.order = [], []
+        self.ctx.event = lambda kind, **kv: self.events.append((kind, kv))
+        envc = {**pctl.ENV_DEFAULTS, "hosts": [], "_env": "production", "preview": False}
+        meta = {"route_service": "web", "port": 8080, "health_path": "/", "backup_volumes": [],
+                "release_step": {"command": ["rake", "db:migrate"], "service": "web", "timeout": 60}}
+        identity = {"render": pctl.RENDER_VERSION, "app": "shop", "env": "production", "env_config": envc, "meta": meta,
+                    "compose": {"services": {"web": {"image": "img@sha256:" + "1" * 64}}}, "secrets_sha256": None}
+        rid = pctl.sha256_hex(pctl.canonical(identity))
+        self.spec = {**identity, "release": rid, "project": f"shop-production-{rid[:12]}", "violations": []}
+        self.rdir = Path(self.tmp.name) / "rdir"
+        self.rdir.mkdir()
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def run_cmd(self, cmd, check=True, timeout=None, **kw):
+        if "up" in cmd:
+            self.order.append("up")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    def deploy(self, step_result):
+        def step(p, ctx, spec, rdir, runner=None):
+            self.order.append("release")
+            return step_result
+        with mock.patch.multiple(pctl, assess_risk=lambda *a: {"level": "low", "score": 0, "reasons": []},
+                                 materialize_secrets=lambda *a: [], render_override=lambda *a: {},
+                                 persist_release=lambda *a: self.rdir, ensure_network=lambda *a, **k: None,
+                                 ensure_volume=lambda *a, **k: None, run=self.run_cmd, refresh_live=lambda *a: [],
+                                 routes_from_state=lambda *a, **k: {}, apply_routes=lambda *a, **k: None,
+                                 teardown=lambda *a, **k: self.order.append("teardown"),
+                                 prune_releases=lambda *a: None, journal=lambda *a, **k: None,
+                                 journal_clear=lambda *a: None), \
+                mock.patch.object(jobs, "run_release_step", step):
+            return pctl.deploy(self.ctx, self.spec, source="test")
+
+    def test_a_failed_release_command_starts_nothing(self):
+        with self.assertRaisesRegex(pctl.PctlError, "release command"):
+            self.deploy({"ok": False, "exit": 2, "seconds": 1.0, "output": "PG::UndefinedTable"})
+        self.assertEqual(self.order, ["release", "teardown"])                    # never `compose up`
+        edir = self.ctx.env_dir("shop", "production")
+        self.assertTrue((edir / "failed" / self.spec["release"]).exists())       # not retried by itself
+        self.assertIsNone(self.ctx.active("shop", "production"))
+        kind, ev = self.events[-1]
+        self.assertEqual((kind, ev["stage"]), ("deploy.failed", "release"))
+        rec = json.loads((edir / "history.jsonl").read_text().splitlines()[-1])
+        self.assertEqual((rec["result"], rec["stage"], rec["retryable"]), ("failed", "release", False))
+        self.assertIn("PG::UndefinedTable", rec["logs"])
+
+    def test_the_release_command_runs_before_anything_starts(self):
+        self.assertEqual(self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""}), "deployed")
+        self.assertEqual(self.order, ["release", "up"])
+        self.assertEqual(self.ctx.active("shop", "production")["release"], self.spec["release"])
+
+
+if __name__ == "__main__":
+    unittest.main()

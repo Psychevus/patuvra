@@ -1,0 +1,234 @@
+"""Evidence-gated canaries (pctl/canary.py, docs/canary.md): the settings, the edge routes of a split, and the life
+of a canary judged on the edge's own per-release signals (real intel.fold_requests / regression_verdict); Docker and
+the proxy are replaced by recorders."""
+import importlib.util
+import json
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "pctl"))
+spec_ = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
+pctl = importlib.util.module_from_spec(spec_)
+spec_.loader.exec_module(pctl)
+import canary  # noqa: E402
+import intel  # noqa: E402
+
+OLD, NEW = "a" * 64, "b" * 64
+HOST = "shop.example.com"
+
+
+class Settings(unittest.TestCase):
+    def test_good_and_bad_settings(self):
+        ok = {"strategy": "canary", "hosts": [HOST], "canary_steps": [5, 25, 50], "canary_step_seconds": 120}
+        self.assertEqual(canary.violations(ok), [])
+        self.assertEqual(canary.settings(ok)["canary_min_requests"], 50)
+        self.assertIsNone(canary.settings({"strategy": "blue-green"}))
+        for bad, why in (({"canary_steps": [50, 10]}, "increasing"), ({"canary_steps": [0]}, "increasing"),
+                         ({"canary_steps": [100]}, "increasing"), ({"canary_steps": []}, "increasing"),
+                         ({"canary_steps": [10, 10]}, "increasing"), ({"canary_steps": [True]}, "increasing"),
+                         ({"canary_step_seconds": 10}, "step_seconds"), ({"canary_min_requests": 1}, "min_requests"),
+                         ({"canary_require_traffic": "yes"}, "require_traffic"), ({"hosts": []}, "public host"),
+                         ({"private": True}, "private"), ({"canary_stepz": 1}, "unknown canary")):
+            with self.subTest(bad=bad):
+                self.assertTrue(any(why in v for v in canary.violations({**ok, **bad})), canary.violations({**ok, **bad}))
+        self.assertTrue(canary.violations({"strategy": "blue-green", "canary_steps": [10]}))
+
+    def test_strategy_is_known_to_the_policy(self):
+        self.assertNotIn("unknown strategy", " ".join(canary.violations({"strategy": "canary", "hosts": [HOST]})))
+
+
+class EdgeRoutes(unittest.TestCase):
+    def test_split_is_weighted_sticky_and_labelled_by_who_served(self):
+        r = {"hosts": [HOST], "upstream": "10.0.0.2:3000", "release": OLD,
+             "canary": {"upstream": "10.0.0.3:3000", "release": NEW, "weight": 10, "secret": "s"}}
+        forced, split = canary.caddy_routes(r, [HOST], {"response": {"set": {"X-Paas-Release": [OLD]}}})
+        self.assertEqual(forced["match"][0]["header"], {"Cookie": ["*paas_canary=always*"]})
+        self.assertEqual(forced["handle"][0]["upstreams"], [{"dial": "10.0.0.3:3000"}])
+        self.assertEqual(forced["handle"][0]["headers"]["response"]["set"]["X-Paas-Release"], [NEW])
+        m, proxy = split["handle"]
+        self.assertEqual(m["handler"], "map")
+        self.assertEqual({x["input"]: x["outputs"][0] for x in m["mappings"]}, {"10.0.0.2:3000": OLD, "10.0.0.3:3000": NEW})
+        lb = proxy["load_balancing"]["selection_policy"]
+        self.assertEqual((lb["policy"], lb["name"]), ("cookie", "paas_rel"))
+        self.assertEqual(lb["fallback"], {"policy": "weighted_round_robin", "weights": [90, 10]})
+        self.assertEqual(proxy["headers"]["response"]["set"]["X-Paas-Release"], ["{paas_served}"])
+        self.assertEqual(split["match"], [{"host": [HOST]}])
+
+
+class Ctx:
+    def __init__(self, root: Path):
+        self.state, self.run, self.events, self.actor, self.p = root / "state", root / "run", [], None, {}
+
+    def env_dir(self, app, env):
+        return self.state / "apps" / app / env
+
+    def release_dir(self, app, env, rid):
+        return self.env_dir(app, env) / "releases" / rid
+
+    def active(self, app, env):
+        return pctl.read_json(self.env_dir(app, env) / "active.json")
+
+    def event(self, kind, **kv):
+        self.events.append((kind, kv))
+
+
+class Life(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.ctx = Ctx(Path(self.tmp.name))
+        self.t = 1_800_000_000.0
+        self.reqs, self.healthy, self.calls = [], True, []
+        for rid in (OLD, NEW):
+            d = self.ctx.release_dir("shop", "prod", rid)
+            d.mkdir(parents=True)
+            (d / "spec.json").write_text(json.dumps(self.spec(rid)))
+        (self.ctx.env_dir("shop", "prod") / "active.json").write_text(json.dumps({"release": OLD, "project": "p-old"}))
+        self.p = types.SimpleNamespace(
+            read_json=pctl.read_json, write_atomic=pctl.write_atomic, record=pctl.record, iso=lambda ts=None: pctl.iso(ts or self.t),
+            now=lambda: self.t, log=lambda *a, **k: None, upstream_for=pctl.upstream_for,
+            apply_routes=lambda ctx, routes: self.calls.append(("routes", json.dumps(routes, sort_keys=True))),
+            routes_from_state=lambda ctx: canary.overlay(self.p, ctx, {"shop/prod": {"hosts": [HOST], "upstream": "u-old",
+                                                                                      "release": OLD}}),
+            with_addresses=lambda ctx, routes: routes,
+            probe_canary=lambda ctx, host, path: (200, NEW),
+            release_healthy=lambda app, env, rid, n: self.healthy,
+            teardown=lambda ctx, app, env, rid, project=None: self.calls.append(("teardown", rid)),
+            stop_release=lambda ctx, app, env, rid: self.calls.append(("stop", rid)),
+            load_release=lambda ctx, app, env, rid: self.spec(rid),
+            prune_releases=lambda ctx, app, env: None,
+            routes_table=lambda ctx: {"shop/prod": {"hosts": [HOST]}},
+            signals_store=lambda ctx, minutes: intel.fold_requests({"m": {}}, self.reqs))
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def spec(self, rid, **env):
+        return {"app": "shop", "env": "prod", "release": rid, "project": f"p-{rid[:3]}",
+                "env_config": {"strategy": "canary", "hosts": [HOST], "canary_steps": [10, 50],
+                               "canary_step_seconds": 300, "canary_min_requests": 50, "drain_seconds": 0, **env},
+                "compose": {"services": {"web": {}}}, "meta": {"route_service": "web", "port": 3000, "health_path": "/"}}
+
+    def traffic(self, rid, n, errors=0, ms=40):
+        for i in range(n):
+            self.reqs.append({"host": HOST, "release": rid, "ts": self.t - 5, "status": 500 if i < errors else 200, "ms": ms})
+
+    def start(self, **env):
+        sp = self.spec(NEW, **env)
+        return canary.start(self.p, self.ctx, sp, {"release": OLD}, source="git", reason="deploy", risk="low",
+                            t0=self.t, secrets_n=1)
+
+    def state(self):
+        return canary.load(self.p, self.ctx, "shop", "prod")
+
+    def test_steps_up_on_good_evidence_then_promotes(self):
+        self.assertEqual(self.start(), "canary")
+        self.assertEqual(self.state()["weight"], 10)
+        route = json.loads(self.calls[-1][1])["shop/prod"]
+        self.assertEqual((route["canary"]["release"], route["canary"]["weight"]), (NEW, 10))
+        self.assertEqual(self.ctx.events[-1][0], "deploy.canary_started")
+        self.t += 60
+        self.traffic(OLD, 200)
+        self.traffic(NEW, 60)
+        self.assertEqual(canary.tick(self.p, self.ctx), [])                     # good so far, step not over
+        self.t += 300
+        out = canary.tick(self.p, self.ctx)
+        self.assertIn("now at 50%", out[0])
+        self.assertEqual(self.state()["evidence"][0]["verdict"], "ok")
+        self.t += 301
+        self.traffic(OLD, 100)
+        self.traffic(NEW, 100)
+        out = canary.tick(self.p, self.ctx)
+        self.assertIn("promoted", out[0])
+        self.assertIsNone(self.state())
+        self.assertEqual(self.ctx.active("shop", "prod")["release"], NEW)
+        self.assertIn(("stop", OLD), self.calls)
+        hist = [json.loads(x) for x in (self.ctx.env_dir("shop", "prod") / "history.jsonl").read_text().splitlines()]
+        self.assertEqual(hist[-1]["result"], "active")
+        self.assertEqual([e["weight"] for e in hist[-1]["canary"]], [10, 50])
+        kinds = [k for k, _ in self.ctx.events]
+        self.assertIn("deploy.canary_promoted", kinds)
+        self.assertIn("deploy.succeeded", kinds)
+        self.assertNotIn("canary", json.loads(self.calls[-1][1]).get("shop/prod", {}) if self.calls[-1][0] == "routes" else {})
+
+    def test_a_regression_retreats_at_once(self):
+        self.start()
+        self.t += 30
+        self.traffic(OLD, 200)
+        self.traffic(NEW, 60, errors=12)                                        # 20 % 5xx vs 0 %
+        out = canary.tick(self.p, self.ctx)
+        self.assertIn("regressed", out[0])
+        self.assertIsNone(self.state())
+        self.assertEqual(self.ctx.active("shop", "prod")["release"], OLD)      # never switched
+        self.assertIn(("teardown", NEW), self.calls)
+        self.assertTrue((self.ctx.env_dir("shop", "prod") / "failed" / NEW).exists())
+        kinds = [k for k, _ in self.ctx.events]
+        self.assertIn("deploy.canary_aborted", kinds)
+        self.assertIn("deploy.failed", kinds)
+
+    def test_slow_canary_retreats(self):
+        self.start()
+        self.t += 30
+        self.traffic(OLD, 200, ms=40)
+        self.traffic(NEW, 80, ms=900)
+        self.assertIn("regressed", canary.tick(self.p, self.ctx)[0])
+
+    def test_unhealthy_canary_retreats(self):
+        self.start()
+        self.healthy = False
+        self.assertIn("unhealthy", canary.tick(self.p, self.ctx)[0])
+        self.assertIsNone(self.state())
+
+    def test_thin_evidence_waits_then_passes_marked_thin(self):
+        self.start()
+        self.t += 301
+        self.traffic(OLD, 5)
+        self.traffic(NEW, 2)
+        self.assertEqual(canary.tick(self.p, self.ctx), [])                     # waits for evidence
+        self.t += 600
+        out = canary.tick(self.p, self.ctx)
+        self.assertIn("now at 50%", out[0])
+        self.assertTrue(self.state()["evidence"][0]["thin"])
+
+    def test_require_traffic_holds_until_there_is_evidence(self):
+        self.start(canary_require_traffic=True)
+        self.t += 3000
+        self.assertEqual(canary.tick(self.p, self.ctx), [])
+        self.assertEqual(self.state()["weight"], 10)
+
+    def test_promote_and_abort_by_hand(self):
+        self.start()
+        st = self.state()
+        out = canary.advance(self.p, self.ctx, "shop", "prod", st, {"verdict": "insufficient-data"}, by="owner", forced=True)
+        self.assertIn("promoted", out)
+        self.assertEqual(self.ctx.active("shop", "prod")["release"], NEW)
+        with self.assertRaises(canary.CanaryError):
+            canary.abort(self.p, self.ctx, "shop", "prod", "x", by="owner")
+
+    def test_a_canary_the_edge_cannot_reach_leaves_nothing_behind(self):
+        self.p.probe_canary = lambda ctx, host, path: (502, "")
+        import time as _t
+        sleep, _t.sleep = _t.sleep, lambda s: None
+        try:
+            with self.assertRaises(canary.CanaryError):
+                self.start()
+        finally:
+            _t.sleep = sleep
+        self.assertIsNone(self.state())
+        self.assertNotIn("canary", json.loads(self.calls[-1][1])["shop/prod"])
+
+    def test_status(self):
+        self.start()
+        self.t += 60
+        self.traffic(OLD, 60)
+        self.traffic(NEW, 60)
+        rows = canary.status(self.p, self.ctx)
+        self.assertEqual((rows[0]["weight"], rows[0]["now"]["verdict"]), (10, "ok"))
+        self.assertIn("at 10%", canary.human(rows))
+
+
+if __name__ == "__main__":
+    unittest.main()

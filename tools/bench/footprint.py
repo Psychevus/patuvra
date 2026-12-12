@@ -28,7 +28,8 @@ import subprocess
 import sys
 import time
 
-TIMER_UNITS = ("paas-reconcile", "paas-watchdog", "paas-metrics", "paas-audit", "paas-backup", "paas-autodeploy")
+TIMER_UNITS = ("paas-reconcile", "paas-watchdog", "paas-metrics", "paas-audit", "paas-backup", "paas-autodeploy",
+               "paas-jobs", "paas-maintenance", "paas-vault", "paas-standby-ship", "paas-standby-warm")
 PLATFORM_UNITS = ("paas-routes", "paas-intake", "paas-edge-relay", "paas-console", "paas-console-broker", "paas-tunnel",
                   "paas-ingress")
 PROXY_PREFIX = "paas-edge-"                     # the edge project: the proxy
@@ -129,11 +130,24 @@ def sample() -> dict:
     return {"kb": parts, "apps_kb": kb(by["apps"]), "app_containers": sum(1 for n in cs if kind(n) == "apps")}
 
 
-def timer_peaks() -> dict:
+def timer_peaks(state_dir: str = "/var/lib/paas") -> dict:
+    """Each timer's peak memory: what pctl recorded from its unit's cgroup at the end of its last run
+    (footprint/unit-peaks.json, the whole unit, children included), else systemd's MemoryPeak while the unit still
+    runs. systemd drops a oneshot unit's accounting when it stops, which is why reading it afterwards gave null on
+    systemd 252 and 255 (review R4-5)."""
     out = {}
+    try:
+        with open(os.path.join(state_dir, "footprint", "unit-peaks.json")) as f:
+            rec = json.load(f)
+    except (OSError, ValueError):
+        rec = {}
     for u in TIMER_UNITS:
+        r = rec.get(u) or {}
+        if r.get("last_mb") is not None:
+            out[u] = {"last_mb": r["last_mb"], "max_mb": r.get("max_mb"), "ts": r.get("ts"), "source": "cgroup memory.peak"}
+            continue
         v = sh("systemctl", "show", "-p", "MemoryPeak", "--value", f"{u}.service").strip()
-        out[u] = round(int(v) / 1048576, 1) if v.isdigit() else None
+        out[u] = {"last_mb": round(int(v) / 1048576, 1), "source": "systemd MemoryPeak"} if v.isdigit() else None
     return out
 
 

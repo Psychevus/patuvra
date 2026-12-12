@@ -89,6 +89,7 @@ PLANNER_KEYS = ("random_page_cost", "effective_io_concurrency", "maintenance_io_
 
 
 PG_HBA = """# managed by the platform: the superuser can never log in over the network
+local   replication postgres              trust
 local   all       all                     trust
 host    all       postgres  0.0.0.0/0     reject
 host    all       postgres  ::/0          reject
@@ -117,11 +118,13 @@ def effective_bindings(paas: dict, envc: dict) -> tuple[dict, list[str]]:
     return raw, []
 
 
-def parse_bindings(raw, app: str, env: str, preview: bool) -> tuple[dict, list[str]]:
+def parse_bindings(raw, app: str, env: str, preview: bool, env_seed: str | None = None) -> tuple[dict, list[str]]:
     """paas.toml [bindings.NAME] -> ({NAME: {...}}, violations).
     A preview binds PostgreSQL only, and always a database of its own (<db>_pr_<n>, role <app>_pr_<n>): never another
     environment's data plane or database. `seed = "<env>"` starts it as a copy of that environment's database of the
-    same binding (seed_copy); without it the preview's database starts empty."""
+    same binding (seed_copy); without it the preview's database starts empty. A regular environment with
+    `seed = "<env>"` ([env.<env>], env_seed) starts each new PostgreSQL database the same way, from its own app's
+    database of that environment in the same service."""
     out, bad = {}, []
     if not raw:
         return out, bad
@@ -164,6 +167,8 @@ def parse_bindings(raw, app: str, env: str, preview: bool) -> tuple[dict, list[s
             out[name]["checks"] = checks
         if seed:
             out[name]["seed"] = f"{db}_{seed}"[:60]
+        elif env_seed and not preview and b.get("kind") in (None, "postgres"):
+            out[name]["seed"] = f"{db}_{env_seed}"[:60]
         if b.get("kind") == "supabase" or "outputs" in b:
             import supabase as _sb
             outs, obad = _sb.parse_outputs(name, b.get("outputs"))
@@ -782,6 +787,10 @@ def run_args(p, svc: dict, ctx=None) -> list[str]:
             "--log-driver", "journald", "--log-opt", f"tag=paas/svc/{svc['name']}", "-v", f"{svc['volume']}:{cat['data']}"]
     if svc["kind"] == "postgres":
         settings = pg_settings(mb(p, svc["memory"]), svc.get("planner"))
+        import pitr as _pitr
+        wal_mount, wal_settings = _pitr.run_extra(svc)      # point-in-time recovery: the archive volume (pitr.py)
+        base += wal_mount
+        settings.update(wal_settings)
         args = []
         for k, v in settings.items():
             args += ["-c", f"{k}={v}"]
@@ -981,6 +990,7 @@ def delete(p, ctx, name: str, confirm: str, purge: bool = False, who: str = "cli
         _remove_network(p, f"{svc['network']}-pub")
     if purge:
         p.run(["docker", "volume", "rm", svc["volume"]])
+        p.run(["docker", "volume", "rm", f"paas-svc-{name}-wal"], check=False)     # its point-in-time archive
         if svc["kind"] == "supabase":
             for extra in (f"{svc['container']}-config", f"{svc['container']}-tls", f"{svc['container']}-storage",
                           f"{svc['container']}-functions"):
@@ -1077,12 +1087,12 @@ ALTER ROLE {role} PASSWORD '{pw}';
         _exec(p, svc, f"REVOKE ALL ON DATABASE {db} FROM PUBLIC; GRANT CONNECT, TEMPORARY ON DATABASE {db} TO {role};")
         if fresh and b.get("seed"):
             try:
-                seeded = seed_copy(p, svc, b["seed"], b["database"], b["role"])
+                seeded = seed_copy(p, svc, b["seed"], b["database"], b["role"], fresh=True)
             except Exception:
                 # half a copy is worse than none: the next deploy starts again from an empty database
                 _exec(p, svc, f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
                 raise
-            p.log("info", "preview database seeded", service=svc["name"], database=b["database"], **seeded)
+            p.log("info", "database seeded", service=svc["name"], database=b["database"], **seeded)
         _exec(p, svc, "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;", db=b["database"])
         svc["databases"][b["database"]] = {"role": b["role"], "created": svc["databases"].get(b["database"], {}).get("created") or p.iso(),
                                            "checks": b.get("checks") or []}
@@ -1149,7 +1159,7 @@ def seed_lines(stream, role: str):
         yield line
 
 
-def seed_copy(p, svc: dict, src: str, dst: str, role: str, timeout: int = 1800) -> dict:
+def seed_copy(p, svc: dict, src: str, dst: str, role: str, timeout: int = 1800, fresh: bool = False) -> dict:
     """Fill a new preview database with a copy of another environment's database (schema and rows), in one
     transaction: owned by the preview's role, without the source's owners or grants, and with the copied scheduled
     jobs (cron.job rows, run by paas-db-jobs) switched off, so a preview never sends what production schedules."""
@@ -1157,8 +1167,14 @@ def seed_copy(p, svc: dict, src: str, dst: str, role: str, timeout: int = 1800) 
     import threading
     for ident in (src, dst, role):
         _q(ident)                                        # identifiers only: they reach SQL and a command line
-    if not PREVIEW_DB_RE.search(dst) or not PREVIEW_DB_RE.search(role):
-        raise ServiceError(f"seed_copy writes preview databases only, not {dst!r}")
+    if not fresh and (not PREVIEW_DB_RE.search(dst) or not PREVIEW_DB_RE.search(role)):
+        raise ServiceError(f"seed_copy writes preview databases or databases created just now only, not {dst!r}")
+    if src == dst:
+        raise ServiceError("seed: a database cannot be copied into itself")
+    if _exec(p, svc, "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN "
+                     "('r','p','v','m','S') AND n.nspname NOT IN ('pg_catalog','information_schema') AND "
+                     "n.nspname NOT LIKE 'pg_toast%'", db=dst).strip() not in ("", "0"):
+        raise ServiceError(f"seed: {dst} already holds tables; a seed only fills a new, empty database")
     if not _exec(p, svc, f"SELECT 1 FROM pg_database WHERE datname = '{src}'").strip():
         raise ServiceError(f"seed: there is no database {src} in {svc['name']} to copy")
     t0 = time.time()
@@ -1969,6 +1985,12 @@ def health(p, ctx, name: str) -> dict:
     except Exception as e:  # health must explain, never crash the console
         out["findings"].append({"severity": "medium", "title": "Statistics unavailable", "observations": [str(e)[:160]],
                                 "why": "The engine did not answer the statistics query.", "action": f"pctl service show {name}"})
+    if svc["kind"] == "postgres" and (svc.get("pitr") or {}).get("on"):
+        with contextlib.suppress(Exception):
+            import pitr as _pitr
+            st = _pitr.status(sys.modules[__name__], p, ctx, name)
+            out["pitr"] = {k: st.get(k) for k in ("window", "archiver", "keep_days")}
+            out["findings"] += st.get("findings") or []
     if not svc.get("last_backup"):
         out["findings"].append({"severity": "medium", "title": "Never backed up", "observations": ["no backup recorded"],
                                 "why": "Until a backup exists the volume is the only copy.",

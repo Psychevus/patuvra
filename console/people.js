@@ -158,7 +158,8 @@ function peoplePanel() {
     return h("tr", { class: u.status !== "active" ? "dim" : "" },
       h("td", null, h("div", { class: "person" }, h("b", null, u.name || u.email || "Owner"), u.name && u.email ? h("span", { class: "muted" }, u.email) : null,
         mine ? h("span", { class: "pill accent" }, "you") : null)),
-      h("td", null, h("span", { class: `pill ${u.role === "admin" ? "warn" : u.role === "deploy" ? "accent" : ""}` }, ROLE_NAME[u.role])),
+      h("td", null, h("span", { class: `pill ${u.role === "admin" ? "warn" : u.role === "deploy" ? "accent" : ""}` }, ROLE_NAME[u.role]),
+        appsNote(u.apps)),
       h("td", null, u.status !== "active" ? h("span", { class: "pill idle" }, "turned off") : u.reset_pending ? h("span", { class: "pill warn" }, "waiting for new sign-in")
         : h("span", { class: "ways" }, u.ways.map((w) => h("span", { class: "way" }, w === "passkey" && u.passkeys.length > 1 ? `${u.passkeys.length} passkeys` : WAY_NAME[w])))),
       h("td", null, u.last_sign_in ? timeTag(isoOf(u.last_sign_in.at)) : h("span", { class: "muted" }, "never")),
@@ -175,6 +176,40 @@ function peoplePanel() {
     invites,
     web.role !== "admin" ? h("p", { class: "muted pad-x" }, `Web sign-in is capped at ${ROLE_NAME[web.role].toLowerCase()}: nobody gets more than that on ${web.host}.`) : null);
 }
+// an account limited to some apps (docs/team.md): "2 apps", with the list and the role on each as the tooltip
+function appsNote(apps) {
+  const names = Object.keys(apps || {});
+  if (!names.length) return null;
+  return h("span", { class: "muted apps-note", title: names.map((a) => `${a}: ${ROLE_NAME[apps[a]].toLowerCase()}`).join("\n") },
+    names.length === 1 ? ` only ${names[0]}` : ` ${names.length} apps`);
+}
+function appsDialog(u) {
+  const who = u.email || u.name || "this account";
+  const known = [...new Set([...(S.data?.apps || []).map((a) => a.name), ...Object.keys(u.apps || {})])].sort();
+  const pick = { ...(u.apps || {}) };
+  const roles = u.role === "deploy" ? ["read", "deploy"] : ["read"];
+  const rows = known.map((name) => {
+    const box = h("input", { type: "checkbox", id: `scope-${name}`, checked: name in pick, onchange: () => {
+      if (box.checked) pick[name] = roles[roles.length - 1]; else delete pick[name];
+      seg.hidden = !box.checked; } });
+    const seg = h("div", { class: "seg", role: "radiogroup", "aria-label": `Role on ${name}`, hidden: !(name in pick) });
+    const draw = (v) => seg.replaceChildren(...roles.map((r) => h("button", { type: "button", class: `seg-b ${v === r ? "on" : ""}`, role: "radio",
+      "aria-checked": String(v === r), onclick: () => { pick[name] = r; draw(r); } }, ROLE_NAME[r])));
+    draw(pick[name] || roles[roles.length - 1]);
+    return h("li", { class: "scope-row" }, h("label", { for: `scope-${name}` }, box, h("span", null, name)), seg);
+  });
+  const close = overlay(h("form", { class: "modal", role: "dialog", "aria-label": `Apps for ${who}`, onsubmit: async (e) => {
+    e.preventDefault();
+    const r = await teamCall("/api/people/update", { id: u.id, apps: pick });
+    if (r) { close(); toast("ok", Object.keys(pick).length ? `${who} now sees ${plural(Object.keys(pick).length, "app")}` : `${who} sees every app`,
+      "Their open sessions ended; the next sign-in has the new access."); }
+  } }, h("h3", null, `Which apps can ${who} use?`),
+    h("p", { class: "muted" }, "Leave every box empty for all apps. A limited account sees only these apps: no server, data or doctor pages, no other app's name. ",
+      `On each app it can do at most what its role (${ROLE_NAME[u.role].toLowerCase()}) allows.`),
+    known.length ? h("ul", { class: "scope-list" }, rows) : h("p", { class: "muted" }, "No apps yet."),
+    h("div", { class: "actions" }, h("button", { class: "btn ghost", type: "button", onclick: () => close() }, "Cancel"),
+      h("button", { class: "btn primary", type: "submit" }, "Save"))));
+}
 function personMenu(u) {
   const act = (label, run) => h("button", { class: "btn ghost", type: "button", onclick: (e) => { e.target.closest("details").open = false; run(); } }, label);
   const who = u.email || u.name || "this account";
@@ -182,6 +217,7 @@ function personMenu(u) {
     h("div", { class: "menu-pop" },
       ...["read", "deploy", "admin"].filter((r) => r !== u.role).map((r) => act(`Make ${ROLE_NAME[r].toLowerCase()}`, () =>
         teamCall("/api/people/update", { id: u.id, role: r }, () => toast("ok", `${who} is now ${ROLE_NAME[r].toLowerCase()}`, "It applies at their next click.")))),
+      u.role !== "admin" ? act(Object.keys(u.apps || {}).length ? "Change apps" : "Limit to some apps", () => appsDialog(u)) : null,
       act("Reset sign-in", () => confirmPlain(`Reset how ${who} signs in?`,
         "Their passkeys, password and single sign-on link stop working now and their sessions end. You get a new link to send them.", "Reset",
         () => teamCall("/api/people/reset", { id: u.id }, (r) => linkDialog("Send the new sign-in link", u.email, r.link, r.invite.expires)))),

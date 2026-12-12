@@ -49,7 +49,8 @@ identity, so changing one is a new, health-gated release. Previews never get the
 `[env.preview.bindings.NAME]` declares, PostgreSQL only, always in a database and role of their own
 (`<db>_pr_<n>`). `seed = "production"` starts that database as a copy of production's (owned by the preview's
 role, copied `cron.job` rows switched off); it is left out of backups and `paas-db-jobs` and dropped with the
-preview.
+preview. A regular environment can start the same way: `seed = "<env>"` in `[env.<env>]`
+(docs/environments.md).
 
 **An app rollback is not a schema rollback.** Rolling an app back never touches its database. Each deploy
 records the schema and the migration ledgers of its databases, and a rollback to a release that ran on another

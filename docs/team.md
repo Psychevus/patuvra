@@ -43,6 +43,7 @@ continues with single sign-on, or sets a password and scans a QR code into their
 | Turn off for now | the person's menu > Turn off | `pctl users disable EMAIL` / `enable EMAIL` |
 | Remove | the person's menu > Remove | `pctl users remove EMAIL` |
 | Name and address | | `pctl users set EMAIL --name "Kim Lee" [--email new@example.com]` |
+| Limit to some apps | the person's menu > Limit to some apps | `pctl users apps EMAIL shop=deploy blog=read` (no pairs: every app) |
 
 - **Reset sign-in** clears every passkey, password, code and single sign-on link of the account, ends its
   sessions and gives a new link. The account keeps its role and its history.
@@ -50,6 +51,26 @@ continues with single sign-on, or sets a password and scans a QR code into their
   next request, because the role is read again for every request.
 - **Guards:** you cannot lower, turn off or remove your own account, the last admin cannot be lowered or
   removed, and nobody can remove their last way to sign in.
+
+### Limited to some apps
+
+An account with the read or deploy role can be limited to a list of apps, each with its own role there, for
+example a contractor who deploys `shop` and only looks at `blog`:
+
+```
+sudo pctl users apps kim@example.com shop=deploy blog=read
+```
+
+A limited account sees those apps and nothing else of the server: no other app's name, no Server, Data,
+Doctor, Recovery or Activity pages, no platform settings, no Ask, no AI-client grants. Its overview lists its
+apps, and live traffic shows their rows only. On each listed app it can do what its role there allows
+(roll back, approve, run a job, steer a canary), never more than the account's own role. Admins are never
+limited: administering the server is server-wide, so lower the role first.
+
+The broker enforces the limit on every request, after the role check (`pctl/appscope.py`). A route that is not
+on its short list of app pages and app actions is refused for a limited account, so a new page stays closed
+until it is placed on that list on purpose. Changing the limit ends the account's sessions; if the account
+file cannot be read, the session is refused rather than let through unlimited.
 
 Each person manages their own sign-in under **Access > Your account**: add or remove passkeys and change
 the password.
@@ -109,8 +130,9 @@ Everyone else is refused and told to ask an admin. An address only counts when t
 `email_verified` (or `xms_edov` for Entra ID), and for Google the account must belong to your Workspace
 domain (the `hd` claim). A personal Google account created with a work address has no `hd` and keeps
 working after its owner leaves, so it never joins by domain and never takes over an account.
-`--allow-unverified-email` trusts addresses the provider does not mark verified; use it only for a
-directory you run yourself.
+`--allow-unverified-email` trusts addresses the provider does not mark verified, for invitations only: such an
+address can open the invitation sent to it, but never links an existing account or joins by domain (cases 3
+and 4 need the provider's own `email_verified` or `xms_edov`). Use it only for a directory you run yourself.
 
 An account that already signs in with a passkey or a password is not linked by address alone outside your
 domains. To move such a person to single sign-on, reset their sign-in and let them choose single sign-on on

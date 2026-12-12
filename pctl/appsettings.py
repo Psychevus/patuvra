@@ -314,29 +314,50 @@ def apply(pctl, ctx, app: str, env: str, changes: dict, base: str, who: str) -> 
         raise SettingsError("not enough memory on this server for that while the new release starts")
     if not re.fullmatch(r"[0-9a-f]{64}", base or "") or base != pr["base"]:
         raise SettingsError("the app's settings changed since this page loaded: review the change again")
+    sha, unit = commit_and_reconcile(pctl, ctx, {f"apps/{app}/paas.toml": pr["content"]}, (f"apps/{app}/paas.toml", base),
+                                     f"{app}/{env}: {', '.join(sorted(pr['changes']))} via {PRODUCT['console']} by {who}",
+                                     f"settings of {app}/{env}", f"paas-settings-{app}")
+    ctx.event("app.settings_changed", app=app, env=env, settings=sorted(pr["changes"]), commit=sha[:12], by=who)
+    return {"app": app, "env": env, "commit": sha, "unit": unit, "since": pctl.iso(), "changes": pr["changes"]}
+
+
+def commit_and_reconcile(pctl, ctx, files: dict, base: tuple[str, str | None], message: str, what: str,
+                         unit_prefix: str) -> tuple[str, str]:
+    """Standalone servers: write `files` (path in the state repository -> text or bytes) in a fresh clone, commit them
+    signed with this host's key, push, and start reconcile. `base` = (path, sha256 its text must still have; None:
+    the file must not exist yet). Returns (commit, reconcile unit)."""
     go = pctl.gitops_status(ctx)
     if go["reconcile_paused"]:
         raise SettingsError(f"automatic deploys are paused by the owner: resume them first "
                             f"({PRODUCT['cli']} automation resume reconcile)")
     key, principal = next((s["private_key_on_host"], s["principal"]) for s in go["signers"] if s.get("private_key_on_host"))
-    keys = ", ".join(sorted(pr["changes"]))
     with tempfile.TemporaryDirectory(prefix="paas-settings-", dir=str(ctx.run) if ctx.run.is_dir() else None) as tmp:
         wd = Path(tmp) / "state"
         pctl.git(ctx, "clone", "--quiet", "--branch", ctx.p["repo_branch"], ctx.p["repo_url"], str(wd))
-        f = wd / "apps" / app / "paas.toml"
-        if not f.is_file() or f.is_symlink() or _sha(f.read_text()) != base:
-            raise SettingsError("the state repository has a newer paas.toml for this app than this server has applied: "
-                                "wait for the next reconcile, then review the change again")
-        f.write_text(pr["content"])
-        pctl.git(ctx, "-C", str(wd), "add", f"apps/{app}/paas.toml")
+        bf = wd / base[0]
+        if base[1] is None:
+            if bf.exists() or bf.is_symlink():
+                raise SettingsError(f"the state repository already has {base[0]}: review the change again")
+        elif not bf.is_file() or bf.is_symlink() or _sha(bf.read_text()) != base[1]:
+            raise SettingsError(f"the state repository has a newer {base[0]} than this server has applied: wait for "
+                                "the next reconcile, then review the change again")
+        for rel, content in files.items():
+            dst = wd / rel
+            if not str(dst.resolve()).startswith(str(wd.resolve()) + "/") or dst.is_symlink():
+                raise SettingsError(f"refusing to write {rel}")
+            dst.parent.mkdir(parents=True, exist_ok=True)
+            if isinstance(content, bytes):
+                dst.write_bytes(content)
+            else:
+                dst.write_text(content)
+            pctl.git(ctx, "-C", str(wd), "add", "--", rel)
         pctl.git(ctx, "-C", str(wd), "-c", f"user.name={PRODUCT['name']} {PRODUCT['console']}", "-c",
                  f"user.email={principal}", "-c", "gpg.format=ssh", "-c", f"user.signingkey={key}", "commit", "-q",
-                 "-S", "-m", f"{app}/{env}: {keys} via {PRODUCT['console']} by {who}")
+                 "-S", "-m", message)
         sha = pctl.git(ctx, "-C", str(wd), "rev-parse", "HEAD").stdout.strip()
         pctl.git(ctx, "-C", str(wd), "push", "--quiet", "origin", f"HEAD:{ctx.p['repo_branch']}")
-    unit = f"paas-settings-{app}-{_secrets.token_hex(3)}"
+    unit = f"{unit_prefix}-{_secrets.token_hex(3)}"
     pctl.run(["systemd-run", f"--unit={unit}", "--collect", "--quiet", "--description",
-              f"{PRODUCT['name']} settings of {app}/{env}", shutil.which(PRODUCT["cli"]) or f"/usr/local/sbin/{PRODUCT['cli']}",
+              f"{PRODUCT['name']} {what}", shutil.which(PRODUCT["cli"]) or f"/usr/local/sbin/{PRODUCT['cli']}",
               "reconcile"])
-    ctx.event("app.settings_changed", app=app, env=env, settings=sorted(pr["changes"]), commit=sha[:12], by=who)
-    return {"app": app, "env": env, "commit": sha, "unit": unit, "since": pctl.iso(), "changes": pr["changes"]}
+    return sha, unit

@@ -123,6 +123,21 @@ def users_command(args, ctx: Ctx, role: str, emit, who: str) -> None:
             emit({"invite": us.public_invite("", rec), "link": link(token), "sessions_ended": n},
                  f"{u.get('email')}: every way to sign in is cleared and {plural(n, 'session')} ended. Send this link:\n  {link(token)}")
             return
+        if a == "apps":
+            import appscope
+            words = [w for w in [args.value, *(args.pairs or [])] if w]
+            try:
+                lim = appscope.parse_pairs(words)
+            except appscope.ScopeError as e:
+                raise pctl.PctlError(str(e)) from None
+            with us.edit(legacy=st) as db:
+                u = us.set_apps(db, args.target or "", lim)
+            n = end_sessions(u["id"])
+            ctx.event("user.changed", user=u["id"], email=u.get("email"), apps=u.get("apps") or "all", by=who, sessions_ended=n)
+            emit({"user": us.public(u), "sessions_ended": n},
+                 f"{u.get('email')}: " + (", ".join(f"{k} ({v})" for k, v in (u.get("apps") or {}).items()) or "every app")
+                 + f"; {plural(n, 'session')} ended (the next sign-in has the new access)")
+            return
         if a in ("role", "disable", "enable", "remove", "set"):
             with us.edit(legacy=st) as db:
                 if a == "role":
@@ -307,6 +322,9 @@ HELP = {
     "capacity": "memory budget, commitments and growth forecast",
     "validate": "check an app manifest against the platform policy",
     "init": f"detect a project's framework and generate {PRODUCT['name']} manifests (no root needed)",
+    "standby": "a warm standby server: pair and ship (on this server), accept, warm, status and promote (on the standby)",
+    "env": "clone an app environment: the same settings under new host names, private by default; --secrets copy and --data copy its secrets and its databases and volumes (once, when the clone's first release creates them)",
+    "convert": "read another platform's deploy file (fly.toml, render.yaml, app.json + Procfile, Kamal, Railway, netlify.toml) and show what it becomes here (no root needed; Launch uses it too)",
     "console": f"open the {PRODUCT['console']} console (prints a one-time link)",
     "serve": "run the console API server in one process (tests and development)",
     "broker": "run the root half of the console (paas-console-broker.socket; the HTTP front is unprivileged)",
@@ -320,7 +338,7 @@ HELP = {
     "boot": "restore edge and active releases after a host start",
     "edge": "start/reload the edge proxy",
     "backup": "encrypted backups: run | verify | restore-test",
-    "metrics": "collect a metrics sample (timer)",
+    "metrics": "collect a metrics sample (timer) | export (print the Prometheus/OpenMetrics snapshot)",
     "domain": "platform domain: status | plan | apply | verify  [--domain D] [--email owner@...] (plan/apply/verify: admin)",
     "access": "private access to Bridge: status | enable --host bridge.D | add DEVICE [--pubkey K] [--role R] | psk DEVICE | remove DEVICE | web setup|status|off"
               " | devices | dns | tls | disable  (WireGuard; SSH always works; changes: admin)",
@@ -331,10 +349,15 @@ HELP = {
     "readiness": "production readiness from verified facts, with the next action for each gap",
     "guide": "getting started: what is set up on this server and the one next step (changes nothing)",
     "report": "this server's kind, versions and health counts for a bug or beta report, without names or addresses",
+    "canary": "evidence-gated canaries (strategy = \"canary\"): status [APP] | promote APP ENV | abort APP ENV [--reason]",
+    "docker-guard": "the policy proxy in front of the Docker socket: status (refusals) | serve (paas-docker-guard.socket)",
+    "hostctl": "the broker's only way to systemd: serve (paas-hostctl.socket; checks every systemctl/systemd-run)",
+    "jobs": "scheduled jobs of live releases ([jobs.NAME] in paas.toml): list [APP] | history APP ENV JOB [-n N] | run APP ENV JOB"
+            " (deploy) | tick (the timer, admin)",
     "notify": "where failures and approvals are sent (notify_url); --set URL, --off, --test (admin to change or test)",
     "ask": "Ask Bridge: status, engine cloud|off (admin), or ask a question (connect a provider in Integrations first)",
     "config": "server settings Bridge may change (memory budget, limits, risk gate, builds): show | set KEY=VALUE ... (set: admin)",
-    "users": "people who sign in on the web sign-in address: list | invite EMAIL [--role R] [--days N] | role WHO ROLE | disable|enable|remove WHO | reset WHO | set WHO [--email E] [--name N] | revoke-invite ID | sso [status|set|off] (all but list: admin)",
+    "users": "people who sign in on the web sign-in address: list | invite EMAIL [--role R] [--days N] | role WHO ROLE | apps WHO [APP=read|deploy ...] | disable|enable|remove WHO | reset WHO | set WHO [--email E] [--name N] | revoke-invite ID | sso [status|set|off] (all but list: admin)",
     "repo": "where an app's code comes from: connect APP URL [--fingerprint FP] | key APP [--rotate] | check APP | trust HOST [--port N] [--fingerprint FP] | forget-key APP (all but check: admin)",
     "catalog": "ready-made apps: list | fetch ID (verified copy into this server's registry) | launch ID --name N [--host H] [--public] (admin)",
     "import": "an app from a Docker Compose file: compose FILE [--name N] (review; --yes imports, --out DIR writes the files) | status N | finish N (admin)",
@@ -364,6 +387,12 @@ EXAMPLES = """examples:
   pctl init ./shop --name shop      generate manifests for a repository
   pctl console --role deploy        open the web console
 add --json to any command for machine-readable output."""
+
+
+def _record_peak() -> None:
+    """The unit's memory peak for the footprint evidence; never the reason a run fails."""
+    with contextlib.suppress(Exception):
+        pctl.record_unit_peak(pctl.Ctx())
 
 
 def _human_situation(d: dict) -> str:
@@ -516,6 +545,17 @@ def build_parser() -> argparse.ArgumentParser:
     p = cmd("edge"); p.add_argument("action", choices=["up", "reload", "tunnel-binary", "ingress-binary"])
     cmd("guide")
     cmd("report")
+    p = cmd("canary"); p.add_argument("action", nargs="?", default="status", choices=["status", "promote", "abort"])
+    p.add_argument("words", nargs="*", metavar="APP [ENV]")
+    p.add_argument("--reason", default="", help="abort: why (kept in the history)")
+    p = cmd("docker-guard"); p.add_argument("action", nargs="?", default="status", choices=["status", "serve"])
+    p.add_argument("--idle", type=int, default=0, help=argparse.SUPPRESS)
+    p = cmd("hostctl"); p.add_argument("action", choices=["serve"]); p.add_argument("--idle", type=int, default=600)
+    p = cmd("jobs"); p.add_argument("action", nargs="?", default="list", choices=["list", "history", "run", "tick", "exec"])
+    p.add_argument("words", nargs="*", metavar="APP [ENV JOB]")
+    p.add_argument("-n", type=int, default=20, help="history: how many entries")
+    p.add_argument("--slot", type=int, help=argparse.SUPPRESS)
+    p.add_argument("--trigger", default="manual", help=argparse.SUPPRESS)
     p = cmd("repo"); p.add_argument("action", choices=["connect", "key", "check", "trust", "forget-key"])
     p.add_argument("target", help="the app (connect, key, check, forget-key) or the host (trust)")
     p.add_argument("url", nargs="?", help="connect: the repository's address (https, or git@host:owner/repo.git)")
@@ -566,7 +606,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = cmd("recovery-kit"); p.add_argument("--to", help="ssh-ed25519/age public key, or a .pub file")
     p.add_argument("--passphrase", action="store_true", help="ask for a passphrase on this terminal instead")
     p.add_argument("--out", type=Path); p.add_argument("--drill", action="store_true", help=argparse.SUPPRESS)
-    p = cmd("metrics"); p.add_argument("action", choices=["collect"])
+    p = cmd("metrics"); p.add_argument("action", choices=["collect", "export"])
     cmd("readiness"); cmd("context"); cmd("crypto")
     p = cmd("setup"); p.add_argument("--apply", action="store_true", help="carry out the plan (admin)")
     p.add_argument("--move-signer", action="store_true",
@@ -580,9 +620,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--net"); p.add_argument("--port", type=int); p.add_argument("--endpoint-v4"); p.add_argument("--endpoint-v6")
     p = cmd("users"); p.add_argument("action", nargs="?", default="list",
                                      choices=["list", "invite", "role", "disable", "enable", "remove", "reset", "set",
-                                              "revoke-invite", "sso"])
+                                              "revoke-invite", "sso", "apps"])
     p.add_argument("target", nargs="?", help="an email address or account id (sso: status, set or off)")
     p.add_argument("value", nargs="?", help="role: read, deploy or admin")
+    p.add_argument("pairs", nargs="*", default=[], help="apps: APP=read|deploy ... (none: lift the limit)")
     p.add_argument("--role", choices=["read", "deploy", "admin"], help="invite: the role (default read)")
     p.add_argument("--days", type=int, help="invite, reset: how long the link works (default 3, at most 14)")
     p.add_argument("--name", help="invite, set: the person's name"); p.add_argument("--email", help="set: the account's email")
@@ -624,6 +665,28 @@ def build_parser() -> argparse.ArgumentParser:
     p = cmd("secrets"); p.add_argument("action", choices=["encrypt"]); p.add_argument("--recipients", required=True)
     p.add_argument("--out", required=True); p.add_argument("--scope", required=True, help="<app>/<env> the file is bound to")
     p = cmd("init"); p.add_argument("path", type=Path); p.add_argument("--name", required=True); p.add_argument("--write", action="store_true")
+    p = cmd("standby"); p.add_argument("action", nargs="?", default="status",
+                                        choices=["status", "pair", "accept", "ship", "warm", "promote"])
+    p.add_argument("host", nargs="?", help="pair: the standby's host name or address")
+    p.add_argument("--port", type=int, default=22, help="pair: the standby's SSH port")
+    p.add_argument("--primary-key", help="accept: the public key `pctl standby pair` printed on the primary")
+    p.add_argument("--from", dest="from_addr", help="accept: the primary's address (only it may write here)")
+    p.add_argument("--force", action="store_true", help="ship: everything now; promote: even though the primary was heard "
+                   "from recently (only when you know it is down for good)")
+    p.add_argument("--plan", action="store_true", help="promote: show the steps and blockers, change nothing")
+    p.add_argument("--confirm", help="promote: type PROMOTE")
+    p = cmd("env"); p.add_argument("action", choices=["clone"]); p.add_argument("app")
+    p.add_argument("source", metavar="FROM", help="the environment to copy")
+    p.add_argument("target", metavar="TO", help="the new environment's name (letters and digits)")
+    p.add_argument("--host", action="append", dest="hosts", metavar="HOST",
+                   help="a host name of the clone (repeat; default <app>-<to>.<platform domain>)")
+    p.add_argument("--public", action="store_true", help="reachable by anyone (default: private, opened from the console)")
+    p.add_argument("--secrets", choices=["none", "copy"], default="none", help="copy: the same sealed secrets as FROM")
+    p.add_argument("--data", action="store_true", help="start the clone's databases and volumes as copies of FROM's")
+    p.add_argument("--apply", action="store_true", help="commit it (standalone servers) and deploy")
+    p = cmd("convert"); p.add_argument("path", type=Path, help="the repository folder")
+    p.add_argument("--from", dest="source", choices=["fly", "render", "heroku", "kamal", "railway", "netlify"],
+                   help="which deploy file to read when there are several (default: the first found)")
     p = cmd("console"); p.add_argument("--role", choices=["read", "deploy", "admin"], default="read"); p.add_argument("--port", type=int, default=7070)
     p.add_argument("--local-port", type=int, help="port of the SSH tunnel on your computer (default: same as --port)")
     p.add_argument("--list", action="store_true", help="list live console sessions"); p.add_argument("--revoke", metavar="ID|all")
@@ -633,7 +696,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = cmd("host"); p.add_argument("--measure", action="store_true", help="run the ~12 s self-test now (storage, CPU, steal)")
     p = cmd("net"); p.add_argument("--probe", action="store_true", help="also test gateway, DNS, HTTPS and full-size packets per family")
     p = cmd("routes"); p.add_argument("action", choices=["refresh"])
-    p = cmd("service"); p.add_argument("action", choices=["list", "show", "create", "backup", "drill", "start", "stop", "delete", "import", "import-login", "catch-up", "reset", "migrate", "jobs", "configure", "functions", "resize"])
+    p = cmd("service"); p.add_argument("action", choices=["list", "show", "create", "backup", "drill", "start", "stop", "delete", "import", "import-login", "catch-up", "reset", "migrate", "jobs", "configure", "functions", "resize", "pitr"])
     p.add_argument("args", nargs="*", help="create: KIND NAME; others: NAME")
     p.add_argument("--no-auth", action="store_true", help="create supabase: without the Auth component (Data API only)")
     p.add_argument("--storage", action="store_true", help="create supabase: with Supabase Storage (files on a backed-up volume)")
@@ -679,7 +742,13 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--hold", action="store_true", help="jobs: stop pg_cron from launching any job on this plane")
     p.add_argument("--memory", help="memory budget, e.g. 256m (default per engine); resize: the new one, applied without a restart")
     p.add_argument("--cpus", type=float, default=1.0)
-    p.add_argument("--confirm", help="delete, reset: the service name, typed")
+    p.add_argument("--confirm", help="delete, reset: the service name, typed; pitr --replace/drop: the database name")
+    p.add_argument("--to", metavar="TIME", help="pitr restore: the moment to recover, ISO with its zone (2026-12-11T20:15:00Z)")
+    p.add_argument("--database", help="pitr restore: copy this database back (beside the live one, or --replace it)")
+    p.add_argument("--replace", action="store_true", help="pitr restore: the recovered database takes the live one's "
+                   "name; the live one is kept as <db>_before_<time>")
+    p.add_argument("--keep", action="store_true", help="pitr restore: leave the recovery engine and its volume for a look")
+    p.add_argument("--keep-days", type=int, default=None, help="pitr on: days of base backups and WAL to keep (default 7)")
     p.add_argument("--purge", action="store_true", help="delete: also remove the data volume (needs a backup < 24 h)")
     return ap
 
@@ -688,9 +757,15 @@ def main(argv: list[str] | None = None) -> int:
     ap = build_parser()
     args = ap.parse_args(argv)
     os.umask(0o077)  # state files are root-only unless written with an explicit mode (review L3)
+    import dockerguard
+    if args.cmd not in ("docker-guard",):
+        dockerguard.use_guard_by_default()     # every docker/compose child goes through the guard when installed
     # SIGTERM (unit timeout, shutdown) unwinds normally: locks are released and the deploy journal
     # tells the next run exactly where we stopped (review N1)
     signal.signal(signal.SIGTERM, lambda signum, frame: sys.exit(143))
+    if os.environ.get("INVOCATION_ID") and os.geteuid() == 0:     # a run of one of the platform's units (R4-5)
+        import atexit
+        atexit.register(_record_peak)
 
     def emit(data, human=None):
         if args.json or human is None:
@@ -707,6 +782,20 @@ def main(argv: list[str] | None = None) -> int:
         print(f"pctl: permission denied - '{what}' needs the {need} role (you: {who}, role {role}).", file=sys.stderr)
         print("hint: run through sudo as a member of paas-ops (read), paas-deploy (deploy) or paas-admin.", file=sys.stderr)
         return 77
+    if c == "convert":
+        import migrate
+        try:
+            pl = migrate.read_dir(args.path.resolve(), args.source)
+        except migrate.MigrateError as e:
+            print(f"pctl: {e}", file=sys.stderr)
+            return 1
+        if not pl:
+            print(f"pctl: no deploy file of another platform in {args.path} (looked for "
+                  f"{', '.join(r for r, _, _ in migrate.SOURCES)})", file=sys.stderr)
+            return 1
+        emit(pl, migrate.human(pl) + f"\nnext: Bridge > Launch with this repository writes it into the app "
+             f"(or `{PRODUCT['cli']} init` for the manifests in the repository)")
+        return 0
     if c in ("version", "init"):
         if c == "version":
             try:
@@ -887,6 +976,44 @@ def main(argv: list[str] | None = None) -> int:
                         raise pctl.PctlError("usage: pctl service functions NAME --manifest functions.json --dir BUNDLE_DIR")
                     with pctl.locked(ctx, f"service-{need(0)}"):
                         emit(_svc.functions_deploy(me, ctx, rest[0], Path(args.manifest), Path(args.dir), who=ctx.actor or "cli"))
+                elif a == "pitr":
+                    import pitr as _pitr
+                    sub = rest[1] if len(rest) > 1 else "status"
+                    by = ctx.actor or "cli"
+                    try:
+                        if sub == "status":
+                            st = _pitr.status(_svc, me, ctx, need(0))
+                            w = st.get("window") or {}
+                            emit(st, f"{rest[0]}: point-in-time recovery " + (
+                                f"on, keeps {st['keep_days']} days; restore reaches {w.get('from')} .. {w.get('to')} "
+                                f"({w.get('bases')} base backups, {w.get('segments')} WAL segments, "
+                                f"{pctl.fmt_bytes(w.get('bytes') or 0)})" if st["on"] else f"off (pctl service pitr {rest[0]} on)")
+                                 + "".join(f"\n[{x['severity']}] {x['title']}: {x['observations'][0]}" for x in st.get("findings") or []))
+                        elif sub in ("on", "off", "base", "restore", "drop"):
+                            with pctl.locked(ctx, f"service-{need(0)}"):
+                                if sub == "on":
+                                    emit(_pitr.enable(_svc, me, ctx, rest[0], args.keep_days or _pitr.DEFAULT_KEEP_DAYS, who=by))
+                                elif sub == "off":
+                                    emit(_pitr.disable(_svc, me, ctx, rest[0], who=by))
+                                elif sub == "base":
+                                    emit(_pitr.base_backup(_svc, me, ctx, rest[0]))
+                                elif sub == "drop":
+                                    emit(_pitr.drop(_svc, me, ctx, rest[0], need(2), args.confirm or "", who=by))
+                                else:
+                                    if not args.to:
+                                        raise pctl.PctlError(f"usage: pctl service pitr {rest[0]} restore --to 2026-12-11T20:15:00Z "
+                                                             "[--database DB [--replace --confirm DB]] [--keep]")
+                                    r = _pitr.restore(_svc, me, ctx, rest[0], args.to, args.database, args.replace,
+                                                      args.confirm or "", args.keep, who=by)
+                                    emit(r, f"recovered {rest[0]} as of {r['target']} (base {r['base']}, last transaction "
+                                            f"{r.get('replayed_until')}, {r['seconds_to_recover']} s): " +
+                                         ", ".join(f"{d} {v['tables']} tables/{v['rows']} rows" for d, v in r["databases"].items()) +
+                                         (f"\n{r['copy']['note']}" if r.get("copy") else
+                                          "\nnothing in the live service changed; add --database DB to copy one back"))
+                        else:
+                            raise pctl.PctlError("pctl service pitr NAME [status|on|off|base|restore|drop COPY]")
+                    except _pitr.PitrError as e:
+                        raise pctl.PctlError(str(e)) from e
                 elif a == "reset":
                     with pctl.locked(ctx, f"service-{need(0)}"):
                         emit(_svc.reset(me, ctx, rest[0], args.confirm or "", who=ctx.actor or "cli"))
@@ -1036,7 +1163,12 @@ def main(argv: list[str] | None = None) -> int:
             res = pctl.audit(ctx, emit=role == "admin")
             if role == "admin":
                 with contextlib.suppress(Exception):    # serious findings reach the owner (pctl notify), once a day each
-                    pctl.alert_findings(ctx, pctl.doctor_findings(ctx))
+                    found = pctl.doctor_findings(ctx)
+                    pctl.alert_findings(ctx, found)
+                    counts = {}
+                    for f in found:                      # the metrics export reads these counts (openmetrics.py)
+                        counts[f.get("severity", "info")] = counts.get(f.get("severity", "info"), 0) + 1
+                    pctl.write_atomic(ctx.state / "doctor-counts.json", json.dumps({"ts": pctl.now(), "counts": counts}))
             if pctl.can_read_firewall():                 # the Bridge reads this result; it cannot read the firewall itself
                 with contextlib.suppress(OSError):
                     pctl.write_atomic(ctx.run / "cache" / "audit.json", json.dumps(res, default=str))
@@ -1082,6 +1214,68 @@ def main(argv: list[str] | None = None) -> int:
             import cryptoposture
             d = pctl.crypto_posture(ctx)
             emit(d, cryptoposture.human(d))
+        elif c == "canary":
+            import canary
+            w = args.words
+            try:
+                if args.action == "status":
+                    rows = canary.status(pctl, ctx, w[0] if w else None)
+                    emit(rows, canary.human(rows))
+                else:
+                    if len(w) != 2:
+                        raise pctl.PctlError(f"pctl canary {args.action} APP ENV")
+                    pctl.validate_target(w[0], w[1])
+                    ctx.actor = who
+                    with pctl.locked(ctx):
+                        st = canary.load(pctl, ctx, w[0], w[1])
+                        if not st:
+                            raise pctl.PctlError(f"{w[0]}/{w[1]}: no canary is running")
+                        if args.action == "abort":
+                            emit(canary.abort(pctl, ctx, w[0], w[1], args.reason or f"stopped by {who}", by=who))
+                        else:
+                            ev = canary.evidence(pctl, ctx, w[0], w[1], st)
+                            emit({"promoted": st["release"], "result": canary.advance(pctl, ctx, w[0], w[1], st, ev, by=who, forced=True)})
+            except canary.CanaryError as e:
+                raise pctl.PctlError(str(e)) from None
+        elif c == "docker-guard":
+            import dockerguard
+            if args.action == "serve":
+                return dockerguard.serve(idle=args.idle, state_dir=ctx.state)
+            st = {"installed": dockerguard.installed(), "socket": dockerguard.GUARD_SOCKET,
+                  "docker_host": os.environ.get("DOCKER_HOST", ""), **dockerguard.stats(ctx.state),
+                  "bind_roots": list(dockerguard.Policy.for_host().bind_roots)}
+            emit(st, f"Docker guard: {'installed' if st['installed'] else 'NOT installed'} ({st['socket']})\n"
+                     f"refused so far: {st.get('refused_total', 0)}\n" +
+                     "\n".join(f"  {pctl.iso(r['t']) if hasattr(pctl, 'iso') else r['t']}  {r['method']} {r['path']}: {r['reason']}"
+                               for r in st.get("recent", [])[-10:]))
+        elif c == "hostctl":
+            import hostctl
+            return hostctl.serve(idle=args.idle)
+        elif c == "jobs":
+            import jobs
+            w = args.words
+            try:
+                if args.action == "list":
+                    rows = jobs.status(pctl, ctx, w[0] if w else None)
+                    emit(rows, jobs.human(rows))
+                elif args.action == "tick":
+                    emit(jobs.tick(pctl, ctx))
+                else:
+                    if len(w) != 3:
+                        raise pctl.PctlError(f"pctl jobs {args.action} APP ENV JOB")
+                    pctl.validate_target(w[0], w[1])
+                    if args.action == "history":
+                        emit(jobs.history(pctl, ctx, w[0], w[1], w[2], args.n))
+                    else:
+                        trigger = args.trigger if args.action == "exec" else f"manual:{who}"
+                        rec = jobs.execute(pctl, ctx, w[0], w[1], w[2], slot=args.slot, trigger=trigger)
+                        emit(rec, f"{w[0]}/{w[1]}/{w[2]}: {rec['result']}" +
+                             (f" (exit {rec.get('exit')}, {rec.get('seconds')} s)" if "exit" in rec else f": {rec.get('why', '')}")
+                             + (f"\n{rec['output']}" if rec.get("output") else ""))
+                        if rec["result"] not in ("ok",):
+                            return 1
+            except jobs.JobError as e:
+                raise pctl.PctlError(str(e)) from None
         elif c == "report":
             r = pctl.environment_report(ctx)
             emit(r, json.dumps(r, indent=1))                  # meant to be pasted into an issue as it is
@@ -1250,6 +1444,80 @@ def main(argv: list[str] | None = None) -> int:
                                                              "\n\nwrite the files: add --out DIR, then commit them"))
             except ci.ImportError_ as e:
                 raise pctl.PctlError(str(e)) from e
+        elif c == "standby":
+            import services as _svc
+            import standby as sb
+            try:
+                a = args.action
+                if a == "status":
+                    prim = sb.primary_status(pctl, ctx)
+                    here = sb.standby_status(_svc, pctl, ctx) if sb.INCOMING.is_dir() else None
+                    lines = []
+                    if prim.get("paired"):
+                        lines.append(f"primary: ships to {prim['host']}:{prim['port']}")
+                        lines += [f"  {k:30} {'ok ' if v['ok'] else 'FAILED'} {v['age']} s ago" for k, v in prim["streams"].items()]
+                        lines += [f"  [{x['severity']}] {x['title']}" for x in prim["findings"]]
+                    if here:
+                        hb = here["heartbeat"] or {}
+                        lines.append(f"standby: primary heard from {hb.get('age')} s ago (version {hb.get('version')})")
+                        lines += [f"  {k}: {'replaying' if v.get('in_recovery') else 'NOT replaying'}, until {v.get('replayed_until')}"
+                                  for k, v in here["services"].items()]
+                        lines += [f"  volume {v}" for v in here["volumes"]] + [f"  not covered: {x}" for x in here["not_covered"]]
+                    emit({"primary": prim, "standby": here}, "\n".join(lines) or
+                         "no standby: on this server `pctl standby pair HOST`, on the standby `pctl standby accept`")
+                elif a == "pair":
+                    if not args.host:
+                        raise pctl.PctlError("usage: pctl standby pair HOST [--port 22]")
+                    r = sb.pair(pctl, ctx, args.host, args.port)
+                    emit(r, f"paired with {r['host']}:{r['port']} (host key {r['host_key_fingerprint']})\n"
+                            f"on the standby run:\n  {r['on_the_standby']}\nand check: {r['compare']}")
+                elif a == "accept":
+                    r = sb.accept(pctl, args.primary_key or "", args.from_addr or "")
+                    emit(r, f"accepting from {r['from']} into {r['incoming']} (this host key: {r['host_key_fingerprint']})\n{r['next']}")
+                elif a == "ship":
+                    with pctl.locked(ctx, "standby-ship"):
+                        r = sb.ship(pctl, ctx, force=args.force)
+                    emit(r, f"shipped {', '.join(r['shipped']) or 'nothing due'}" + (f"; FAILED {', '.join(r['failed'])}" if r["failed"] else "")
+                         + ("" if r["heartbeat"] else "; heartbeat FAILED"))
+                elif a == "warm":
+                    with pctl.locked(ctx, "standby-warm"):
+                        r = sb.warm(_svc, pctl, ctx)
+                    emit(r, "\n".join(f"{k}: {v['state']}" + (f", until {v.get('replayed_until')}" if v.get("replayed_until") else "")
+                                      for k, v in r.items()) or "nothing to keep warm yet")
+                else:
+                    if args.plan:
+                        r = sb.plan_promote(_svc, pctl, ctx, force=args.force)
+                        emit(r, "\n".join([f"heartbeat {r['heartbeat_age']} s ago"] + [f"  - {x}" for x in r["steps"]] +
+                                          [f"BLOCKED: {x}" for x in r["blockers"]] + [f"not covered: {x}" for x in r["not_covered"]]))
+                    else:
+                        with pctl.locked(ctx):
+                            r = sb.promote(_svc, pctl, ctx, args.confirm or "", force=args.force, who=who)
+                        emit(r, "\n".join(r["steps"] + ["next:"] + [f"  {x}" for x in r["next"]]))
+            except sb.StandbyError as e:
+                raise pctl.PctlError(str(e)) from e
+        elif c == "env":
+            import envclone
+            kw = {"hosts": args.hosts, "private": not args.public, "secrets": args.secrets, "data": args.data}
+            try:
+                pr = envclone.propose(pctl, ctx, args.app, args.source, args.target, **kw)
+                if args.apply:
+                    if pr["mode"] != "local-commit":
+                        raise envclone.CloneError("this server does not sign the state repository: commit the files "
+                                                  "shown without --apply and sign the commit")
+                    r = envclone.apply(pctl, ctx, args.app, args.source, args.target, pr["base"], who, **kw)
+                    emit(r, f"{args.app}/{args.target}: committed {r['commit'][:12]}, reconcile deploys it now "
+                            f"({', '.join(r['hosts']) or 'no host name'})")
+                else:
+                    risks = [f"[{r['level']}] {r['text']}" for r in pr["risks"]]
+                    errs = [f"refused: {e}" for e in pr["validation"]["errors"]]
+                    sz = pr["sizes"]
+                    moved = [f"copy {k}: {pctl.fmt_bytes(v)}" for k, v in {**sz["volumes"], **sz["databases"]}.items()]
+                    emit(envclone.public(pr), "\n".join(errs + risks + moved + [pr["diff"].rstrip()] +
+                         [f"files: {', '.join(pr['files'])}",
+                          "next: add --apply" if pr["mode"] == "local-commit" else
+                          "next: commit these files to the state repository and sign the commit"]))
+            except envclone.CloneError as e:
+                raise pctl.PctlError(str(e)) from e
         elif c == "repo":
             repo_command(args, ctx, role, emit)
         elif c == "users":
@@ -1374,8 +1642,14 @@ def main(argv: list[str] | None = None) -> int:
                     res = pctl.backup_restore_test(ctx)
                     emit(res)
                     return 0 if res["ok"] else 1
+        elif c == "metrics" and args.action == "export":
+            import openmetrics
+            sys.stdout.write(openmetrics.build(pctl, ctx))
         elif c == "metrics":
             rows = pctl.metrics_collect(ctx)
+            with contextlib.suppress(Exception):    # the Prometheus snapshot (openmetrics.py): /run/paas-metrics/paas.prom
+                import openmetrics
+                openmetrics.write(pctl, ctx)
             with contextlib.suppress(Exception):    # outside-in watch rides on the metrics timer (every 10 min)
                 pctl.external_watch(ctx)
             with contextlib.suppress(Exception):    # so does network intelligence (firewall, exposure, egress)

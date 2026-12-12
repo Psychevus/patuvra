@@ -192,6 +192,30 @@ class ContainerIsolation(unittest.TestCase):
                 with self.assertRaises(bd.BuildError):
                     bd.buildkit_image(self.ctx(t, build_container_image=bad))
 
+    def test_every_docker_call_of_the_build_container_bypasses_the_guard(self):
+        """The build container's options are outside the Docker guard's floor (release gate 0.18.0 r1: "MaskedPaths may
+        not be changed"): the build run itself, not only the helper calls, must talk to dockerd directly."""
+        import dockerguard
+        seen = []
+
+        def fake_run(args, **kw):
+            seen.append((args[:2], (kw.get("env") or {}).get("DOCKER_HOST")))
+            return subprocess.CompletedProcess(args, 0, "", "")
+        with tempfile.TemporaryDirectory() as t:
+            ctx = self.ctx(t)
+            P = bd.Paths(ctx)
+            log = open(Path(t) / "log", "wb+")
+            old = bd.subprocess.run
+            bd.subprocess.run = fake_run
+            try:
+                bd._ctr_run(ctx, P, "shop", bd.buildkit_image(ctx), "apparmor=paas-build", "true",
+                            stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, log=log, timeout=60)
+            finally:
+                bd.subprocess.run = old
+                log.close()
+        self.assertIn((["docker", "run"], f"unix://{dockerguard.UPSTREAM}"), seen)
+        self.assertTrue(seen and all(h == f"unix://{dockerguard.UPSTREAM}" for _, h in seen), seen)
+
     def test_container_is_unprivileged_read_only_and_on_its_own_network(self):
         with tempfile.TemporaryDirectory() as t:
             ctx = self.ctx(t)

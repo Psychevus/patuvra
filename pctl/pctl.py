@@ -34,7 +34,7 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.17.0"
+VERSION = "0.18.0"
 RENDER_VERSION = 2  # bump when override rendering changes semantics (2: init, stop_grace_period, 12-hex projects)
 CONF_PATH = Path(os.environ.get("PAAS_CONF", "/etc/paas/platform.toml"))
 
@@ -837,8 +837,10 @@ def check_policy(ctx: Ctx, app: str, paas: dict, envc: dict, compose: dict) -> l
     _bounded(v, "cpus", envc["cpus"], MIN_CPUS, float(pol["max_cpus"]))
     for key, (lo, hi) in BOUNDS.items():
         _bounded(v, key, envc[key], lo, hi)
-    if envc["strategy"] not in ("blue-green", "recreate"):
+    if envc["strategy"] not in ("blue-green", "recreate", "canary"):
         v.append(f"unknown strategy {envc['strategy']!r}")
+    import canary as _canary
+    v += _canary.violations(envc)
     if envc.get("compat") is not None and envc.get("compat") not in COMPAT:
         v.append(f"compat must be one of {', '.join(COMPAT)}, not {envc['compat']!r}")
     if envc.get("egress", "open") not in ("open", "none"):
@@ -856,7 +858,7 @@ def check_policy(ctx: Ctx, app: str, paas: dict, envc: dict, compose: dict) -> l
         img = str(s.get("image", "")).split("@")[0].rsplit("/", 1)[-1].split(":")[0]
         named = [m.split(":")[0] for m in (s.get("volumes") or []) if isinstance(m, str) and not m.startswith(("/", ".")) and ":" in m] + \
                 [m.get("source") for m in (s.get("volumes") or []) if isinstance(m, dict) and m.get("type") == "volume" and m.get("source")]
-        if envc["strategy"] == "blue-green" and named and STATEFUL_IMAGE_RE.match(img):
+        if envc["strategy"] in ("blue-green", "canary") and named and STATEFUL_IMAGE_RE.match(img):
             v.append(f"service {name}: {img} keeps data in volume {named[0]!r}; during a blue/green switch two "
                      f"copies would run on the same data (corruption). Use strategy = \"recreate\" for this app, or a managed "
                      f"database (Neon/Supabase in Integrations)")
@@ -879,6 +881,7 @@ def check_policy(ctx: Ctx, app: str, paas: dict, envc: dict, compose: dict) -> l
             v.append(f"host {h!r} is reserved for the platform")
     if "private" in envc and not isinstance(envc["private"], bool):
         v.append("private must be true or false")
+    v += replicas_violations(envc, compose, paas)
     sec = envc.get("secrets")
     if sec and not envc.get("preview") and sec != f"secrets.{envc.get('_env', '')}.env.age":
         v.append(f"secrets file must be named 'secrets.<env>.env.age' in the app directory (got {sec!r})")
@@ -902,8 +905,42 @@ def secrets_env_violations(m) -> list[str]:
     return out
 
 
+MAX_REPLICAS = 8
+
+
+def replicas(envc: dict) -> int:
+    """How many copies of the routed service run (paas.toml `replicas`, default 1). Not in ENV_DEFAULTS: apps that do
+    not set it keep their release ids."""
+    n = envc.get("replicas", 1)
+    return n if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= MAX_REPLICAS else 1
+
+
+def replicas_violations(envc: dict, compose: dict | None = None, paas: dict | None = None) -> list[str]:
+    if "replicas" not in envc:
+        return []
+    n = envc["replicas"]
+    if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= MAX_REPLICAS:
+        return [f"replicas must be a whole number from 1 to {MAX_REPLICAS}"]
+    if n > 1 and envc.get("preview"):
+        return ["replicas: a preview runs one copy"]
+    if n > 1 and envc.get("strategy") == "recreate":
+        return ["replicas with strategy = \"recreate\": copies of an app that keeps its data in a volume would write "
+                "it at the same time; use blue-green (the default) or one copy"]
+    route = (paas or {}).get("route_service")
+    vols = ((compose or {}).get("services") or {}).get(route, {}).get("volumes") if route else None
+    if n > 1 and vols:
+        return [f"replicas: {route} mounts a volume, which the copies would share and write at once; keep data in a "
+                "bound database, or run one copy"]
+    return []
+
+
+def expected_containers(spec: dict) -> int:
+    """Containers a release runs: one per service, and every copy of the routed service."""
+    return max(1, len((spec.get("compose") or {}).get("services") or {})) + replicas(spec.get("env_config") or {}) - 1
+
+
 def services_memory(compose: dict, envc: dict) -> int:
-    return parse_size(envc["memory"]) * max(1, len(compose.get("services", {})))
+    return parse_size(envc["memory"]) * (max(1, len(compose.get("services", {}))) + replicas(envc) - 1)
 
 
 # ------------------------------------------------------------------ release model
@@ -971,6 +1008,23 @@ def host_dir_paths(ctx: Ctx) -> list[str]:
     return sorted(set(out))
 
 
+def seed_source(paas: dict, envc: dict, env: str, preview: bool) -> tuple[str | None, list[str]]:
+    """[env.<env>] seed = "<other env>": the environment's new databases and volumes start as copies of that
+    environment's (once, when they are created; never over existing data). Taken out of the environment config."""
+    seed = envc.pop("seed", None)
+    if seed is None:
+        return None, []
+    if preview:
+        return None, ["seed: a preview starts from [env.preview.bindings.NAME] seed, not from an environment key"]
+    if not isinstance(seed, str) or not ENV_RE.match(seed) or seed == "preview":
+        return None, [f"seed must name another environment of this app, not {seed!r}"]
+    if seed == env:
+        return None, ["seed names this environment itself"]
+    if seed not in (paas.get("env") or {}):
+        return None, [f"seed: this app has no environment {seed!r}"]
+    return seed, []
+
+
 def build_spec(ctx: Ctx, app: str, env: str, *, repo: Path | None = None) -> dict:
     """Resolve desired state for app/env from the repo into a self-contained spec."""
     repo = repo or ctx.repo
@@ -1000,11 +1054,24 @@ def build_spec(ctx: Ctx, app: str, env: str, *, repo: Path | None = None) -> dic
         meta["watch_path"] = paas["watch_path"]
     meta["backup_volumes"] = paas.get("backup", {}).get("volumes", [])
     import services as _svc
+    env_seed, seed_violations = seed_source(paas, envc, env, bool(preview))
+    if env_seed:        # only when declared: releases of environments without it keep their ids
+        meta["seed"] = env_seed
     raw_bindings, bind_violations = _svc.effective_bindings(paas, envc)
-    bindings, more = _svc.parse_bindings(raw_bindings, app, env, bool(preview))
+    bind_violations += seed_violations
+    bindings, more = _svc.parse_bindings(raw_bindings, app, env, bool(preview), env_seed=env_seed)
     bind_violations += more
     if bindings:        # only when declared: existing releases keep their ids (no needless redeploys)
         meta["bindings"] = bindings
+    import jobs as _jobs
+    env_jobs, job_violations = _jobs.check(paas, compose, env) if not preview else ({}, [])
+    bind_violations += job_violations
+    if env_jobs:        # only when declared, like bindings: releases without jobs keep their ids
+        meta["jobs"] = env_jobs
+    release_step, step_violations = _jobs.check_release(paas, compose, env, bool(preview))
+    bind_violations += step_violations
+    if release_step:    # only when declared
+        meta["release_step"] = release_step
     mounts, dir_violations = host_dir_mounts(ctx, app, env, envc)
     bind_violations += dir_violations
     if mounts:          # resolved here, so a changed grant (path, rw/ro) is a new release
@@ -1061,6 +1128,8 @@ def render_override(ctx: Ctx, spec: dict) -> dict:
             o["secrets"] = [{"source": k, "target": k} for k in secret_keys]
         if name == meta["route_service"] and meta.get("host_dirs"):
             o["volumes"] = [dict(m) for m in meta["host_dirs"]]   # granted host directories (host_dir_mounts)
+        if name == meta["route_service"] and replicas(envc) > 1:
+            o["scale"] = replicas(envc)                         # every `compose up` (deploy, restore, boot) runs N
         for sname in sorted({b["service"] for b in (meta.get("bindings") or {}).values()}):
             o["networks"][f"paas_svc_{sname}"] = {}          # the service's internal network: no egress, no host port
         hosts = bound_plane_hosts(ctx, meta)
@@ -1190,7 +1259,13 @@ def compat_environment(spec: dict) -> dict:
 
 
 def upstream_for(spec: dict) -> str:
-    return f"{spec['project']}-{spec['meta']['route_service']}-1:{spec['meta']['port']}"
+    """The routed containers, comma-separated when the environment runs replicas (upstreams())."""
+    n = replicas(spec.get("env_config") or {})
+    return ",".join(f"{spec['project']}-{spec['meta']['route_service']}-{i}:{spec['meta']['port']}" for i in range(1, n + 1))
+
+
+def upstreams(up: str) -> list[str]:
+    return [u for u in str(up or "").split(",") if u]
 
 
 def is_private(envc: dict) -> bool:
@@ -1270,7 +1345,7 @@ def materialize_secrets(ctx: Ctx, spec: dict) -> list[str]:
         spec["_binding_env"] = {env_name: values[key] for env_name, key in wanted.items()}
     if bindings:
         import services as _svc
-        files, envs = _svc.binding_secrets(sys.modules[__name__], ctx, bindings)
+        files, envs = _svc.binding_secrets(_SELF, ctx, bindings)
         values.update(files)
         spec["_binding_env"] = {**(spec.get("_binding_env") or {}), **envs}
         _KNOWN_SECRETS.update(v for v in list(files.values()) + list(envs.values()) if v)
@@ -1314,7 +1389,7 @@ def secrets_restore(ctx: Ctx) -> dict:
         if svc.get("kind") == "supabase":
             try:
                 import supabase as _sb
-                _sb.materialize(_svc, sys.modules[__name__], ctx, svc)
+                _sb.materialize(_svc, _SELF, ctx, svc)
                 done.append(f"service {svc['name']}")
             except Exception as e:  # noqa: BLE001
                 failed.append(f"service {svc['name']}: {e}")
@@ -1340,12 +1415,16 @@ def inspect(ids: list[str]) -> list[dict]:
     return json.loads(run(["docker", "inspect", *ids]).stdout)
 
 
-def containers(label_filters: list[str], all_: bool = True) -> list[dict]:
+def containers(label_filters: list[str], all_: bool = True, jobs: bool = False) -> list[dict]:
+    """Containers with these labels. A scheduled job's container (label paas.job, jobs.py) carries its release's
+    labels too, but it is not one of the release's services: it is left out unless jobs=True, so health, counts,
+    revival and drift only ever look at the services."""
     cmd = ["docker", "ps", "-q", "--no-trunc"] + (["-a"] if all_ else [])
     for f in label_filters:
         cmd += ["--filter", f"label={f}"]
     ids = run(cmd).stdout.split()
-    return inspect(ids)
+    out = inspect(ids)
+    return out if jobs else [c for c in out if "paas.job" not in ((c.get("Config") or {}).get("Labels") or {})]
 
 
 def _check_owner(kind: str, name: str, existing: dict, labels: dict) -> None:
@@ -1372,16 +1451,101 @@ def ensure_network(ctx: Ctx, name: str, labels: dict, internal: bool = False) ->
             run(["docker", "network", "connect", name, proxy])
 
 
-def ensure_volume(name: str, labels: dict) -> None:
+UNIT_PEAKS = "footprint/unit-peaks.json"
+
+
+def own_unit_cgroup(proc_cgroup: str | None = None) -> tuple[str, str] | None:
+    """(unit, cgroup path) when this process runs in one of the platform's own service units (a timer's run)."""
+    text = proc_cgroup
+    if text is None:
+        with contextlib.suppress(OSError):
+            text = Path("/proc/self/cgroup").read_text()
+    for line in (text or "").splitlines():
+        if line.startswith("0::/"):
+            path = line[3:].strip()
+            unit = path.rsplit("/", 1)[-1]
+            if re.fullmatch(r"paas-[a-z0-9-]{1,60}\.service", unit):
+                return unit[:-8], path
+    return None
+
+
+def record_unit_peak(ctx: "Ctx", proc_cgroup: str | None = None, root: str = "/sys/fs/cgroup") -> dict | None:
+    """At the end of a timer's run: the peak memory of its whole unit so far (cgroup v2 memory.peak, every process of
+    the run, children such as restic included), kept per unit for the footprint evidence. systemd forgets a oneshot
+    unit's accounting when it stops, and only newer versions log it (review R4-5)."""
+    own = own_unit_cgroup(proc_cgroup)
+    if not own:
+        return None
+    unit, path = own
+    try:
+        peak = int(Path(root, path.lstrip("/"), "memory.peak").read_text().split()[0])
+    except (OSError, ValueError, IndexError):
+        return None
+    f = ctx.state / UNIT_PEAKS
+    data = read_json(f, {}) or {}
+    prev = data.get(unit) or {}
+    data[unit] = {"last_mb": round(peak / 1048576, 1), "ts": iso(),
+                  "max_mb": round(max(peak / 1048576, float(prev.get("max_mb") or 0)), 1)}
+    with contextlib.suppress(OSError):
+        f.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(f, json.dumps(data, indent=1, sort_keys=True))
+    return data[unit]
+
+
+def ensure_volume(name: str, labels: dict) -> bool:
+    """True when the volume was created now (empty), False when it already existed for the same app environment."""
     p = run(["docker", "volume", "inspect", name], check=False)
     if p.returncode != 0:
         cmd = ["docker", "volume", "create"]
         for k, v in labels.items():
             cmd += ["--label", f"{k}={v}"]
         run(cmd + [name])
-    else:
-        owner = {k: v for k, v in labels.items() if k in ("paas.app", "paas.env")}
-        _check_owner("volume", name, json.loads(p.stdout)[0], owner)
+        return True
+    owner = {k: v for k, v in labels.items() if k in ("paas.app", "paas.env")}
+    _check_owner("volume", name, json.loads(p.stdout)[0], owner)
+    return False
+
+
+def tree_bytes(root: str) -> int:
+    """Disk space a directory tree takes (allocated blocks, symlinks not followed, one file system)."""
+    total, dev = 0, os.lstat(root).st_dev
+    for base, dirs, files in os.walk(root):
+        for n in dirs + files:
+            with contextlib.suppress(OSError):
+                st = os.lstat(os.path.join(base, n))
+                if st.st_dev != dev:
+                    continue
+                total += st.st_blocks * 512
+        dirs[:] = [d for d in dirs if not os.path.islink(os.path.join(base, d))]
+    return total
+
+
+def seed_volume(app: str, src_env: str, env: str, vname: str) -> dict | None:
+    """Fill a volume that was created just now with a copy of the same volume of another environment of the same app
+    (`seed = "<env>"`, docs/environments.md). Only ever an empty, fresh volume: the caller creates it in this deploy.
+    Files are copied while the source runs (a database kept in a volume belongs in a managed service). Nothing to copy
+    from: None. A failed copy removes the half-filled volume, so the next deploy starts again."""
+    src, dst = vol_name(app, src_env, vname), vol_name(app, env, vname)
+    p = run(["docker", "volume", "inspect", src], check=False)
+    if p.returncode != 0:
+        return None
+    sinfo = json.loads(p.stdout)[0]
+    _check_owner("volume", src, sinfo, {"paas.app": app, "paas.env": src_env})
+    dinfo = json.loads(run(["docker", "volume", "inspect", dst]).stdout)[0]
+    _check_owner("volume", dst, dinfo, {"paas.app": app, "paas.env": env})
+    smp, dmp = sinfo["Mountpoint"], dinfo["Mountpoint"]
+    if os.listdir(dmp):
+        raise PctlError(f"seed: volume {dst} is not empty; a seed only fills a new volume")
+    t0, size = now(), tree_bytes(smp)
+    free = shutil.disk_usage(dmp).free
+    if size > free * 0.8:
+        raise PctlError(f"seed: copying {vname} needs {fmt_bytes(size)}, only {fmt_bytes(free)} is free")
+    try:
+        run(["cp", "-a", "-x", "--reflink=auto", "--", f"{smp}/.", f"{dmp}/"], timeout=3600)
+    except Exception:
+        run(["docker", "volume", "rm", "-f", dst], check=False)
+        raise
+    return {"volume": vname, "from": src_env, "bytes": size, "seconds": round(now() - t0, 1)}
 
 
 def container_running(name: str) -> bool:
@@ -1624,12 +1788,24 @@ def render_caddy(ctx: Ctx, routes: dict, live: bool = False) -> dict:
     # another app names exactly
     for key in sorted(routes, key=lambda k: (any(str(h).startswith("*.") for h in routes[k].get("hosts") or []), k)):
         r = routes[key]
-        if live:
+        n_up = len(upstreams(r["upstream"]))
+        if live and n_up > 1:            # replicas: one file per copy, so a switch still never reloads the edge
+            f = f"{LIVE_MOUNT}/{live_name(key)}"
+            pre = [{"handler": "vars", "paas_rel": "{file." + f + ".rel}",
+                    **{f"paas_up{i}": "{file." + f + f".up{i}" + "}" for i in range(1, n_up + 1)}}]
+            dials, rel = [f"{{http.vars.paas_up{i}}}" for i in range(1, n_up + 1)], "{http.vars.paas_rel}"
+        elif live:
             f = f"{LIVE_MOUNT}/{live_name(key)}"
             pre = [{"handler": "vars", "paas_up": "{file." + f + ".up}", "paas_rel": "{file." + f + ".rel}"}]
-            dial, rel = "{http.vars.paas_up}", "{http.vars.paas_rel}"
+            dials, rel = ["{http.vars.paas_up}"], "{http.vars.paas_rel}"
         else:
-            pre, dial, rel = [], r["upstream"], r["release"]
+            pre, dials, rel = [], upstreams(r["upstream"]), r["release"]
+        if r.get("canary") and not r.get("gate"):      # a weighted, sticky split between two releases (canary.py)
+            import canary as _canary
+            http_routes.extend(_canary.caddy_routes(r, sorted(r["hosts"]), {"response": {
+                "set": {"X-Paas-Release": [r["release"]]},
+                "replace": {"Cache-Control": [{"search_regexp": BROWSER_SWR_RE, "replace": BROWSER_REVALIDATE}]}}}))
+            continue
         gate = r.get("gate")
         if gate is not None and not PREVIEW_PASS_RE.match(str(gate)):
             raise PctlError(f"{key}: malformed preview pass")    # never render a gate that any value could open
@@ -1639,8 +1815,11 @@ def render_caddy(ctx: Ctx, routes: dict, live: bool = False) -> dict:
             "match": [{"host": sorted(r["hosts"]), **({"header": {"Cookie": [f"*{PREVIEW_COOKIE}={gate}*"]}} if gate else {})}],
             "handle": pre + [{
                 "handler": "reverse_proxy",
-                "upstreams": [{"dial": dial}],
-                "load_balancing": {"try_duration": "5s", "try_interval": "250ms"},
+                "upstreams": [{"dial": d} for d in dials],
+                "load_balancing": {"try_duration": "5s", "try_interval": "250ms",
+                                   **({"selection_policy": {"policy": "least_conn"}} if len(dials) > 1 else {})},
+                # replicas: a copy that refuses connections (restarting, OOM) is skipped for 10 s
+                **({"health_checks": {"passive": {"fail_duration": "10s", "max_fails": 1}}} if len(dials) > 1 else {}),
                 # route-set changes still reload the whole config; without this Caddy closes all
                 # WebSocket/streaming connections of *all* apps on each reload
                 "stream_close_delay": "5m",
@@ -1723,7 +1902,7 @@ def _write_live(ctx: Ctx, routes: dict) -> list[str]:
     for key in sorted(routes):
         name = live_name(key)
         names.append(name)
-        for ext, value in (("rel", routes[key]["release"]), ("up", routes[key]["upstream"])):
+        for ext, value in live_values(routes[key]):
             path = d / f"{name}.{ext}"
             try:
                 if path.read_text() == value:
@@ -1732,6 +1911,14 @@ def _write_live(ctx: Ctx, routes: dict) -> list[str]:
                 pass
             write_atomic(path, value, mode=0o644)
     return names
+
+
+def live_values(route: dict) -> list[tuple[str, str]]:
+    """The live files of a route, in the order they are written: the release label first, then the upstreams (all
+    of them in .up; with replicas also one per copy, .up1 .. .upN, which the edge dials)."""
+    ups = upstreams(route["upstream"])
+    return [("rel", route["release"]), *([(f"up{i}", u) for i, u in enumerate(ups, 1)] if len(ups) > 1 else []),
+            ("up", route["upstream"])]
 
 
 def apply_routes(ctx: Ctx, routes: dict) -> None:
@@ -1807,7 +1994,13 @@ def publish_planes(ctx: Ctx) -> list[str]:
     return done
 
 
-def probe(ctx: Ctx, host: str, path: str, timeout: float = 5, gate: str | None = None) -> tuple[int, str]:
+def probe_canary(ctx: Ctx, host: str, path: str, timeout: float = 5) -> tuple[int, str]:
+    """GET through the edge as a browser that opted into the canary (canary.py)."""
+    return probe(ctx, host, path, timeout, cookie="paas_canary=always")
+
+
+def probe(ctx: Ctx, host: str, path: str, timeout: float = 5, gate: str | None = None,
+          cookie: str | None = None) -> tuple[int, str]:
     """GET path through the edge as host; (status, X-Paas-Release). A preview's edge answers 401 to anything without
     its pass (render_caddy), so the platform's own checks of a preview carry it, like the browser Bridge opened.
     The release header is read from error answers too: an app whose "/" answers 400 or 404 (a media server, an
@@ -1816,6 +2009,8 @@ def probe(ctx: Ctx, host: str, path: str, timeout: float = 5, gate: str | None =
     headers = {"Host": host}
     if gate:
         headers["Cookie"] = f"{PREVIEW_COOKIE}={gate}"
+    elif cookie:
+        headers["Cookie"] = cookie
     req = urllib.request.Request(url, headers=headers)
     try:
         with urllib.request.urlopen(req, timeout=timeout) as r:
@@ -1876,6 +2071,13 @@ def committed_memory(ctx: Ctx, exclude: tuple[str, str] | None = None) -> int:
         spec = read_json(ctx.release_dir(app, env, act["release"]) / "spec.json")
         if spec:
             total += services_memory(spec["compose"], spec["env_config"])
+    import canary as _canary                     # a canary runs beside its previous release
+    for app, env, st in (_canary.all_running(_SELF, ctx) if ctx is not None else []):
+        if exclude and (app, env) == exclude:
+            continue
+        spec = read_json(ctx.release_dir(app, env, st["release"]) / "spec.json")
+        if spec:
+            total += services_memory(spec["compose"], spec["env_config"])
     return total
 
 
@@ -1884,7 +2086,7 @@ def capacity_check(ctx: Ctx, spec: dict, active_spec: dict | None) -> dict:
     others = committed_memory(ctx, exclude=(spec["app"], spec["env"]))
     new = services_memory(spec["compose"], spec["env_config"])
     old = services_memory(active_spec["compose"], active_spec["env_config"]) if active_spec else 0
-    transient = others + new + (old if spec["env_config"]["strategy"] == "blue-green" else 0)
+    transient = others + new + (old if spec["env_config"]["strategy"] in ("blue-green", "canary") else 0)
     steady = others + new
     ok = transient <= budget
     reason = "" if ok else f"memory admission denied: peak {fmt_bytes(transient)} > budget {fmt_bytes(budget)}"
@@ -2003,7 +2205,8 @@ def routes_from_state(ctx: Ctx, override: dict | None = None) -> dict:
             routes.pop(key, None)
         else:
             routes[key] = r
-    return with_addresses(ctx, routes)
+    import canary as _canary                     # an environment in a canary serves both releases
+    return _canary.overlay(_SELF, ctx, with_addresses(ctx, routes))
 
 
 IPV4_DIAL_RE = re.compile(r"^\d{1,3}(\.\d{1,3}){3}:\d{1,5}$")
@@ -2020,8 +2223,8 @@ def with_addresses(ctx: Ctx, routes: dict) -> dict:
     file is kept if it belongs to the same release; a container with no address yet keeps its name."""
     if not routes:
         return routes
-    names = {key: r["upstream"].rsplit(":", 1)[0] for key, r in routes.items() if "upstream" in r}
-    p = run(["docker", "inspect", "-f", "{{.Name}} {{json .NetworkSettings.Networks}}", *sorted(set(names.values()))],
+    names = {u.rsplit(":", 1)[0] for r in routes.values() if "upstream" in r for u in upstreams(r["upstream"])}
+    p = run(["docker", "inspect", "-f", "{{.Name}} {{json .NetworkSettings.Networks}}", *sorted(names)],
             check=False, timeout=30)
     nets: dict[str, dict] = {}
     for line in p.stdout.splitlines():
@@ -2033,21 +2236,31 @@ def with_addresses(ctx: Ctx, routes: dict) -> dict:
     live_dir = ctx.state / "caddy" / "live"
     for key, r in routes.items():
         r = dict(r)
-        if "upstream" in r and not IPV4_DIAL_RE.match(r["upstream"]):
-            name, port = r["upstream"].rsplit(":", 1)
+        if "upstream" in r:
             app, env = key.split("/", 1)
-            ip = next((((nets.get(name) or {}).get(n) or {}).get("IPAddress") for n in app_net_names(app, env)
-                       if ((nets.get(name) or {}).get(n) or {}).get("IPAddress")), "")
-            if not ip and daemon_down:   # Docker unreachable: keep a known-good address of the same release
+            known: list[str] = []
+            if daemon_down:              # Docker unreachable: keep known-good addresses of the same release
                 with contextlib.suppress(OSError, PctlError):
                     lf = live_dir / live_name(key)
-                    have = Path(f"{lf}.up").read_text()
-                    if Path(f"{lf}.rel").read_text() == r.get("release") and IPV4_DIAL_RE.match(have):
-                        ip = have.rsplit(":", 1)[0]
-            r["name"] = r["upstream"]
-            with contextlib.suppress(ValueError):
-                if ip and ipaddress.ip_address(ip).is_private:
-                    r["upstream"] = f"{ip}:{port}"
+                    if Path(f"{lf}.rel").read_text() == r.get("release"):
+                        known = upstreams(Path(f"{lf}.up").read_text())
+            dialed = []
+            for i, one in enumerate(upstreams(r["upstream"])):
+                if IPV4_DIAL_RE.match(one):
+                    dialed.append(one)
+                    continue
+                name, port = one.rsplit(":", 1)
+                ip = next((((nets.get(name) or {}).get(n) or {}).get("IPAddress") for n in app_net_names(app, env)
+                           if ((nets.get(name) or {}).get(n) or {}).get("IPAddress")), "")
+                if not ip and i < len(known) and IPV4_DIAL_RE.match(known[i]):
+                    ip = known[i].rsplit(":", 1)[0]
+                with contextlib.suppress(ValueError):
+                    if ip and ipaddress.ip_address(ip).is_private:
+                        one = f"{ip}:{port}"
+                dialed.append(one)
+            if not all(IPV4_DIAL_RE.match(u) for u in upstreams(r["upstream"])):
+                r["name"] = r["upstream"]
+            r["upstream"] = ",".join(dialed)
         out[key] = r
     return out
 
@@ -2079,7 +2292,8 @@ def refresh_live(ctx: Ctx) -> list[str]:
             # also address -> name: a stopped or disconnected container's old address may be handed to
             # another container on the same network (measured: app-renumber); its name then fails cleanly
             if have is not None and have != want and (read_text(rel_file) or "").strip() == rid:
-                write_atomic(d / f"{name}.up", want, mode=0o644)
+                for ext, value in live_values({"release": rid, "upstream": want})[1:]:
+                    write_atomic(d / f"{name}.{ext}", value, mode=0o644)
                 changed.append(f"{app}/{env}: upstream {have} -> {want}")
     if changed:
         ctx.event("routes.refreshed", changes=changed)
@@ -2092,7 +2306,9 @@ def teardown(ctx: Ctx, app: str, env: str, rid: str, project: str | None = None)
         t = release_stop_timeout(read_json(rdir / "spec.json"))
         run(compose_cmd(project or f"{app}-{env}-{rid[:12]}", rdir, "down", "--remove-orphans", "--timeout", str(t)),
             check=False, timeout=t + 110)
-    for c in containers([f"paas.app={app}", f"paas.env={env}", f"paas.release={rid}"]):
+    for c in containers([f"paas.app={app}", f"paas.env={env}", f"paas.release={rid}"], jobs=True):
+        if "paas.job" in ((c.get("Config") or {}).get("Labels") or {}):   # a job of a retiring release: let it stop
+            run(["docker", "stop", "--time", "10", c["Id"]], check=False, timeout=120)
         run(["docker", "rm", "-f", c["Id"]], check=False)
     remove_secrets(ctx, project or f"{app}-{env}-{rid[:12]}")
 
@@ -2120,7 +2336,7 @@ def recover(ctx: Ctx) -> list[str]:
             rid, phase, prev = j.get("release", ""), j.get("phase"), j.get("previous")
             act = ctx.active(app, env)
             spec = read_json(ctx.release_dir(app, env, rid) / "spec.json") or {}
-            n = len(spec.get("compose", {}).get("services", {})) or 1
+            n = expected_containers(spec) if spec else 1
             if phase == "committed" or (act and act.get("release") == rid):
                 if prev and prev != rid:
                     stop_release(ctx, app, env, prev)
@@ -2159,8 +2375,12 @@ def gc(ctx: Ctx) -> list[str]:
         j = read_json(jpath) or {}
         keep_rel.add((jpath.parent.parent.name, jpath.parent.name, j.get("release")))
         keep_proj.add(j.get("project", ""))
+    import canary as _canary
+    for app, env, st in _canary.all_running(_SELF, ctx):
+        keep_rel.add((app, env, st["release"]))
+        keep_proj.add(st.get("project", ""))
     removed = []
-    for c in containers(["paas.managed=true"]):
+    for c in containers(["paas.managed=true"], jobs=True):
         lab = c["Config"].get("Labels") or {}
         if (lab.get("paas.app"), lab.get("paas.env"), lab.get("paas.release")) not in keep_rel:
             run(["docker", "rm", "-f", c["Id"]], check=False)
@@ -2201,6 +2421,13 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
     active = ctx.active(app, env)
     if active and active["release"] == rid:
         return "unchanged"
+    import canary as _canary
+    running = _canary.load(_SELF, ctx, app, env)
+    if running and running["release"] == rid:
+        return "canary"                  # the watchdog judges it; nothing to do until it is promoted or retreats
+    if running:                          # a newer release while a canary runs: the canary makes room for it
+        _canary.abort(_SELF, ctx, app, env, f"superseded by release {rid[:12]}", by="reconcile",
+                      mark_failed=False)
     active_spec = load_release(ctx, app, env, active["release"]) if active else None
     # hostname ownership (review H3): a host may belong to exactly one app/env
     for key, r in routes_from_state(ctx).items():
@@ -2231,7 +2458,7 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
             import services as _svc
             step(ctx, "bind", ", ".join(f"{k}->{b['service']}/{b['database']}" for k, b in spec["meta"]["bindings"].items()))
             for b in spec["meta"]["bindings"].values():
-                _svc.ensure_binding(sys.modules[__name__], ctx, b)
+                _svc.ensure_binding(_SELF, ctx, b)
         secret_keys = materialize_secrets(ctx, spec)
         step(ctx, "secrets", f"{len(secret_keys)} on tmpfs")
         override = render_override(ctx, spec)
@@ -2239,8 +2466,13 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
         egress = spec["env_config"].get("egress", "open")
         ensure_network(ctx, net_name(app, env, egress), {"paas.app": app, "paas.env": env}, internal=egress == "none")
         for vname in spec["compose"].get("volumes", {}) or {}:
-            ensure_volume(vol_name(app, env, vname), {"paas.app": app, "paas.env": env,
-                                                      "paas.backup": str(vname in spec["meta"]["backup_volumes"]).lower()})
+            fresh = ensure_volume(vol_name(app, env, vname), {"paas.app": app, "paas.env": env,
+                                                              "paas.backup": str(vname in spec["meta"]["backup_volumes"]).lower()})
+            if fresh and spec["meta"].get("seed"):
+                seeded = seed_volume(app, spec["meta"]["seed"], env, vname)
+                if seeded:
+                    step(ctx, "seed", f"volume {vname} from {seeded['from']}: {fmt_bytes(seeded['bytes'])}")
+                    ctx.event("env.seeded", app=app, env=env, release=rid, **seeded)
         # pull only what is missing locally: rollbacks and restarts keep working while GHCR is down
         stage = "pull"
         missing = [s["image"] for s in spec["compose"]["services"].values()
@@ -2262,7 +2494,32 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
     data_before = None
     if spec["meta"].get("bindings"):
         import datastate
-        data_before = datastate.measure(sys.modules[__name__], ctx, spec)
+        data_before = datastate.measure(_SELF, ctx, spec)
+    if spec["meta"].get("release_step"):     # migrations and the like: once, on the new image, before anything starts
+        import jobs as _jobs
+        rs = spec["meta"]["release_step"]
+        step(ctx, "release", " ".join(rs["command"])[:120])
+        out = _jobs.run_release_step(_SELF, ctx, spec, rdir)
+        if not out["ok"]:
+            teardown(ctx, app, env, rid, project)
+            journal_clear(ctx, app, env)
+            changed = None
+            if data_before:
+                import datastate
+                cmp = datastate.compare(data_before, datastate.measure(_SELF, ctx, spec))
+                if cmp["state"] == "changed":
+                    changed = cmp["changes"]
+                    ctx.event("deploy.schema_changed", app=app, env=env, release=rid, changes=changed[:10],
+                              serving=active["release"] if active else None)
+            write_atomic(edir / "failed" / rid, iso())          # the release's own failure: not retried by itself
+            err = f"release command exited {out['exit']}: {tail_text(out['output'], 300)}"
+            ctx.event("deploy.failed", app=app, env=env, release=rid, stage="release", error=err, restored=None)
+            record(ctx, spec, "failed", stage="release", logs=out["output"][-2000:], error=err, retryable=False,
+                   release_step={k: out[k] for k in ("exit", "seconds")}, **({"schema_changed": changed[:10]} if changed else {}))
+            raise PctlError(f"{app}/{env}: release {rid[:12]} failed at its release command (exit {out['exit']}); "
+                            "nothing was started and the previous release keeps serving",
+                            hint=f"pctl explain {app} {env}")
+        step(ctx, "release", f"done in {out['seconds']} s")
     recreate = spec["env_config"]["strategy"] == "recreate" and active is not None
     if recreate:
         stop_release(ctx, app, env, active["release"])
@@ -2274,7 +2531,16 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
                          "--remove-orphans"), check=False, timeout=wt + 120)
     healthy, stage, err = up.returncode == 0, "health", up.stderr or ""
     fault("after-start")
-    if healthy:
+    canary_mode = healthy and active is not None and not recreate and _canary.settings(spec["env_config"]) is not None
+    if canary_mode:                      # a share of the traffic first; the watchdog promotes or retreats (canary.py)
+        journal_clear(ctx, app, env)
+        step(ctx, "canary", f"{_canary.settings(spec['env_config'])['canary_steps'][0]}% of traffic to {rid[:12]}")
+        try:
+            return _canary.start(_SELF, ctx, spec, active, source=source, reason=reason,
+                                 risk=risk["level"], t0=t0, secrets_n=len(secret_keys))
+        except Exception as e:           # the edge could not reach it: same as a failed switch
+            healthy, stage, err = False, "proxy-verify", str(e)
+    if healthy and not canary_mode:
         journal(ctx, app, env, release=rid, project=project, previous=active["release"] if active else None, phase="switching")
         new_route = {"hosts": spec["env_config"]["hosts"], "upstream": upstream_for(spec), "release": rid,
                      **route_gate(ctx, spec)}
@@ -2315,7 +2581,7 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
         changed = None
         if data_before:
             import datastate
-            cmp = datastate.compare(data_before, datastate.measure(sys.modules[__name__], ctx, spec))
+            cmp = datastate.compare(data_before, datastate.measure(_SELF, ctx, spec))
             if cmp["state"] == "changed":
                 changed = cmp["changes"]
                 ctx.event("deploy.schema_changed", app=app, env=env, release=rid, changes=changed[:10],
@@ -2351,7 +2617,7 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
     data_after = None
     if spec["meta"].get("bindings"):
         import datastate
-        data_after = datastate.measure(sys.modules[__name__], ctx, spec)
+        data_after = datastate.measure(_SELF, ctx, spec)
     record(ctx, spec, "active", source=source, reason=reason, seconds=secs, risk=risk["level"],
            **({"data": data_after} if data_after else {}))
     ctx.event("deploy.succeeded", app=app, env=env, release=rid, seconds=secs, reason=reason,
@@ -2398,7 +2664,7 @@ class RollbackHeld(PctlError):
 def schema_check(ctx: Ctx, app: str, env: str, spec: dict) -> dict:
     """Is each database the release would use still as it was when that release last ran? (datastate.py)"""
     import datastate
-    now_state = datastate.measure(sys.modules[__name__], ctx, spec)
+    now_state = datastate.measure(_SELF, ctx, spec)
     return datastate.compare(datastate.recorded(ctx.history(app, env), spec["release"]), now_state)
 
 
@@ -2407,6 +2673,12 @@ def rollback(ctx: Ctx, app: str, env: str, to: str | None = None, reason: str = 
     active = ctx.active(app, env)
     if not active:
         raise PctlError(f"{app}/{env}: nothing deployed")
+    import canary as _canary
+    if _canary.load(_SELF, ctx, app, env):   # a canary is the newest thing: rolling back retreats it
+        r = _canary.abort(_SELF, ctx, app, env, f"rolled back ({reason})", by=ctx.actor or reason)
+        if not to or resolve_rid(ctx, app, env, to) == active["release"]:
+            return active["release"]
+        del r
     failed = {p.name for p in (ctx.env_dir(app, env) / "failed").glob("*")} if (ctx.env_dir(app, env) / "failed").is_dir() else set()
     good = [r["release"] for r in reversed(ctx.history(app, env)) if r.get("result") == "active"]
     if to:
@@ -2439,7 +2711,7 @@ def rollback(ctx: Ctx, app: str, env: str, to: str | None = None, reason: str = 
 
 def destroy(ctx: Ctx, app: str, env: str, purge_volumes: bool = False) -> None:
     validate_target(app, env)
-    for c in containers([f"paas.app={app}", f"paas.env={env}"]):
+    for c in containers([f"paas.app={app}", f"paas.env={env}"], jobs=True):
         run(["docker", "rm", "-f", c["Id"]], check=False)
     edir = ctx.env_dir(app, env)
     with contextlib.suppress(FileNotFoundError):
@@ -2466,7 +2738,7 @@ def destroy(ctx: Ctx, app: str, env: str, purge_volumes: bool = False) -> None:
             (edir / "preview-pass").unlink()
         import services as _svc
         try:
-            dropped = _svc.drop_env_databases(sys.modules[__name__], ctx, app, env)
+            dropped = _svc.drop_env_databases(_SELF, ctx, app, env)
         except Exception as e:  # noqa: BLE001 - a stopped database service: retried by the next teardown or gc
             log("warn", "preview databases not dropped", app=app, env=env, error=str(e)[:200])
     ctx.event("destroyed", app=app, env=env, purge_volumes=purge_volumes, **({"databases": dropped} if dropped else {}))
@@ -2962,7 +3234,7 @@ def _cf_for_host(ctx: Ctx, host: str):
     cfg = ig.load_secret(ctx, "cloudflare")
     if not cfg or not cfg.get("zone_id"):
         raise PctlError("connect Cloudflare with a zone ID first (Bridge > Integrations, or pctl integrations connect cloudflare)")
-    ig.register_secrets(sys.modules[__name__], cfg, "cloudflare")
+    ig.register_secrets(_SELF, cfg, "cloudflare")
     cf = domains.Cloudflare(cfg)
     z = cf.call("GET", f"/zones/{cfg['zone_id']}")
     if not (host == z["name"] or host.endswith("." + z["name"])):
@@ -3059,7 +3331,7 @@ def read_secret_input(prompt: str) -> str:
 
 def vault_action(ctx: Ctx, args, who: str) -> dict:
     import vault, integrations as ig
-    a, me = args.action, sys.modules[__name__]
+    a, me = args.action, _SELF
     try:
         if a == "status":
             return vault.status(ctx)
@@ -3270,7 +3542,7 @@ def access_web(ctx: Ctx, args, who: str) -> dict:
         run(["systemctl", "stop", "paas-console.service", "paas-console-broker.service"], check=False)
         if ctx.p.get("direct_https_console"):       # the ingress carries the sign-in host by name (ingress.py)
             import ingress
-            if ingress.facts(sys.modules[__name__], ctx)["config"] == "stale":
+            if ingress.facts(_SELF, ctx)["config"] == "stale":
                 log("warn", "Bridge is published through direct HTTPS: run `sudo pctl ingress --apply` to follow this change")
 
     def end_sessions() -> int:
@@ -3372,7 +3644,7 @@ def domain_action(ctx: Ctx, action: str, domain: str | None, emails: list[str], 
     cfg = ig.load_secret(ctx, "cloudflare")
     if not cfg:
         raise PctlError("connect Cloudflare first (Bridge > Integrations)")
-    ig.register_secrets(sys.modules[__name__], cfg, "cloudflare")
+    ig.register_secrets(_SELF, cfg, "cloudflare")
     emails = emails or st.get("emails") or []
     try:
         inst = instance_identity(ctx.p)
@@ -3572,6 +3844,8 @@ def watchdog(ctx: Ctx) -> dict:
     state = read_json(state_path, {}) or {}
     rc_seen = state.setdefault("_rc", {})
     actions = recover(ctx) + [f"gc: {x}" for x in gc(ctx)]
+    import canary as _canary
+    actions += _canary.tick(_SELF, ctx)        # promote, step up or retreat running canaries
     window, max_restarts = 3600, 3
     if not container_running(ctx.p["proxy_container"]):
         run(["docker", "compose", "-p", ctx.p["edge_project"], "-f", ctx.p["edge_compose"], "up", "-d"], check=False)
@@ -3583,7 +3857,7 @@ def watchdog(ctx: Ctx) -> dict:
                 continue
             rel = act["release"]
             spec = read_json(ctx.release_dir(app, env, rel) / "spec.json") or {}
-            expected = len(spec.get("compose", {}).get("services", {}))
+            expected = expected_containers(spec) if spec.get("compose") else 0
             cs = containers([f"paas.app={app}", f"paas.env={env}", f"paas.release={rel}"])
             age = now() - dt.datetime.fromisoformat(act["since"].replace("Z", "+00:00")).timestamp()
             if expected and len(cs) < expected:  # containers vanished (manual rm, failed restore): revive
@@ -3733,7 +4007,7 @@ def audit(ctx: Ctx, emit: bool = True) -> dict:
     if fw_known:                         # refresh the firewall facts the sandboxed console reads (guide, ingress)
         with contextlib.suppress(Exception):
             import ingress
-            ingress.firewall(sys.modules[__name__], ctx)
+            ingress.firewall(_SELF, ctx)
     ufw_deny = "Status: active" in ufw
     ufw_open = {int(m) for m in re.findall(r"^(\d+)(?:/(?:tcp|udp))?\s+ALLOW", ufw, re.M)}
     private = managed_private(ctx)
@@ -3842,7 +4116,7 @@ def drift(ctx: Ctx) -> dict:
             continue
         rspec = read_json(ctx.release_dir(app, env, act["release"]) / "spec.json") or {}
         cs = containers([f"paas.app={app}", f"paas.env={env}", f"paas.release={act['release']}"])
-        n_expected = len(rspec.get("compose", {}).get("services", {}))
+        n_expected = expected_containers(rspec) if rspec.get("compose") else 0
         n_running = sum(1 for c in cs if c["State"]["Running"])
         if n_running < n_expected:
             issues.append(f"{app}/{env}: {n_running}/{n_expected} containers running")
@@ -3856,7 +4130,7 @@ def drift(ctx: Ctx) -> dict:
     if live:   # the live files are the switch: they must name exactly the active releases
         d = ctx.state / "caddy" / "live"
         for key, r in sorted(routes.items()):
-            for ext, want in (("up", r["upstream"]), ("rel", r["release"])):
+            for ext, want in live_values(r):
                 try:
                     have = (d / f"{live_name(key)}.{ext}").read_text()
                 except FileNotFoundError:
@@ -3868,7 +4142,7 @@ def drift(ctx: Ctx) -> dict:
 
 # ------------------------------------------------------------- status/metrics
 
-AUTOMATION_JOBS = ("reconcile", "watchdog", "metrics", "backup", "audit", "maintenance", "vault", "autodeploy")
+AUTOMATION_JOBS = ("reconcile", "watchdog", "metrics", "backup", "audit", "maintenance", "vault", "autodeploy", "jobs")
 
 
 def parse_unit_show(text: str) -> dict[str, dict]:
@@ -4317,6 +4591,14 @@ def file_manifest(paths: list[str], cap_files: int = 200000) -> dict:
 
 def backup_run(ctx: Ctx) -> dict:
     env = backup_env(ctx)
+    import services as _svc
+    import pitr as _pitr
+    for svc in _svc.all_services(ctx):      # point-in-time recovery: tonight's base backup rides this snapshot
+        if _pitr.on(svc) and not svc.get("stopped"):
+            try:
+                _pitr.maintain(_svc, _SELF, ctx, svc["name"])
+            except Exception as e:  # one service must not stop the backup
+                ctx.event("backup.failed", stage=f"pitr:{svc['name']}", error=redact(str(e))[:200])
     paths = backup_paths(ctx)
     vol_paths = [p for p in paths if "/volumes/" in p]
     try:
@@ -4348,7 +4630,7 @@ def backup_run(ctx: Ctx) -> dict:
         if svc.get("stopped"):      # backed up when it was stopped, and nothing has changed since
             continue
         try:
-            _svc.backup(sys.modules[__name__], ctx, svc["name"])
+            _svc.backup(_SELF, ctx, svc["name"])
         except Exception as e:  # one service must not stop the others
             ctx.event("backup.failed", stage=f"service:{svc['name']}", error=redact(str(e))[:200])
     ctx.event("backup.succeeded", **res)
@@ -4674,7 +4956,7 @@ def boot(ctx: Ctx) -> dict:
         if svc.get("stopped"):      # stopped on purpose stays stopped across reboots
             continue
         try:
-            _svc.start(sys.modules[__name__], ctx, svc["name"])
+            _svc.start(_SELF, ctx, svc["name"])
         except Exception as e:
             ctx.event("service.failed", service=svc["name"], stage="boot", error=redact(str(e))[:200])
     recovered = recover(ctx)
@@ -4993,10 +5275,23 @@ def doctor_findings(ctx: Ctx, st: dict | None = None, cap: dict | None = None, f
                                      [f"commit {(info.get('commit') or '?')[:12]}, {info.get('ts')}: {info.get('error', '')[:240]}",
                                       "the running release is unchanged; reconcile retries every run and reports this once per commit"],
                                      actions=[intel.act("fix the app's files in Git and push, then: pctl reconcile", "safe")], subject=key))
+    with contextlib.suppress(Exception):          # the Docker guard: refusals, or not installed (dockerguard.py)
+        import dockerguard as _dg
+        for f in _dg.findings(ctx.state, _dg.installed() or not Path("/run/systemd/system").is_dir()):
+            out.append(intel.finding(f["severity"], f["title"], f["observations"],
+                                     actions=[intel.act(a, "safe") for a in f.get("actions", [])], subject=f["kind"]))
+    with contextlib.suppress(Exception):          # scheduled jobs: a failing or missed job (jobs.py)
+        import jobs as _jobs
+        out += _jobs.findings(_SELF, ctx)
+    with contextlib.suppress(Exception):          # the warm standby falling behind (standby.py)
+        import standby as _sb
+        for f in _sb.primary_status(_SELF, ctx).get("findings") or []:
+            out.append(intel.finding(f["severity"], f["title"], f["observations"] + [f["why"]], [],
+                                     [intel.act(f["action"], "safe", "")]))
     import services as _svc
     for svc in _svc.all_services(ctx):
         key = f"svc_health_{svc['name']}"
-        h = cached_only(ctx, key, 600) if fast else cached(ctx, key, 120, lambda n=svc["name"]: _svc.health(sys.modules[__name__], ctx, n))
+        h = cached_only(ctx, key, 600) if fast else cached(ctx, key, 120, lambda n=svc["name"]: _svc.health(_SELF, ctx, n))
         for f in (h or {}).get("findings", []):
             out.append(intel.finding(f["severity"], f"{svc['kind']}/{svc['name']}: {f['title']}", f["observations"] + [f["why"]],
                                      [], [intel.act(f["action"], "safe", "")]))
@@ -5279,14 +5574,14 @@ def mcp_remote_command(ctx: Ctx, args, role: str, who: str) -> dict:
     """pctl mcp remote [status|on|off] | grants | revoke ID|all | key NAME (docs/mcp.md)."""
     import mcpremote as mr
     w = list(args.words)
-    rem = mr.Remote(sys.modules[__name__])
+    rem = mr.Remote(_SELF)
     sub = w[1] if w[0] == "remote" and len(w) > 1 else w[0]
     if ROLES[role] < ROLES[MCP_ROLE.get(sub, "admin")]:
         raise PctlError(f"pctl mcp {' '.join(w[:2])} needs the {MCP_ROLE.get(sub, 'admin')} role")
     try:
         if w[0] == "remote" and sub in ("on", "off"):
             before = rem.status().get("host")
-            c = mr.configure(sys.modules[__name__], ctx, enabled=sub == "on", host_name=args.host, bridge=args.bridge,
+            c = mr.configure(_SELF, ctx, enabled=sub == "on", host_name=args.host, bridge=args.bridge,
                              role=args.role, who=who)
             run(["systemctl", "stop", "paas-console.service", "paas-console-broker.service"], check=False)
             out = rem.status()
@@ -5331,7 +5626,7 @@ def mcp_route(ctx: Ctx, host: str | None, remove: bool = False) -> dict | None:
     cfg = ig.load_secret(ctx, "cloudflare")
     if not cfg:
         return None
-    ig.register_secrets(sys.modules[__name__], cfg, "cloudflare")
+    ig.register_secrets(_SELF, cfg, "cloudflare")
     try:
         acct, tid = domains.tunnel_of_token(TUNNEL_TOKEN.read_text())
         if acct != cfg.get("account_id"):
@@ -5420,7 +5715,7 @@ def situation_brief(ctx: Ctx, max_age: float = 900, refresh_after: float | None 
     elsewhere, the cache a privileged run wrote (the broker's rule, see CHANGELOG.md 0.9.1).
     refresh_after: recompute only when the cache is older (the metrics timer runs every minute)."""
     import situation
-    me = sys.modules[__name__]
+    me = _SELF
     if os.geteuid() == 0 and can_drop_privileges() and can_read_firewall():
         if refresh_after is not None:
             c = situation.cached(me, ctx, refresh_after)
@@ -5535,6 +5830,7 @@ class _ThisModule:
 
 
 _GLOBALS = globals()
+_SELF = _ThisModule()      # this module for the modules it hands itself to (also when loaded under no name: tests)
 
 
 def _cli():

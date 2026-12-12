@@ -26,7 +26,8 @@ describes the platform as it is; [CHANGELOG.md](../CHANGELOG.md) says when each 
 | Router | Caddy 2.11.9 (container `paas-edge-caddy-1`) | Host-based routing; release switches by file, never by reload |
 | Runtime | Docker Engine with Compose, from Docker's apt repository | Compose Spec as the portable app manifest; `live-restore` keeps containers through daemon restarts |
 | Control plane | `pctl` (Python 3.12 standard library only): `pctl.py` the platform, `cli.py` the command line, `roles.py` who may run what, and one module per subject (`services.py`, `builder.py`, `autodeploy.py`, `console.py`, ...) | Reconcile, policy, releases, health-gated switch, rollback, watchdog, audit, drift, backup, metrics, MCP |
-| Scheduling | systemd timers | reconcile and autodeploy every 60 s, watchdog every 30 s, metrics every minute, audit hourly, backup daily at 03:15, Docker maintenance Sundays 04:30 UTC |
+| Scheduling | systemd timers | reconcile and autodeploy every 60 s, watchdog every 30 s, metrics and apps' scheduled jobs every minute ([jobs.md](jobs.md)), audit hourly, backup daily at 03:15, Docker maintenance Sundays 04:30 UTC |
+| Docker access | Docker guard (policy proxy) | every container request of the platform is checked against a fixed floor before dockerd sees it; the Bridge broker reaches systemd only through `paas-hostctl` ([docker-guard.md](docker-guard.md)) |
 | Secrets | age (encrypted in Git) -> tmpfs files | No plaintext on disk, in the environment or in `docker inspect`; the host key is never in a backup |
 | Databases | `pctl service`: PostgreSQL, Valkey, Supabase, on this server | Per-app roles and databases, isolated networks, consistent backups, restore drills ([services.md](services.md)) |
 | Backup | restic 0.20.0 (upstream binary, hash-pinned) -> any restic target (R2, B2, S3, SFTP, REST) | Encrypted, deduplicated, restore-tested |

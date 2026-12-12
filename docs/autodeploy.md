@@ -205,6 +205,7 @@ never forks. If a server builds code you cannot vouch for, use one with KVM.
    envs = ["staging", "production"]     # optional; default: every environment that is not switched off
                                         # (enabled = false), in file order; a switched-off one is refused here
    service = "web"                      # optional; default: route_service
+   also = ["worker"]                    # optional: other services that run the same image (workers)
 
    [autodeploy.recipe]                  # build = "server" without a Dockerfile, all optional (recipes.md)
    start = "node dist/server.js"        # the command that runs the app

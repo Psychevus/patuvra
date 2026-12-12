@@ -23,8 +23,9 @@
 
 Patuvra turns one Linux server into a private platform for your apps. You describe what should run in a Git
 repository; the server builds it, proves it healthy, switches visitors over without dropping a connection, and
-keeps it running. It has no database of its own, no third-party code in its control plane, and it uses about
-0.16 GB of memory.
+keeps it running. It has no database of its own and no third-party code in its control plane. Its own memory,
+measured by the release gate on a fresh Ubuntu 24.04 install with one app, is 267 MB including the Docker engine and
+115 MB without it ([release/evidence](release/evidence/), [how it is measured](docs/footprint.md)).
 
 **Bridge**, its web console, answers "is everything fine?" in one sentence and shows the evidence behind every
 claim. **Ask Bridge** answers questions about your server in plain language (English or Persian) with the AI
@@ -122,8 +123,8 @@ privately as described there.
 
 ## Limits today
 
-- One server, Ubuntu 24.04 or Debian 12 on x86_64.
-- Pre-release (0.17.0): the interfaces in [docs/interfaces.md](docs/interfaces.md) are kept stable, everything
+- One active server, Ubuntu 24.04 or Debian 12 on x86_64; a warm standby can take over ([docs/standby.md](docs/standby.md)).
+- Pre-release (0.18.0): the interfaces in [docs/interfaces.md](docs/interfaces.md) are kept stable, everything
   else may change before 1.0.
 - With direct HTTPS alone, wildcard routes are not served ([docs/network.md](docs/network.md)).
 

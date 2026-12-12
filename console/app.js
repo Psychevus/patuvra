@@ -310,7 +310,7 @@ function parse() {
   try { return location.hash.replace(/^#\/?/, "").split("/").filter(Boolean).map(decodeURIComponent); }
   catch { return ["not-found"]; }
 }
-const APP_TABS = ["overview", "signals", "logs", "history", "settings"];
+const APP_TABS = ["overview", "signals", "logs", "history", "jobs", "settings"];
 const TAB_LABEL = { history: "Releases" };
 const appHref = (app, env, tab = "overview") =>
   `#/apps/${encodeURIComponent(app)}/${encodeURIComponent(env)}${tab === "overview" ? "" : "/" + tab}`;
@@ -487,6 +487,9 @@ function shell(crumbs, content) {
   const nav = h("nav", { class: "nav", id: "primary-navigation", "aria-label": "Primary" },
     h("a", { class: "brand", href: "#/" }, brandMark(), h("div", null, h("b", null, PROD().name || "Platform"),
       h("small", null, loopback ? CONSOLE() : location.hostname))),
+    d?.limited ? h("div", { class: "nav-groups" },              // an account limited to some apps: its apps and its own account
+      group("Work", navLink("#/", "overview", "Overview"), navLink("#/apps", "box", "Applications", null, false, "Apps")),
+      group("Management", navLink("#/access", "key", "Access", null, false, "Account"))) :
     h("div", { class: "nav-groups" },
       group("Work", navLink("#/", "overview", "Overview"), navLink("#/apps", "box", "Applications", null, false, "Apps"),
         navLink("#/deployments", "git", "Deployments", deployAlerts || null, deployAlerts > 0, "Deploys"), navLink("#/activity", "activity", "Activity")),
@@ -1222,6 +1225,12 @@ function overviewSide(d) {
 function viewOverview() {
   const d = S.data;
   if (!d) return [viewHeading("Overview"), snapshotMessage(S.error ? "Platform status could not be loaded." : "Loading platform status…", !!S.error)];
+  if (d.limited) {          // an account limited to some apps: those apps only, nothing about the server (docs/team.md)
+    const mine = applicationOrder(d.apps);
+    loadTraffic();
+    return [viewHeading("Your apps", `This account can use ${plural(d.limited.length, "app")} on this server. Ask an admin for more.`),
+      mine.length ? appCards(mine) : snapshotMessage("None of your apps is running yet.")];
+  }
   loadSituation();
   loadTraffic();
   const rows = applicationOrder(d.apps);
@@ -1476,6 +1485,101 @@ function rollbackFlow(a, r) {
     }
   });
 }
+// scheduled jobs of the live release (docs/jobs.md): what runs when, what happened, run one now
+const JOB_TONE = { ok: "ok", failed: "bad", timeout: "bad", skipped: "warn", missed: "warn" };
+function jobsPanel(a) {
+  const box = h("div", null, h("div", { class: "panel" }, h("div", { style: "padding:16px" }, h("div", { class: "skeleton", style: "width:40%" }))));
+  const detail = h("div");
+  const showHistory = (j) => api(`/api/jobs?app=${a.app}&env=${a.env}&job=${encodeURIComponent(j.job)}`).then((d) => {
+    const rows = (d.history || []).slice().reverse().map((r) => h("tr", null,
+      h("td", null, timeTag(r.ts)), h("td", null, h("span", { class: `pill ${JOB_TONE[r.result] || ""}` }, r.result)),
+      h("td", null, r.result === "missed" ? `${plural(r.slots, "slot")} while the server was down` : r.why || (r.exit != null ? `exit ${r.exit}, ${secs(r.seconds)}` : "")),
+      h("td", null, h("code", null, short(r.release || ""))), h("td", null, (r.trigger || "").replace(/^manual:.*/, "by hand")),
+      h("td", null, r.output ? h("details", null, h("summary", null, "Output"), h("pre", { class: "logs" }, r.output)) : null)));
+    detail.replaceChildren(h("h2", null, `${j.job}: recent runs`), rows.length
+      ? h("div", { class: "panel table-scroll", role: "region", tabindex: "0", "aria-label": `${j.job} runs` }, h("table", { class: "table" },
+        h("thead", null, h("tr", null, ["When", "Result", "Detail", "Release", "Started", ""].map((t) => h("th", null, t)))), h("tbody", null, rows)))
+      : h("div", { class: "panel empty" }, "No runs recorded yet."));
+  }).catch((e) => detail.replaceChildren(h("div", { class: "panel empty" }, `History unavailable: ${e.message}`)));
+  const runNow = (j) => {
+    const input = h("input", { class: "input", style: "width:100%", spellcheck: "false", autocomplete: "off", "aria-label": `Type ${j.job} to confirm` });
+    const ok = h("button", { class: "btn primary", disabled: true }, "Run now");
+    input.addEventListener("input", () => { ok.disabled = input.value !== j.job; });
+    const close = overlay(h("div", { class: "modal", role: "dialog", "aria-label": `Run ${j.job}` },
+      h("h3", null, `Run ${j.job} on ${a.app}/${a.env} now?`),
+      h("p", null, "It runs once, on the live release, with that release's image, secrets and limits. A run that is still going is not started twice."),
+      h("pre", { class: "logs" }, j.command.join(" ")),
+      h("label", { class: "muted" }, "Type ", h("code", null, j.job), " to confirm"), input,
+      h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => close() }, "Cancel"), ok)));
+    input.focus();
+    ok.addEventListener("click", async () => {
+      ok.disabled = true;
+      try { await api("/api/jobs/run", { method: "POST", body: JSON.stringify({ app: a.app, env: a.env, job: j.job, confirm: j.job }) });
+        close(); toast("ok", `${j.job} started`, "Its result appears in the history below when it ends."); setTimeout(() => showHistory(j), 4000);
+      } catch (e) { close(); toast("bad", "Could not start the job", e.hint || e.message); }
+    });
+  };
+  api(`/api/jobs?app=${a.app}`).then((d) => {
+    const mine = (d.jobs || []).filter((j) => j.env === a.env);
+    if (!mine.length) return box.replaceChildren(h("div", { class: "panel empty" }, h("h3", null, "No scheduled jobs"),
+      h("p", null, "Declare one in paas.toml, for example ", h("code", null, '[jobs.cleanup] schedule = "*/15 * * * *" command = ["node", "cleanup.js"]'),
+        ". It ships with the next release and runs on its image.")));
+    const rows = mine.map((j) => h("tr", null,
+      h("td", null, h("button", { class: "job-name", type: "button", title: "Show its recent runs", onclick: () => showHistory(j) }, j.job)),
+      h("td", null, h("code", null, j.schedule), j.timezone && j.timezone !== "UTC" ? h("div", { class: "muted" }, j.timezone) : null),
+      h("td", null, h("code", { title: j.command.join(" ") }, j.command.join(" ").slice(0, 48))),
+      h("td", null, j.next_run ? h("time", { datetime: j.next_run, title: fullTime(j.next_run) }, until(j.next_run)) : "–"),
+      h("td", null, j.last ? [h("span", { class: `pill ${JOB_TONE[j.last.result] || ""}` }, j.last.result), " ", timeTag(j.last.ts)] : h("span", { class: "muted" }, "never ran")),
+      h("td", null, j.recent.failed || j.recent.missed || j.recent.skipped
+        ? h("span", { class: "muted" }, [j.recent.failed && `${j.recent.failed} failed`, j.recent.missed && `${j.recent.missed} missed`, j.recent.skipped && `${j.recent.skipped} skipped`].filter(Boolean).join(", "))
+        : h("span", { class: "muted" }, `${j.recent.ok} ok`)),
+      h("td", null, canDeploy() ? h("button", { class: "btn ghost small", onclick: () => runNow(j) }, "Run now") : null)));
+    box.replaceChildren(h("div", { class: "panel table-scroll", role: "region", tabindex: "0", "aria-label": "Scheduled jobs" }, h("table", { class: "table jobs-table" },
+      h("thead", null, h("tr", null, ["Job", "Schedule", "Command", "Next run", "Last run", "Recently", ""].map((t) => h("th", null, t)))), h("tbody", null, rows))), detail);
+    showHistory(mine[0]);
+  }).catch((e) => box.replaceChildren(h("div", { class: "panel empty" }, `Jobs unavailable: ${e.message}`)));
+  return box;
+}
+function canaryCard(a) {
+  const box = h("div");
+  api(`/api/canary?app=${a.app}`).then((d) => {
+    const c = (d.canaries || []).find((x) => x.env === a.env);
+    if (!c) return;
+    const now = c.now || {};
+    const tone = now.verdict === "regression" ? "bad" : now.verdict === "ok" ? "ok" : "";
+    const act = (action) => {
+      const input = h("input", { class: "input", style: "width:100%", spellcheck: "false", autocomplete: "off", "aria-label": `Type ${a.env} to confirm` });
+      const ok = h("button", { class: `btn ${action === "abort" ? "danger" : "primary"}`, disabled: true }, action === "abort" ? "Retreat" : "Promote now");
+      input.addEventListener("input", () => { ok.disabled = input.value !== a.env; });
+      const close = overlay(h("div", { class: "modal", role: "dialog", "aria-label": action === "abort" ? "Retreat the canary" : "Promote the canary" },
+        h("h3", null, action === "abort" ? `Send all of ${a.app}/${a.env} back to ${short(c.previous)}?` : `Give ${short(c.release)} all of ${a.app}/${a.env}'s traffic now?`),
+        h("p", null, action === "abort" ? "The canary is removed and marked failed; the previous release keeps serving everyone."
+          : "The remaining steps are skipped. The previous release is drained and stopped, as in a normal switch."),
+        h("label", { class: "muted" }, "Type ", h("code", null, a.env), " to confirm"), input,
+        h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => close() }, "Cancel"), ok)));
+      input.focus();
+      ok.addEventListener("click", async () => {
+        ok.disabled = true;
+        try { await api("/api/canary", { method: "POST", body: JSON.stringify({ app: a.app, env: a.env, action, confirm: a.env }) });
+          close(); toast("ok", action === "abort" ? "Canary retreated" : "Canary promoted", `${a.app} · ${a.env}`); refresh();
+        } catch (e) { close(); toast("bad", "That did not work", e.hint || e.message); }
+      });
+    };
+    const side = (s) => s && s.requests ? `${s.requests} req, ${((s.error_rate || 0) * 100).toFixed(2)}% 5xx, p95 ${s.p95_ms} ms` : "no requests yet";
+    box.replaceChildren(h("div", { class: "panel canary-card", role: "status" },
+      h("div", { class: "row", style: "padding:12px 14px;gap:10px;flex-wrap:wrap" },
+        h("b", null, "Canary"), h("code", null, short(c.release)), h("span", null, `${c.weight}% of traffic`),
+        h("span", { class: "muted" }, `step ${c.step + 1} of ${c.steps.length}, ${c.step_left} s left`),
+        h("span", { class: "grow" }), h("span", { class: `pill ${tone}`, title: now.reason || "" }, now.verdict || "measuring"),
+        canDeploy() ? h("button", { class: "btn small", onclick: () => act("promote") }, "Promote now") : null,
+        canDeploy() ? h("button", { class: "btn ghost small", onclick: () => act("abort") }, "Retreat") : null),
+      h("div", { class: "meter canary-meter", "aria-hidden": "true" }, h("i", { style: `width:${c.weight}%` })),
+      h("p", { class: "muted", style: "padding:6px 14px 12px;margin:0" },
+        `Canary: ${side(now.canary)}. Previous ${short(c.previous)}: ${side(now.stable)}. `,
+        now.reason ? `${cap(now.reason)}.` : "", c.evidence.length ? ` Steps passed: ${c.evidence.map((e) => `${e.weight}%${e.thin ? " (thin evidence)" : ""}`).join(", ")}.` : "")));
+  }).catch(() => {});
+  return box;
+}
 function containersTable(st) {
   if (!st || !st.containers.length) return h("div", { class: "panel empty" }, "No running containers for the active release.");
   const lim = st.limit;
@@ -1596,8 +1700,11 @@ function settingsPanel(a) {
       h("p", { class: "muted" }, "Memory, CPUs, host names, private and variables. Every change is a signed commit to ",
         h("code", null, `apps/${a.app}/paas.toml`), ", checked by the same validator as a deploy. Secrets stay in ",
         h("code", null, `secrets.${a.env}.env.age`), ".")),
-    h("button", { class: "btn primary", disabled: !isAdmin() || null, title: isAdmin() ? null : needAdmin,
-      onclick: () => settingsEditor(a) }, icon("pencil"), "Edit settings")) : null;
+    h("div", { class: "row" },
+      h("button", { class: "btn", disabled: !isAdmin() || null, title: isAdmin() ? null : needAdmin,
+        onclick: () => cloneEditor(a) }, icon("copy"), "Clone environment"),
+      h("button", { class: "btn primary", disabled: !isAdmin() || null, title: isAdmin() ? null : needAdmin,
+        onclick: () => settingsEditor(a) }, icon("pencil"), "Edit settings"))) : null;
   return h("div", { class: "settings" }, edit, domains, config, runtime);
 }
 
@@ -1669,6 +1776,62 @@ async function settingsEditor(a) {
     out.scrollIntoView({ block: "nearest", behavior: "smooth" });
   });
 }
+// ------------------------------------------------------------------ clone an environment (a new [env.<name>])
+async function cloneEditor(a) {
+  const name = h("input", { class: "input mono", id: "cl-name", value: a.env === "staging" ? "qa" : "staging", maxlength: "16", spellcheck: "false", autocapitalize: "off" });
+  const hosts = h("textarea", { class: "input", id: "cl-hosts", rows: "2", spellcheck: "false", placeholder: "leave empty for the default name" });
+  const priv = h("input", { type: "checkbox", id: "cl-priv", checked: true });
+  const data = h("input", { type: "checkbox", id: "cl-data" });
+  const secrets = h("input", { type: "checkbox", id: "cl-sec" });
+  const out = h("div", { class: "settings-review", "aria-live": "polite" });
+  const review = h("button", { class: "btn primary" }, "Review clone");
+  const field = (id, label, hint, el) => h("div", { class: "field" }, h("label", { for: id }, label), el, hint ? h("small", { class: "why" }, hint) : null);
+  const check = (el, title, hint) => h("label", { class: "check" }, el, h("span", null, h("b", null, title), h("small", { class: "muted" }, ` · ${hint}`)));
+  const close = overlay(h("div", { class: "modal wide settings-modal", role: "dialog", "aria-label": `Clone ${a.app} · ${a.env}` },
+    h("h3", null, "Clone ", h("span", { class: "mono" }, `${a.app} · ${a.env}`)),
+    h("p", null, "A new environment with the same settings, limits and services. Its databases and roles are its own; nothing in ", h("b", null, a.env), " changes."),
+    field("cl-name", "Name of the new environment", "lowercase letters and digits, such as staging or qa", name),
+    field("cl-hosts", "Host names", "one per line; empty: <app>-<name> under the platform domain", hosts),
+    check(priv, "Private", "only a browser opened from Bridge reaches it"),
+    check(data, "Copy the data", `databases and volumes start as copies of ${a.env}'s; database schedules in the copy stay off`),
+    check(secrets, "Copy the secrets", `the same sealed values as ${a.env}: keys act on the same accounts`),
+    out, h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => close() }, "Cancel"), review)));
+  const body = () => ({ app: a.app, from: a.env, env: name.value.trim().toLowerCase(), private: priv.checked, data: data.checked,
+    secrets: secrets.checked ? "copy" : "none", ...(hosts.value.trim() ? { hosts: hosts.value.split(/[\s,]+/).filter(Boolean) } : {}) });
+  for (const el of [name, hosts, priv, data, secrets]) el.addEventListener("input", () => out.replaceChildren());
+  review.addEventListener("click", async () => {
+    review.disabled = true; out.replaceChildren(h("div", { class: "skeleton" }));
+    let p;
+    try { p = await api("/api/env/clone/propose", { method: "POST", body: JSON.stringify(body()) }); }
+    catch (e) { out.replaceChildren(h("div", { class: "igerr" }, icon("alert"), e.hint || e.message)); review.disabled = false; return; }
+    review.disabled = false;
+    const sev = { high: "bad", medium: "warn", info: "info" };
+    const parts = [h("h4", null, `The new environment: ${p.env}`), h("p", { class: "muted" }, (p.hosts.length ? p.hosts.join(", ") : "no host name") + (p.private ? " · private" : " · public"))];
+    if (!p.validation.ok) parts.push(h("div", { class: "igerr" }, icon("alert"), h("div", null, h("b", null, "The validator refuses this"), h("ul", null, p.validation.errors.map((e) => h("li", null, e))))));
+    for (const r of p.risks) parts.push(h("div", { class: `riskline ${sev[r.level] || ""}` }, icon(r.level === "info" ? "info" : "alert"), r.text));
+    const moved = [...Object.entries(p.sizes.volumes).map(([k, v]) => `volume ${k} ${fmtBytes(v)}`), ...Object.entries(p.sizes.databases).map(([k, v]) => `${k} ${fmtBytes(v)}`)];
+    if (moved.length) parts.push(h("p", { class: "muted" }, `Copied on its first release: ${moved.join(" · ")}`));
+    if (p.capacity) parts.push(h("p", { class: "muted" }, `Memory: ${fmtBytes(p.capacity.after)} more, ${fmtBytes(p.capacity.peak)} of the ${fmtBytes(p.capacity.budget)} budget in use after it starts.`));
+    parts.push(diffView(p.diff));
+    if (p.mode === "local-commit") {
+      const apply = h("button", { class: "btn primary", disabled: !p.validation.ok || (p.capacity && !p.capacity.fits) || null }, icon("rocket"), "Create and deploy");
+      apply.addEventListener("click", async () => {
+        apply.disabled = true; apply.textContent = "Committing…";
+        try {
+          const r = await api("/api/env/clone/apply", { method: "POST", body: JSON.stringify({ ...body(), base: p.base }) });
+          close(); toast("ok", `${r.app} · ${r.env} created`, `${short(r.commit)} · reconcile deploys it now`); followSettings(r);
+        } catch (e) { apply.disabled = false; apply.textContent = "Create and deploy"; out.prepend(h("div", { class: "igerr" }, icon("alert"), e.hint || e.message)); }
+      });
+      parts.push(h("div", { class: "actions" }, apply));
+    } else {
+      parts.push(h("div", { class: "aside" }, icon("shield"), h("div", null, h("b", null, "This server does not sign changes itself"),
+        h("p", null, "Commit ", p.files.map((x, i) => [i ? ", " : "", h("code", null, x)]), " to your state repository and sign the commit. ",
+          h("code", null, `pctl env clone ${p.app} ${p.from} ${p.env}${p.data ? " --data" : ""}${p.secrets === "copy" ? " --secrets copy" : ""}`), " prints the same change."))));
+    }
+    out.replaceChildren(...parts);
+    out.scrollIntoView({ block: "nearest", behavior: "smooth" });
+  });
+}
 function diffView(text) {
   const lines = text.split("\n").filter((l) => l && !l.startsWith("---") && !l.startsWith("+++"));
   return h("pre", { class: "diffview", tabindex: "0", "aria-label": "Changes to paas.toml" }, lines.map((l) =>
@@ -1722,8 +1885,9 @@ function viewApp() {
   else if (S.tab === "history") tabBody = h("div", null, h("div", { class: "panel" }, rail(rels)),
     h("div", { class: "release-details" }, releaseDetails(selected, a)), compare,
     h("h2", null, "Every deploy and rollback"), h("div", { class: "panel" }, attempts(a.history)));
+  else if (S.tab === "jobs") tabBody = jobsPanel(a);
   else if (S.tab === "settings") tabBody = settingsPanel(a);
-  else tabBody = h("div", null, appPulse(a), liveCard(a) || h("div", { class: "panel empty" }, "Nothing is deployed to this environment yet."),
+  else tabBody = h("div", null, canaryCard(a), appPulse(a), liveCard(a) || h("div", { class: "panel empty" }, "Nothing is deployed to this environment yet."),
     resourcePanel(`${app}/${env}`, "Resources"), h("h2", null, "Containers"), containersTable(st));
 
   const website = hosts.length ? safeWebHref("https://" + hosts[0]) : null;

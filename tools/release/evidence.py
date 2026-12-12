@@ -52,7 +52,7 @@ def files(root: Path) -> list[str]:
             dirnames[:] = [d for d in dirnames if d not in SKIP_DIRS]
             for f in filenames:
                 if not f.endswith(".pyc"):
-                    names.append(os.path.relpath(os.path.join(dirpath, f), root))
+                    names.append(Path(dirpath, f).relative_to(root).as_posix())    # "/" on Windows too: same digest
     return sorted(n for n in names
                   if not n.startswith(EVIDENCE_DIR + "/") and ((root / n).is_symlink() or (root / n).is_file()))
 

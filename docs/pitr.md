@@ -1,0 +1,65 @@
+# Point-in-time recovery (PostgreSQL)
+
+Nightly backups bring a database back to last night. Point-in-time recovery brings it back to **any second** inside
+a window you choose (7 days by default): the moment before a bad migration, a wrong `DELETE`, a bug that wrote
+garbage for an hour.
+
+```
+pctl service pitr main on [--keep-days 7]      # restarts the engine once (a clean shutdown, seconds)
+pctl service pitr main                         # status: the window a restore can reach, base backups, archiver
+pctl service pitr main base                    # a base backup now (the nightly backup takes one anyway)
+pctl service pitr main restore --to 2026-12-11T20:15:00Z                          # recover and prove, change nothing
+pctl service pitr main restore --to 2026-12-11T23:45:00+03:30 --database shop_production      # beside the live one
+pctl service pitr main restore --to 2026-12-11T20:15:00Z --database shop_production --replace --confirm shop_production
+pctl service pitr main drop shop_production_before_20261211t2016 --confirm shop_production_before_20261211t2016
+pctl service pitr main off                     # stops archiving; the archive volume is kept
+```
+
+Bridge shows the window on the Data page ("Any second recoverable").
+
+## How it works
+
+* **Archive.** The engine copies every finished WAL segment into a volume of its own, `paas-svc-<name>-wal`, mounted
+  at `/wal`. While anything is written, a segment is closed at least once a minute (`archive_timeout = 60`), so the
+  archive is at most about a minute behind. A segment is synced to disk before it appears under its name; an
+  already archived segment with the same bytes counts as archived, a different one is a failure Postgres retries
+  and reports, never an overwrite. Failures show in `pctl service pitr NAME`, the service's health and Doctor (high).
+* **Base backups.** `pg_basebackup` (tar, compressed, WAL included) into the same volume: one when PITR is turned
+  on, then nightly before the platform backup. Base backups older than `keep_days` are removed, the newest always
+  stays, and archived WAL older than the oldest kept base is removed with them.
+* **Off the host.** The archive volume is labelled for the nightly host backup (restic), so base backups and WAL
+  leave the host every night. Within the host the recovery point is about a minute; after losing the host it is the
+  last nightly backup (see docs/services.md and the standby docs for more).
+* **Replication rights.** `pg_basebackup` uses the replication protocol over the engine's local socket as the
+  superuser. No app role and no network address gets replication rights (`pg_hba`: `local replication postgres`).
+
+## Restore never touches the live engine
+
+`restore --to TIME` (an ISO time with its zone; a bare time is refused rather than guessed):
+
+1. picks the newest base backup that finished before TIME;
+2. unpacks it into a new volume and starts a throw-away engine on it: no network at all, read-only root, the
+   archive mounted read-only, archiving off, the live engine's memory and settings (recovery needs at least its
+   connection and worker settings), counted against the memory budget;
+3. replays the archive up to TIME and promotes; if the archive ends before TIME (the newest WAL is still in the live
+   engine), it says how far the archive reaches instead of stopping somewhere else;
+4. reports the last transaction replayed and every database's tables and rows;
+5. only with `--database DB`: copies that database back into the live service
+   * by default **beside** the live one as `DB_at_<time>` (owned by the app's role, which can read it; the app keeps
+     using `DB`);
+   * with `--replace --confirm DB`: the live `DB` is renamed `DB_before_<time>` (kept, connections off) and the
+     recovered copy takes its name. The copy is owned by the superuser until it is complete, so the app never
+     connects to half a database; the app sees connection errors for as long as the copy loads. If the copy fails,
+     the new database is dropped and `DB` is put back as it was;
+6. removes the throw-away engine and its volume (`--keep` leaves them for a look).
+
+Copies a restore made are listed in the service record and removed with `pctl service pitr NAME drop COPY
+--confirm COPY` (a bound database can never be dropped this way).
+
+## Limits
+
+* PostgreSQL services only. A Supabase plane is restored from its nightly backups.
+* The window is limited by disk: a busy database writes many segments. `pctl service pitr NAME` shows the archive's
+  size; lower `keep_days` (turn off, then on with the new value) when it grows too large.
+* Proven on real PostgreSQL 17 in `tests/realistic/pitr_e2e.py` (archive, restore to a second between two writes,
+  beside, replace, refusals, pruning, dropping a copy).

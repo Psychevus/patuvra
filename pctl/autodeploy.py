@@ -79,7 +79,7 @@ TREE_LABEL = "paas.tree"
 SOURCE_LABEL = "org.opencontainers.image.source"
 REVISION_LABEL = "org.opencontainers.image.revision"
 KEYS = {"repo", "forge", "branch", "image", "service", "envs", "require_ci", "build_env", "build", "builder", "dockerfile",
-        "context", "check_target", "recipe", "build_timeout", "workflow", "events", "previews"}
+        "context", "check_target", "recipe", "build_timeout", "workflow", "events", "previews", "also"}
 PULL_REF = re.compile(r"^refs/pull/([0-9]{1,6})/(head|merge)\Z")
 PREVIEW_TTL_HOURS = 72
 PREVIEW_ACTIVE = ("waiting-for-build", "building", "build-failed", "deploying", "live", "failed", "error")
@@ -151,6 +151,11 @@ def validate(app: str, raw: dict, paas: dict) -> dict:
     service = str(raw.get("service") or paas["route_service"])
     if not SERVICE_RE.match(service):
         raise AutodeployError(f"{app}: invalid autodeploy service {service!r}")
+    also = raw.get("also", [])        # other services that run the same image (workers, a release step)
+    if (not isinstance(also, list) or len(also) > 8 or len(set(also)) != len(also)
+            or any(not isinstance(x, str) or not SERVICE_RE.match(x) or x == service for x in also)):
+        raise AutodeployError(f"{app}: autodeploy also must list other compose services (at most 8) that run the "
+                              f"same image as {service!r}")
     pins = {}           # intake only: the one workflow file, and the events, whose GitHub token may deliver images
     if "workflow" in raw or "events" in raw:
         if build == "server" or image:
@@ -175,6 +180,7 @@ def validate(app: str, raw: dict, paas: dict) -> dict:
         raise AutodeployError(f"{app}: autodeploy envs include {', '.join(e for e in envs if e in off)}, switched off "
                               f"with enabled = false; drop it from envs, or switch it back on")
     return {"repo": rp["url"], "branch": branch, "image": image, "service": service, "envs": [str(e) for e in envs],
+            **({"also": [str(x) for x in also]} if also else {}),
             "source": "server" if build == "server" else "ghcr" if image else "intake", **server,
             "require_ci": bool(raw.get("require_ci", False)),
             "build_env": bool(raw.get("build_env", False)), "previews": bool(raw.get("previews", False)), **pins,
@@ -575,8 +581,10 @@ SERVICE_LINE = re.compile(r"^(\s+)([A-Za-z0-9_][A-Za-z0-9_.-]*):\s*(#.*)?$")
 IMAGE_LINE = re.compile(r"^(\s+)image:\s*\S+?(\s+#.*)?$")
 
 
-def set_image(text: str, service: str, ref: str) -> str:
-    """Replace the image of one compose service. Every other line, comment and the layout stay as written."""
+def set_image(text: str, service: str, ref: str, also=()) -> str:
+    """Replace the image of one compose service (and of the services in `also`, which run the same image). Every
+    other line, comment and the layout stay as written."""
+    want = {service, *also}
     lines, in_services, svc_indent, target, changed = text.split("\n"), False, None, False, 0
     for i, line in enumerate(lines):
         if re.match(r"^services:\s*(#.*)?$", line):
@@ -590,14 +598,14 @@ def set_image(text: str, service: str, ref: str) -> str:
         m = SERVICE_LINE.match(line)
         if m and (svc_indent is None or indent <= svc_indent):
             svc_indent = indent
-            target = m.group(2) == service
+            target = m.group(2) in want
             continue
         im = IMAGE_LINE.match(line)
         if target and im and svc_indent is not None and len(im.group(1)) > svc_indent:
             lines[i] = f"{im.group(1)}image: {ref}{im.group(2) or ''}"
             changed += 1
-    if changed != 1:
-        raise AutodeployError(f"compose.yaml: expected one image line for service {service!r}, found {changed}")
+    if changed != len(want):
+        raise AutodeployError(f"compose.yaml: expected one image line for each of {', '.join(sorted(want))}, found {changed}")
     return "\n".join(lines)
 
 
@@ -608,7 +616,7 @@ def _signer(pctl, ctx) -> tuple[str, str]:
     raise AutodeployError("no state-repository signing key on this host: the new image cannot be recorded")
 
 
-def commit_state(pctl, ctx, app: str, service: str, ref: str, message: str) -> str | None:
+def commit_state(pctl, ctx, app: str, service: str, ref: str, message: str, also=()) -> str | None:
     """Record the new image in the state repository: a signed commit, pushed (never forced).
     Returns None when the state already names this image."""
     branch = ctx.p["repo_branch"]
@@ -620,7 +628,7 @@ def commit_state(pctl, ctx, app: str, service: str, ref: str, message: str) -> s
         if not f.is_file() or f.is_symlink():
             raise AutodeployError(f"{app}: no compose.yaml in the state repository")
         old = f.read_text()
-        new = set_image(old, service, ref)
+        new = set_image(old, service, ref, also)
         if new == old:
             return None
         f.write_text(new)
@@ -712,7 +720,7 @@ def check_app(pctl, ctx, app: str, cfg: dict, *, dry_run: bool = False, retry: b
             origin = f"{cfg['image']}@{digest}"
         msg = (f"{app}: {commit[:12]} from {cfg.get('repo_name') or cfg['github']} {cfg['branch']}: {subject}\n\n"
                f"Autodeploy-Commit: {commit}\nAutodeploy-Tree: {tree}\nAutodeploy-Image: {origin}\n")
-        state_commit = commit_state(pctl, ctx, app, cfg["service"], local, msg)
+        state_commit = commit_state(pctl, ctx, app, cfg["service"], local, msg, cfg.get("also") or ())
         _sync(pctl, ctx)
     except Exception as e:  # noqa: BLE001 - recorded and reported; one app never stops the others
         return _fail(pctl, ctx, app, cfg, rec, None, str(e))
@@ -850,7 +858,7 @@ def preview_toml(app: str, cfg: dict, r: dict, image: str) -> str:
             f"# {json.dumps(r.get('subject') or '', ensure_ascii=True)[1:-1]}\n"
             f"# Removed when the pull request is merged or closed. Do not edit: the next push replaces it.\n"
             f"expires = {q(r['expires'])}\n"
-            f"images = {{ {q(cfg['service'])} = {q(image)} }}\n")
+            "images = { " + ", ".join(q(x) + " = " + q(image) for x in [cfg["service"], *(cfg.get("also") or [])]) + " }\n")
 
 
 def commit_files(pctl, ctx, files: dict[str, str | None], message: str) -> str | None:

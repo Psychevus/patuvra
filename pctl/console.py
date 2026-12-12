@@ -304,7 +304,8 @@ class Api:
             spec = self.p.read_json(ctx.release_dir(app, env, act["release"]) / "spec.json") if act else None
             if spec:
                 limits = {"memory": self.p.services_memory(spec["compose"], spec["env_config"]),
-                          "cpus": float(spec["env_config"].get("cpus") or 0) * max(1, len(spec["compose"].get("services", {})))}
+                          "cpus": float(spec["env_config"].get("cpus") or 0) * (max(1, len(spec["compose"].get("services", {})))
+                                                                         + max(0, int(spec["env_config"].get("replicas") or 1) - 1))}
         return {**metrics.series(ctx.state / "metrics.db", scope, rng), "limits": limits}
 
     def rollback(self, body, who):
@@ -713,6 +714,30 @@ class Api:
         except appsettings.SettingsError as e:
             raise self.p.PctlError(str(e)) from e
 
+    def _clone_kw(self, body) -> dict:
+        hosts = body.get("hosts")
+        return {"hosts": [str(h) for h in hosts][:21] if isinstance(hosts, list) else None,
+                "private": body.get("private", True) is not False, "secrets": str(body.get("secrets") or "none"),
+                "data": body.get("data") is True}
+
+    def clone_propose(self, body, who):
+        import envclone
+        try:
+            return envclone.public(envclone.propose(self.p, self.ctx(), str(body.get("app", "")), str(body.get("from", "")),
+                                                    str(body.get("env", "")), **self._clone_kw(body)))
+        except envclone.CloneError as e:
+            raise self.p.PctlError(str(e)) from e
+
+    def clone_apply(self, body, who):
+        import envclone
+        ctx = self.ctx()
+        ctx.actor = who
+        try:
+            return envclone.apply(self.p, ctx, str(body.get("app", "")), str(body.get("from", "")), str(body.get("env", "")),
+                                  str(body.get("base", "")), who, **self._clone_kw(body))
+        except envclone.CloneError as e:
+            raise self.p.PctlError(str(e)) from e
+
     def platform_settings(self, q):
         import serversettings as ss
         return ss.show(self.p, self.ctx(), self.p.CONF_PATH.read_text())
@@ -813,6 +838,55 @@ class Api:
         ctx = self.ctx()
         ctx.actor = who
         return {"approved": self.p.approve(ctx, body["app"], body["env"], body["release"])}
+
+    def jobs(self, q):
+        """Scheduled jobs of the live releases, with their next run and recent results (docs/jobs.md)."""
+        import jobs
+        rows = jobs.status(self.p, self.ctx(), q.get("app") or None)
+        if q.get("app") and q.get("env") and q.get("job"):
+            return {"jobs": rows, "history": jobs.history(self.p, self.ctx(), q["app"], q["env"], q["job"], 20)}
+        return {"jobs": rows}
+
+    def job_run(self, body, who):
+        """Run a job now, on the live release, as its own unit (the result lands in its history). A job can change
+        data, so the person types its name, like an environment's name for a rollback."""
+        import jobs
+        app, env, job = body["app"], body["env"], body["job"]
+        self.p.validate_target(app, env)
+        if body.get("confirm") != job:
+            raise ValueError(f"type the job's name ({job}) to run it")
+        _, live = jobs.live_jobs(self.p, self.ctx(), app, env)
+        if job not in live:
+            raise ValueError(f"{app}/{env} has no job {job!r} in its live release")
+        unit = jobs.default_launcher()(self.p, app, env, job, int(self.p.now() // 60), f"manual:{who}",
+                                       int(live[job]["timeout"]))
+        self.ctx().event("job.started", app=app, env=env, job=job, by=who)
+        return {"started": True, "unit": unit}
+
+    def canary(self, q):
+        """Running canaries: share, step, time left, and the evidence so far (docs/canary.md)."""
+        import canary
+        return {"canaries": canary.status(self.p, self.ctx(), q.get("app") or None)}
+
+    def canary_act(self, body, who):
+        """Promote now or retreat. Either changes what every visitor gets, so the person types the environment."""
+        import canary
+        app, env, action = body["app"], body["env"], body["action"]
+        self.p.validate_target(app, env)
+        if action not in ("promote", "abort"):
+            raise ValueError("action must be promote or abort")
+        if body.get("confirm") != env:
+            raise ValueError(f"type the environment's name ({env}) to {action} the canary")
+        ctx = self.ctx()
+        ctx.actor = who
+        with self.p.locked(ctx):
+            st = canary.load(self.p, ctx, app, env)
+            if not st:
+                raise ValueError(f"{app}/{env}: no canary is running")
+            if action == "abort":
+                return canary.abort(self.p, ctx, app, env, f"stopped in Bridge by {who}", by=who)
+            ev = canary.evidence(self.p, ctx, app, env, st)
+            return {"promoted": st["release"], "result": canary.advance(self.p, ctx, app, env, st, ev, by=who, forced=True)}
 
     def retry(self, body, who):
         import autodeploy as ad
@@ -954,7 +1028,7 @@ BODY_SCHEMA = {
     "/api/session/invite/accept": {"token": S, "method": S, "name": S, "password": S, "code": S, "id": S,
                                    "credential": D, "key_name": S},
     "/api/people/invite": {"email": S, "role": S, "days": int, "name": S},
-    "/api/people/update": {"id": S, "role": S, "active": bool},
+    "/api/people/update": {"id": S, "role": S, "active": bool, "apps": D},
     "/api/people/remove": {"id": S},
     "/api/people/reset": {"id": S, "days": int},
     "/api/people/revoke-invite": {"id": S},
@@ -968,9 +1042,13 @@ BODY_SCHEMA = {
     "/api/session/logout": {},
     "/api/sessions/revoke": {"id": S},
     "/api/autodeploy/retry": {"app": S},
+    "/api/jobs/run": {"app": S, "env": S, "job": S, "confirm": S},
+    "/api/canary": {"app": S, "env": S, "action": S, "confirm": S},
     "/api/catalog/fetch": {"id": S},
     "/api/app/settings/propose": {"app": S, "env": S, "changes": D},
     "/api/app/settings/apply": {"app": S, "env": S, "changes": D, "base": S},
+    "/api/env/clone/propose": {"app": S, "from": S, "env": S, "hosts": L, "private": bool, "secrets": S, "data": bool},
+    "/api/env/clone/apply": {"app": S, "from": S, "env": S, "hosts": L, "private": bool, "secrets": S, "data": bool, "base": S},
     "/api/platform/settings/propose": {"changes": D},
     "/api/platform/settings/apply": {"changes": D},
     "/api/import/propose": {"text": S, "options": D},
@@ -1017,7 +1095,7 @@ class Broker:
     A request is a plain dict, so the front can be a different, unprivileged process."""
 
     NEEDS = {"/api/rollback": "deploy", "/api/approve": "deploy", "/api/onboarding/approve": "deploy",
-             "/api/preview-link": "deploy", "/api/autodeploy/retry": "deploy", "/api/ask": "read",
+             "/api/preview-link": "deploy", "/api/autodeploy/retry": "deploy", "/api/jobs/run": "deploy", "/api/canary": "deploy", "/api/ask": "read",
              "/api/actions/confirm": "deploy", "/api/actions/dismiss": "deploy",
              "/api/mcp/decide": "read", "/api/mcp/revoke": "deploy",   # decide: approving needs deploy (mcpremote)
              "/api/account/passkey/begin": "read", "/api/account/passkey/finish": "read",
@@ -1052,7 +1130,7 @@ class Broker:
         self.run_dir = pctl.Ctx().run
         self.last = time.time()
         self.GET = {"/api/overview": api.overview, "/api/app": api.app, "/api/diff": api.diff, "/api/logs": api.logs,
-                    "/api/events": api.events, "/api/doctor": api.doctor, "/api/signals": api.signals, "/api/metrics": api.metrics, "/api/traffic": api.traffic,
+                    "/api/events": api.events, "/api/doctor": api.doctor, "/api/signals": api.signals, "/api/metrics": api.metrics, "/api/traffic": api.traffic, "/api/jobs": api.jobs, "/api/canary": api.canary,
                     "/api/integrations": api.integrations,
                     "/api/readiness": lambda q: pctl.readiness(pctl.Ctx()),
                     "/api/guide": api.guide,
@@ -1074,9 +1152,10 @@ class Broker:
                      "/api/onboarding/apply": api.ob_apply, "/api/onboarding/approve": api.ob_approve,
                      "/api/domain": api.domain, "/api/backup": api.backup, "/api/vault": api.vault,
                      "/api/services/create": api.svc_create, "/api/services/backup": api.svc_backup,
-                     "/api/services/drill": api.svc_drill, "/api/autodeploy/retry": api.retry,
+                     "/api/services/drill": api.svc_drill, "/api/autodeploy/retry": api.retry, "/api/jobs/run": api.job_run, "/api/canary": api.canary_act,
                      "/api/sessions/revoke": api.sessions_revoke, "/api/catalog/fetch": api.catalog_fetch,
                      "/api/app/settings/propose": api.settings_propose, "/api/app/settings/apply": api.settings_apply,
+                     "/api/env/clone/propose": api.clone_propose, "/api/env/clone/apply": api.clone_apply,
                      "/api/platform/settings/propose": api.platform_settings_propose,
                      "/api/platform/settings/apply": api.platform_settings_apply,
                      "/api/import/propose": api.import_propose, "/api/import/apply": api.import_apply,
@@ -1123,8 +1202,15 @@ class Broker:
                                          claims["role"])
             if not cur:
                 meta = None
-            elif RANK[cur] < RANK[meta["role"]]:
-                meta = {**meta, "role": cur}
+            else:
+                if RANK[cur] < RANK[meta["role"]]:
+                    meta = {**meta, "role": cur}
+                try:                                       # an account limited to some apps (appscope.py)
+                    lim = users.apps_now(users.load(legacy=self._web_state()), meta.get("user") or users.OWNER)
+                except Exception:                          # fail closed: no answer about the limit, no session
+                    lim, meta = None, None
+                if meta is not None and lim:
+                    meta = {**meta, "apps": lim}
         elif meta and not claims:
             # loopback (SSH): only the CLI's own tokens; a token bound to a device, an Access identity or a web
             # sign-in stays on its own listener
@@ -1200,6 +1286,10 @@ class Broker:
             need = self.GET_NEEDS.get(path)
             if need and RANK.get(meta["role"], 0) < RANK[need]:
                 return self.js(403, {"error": f"this needs an {need} session"})
+            import appscope
+            why = appscope.check_get(meta, path, dict(req.get("query") or {}))
+            if why:
+                return self.js(403, {"error": why})
             if path == "/api/session":
                 return self.js(200, {"role": meta["role"], "id": meta.get("id"), "expires": int(meta.get("exp", 0)),
                                      "via": session_via(meta), **({"web": True} if meta.get("web") else {})})
@@ -1216,6 +1306,8 @@ class Broker:
                 except self.mcpremote.McpError as e:
                     return self.js(400, {"error": str(e)})
             try:
+                if meta.get("apps") and path in appscope.FILTERS:
+                    return self.js(200, appscope.FILTERS[path](meta, self.GET[path](dict(req.get("query") or {}))))
                 return self.js(200, self.GET[path](dict(req.get("query") or {})))
             except KeyError as e:
                 return self.js(400, {"error": f"missing parameter {e}"})
@@ -1285,6 +1377,10 @@ class Broker:
         if RANK.get(meta["role"], 0) < RANK[need]:
             return self.js(403, {"error": "this console session is read-only" if meta["role"] == "read"
                                  else f"this needs an {need} session: sudo pctl console --role {need}"})
+        import appscope
+        why = appscope.check_post(meta, path, parsed if isinstance(parsed, dict) else {})
+        if why:
+            return self.js(403, {"error": why})
         if path.startswith("/api/mcp/"):
             return self._mcp_post(path, parsed, meta, host)
         if path.startswith(("/api/people/", "/api/account/")):
@@ -1783,6 +1879,9 @@ def serve_broker(pctl, intel, *, idle: int = 600, allowed_hosts: set[str], path:
     Only the front's uid (or root) may talk to it (SO_PEERCRED), one framed JSON request per connection."""
     import pwd
     import socketserver
+    if os.environ.get("PAAS_HOSTCTL"):
+        import hostctl      # systemd's bus is hidden from the broker: systemctl/systemd-run go through the helper
+        hostctl.install_client()
     broker = Broker(pctl, intel, allowed_hosts)
     try:
         allowed_uids = {0, pwd.getpwnam(front_user).pw_uid}

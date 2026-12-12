@@ -7,8 +7,9 @@
 A single-host, GitOps-native private PaaS that a developer actually prefers over hosted
 platforms: deploys from signed commits, health-gated blue/green releases, instant offline
 rollback, previews, encrypted secrets, and an operator experience that explains itself.
-It costs ~0.16 GB of RAM to run and has no database, no daemon of its own and no
-third-party Python dependencies.
+It has no database, no daemon of its own and no third-party Python dependencies. Its memory is measured, not
+estimated: 267 MB including the Docker engine and 115 MB without it on a fresh Ubuntu 24.04 install with one app
+(release evidence for 0.17.0; [footprint.md](footprint.md) has the method).
 
 ## Product principles
 1. **Calm by default, evidence on demand.** The first screen answers "is everything fine?" in one

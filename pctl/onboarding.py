@@ -504,11 +504,45 @@ def analyze(root: Path) -> dict:
                       "add a fast route that does not touch the database, so a slow DB never blocks a release")
     port = docker.get("expose") or (recipe["port"] if recipe and not recipe.get("error") else det["port"])
     sizing = size_recommendation(fw, nxt, bool(longlived or streams), bool(db))
+    imported = None                       # another platform's deploy file (migrate.py): its settings win over guesses
+    try:
+        import migrate
+        imported = migrate.read_dir(root)
+    except Exception as e:                # noqa: BLE001 - a broken foreign file is a finding, never a failed analysis
+        claim("imported", "a deploy file from another platform could not be read", [], str(e)[:200])
+    if imported:
+        claim("imported", f"settings from {imported['label']} ({imported['source']})", imported["mapped"][:6],
+              "; ".join(imported["unsupported"][:3]) or None)
+        if imported["port"] and not docker.get("expose"):
+            port = imported["port"]
+        if imported["health_path"]:
+            health = imported["health_path"]
+            claims[:] = [c for c in claims if c["kind"] != "health"]
+            claim("health", f"health endpoint {health}", [imported["source"]])
+        if imported["memory"]:
+            sizing = {**sizing, "memory": imported["memory"]}
+        if imported["cpus"]:
+            sizing = {**sizing, "cpus": imported["cpus"]}
+        names = {e["name"] for e in env}
+        for k in imported["secrets"]:
+            if k not in names:
+                env.append({"name": k, "kind": "secret", "why": f"a secret on {imported['label']}: set its value here",
+                            "where": [imported["source"]], "default": None, "only_in_example": False, "hint": None})
+        for k, v in imported["env"].items():
+            hit = next((e for e in env if e["name"] == k), None)
+            if hit is None:
+                env.append({"name": k, "kind": "config", "why": f"plain setting from {imported['source']}",
+                            "where": [imported["source"]], "default": v, "only_in_example": False, "hint": None})
+            elif hit["kind"] == "config":
+                hit["default"] = v
+        if imported["release"] and not migrations:
+            migrations.append({"tool": imported["label"], "dir": imported["source"], "files": 0, "command": imported["release"]})
     return {"framework": fw, "label": FRAMEWORK_LABEL.get(fw, fw), "port": port, "health_path": health,
             "package_manager": pm, "node": node, "nextjs": nxt, "claims": claims, "env": env,
             "database": db, "migrations": migrations, "long_lived": bool(longlived or streams),
             "dockerfile": docker, "recipe": recipe, "sizing": sizing, "warnings": det.get("warnings", []),
-            "db_portability": db_portability(root), "platform_contract": platform_contract(root)}
+            "db_portability": db_portability(root), "platform_contract": platform_contract(root),
+            **({"imported": imported} if imported else {})}
 
 
 # Provider-specific capabilities an app may depend on. Each pattern: (capability, regex, why it matters).
@@ -660,7 +694,9 @@ def propose(pctl, ctx, analysis: dict, opts: dict) -> dict:
         raise pctl.PctlError("app name: lowercase letters, digits and '-', starting with a letter (max 31)")
     envs = [e for e in (opts.get("environments") or ["production"]) if e in ("production", "staging", "preview")]
     domain = ctx.p.get("domain") or "example.com"
+    imp = analysis.get("imported") if not analysis.get("catalog") else None
     hosts = {e: [h.strip().lower() for h in (opts.get("hosts") or {}).get(e, []) if h.strip()] or
+             ((imp or {}).get("hosts") if e == "production" and (imp or {}).get("hosts") else None) or
              ([f"{name}.{domain}"] if e == "production" else [f"{name}-{e}.{domain}"] if e != "preview" else [])
              for e in envs}
     for e, hs in hosts.items():
@@ -704,7 +740,10 @@ def propose(pctl, ctx, analysis: dict, opts: dict) -> dict:
     env_lines, chosen = [], {**{e["name"]: e["default"] for e in analysis["env"] if e["kind"] == "config" and e["default"] is not None},
                              **{k: v for k, v in (opts.get("env") or {}).items() if v not in (None, "")}}
     known = {e["name"]: e["kind"] for e in analysis["env"]}
+    fixed_env = {"PORT", "NODE_ENV" if (recipe.get("stack") == "node" if recipe else node_like) else "PYTHONUNBUFFERED"}
     for k, v in sorted(chosen.items()):
+        if k in fixed_env:                 # written by the template below: once only (Compose refuses a duplicate key)
+            continue
         if not re.fullmatch(r"[A-Z][A-Z0-9_]{1,63}", k) or not isinstance(v, str) or len(v) > 512 or "\n" in v or "$" in v:
             raise pctl.PctlError(f"environment {k}: invalid name or value (no '$', no newlines, max 512 chars)")
         if known.get(k) == "secret" or SECRET_RE.search(k):
@@ -752,6 +791,12 @@ def propose(pctl, ctx, analysis: dict, opts: dict) -> dict:
         compose = catalog.compose(e, name, image, first)
         paas = catalog.paas_toml(e, name, [x for x in envs if x != "preview"], hosts, mem, opts.get("private", True) is not False)
     files = {f"apps/{name}/compose.yaml": compose, f"apps/{name}/paas.toml": paas}
+    imported_risks = []
+    if imp:                                # workers, release command, cron, volumes, databases, replicas (migrate.py)
+        import migrate
+        import services as _services
+        have = {sv["name"]: sv.get("kind") for sv in _services.all_services(ctx)}
+        files, imported_risks = migrate.decorate(files, imp, name, build_here, have)
     # policy validation with the real validator, against a scratch copy of the state layout
     valid = {"ok": True, "errors": []}
     with tempfile.TemporaryDirectory(prefix="paas-propose-") as tmp:
@@ -774,7 +819,8 @@ def propose(pctl, ctx, analysis: dict, opts: dict) -> dict:
     st = pctl.status(ctx)
     budget, committed = st["host"]["memory_budget"], st["host"]["committed_app_memory"]
     copies = 1 if analysis.get("catalog") else 2      # blue/green: old + new run together; a ready-made app recreates (one copy)
-    need = mem_bytes * sum(1 for e in envs if e != "preview") * copies
+    per_env = 1 + (len(imp["workers"]) + max(0, (imp.get("replicas") or 1) - 1) if imp else 0)   # workers, copies
+    need = mem_bytes * per_env * sum(1 for e in envs if e != "preview") * copies
     fits = committed + need <= budget
     # risk read-out (deterministic)
     risks = []
@@ -821,6 +867,7 @@ def propose(pctl, ctx, analysis: dict, opts: dict) -> dict:
         risks.append({"level": "info", "text": "starts private: only a browser opened from Bridge reaches it"
                       if opts.get("private", True) is not False else "public as soon as it is live: claim its admin account at once"})
         risks.append({"level": "info", "text": f"first step: {e['first_step']}"})
+    risks += imported_risks
     if not fits:
         risks.append({"level": "high", "text": f"needs {pctl.fmt_bytes(need)} during switches but only {pctl.fmt_bytes(budget - committed)} of the memory budget is free"})
     level = "high" if any(r["level"] == "high" for r in risks) else "medium" if any(r["level"] == "medium" for r in risks) else "low"

@@ -1,0 +1,13 @@
+[Unit]
+Description=Host control socket (the Bridge broker's only way to systemd)
+
+[Socket]
+ListenStream=/run/paas-hostctl/ctl.sock
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0700
+Accept=no
+
+[Install]
+WantedBy=sockets.target

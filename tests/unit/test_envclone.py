@@ -1,0 +1,243 @@
+"""Cloning an app environment: a new [env.<to>] copied from another, with its own host names (private by default),
+secrets and data only when asked, committed signed like a settings change (docs/environments.md)."""
+import os
+import shutil
+import subprocess
+import sys
+import tempfile
+import tomllib
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "pctl"))
+import pctl  # noqa: E402
+import envclone as ec  # noqa: E402
+import services as svc  # noqa: E402
+
+PAAS = """name = "shop"
+route_service = "web"
+port = 8080
+health_path = "/healthz"
+
+[defaults]
+memory = "128m"
+
+[env.production]
+hosts = ["shop.example.net"]   # the public name
+memory = "256m"
+secrets = "secrets.production.env.age"
+replicas = 2
+
+[env.production.variables]
+APP_ENV = "production"
+
+[env.production.bindings.DATABASE_URL]
+service = "main"
+kind = "postgres"
+
+# previews
+[env.preview]
+memory = "96m"
+
+[bindings.CACHE_URL]
+service = "cache"
+"""
+COMPOSE = "services:\n  web:\n    image: 127.0.0.1:5000/shop@sha256:" + "a" * 64 + "\n"
+
+
+def git(*a, cwd=None):
+    return subprocess.run(["git", *a], cwd=cwd, check=True, capture_output=True, text=True,
+                          env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"}).stdout
+
+
+class CloneText(unittest.TestCase):
+    def test_the_environment_and_its_tables_are_copied_and_nothing_else_changes(self):
+        out = ec.clone_text(PAAS, "production", "staging", ["shop-staging.example.net"], True, "none", False)
+        self.assertTrue(out.startswith(PAAS.rstrip("\n")))                  # the old file, byte for byte, first
+        d = tomllib.loads(out)
+        st = d["env"]["staging"]
+        self.assertEqual(st["hosts"], ["shop-staging.example.net"])
+        self.assertIs(st["private"], True)
+        self.assertNotIn("secrets", st)
+        self.assertNotIn("seed", st)
+        self.assertEqual(st["replicas"], 2)
+        self.assertEqual(st["variables"], {"APP_ENV": "production"})
+        self.assertEqual(st["bindings"]["DATABASE_URL"], {"service": "main", "kind": "postgres"})
+        self.assertEqual(d["env"]["production"], tomllib.loads(PAAS)["env"]["production"])
+        self.assertNotIn("# previews", out[len(PAAS):])                      # the next table's comment stays there
+
+    def test_secrets_and_data_only_when_asked(self):
+        d = tomllib.loads(ec.clone_text(PAAS, "production", "qa", [], False, "copy", True))
+        self.assertEqual(d["env"]["qa"]["secrets"], "secrets.qa.env.age")
+        self.assertEqual(d["env"]["qa"]["seed"], "production")
+        self.assertNotIn("private", d["env"]["qa"])
+        self.assertEqual(d["env"]["qa"]["hosts"], [])
+
+    def test_refusals(self):
+        with self.assertRaisesRegex(ec.CloneError, "already exists"):
+            ec.clone_text(PAAS, "production", "production", [], True, "none", False)
+        with self.assertRaisesRegex(ec.CloneError, "no environment"):
+            ec.clone_text(PAAS, "nope", "qa", [], True, "none", False)
+        with self.assertRaisesRegex(ec.CloneError, "no environment"):
+            ec.clone_text(PAAS, "preview", "qa", [], True, "none", False)
+        inline = PAAS.replace('[env.preview]\nmemory = "96m"', 'env.preview = { memory = "96m" }').replace(
+            "[env.production]", "[env]\nproduction.memory = \"1g\"\n[env.production2]")
+        with self.assertRaises(ec.CloneError):
+            ec.clone_text(inline, "production", "qa", [], True, "none", False)
+
+
+class Seed(unittest.TestCase):
+    def test_seed_names_another_environment_of_the_app(self):
+        paas = tomllib.loads(PAAS)
+        paas["env"]["staging"] = {}
+        self.assertEqual(pctl.seed_source(paas, {"seed": "production"}, "staging", False), ("production", []))
+        for bad in ("staging", "nope", "preview", "Prod", 3):
+            self.assertTrue(pctl.seed_source(paas, {"seed": bad}, "staging", False)[1], bad)
+        self.assertTrue(pctl.seed_source(paas, {"seed": "production"}, "pr-1", True)[1])
+        envc = {"seed": "production", "memory": "1g"}
+        pctl.seed_source(paas, envc, "staging", False)
+        self.assertNotIn("seed", envc)                       # taken out: the release id moves only through meta
+        self.assertEqual(pctl.seed_source(paas, {}, "staging", False), (None, []))
+
+    def test_bindings_of_a_seeded_environment_start_from_the_same_database_of_the_source(self):
+        raw = {"DATABASE_URL": {"service": "main", "kind": "postgres"}, "CACHE_URL": {"service": "cache", "kind": "valkey"},
+               "OTHER": {"service": "main", "database": "ledger"}}
+        out, bad = svc.parse_bindings(raw, "shop", "staging", False, env_seed="production")
+        self.assertEqual(bad, [])
+        self.assertEqual(out["DATABASE_URL"]["seed"], "shop_production")
+        self.assertEqual(out["DATABASE_URL"]["database"], "shop_staging")
+        self.assertEqual(out["OTHER"]["seed"], "ledger_production")
+        self.assertNotIn("seed", out["CACHE_URL"])
+        plain, _ = svc.parse_bindings(raw, "shop", "staging", False)
+        self.assertFalse(any("seed" in b for b in plain.values()))      # without seed: ids as before
+        # a binding-level seed stays a preview feature
+        _, bad = svc.parse_bindings({"D": {"service": "main", "kind": "postgres", "seed": "production"}}, "shop", "staging", False)
+        self.assertTrue(bad)
+
+    def test_seed_copy_fills_only_new_empty_databases(self):
+        calls = []
+
+        def fake_exec(p, s, sql, db="postgres", timeout=60):
+            calls.append((db, sql))
+            if "FROM pg_class" in sql:
+                return "3"                                   # the target already holds tables
+            return "1"
+        saved = svc._exec
+        svc._exec = fake_exec
+        self.addCleanup(setattr, svc, "_exec", saved)
+        with self.assertRaisesRegex(svc.ServiceError, "preview databases or databases created just now"):
+            svc.seed_copy(None, {"name": "db", "container": "c"}, "shop_production", "shop_staging", "shop_staging")
+        with self.assertRaisesRegex(svc.ServiceError, "already holds tables"):
+            svc.seed_copy(None, {"name": "db", "container": "c"}, "shop_production", "shop_staging", "shop_staging", fresh=True)
+        with self.assertRaisesRegex(svc.ServiceError, "into itself"):
+            svc.seed_copy(None, {"name": "db", "container": "c"}, "shop_staging", "shop_staging", "shop_staging", fresh=True)
+
+
+class ProposeAndApply(unittest.TestCase):
+    def setUp(self):
+        if not shutil.which("ssh-keygen"):
+            self.skipTest("needs ssh-keygen")
+        self.t = t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, t, True)
+        origin = t / "state.git"
+        git("init", "-q", "--bare", "-b", "main", str(origin))
+        seed = t / "seed"
+        git("clone", "-q", str(origin), str(seed))
+        a = seed / "apps" / "shop"
+        a.mkdir(parents=True)
+        (a / "paas.toml").write_text(PAAS)
+        (a / "compose.yaml").write_text(COMPOSE)
+        (a / "secrets.production.env.age").write_bytes(b"age-encryption.org/v1\n-> X25519 abc\nciphertext")
+        git("add", ".", cwd=seed)
+        git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "seed", cwd=seed)
+        git("push", "-q", "origin", "HEAD:main", cwd=seed)
+        self.key = t / "signer"
+        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "host", "-f", str(self.key)], check=True)
+        conf = t / "p.toml"
+        conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\ndomain = "example.net"\n'
+                        f'repo_url = "{origin}"\nrepo_dir = "{t}/repo"\nrepo_branch = "main"\nmemory_budget = "2g"\n'
+                        'onboarding_local_commit = true\n[policy]\nallowed_registries = ["127.0.0.1:5000/"]\n')
+        self.ctx = pctl.Ctx(conf)
+        self.ctx.run.mkdir(parents=True, exist_ok=True)
+        git("clone", "-q", str(origin), str(self.ctx.repo))
+        self.origin, self.runs, self.events = origin, [], []
+        saved = {k: getattr(pctl, k) for k in ("gitops_status", "build_spec", "status", "run")}
+        self.addCleanup(lambda: [setattr(pctl, k, v) for k, v in saved.items()])
+        signers = [{"principal": "host@test", "private_key_on_host": str(self.key)}]
+        pctl.gitops_status = lambda ctx: {"repo": {"kind": "local path"}, "signers": signers, "reconcile_paused": False}
+        pctl.status = lambda ctx: {"host": {"memory_budget": 2 << 30, "committed_app_memory": 512 << 20}, "apps": []}
+        real_run = saved["run"]
+        pctl.run = lambda args, **k: self.runs.append(args) if args[0] == "systemd-run" else real_run(args, **k)
+        self.ctx.event = lambda name, **kw: self.events.append((name, kw))
+        self.specs = []
+
+        def fake_spec(ctx, app, env, repo=None):
+            paas = pctl.load_paas(repo, app)
+            envc = pctl.env_config(ctx, paas, env)
+            envc["_env"] = env
+            seed, bad = pctl.seed_source(paas, envc, env, False)
+            if envc.get("secrets") and not (repo / "apps" / app / envc["secrets"]).is_file():
+                raise pctl.PctlError(f"{app}/{env}: secrets file {envc['secrets']} missing")
+            compose = {"services": {"web": {"image": "127.0.0.1:5000/shop@sha256:" + "a" * 64, "user": "1000:1000",
+                                            "read_only": True, "healthcheck": {"test": ["CMD", "true"], "interval": "15s"}}}}
+            self.specs.append((env, envc, seed))
+            return {"release": "r", "compose": compose, "env_config": {**envc, "replicas": 1},
+                    "meta": {"seed": seed} if seed else {}, "violations": pctl.check_policy(ctx, app, paas, envc, compose) + bad}
+        pctl.build_spec = fake_spec
+
+    def test_propose_defaults_private_with_a_name_under_the_platform_domain(self):
+        pr = ec.propose(pctl, self.ctx, "shop", "production", "staging")
+        self.assertTrue(pr["validation"]["ok"], pr["validation"])
+        self.assertEqual(pr["hosts"], ["shop-staging.example.net"])
+        self.assertTrue(pr["private"])
+        self.assertEqual(pr["files"], ["apps/shop/paas.toml"])
+        self.assertIn("+[env.staging]", pr["diff"])
+        self.assertTrue(any("no secrets" in r["text"] for r in pr["risks"]))
+        self.assertEqual(pr["mode"], "local-commit")
+        self.assertTrue(pr["capacity"]["fits"])
+        self.assertNotIn("_files", ec.public(pr))
+        with self.assertRaisesRegex(ec.CloneError, "name must match"):
+            ec.propose(pctl, self.ctx, "shop", "production", "Stag-ing")
+        with self.assertRaisesRegex(ec.CloneError, "host names"):
+            ec.propose(pctl, self.ctx, "shop", "production", "qa", hosts=["not a host"])
+        bad = ec.propose(pctl, self.ctx, "shop", "production", "qa", hosts=["qa.elsewhere.org"])
+        self.assertFalse(bad["validation"]["ok"])
+
+    def test_apply_commits_the_clone_with_its_secrets_and_seed_signed(self):
+        pr = ec.propose(pctl, self.ctx, "shop", "production", "staging", secrets="copy", data=True)
+        self.assertTrue(pr["validation"]["ok"], pr["validation"])
+        self.assertEqual(pr["files"], ["apps/shop/paas.toml", "apps/shop/secrets.staging.env.age"])
+        self.assertTrue(any("same accounts" in r["text"] for r in pr["risks"]))
+        self.assertIn(("staging", "production"), [(e, s) for e, _, s in self.specs])
+        r = ec.apply(pctl, self.ctx, "shop", "production", "staging", pr["base"], "admin", secrets="copy", data=True)
+        check = self.t / "check"
+        git("clone", "-q", str(self.origin), str(check))
+        a = check / "apps" / "shop"
+        d = tomllib.loads((a / "paas.toml").read_text())
+        self.assertEqual(d["env"]["staging"]["seed"], "production")
+        self.assertEqual(d["env"]["staging"]["secrets"], "secrets.staging.env.age")
+        self.assertEqual((a / "secrets.staging.env.age").read_bytes(), (a / "secrets.production.env.age").read_bytes())
+        allowed = self.t / "allowed"
+        allowed.write_text("host@test " + " ".join(self.key.with_suffix(".pub").read_text().split()[:2]) + "\n")
+        v = subprocess.run(["git", "-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={allowed}", "verify-commit",
+                            r["commit"]], cwd=check, capture_output=True, text=True,
+                           env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
+        self.assertEqual(v.returncode, 0, v.stderr)
+        self.assertIn("shop/staging: clone of production with its data", git("log", "-1", "--format=%s", cwd=check))
+        self.assertEqual(self.runs[-1][-1], "reconcile")
+        self.assertEqual(self.events[-1][0], "env.cloned")
+        with self.assertRaisesRegex(ec.CloneError, "already exists|changed since|newer"):
+            ec.apply(pctl, self.ctx, "shop", "production", "staging", pr["base"], "admin")
+
+    def test_only_a_standalone_server_commits_itself(self):
+        pctl.gitops_status = lambda ctx: {"repo": {"kind": "remote"}, "signers": [], "reconcile_paused": False}
+        pr = ec.propose(pctl, self.ctx, "shop", "production", "qa")
+        self.assertEqual(pr["mode"], "pull-request")
+        with self.assertRaisesRegex(ec.CloneError, "does not sign"):
+            ec.apply(pctl, self.ctx, "shop", "production", "qa", pr["base"], "admin")
+        self.assertEqual(self.runs, [])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -164,7 +164,17 @@ def _write(path: Path, data, mode: int = 0o600) -> None:
     os.replace(tmp, path)
 
 
+def _docker_direct() -> dict:
+    """The BuildKit container needs what the Docker guard's floor refuses (unconfined seccomp and system paths inside
+    Docker's remapped user namespace): every docker call of the build worker goes to dockerd itself. Fixed code
+    decides that, never data; the broker cannot reach this path (its unit sees only the guard)."""
+    import dockerguard
+    return dockerguard.direct_env()
+
+
 def _run(args: list[str], *, timeout: int = 600, check: bool = True, **kw) -> subprocess.CompletedProcess:
+    if args and args[0] == "docker" and "env" not in kw:
+        kw["env"] = _docker_direct()
     p = subprocess.run(args, capture_output=True, text=True, timeout=timeout, **kw)
     if check and p.returncode != 0:
         raise BuildError(f"{Path(args[0]).name} {args[1] if len(args) > 1 else ''} failed: "
@@ -1114,7 +1124,7 @@ def _ctr_run(ctx, P: Paths, app: str | None, image: str, aa: str, script: str, *
     ctr_stop()                                                   # a leftover of a killed build
     try:
         p = subprocess.run(ctr_args(ctx, P, app, image, aa, script), stdin=stdin, stdout=stdout, stderr=log,
-                           timeout=timeout)
+                           timeout=timeout, env=_docker_direct())
     finally:
         ctr_stop()
     if p.returncode != 0:

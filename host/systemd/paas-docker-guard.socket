@@ -1,0 +1,13 @@
+[Unit]
+Description=Docker guard socket (policy proxy in front of the Docker socket)
+
+[Socket]
+ListenStream=/run/paas-guard/docker.sock
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0700
+Accept=no
+
+[Install]
+WantedBy=sockets.target

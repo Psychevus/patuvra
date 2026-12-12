@@ -320,6 +320,28 @@ class Identities(unittest.TestCase):
         self.assertEqual((got["id"], how), (u2["id"], "linked"))
 
 
+    def test_an_unverified_address_opens_its_invitation_but_takes_over_nothing(self):
+        """--allow-unverified-email (a directory the owner runs): an address the provider does not vouch for may open
+        the invitation sent to it, never link an existing account (the owner's, an admin's) or join by domain."""
+        conf = {"domains": ["example.com"], "join_role": "deploy", "allow_unverified_email": True}
+        claims = {"iss": "https://id.example.com/realms/staff", "sub": "k9", "email": "owner@example.com"}
+        who = oidc.identity(conf, claims)
+        self.assertEqual((who["email_verified"], who["email_vouched"]), (True, False))
+        self.assertFalse(oidc.domain_allowed(conf, who))
+        db = {"users": {}, "invites": {}, "sso": {}}
+        admin = us._new_user(db, {"email": "owner@example.com", "role": "admin", "by": "test"}, "Owner")
+        with self.assertRaises(us.UserError):
+            us.sso_user(db, conf, who)                                 # no takeover of the admin account
+        self.assertIsNone(admin.get("sso"))
+        with self.assertRaises(us.UserError):
+            us.sso_user(db, conf, {**who, "sub": "k10", "email": "new@example.com"})   # no join by domain
+        token, _ = us.invite(db, "guest@example.com", "read", "test")
+        got, how = us.sso_user(db, conf, {**who, "sub": "k11", "email": "guest@example.com"}, us._hash(token))
+        self.assertEqual((got["email"], how), ("guest@example.com", "invited"))
+        vouched = oidc.identity(conf, {**claims, "email_verified": True})
+        self.assertTrue(oidc.domain_allowed(conf, vouched))
+
+
 class Provider:
     """An OpenID provider: discovery, keys and a token endpoint, signing ID tokens with ES256."""
     ISS = "https://login.example.net"
@@ -381,9 +403,9 @@ class Broker(unittest.TestCase):
         os.environ.pop("PAAS_CONFIG", None)
         self.tmp.cleanup()
 
-    def req(self, path, method="GET", tok=None, body=None, host=HOST, via="tunnel", ip="198.51.100.7"):
+    def req(self, path, method="GET", tok=None, body=None, host=HOST, via="tunnel", ip="198.51.100.7", query=None):
         h = {"Host": host, "Content-Type": "application/json", "Cf-Connecting-Ip": ip, **({"Authorization": f"Bearer {tok}"} if tok else {})}
-        code, out = self.b.handle({"method": method, "path": path, "query": {}, "headers": h,
+        code, out = self.b.handle({"method": method, "path": path, "query": query or {}, "headers": h,
                                    "body": json.dumps(body or {}) if method == "POST" else "", "via": via})
         return code, json.loads(out)
 
@@ -439,6 +461,35 @@ class Broker(unittest.TestCase):
                                                                        "code": wl.code_at(inv["totp"]["secret"], int(time.time() // 30))})[0], 401)
         me = next(u["id"] for u in people["users"] if u["email"] == "ada@example.com")
         self.assertIn("own account", self.req("/api/people/remove", "POST", tok=admin, body={"id": me})[1]["error"])
+
+    def test_an_account_limited_to_some_apps(self):
+        _, admin = self.join_with_passkey(self.admin_token)
+        code, out = self.req("/api/people/invite", "POST", tok=admin, body={"email": "kim@example.com", "role": "deploy"})
+        token = out["link"].rsplit("/", 1)[1]
+        kim_key, kim = self.join_with_passkey(token, Authenticator())
+        kim_id = next(u["id"] for u in self.req("/api/people", tok=admin)[1]["users"] if u["email"] == "kim@example.com")
+        # an admin cannot be limited; a bad role is refused; a change ends the person's sessions
+        ada_id = next(u["id"] for u in self.req("/api/people", tok=admin)[1]["users"] if u["email"] == "ada@example.com")
+        self.assertEqual(self.req("/api/people/update", "POST", tok=admin, body={"id": ada_id, "apps": {"shop": "read"}})[0], 400)
+        self.assertEqual(self.req("/api/people/update", "POST", tok=admin, body={"id": kim_id, "apps": {"shop": "admin"}})[0], 400)
+        code, out = self.req("/api/people/update", "POST", tok=admin, body={"id": kim_id, "apps": {"shop": "deploy", "blog": "read"}})
+        self.assertEqual((code, out["sessions_ended"], out["user"]["apps"]), (200, 1, {"blog": "read", "shop": "deploy"}))
+        self.assertEqual(self.req("/api/session", tok=kim)[0], 401)
+        # signed in again: whole-server pages and other apps are closed, its own apps follow the role per app
+        code, out = self.sign_in(kim_key)
+        self.assertEqual(code, 200, out)
+        kim = out["token"]
+        self.assertEqual(self.req("/api/session", tok=kim)[1]["role"], "deploy")
+        for path in ("/api/doctor", "/api/events", "/api/people"):
+            code, out = self.req(path, tok=kim, query={"app": "shop"})
+            self.assertEqual(code, 403, path)
+        code, out = self.req("/api/app", tok=kim, query={"app": "other"})
+        self.assertEqual((code, out["error"]), (403, "this account has no access to that app"))
+        code, out = self.req("/api/rollback", "POST", tok=kim, body={"app": "blog", "env": "production", "confirm": "blog"})
+        self.assertEqual((code, out["error"]), (403, "this needs the deploy role on blog"))
+        self.assertNotEqual(self.req("/api/app", tok=kim, query={"app": "shop"})[0], 403)
+        # lifting the limit
+        self.assertEqual(self.req("/api/people/update", "POST", tok=admin, body={"id": kim_id, "apps": {}})[1]["user"]["apps"], {})
 
     def test_wrong_logins_look_the_same_and_count_towards_the_limit(self):
         self.join_with_passkey(self.admin_token)

@@ -293,10 +293,12 @@ class Team:
                     u = us.set_role(db, uid, str(body["role"]))
                 if body.get("active") is not None:
                     u = us.set_active(db, uid, bool(body["active"]))
-                if not body.get("role") and body.get("active") is None:
+                if "apps" in body:                 # {app: read|deploy}; {} = every app (appscope.py)
+                    u = us.set_apps(db, uid, body.get("apps") or {})
+                if not body.get("role") and body.get("active") is None and "apps" not in body:
                     raise us.UserError("nothing to change")
                 pub = us.public(u)
-            n = end_sessions(uid) if body.get("active") is False else 0
+            n = end_sessions(uid) if body.get("active") is False or "apps" in body else 0
             self._event("user.changed", user=uid, email=pub["email"], role=pub["role"], status=pub["status"], by=who,
                         sessions_ended=n)
             return {"user": pub, "sessions_ended": n}

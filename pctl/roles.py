@@ -20,7 +20,7 @@ GROUP_ROLE = (("paas-admin", "admin"), ("sudo", "admin"), ("admin", "admin"), ("
               ("paas-deploy", "deploy"), ("paas-ops", "read"))
 
 
-CMD_ROLE = {"version": "none", "init": "none", "status": "read", "releases": "read", "logs": "read", "plan": "read",
+CMD_ROLE = {"version": "none", "init": "none", "convert": "none", "status": "read", "releases": "read", "logs": "read", "plan": "read",
             "drift": "read", "capacity": "read", "doctor": "read", "explain": "read", "signals": "read",
             "diff": "read", "events": "read", "validate": "read", "audit": "read", "mcp": "read",
             "deploy": "deploy", "rollback": "deploy", "approve": "deploy", "reconcile": "deploy",
@@ -30,7 +30,7 @@ CMD_ROLE = {"version": "none", "init": "none", "status": "read", "releases": "re
             "automation": "read", "recovery-kit": "admin", "integrations": "read", "readiness": "read", "domain": "read", "context": "read", "situation": "read",
             "access": "read", "vault": "read", "crypto": "read", "autodeploy": "read", "build": "read", "setup": "read",
             "ingress": "read", "guide": "read", "notify": "read", "ask": "read", "catalog": "read", "config": "read", "import": "admin",
-            "repo": "read", "users": "read", "report": "read"}
+            "repo": "read", "users": "read", "report": "read", "jobs": "read"}
 
 
 # A command whose actions need different roles lists them here; an action that is not listed needs admin, so a new
@@ -41,7 +41,12 @@ ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "vault": {"statu
                "build": {"status": "read", "log": "read", "recipe": "read", "run": "deploy", "work": "deploy",
                          "stop": "deploy", "reset-cache": "deploy"},
                "catalog": {"list": "read"}, "config": {"show": "read"}, "repo": {"check": "read"},
-               "users": {"list": "read", "sso": "read"}, "routes": {"refresh": "deploy"}}
+               "users": {"list": "read", "sso": "read"}, "routes": {"refresh": "deploy"},
+               "jobs": {"list": "read", "history": "read", "run": "deploy"},                 # tick, exec: admin
+               "docker-guard": {"status": "read"},                                          # serve: admin
+               "canary": {"status": "read", "promote": "deploy", "abort": "deploy"},
+               "metrics": {"export": "read"},
+               "standby": {"status": "read"}}                                               # the rest: admin                                               # collect: admin
 
 
 MCP_ROLE = {"remote": "read", "status": "read", "grants": "read", "revoke": "deploy"}     # on, off, key: admin
