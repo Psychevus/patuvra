@@ -80,6 +80,21 @@ timeout = "10m"            # optional, 10s .. 1h
   `deploy.failed` (stage `release`) reaches notifications. If the command changed a bound database before failing,
   the deploy says so (`deploy.schema_changed`), and a rollback across it needs `--schema-changed-ok`
   (docs/rollback.md).
+- **Once per release, recorded.** Every run is written to a ledger (`state/release-steps.jsonl`, fsynced):
+  started, done or failed. A release whose command finished is never run again, not by a rollback to it, a
+  redeploy or reconcile. A release that was already active before the ledger existed counts as done. A failed one
+  runs again only when you deploy it again.
+- **Cut off while running** (power loss, OOM, a killed pctl): nobody knows whether the migration finished, so the
+  next deploy of that release **holds** instead of guessing, and `deploy.release_step_interrupted` says so. Look at
+  the database, then:
+
+  ```bash
+  pctl release-step shop production status     # what the ledger says
+  pctl release-step shop production rerun       # it did not finish: run it again on the next deploy
+  pctl release-step shop production done        # it finished: go ahead without running it
+  ```
+
+  (`--release ID` for another release than the newest; deploy role; recorded as `deploy.release_step_resolved`.)
 - **Write migrations that the running release survives** (add columns before using them, remove them a release
   later): with blue/green the old release keeps serving for a few seconds on the migrated schema.
 - Declaring, changing or removing it is a new release. Apps without `[release]` keep their release ids.

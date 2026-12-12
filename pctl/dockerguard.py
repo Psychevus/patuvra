@@ -30,6 +30,7 @@ import json
 import os
 import re
 import socket
+import stat
 import sys
 import threading
 import time
@@ -42,6 +43,7 @@ UPSTREAM = "/run/docker.sock"
 STATS = "docker-guard.json"            # under the state dir
 MIN_API = (1, 40)                      # older APIs took HostConfig on start and other shapes this checker ignores
 MAX_HEADER = 64 * 1024
+MAX_CONNECTIONS = 192                  # below the unit's TasksMax=256: logs and events streams hold a thread each
 MAX_BODY = 4 * 1024 * 1024             # a container definition; image and build bodies are streamed unread
 
 # capabilities that stay inside the container's own namespaces (no CAP_SYS_ADMIN, NET_ADMIN, SYS_PTRACE, ...)
@@ -69,11 +71,103 @@ WRITE = {
     "HEAD": re.compile(r"^/(_ping|containers/[^/]+/archive)$"),
     "DELETE": re.compile(r"^/(containers/[^/]+|images/[^/]+(/[^/]+)*|networks/[^/]+|volumes/[^/]+)$"),
 }
+# operations that reach into an existing container: checked against what that container is (Policy.target)
+TARGETED_WRITE = re.compile(r"/containers/[^/]+/(start|restart|unpause|attach|exec|archive)")
+TARGETED_READ = re.compile(r"^/containers/[^/]+/(archive|export)$")
 REFUSED_ALWAYS = re.compile(r"^/(session|grpc|swarm|nodes|services|tasks|secrets|configs|plugins)\b")
 
 
 class Denied(Exception):
     pass
+
+
+# ---------------------------------------------------------------------------- one reading of every checked body
+# dockerd decodes request bodies with Go's encoding/json, which matches an object's keys to struct fields without
+# regard to case ("hostconfig", "privileged" and "Privileged" are one field) and lets the last of two spellings win.
+# A checker that reads the same bytes with Python's case-sensitive dict can be walked around by spelling a key in lower
+# case (found in the 0.19 audit: `{"hostconfig": {"privileged": true, "binds": ["/:/h"]}}` passed 0.18.0's guard and
+# dockerd created a privileged container with the host's / mounted). So the guard never forwards what the client sent:
+# it folds every struct key to its one canonical spelling (refusing two spellings of one field, non-ASCII keys and
+# fields it does not know that carry a value), checks that, and sends dockerd its own serialisation of it.
+# Field lists: moby's api/types (container.Config, HostConfig and Resources, mount.Mount, network, volume, exec).
+_RESOURCES = ("CpuShares Memory NanoCpus CgroupParent BlkioWeight BlkioWeightDevice BlkioDeviceReadBps "
+              "BlkioDeviceWriteBps BlkioDeviceReadIOps BlkioDeviceWriteIOps CpuPeriod CpuQuota CpuRealtimePeriod "
+              "CpuRealtimeRuntime CpusetCpus CpusetMems Devices DeviceCgroupRules DeviceRequests KernelMemory "
+              "KernelMemoryTCP MemoryReservation MemorySwap MemorySwappiness OomKillDisable PidsLimit Ulimits CpuCount "
+              "CpuPercent IOMaximumIOps IOMaximumBandwidth").split()
+_MOUNT = {"Type": None, "Source": None, "Target": None, "ReadOnly": None, "Consistency": None,
+          "BindOptions": {f: None for f in ("Propagation", "NonRecursive", "CreateMountpoint", "ReadOnlyNonRecursive",
+                                            "ReadOnlyForceRecursive")},
+          "VolumeOptions": {"NoCopy": None, "Labels": None, "Subpath": None,
+                            "DriverConfig": {"Name": None, "Options": None}},
+          "TmpfsOptions": {"SizeBytes": None, "Mode": None, "Options": None}}
+_HOSTCONFIG = {**{f: None for f in (
+    "Binds ContainerIDFile NetworkMode PortBindings AutoRemove VolumeDriver VolumesFrom ConsoleSize Annotations CapAdd "
+    "CapDrop CgroupnsMode Dns DnsOptions DnsSearch ExtraHosts GroupAdd IpcMode Cgroup Links OomScoreAdj PidMode "
+    "Privileged PublishAllPorts ReadonlyRootfs SecurityOpt StorageOpt Tmpfs UTSMode UsernsMode ShmSize Sysctls Runtime "
+    "Isolation MaskedPaths ReadonlyPaths Init").split()}, **{f: None for f in _RESOURCES},
+    "LogConfig": {"Type": None, "Config": None}, "RestartPolicy": {"Name": None, "MaximumRetryCount": None},
+    "Mounts": [_MOUNT]}
+_ENDPOINT = {f: None for f in ("IPAMConfig Links Aliases DriverOpts GwPriority MacAddress NetworkID EndpointID Gateway "
+                               "IPAddress IPPrefixLen IPv6Gateway GlobalIPv6Address GlobalIPv6PrefixLen DNSNames").split()}
+_HEALTH = {f: None for f in ("Test Interval Timeout StartPeriod StartInterval Retries").split()}
+SCHEMAS = {
+    "create": {**{f: None for f in (
+        "Hostname Domainname User AttachStdin AttachStdout AttachStderr ExposedPorts Tty OpenStdin StdinOnce Env Cmd "
+        "ArgsEscaped Image Volumes WorkingDir Entrypoint NetworkDisabled MacAddress OnBuild Labels StopSignal "
+        "StopTimeout Shell").split()}, "Healthcheck": _HEALTH, "HostConfig": _HOSTCONFIG,
+        "NetworkingConfig": {"EndpointsConfig": ("map", _ENDPOINT)}},
+    "update": {**{f: None for f in _RESOURCES}, "RestartPolicy": {"Name": None, "MaximumRetryCount": None}},
+    "exec": {f: None for f in ("User Privileged Tty ConsoleSize AttachStdin AttachStderr AttachStdout DetachKeys Env "
+                               "WorkingDir Cmd Detach").split()},
+    "volume": {f: None for f in ("Name Driver DriverOpts Labels ClusterVolumeSpec").split()},
+    "network": {**{f: None for f in ("Name CheckDuplicate Driver Scope EnableIPv4 EnableIPv6 Internal Attachable "
+                                     "Ingress ConfigOnly ConfigFrom Options Labels").split()},
+                "IPAM": {"Driver": None, "Options": None, "Config": None}},
+}
+
+
+def _empty(v) -> bool:
+    return v is None or v is False or v == 0 or v == "" or v == [] or v == {}
+
+
+def canonical(obj, schema, where: str = "body"):
+    """The object with every key spelled as dockerd's field is, or Denied. Maps (labels, sysctls, ...) keep their keys."""
+    if isinstance(schema, tuple) and schema and schema[0] == "map":
+        if obj is None:
+            return None
+        if not isinstance(obj, dict):
+            raise Denied(f"{where} must be an object")
+        return {k: canonical(v, schema[1], f"{where}.{k}") for k, v in obj.items()}
+    if isinstance(schema, list):
+        if obj is None:
+            return None
+        if not isinstance(obj, list):
+            raise Denied(f"{where} must be a list")
+        return [canonical(v, schema[0], f"{where}[]") for v in obj]
+    if not isinstance(schema, dict):
+        return obj
+    if obj is None:
+        return None
+    if not isinstance(obj, dict):
+        raise Denied(f"{where} must be an object")
+    fold = {k.lower(): k for k in schema}
+    out: dict = {}
+    for k, v in obj.items():
+        if not isinstance(k, str) or not k.isascii():
+            raise Denied(f"{where}: key {str(k)[:40]!r} is refused (dockerd folds such spellings onto its fields)")
+        name = fold.get(k.lower())
+        if name is None:
+            if _empty(v):
+                continue                                 # an empty field dockerd may not know: nothing to forward
+            raise Denied(f"{where}.{k[:60]} is not a field the guard knows: refused rather than passed unchecked")
+        if name in out:
+            raise Denied(f"{where}: {name} is spelled twice")
+        out[name] = canonical(v, schema[name], f"{where}.{name}")
+    return out
+
+
+UNCHECKED = "unchecked"           # Guard.inspect: dockerd could not be asked (callers refuse)
 
 
 class Quiet(Denied):
@@ -89,6 +183,7 @@ class Policy:
         self.bind_roots = tuple(sorted({os.path.normpath(r) for r in bind_roots if str(r).startswith("/") and
                                         os.path.normpath(r) != "/"}))
         self.inspect = inspect or (lambda kind, name: None)     # (kind, name) -> dict from dockerd, or None
+        self.lstat = os.lstat
 
     @classmethod
     def for_host(cls, conf: dict | None = None, inspect=None) -> "Policy":
@@ -96,9 +191,11 @@ class Policy:
         p = conf.get("platform", {}) if isinstance(conf.get("platform"), dict) else {}
         run_dir = p.get("run_dir") or "/run/paas"
         state = p.get("state_dir") or "/var/lib/paas"
-        # what pctl renders itself: materialised secrets (compose file secrets) and the edge proxy's files and sockets
-        roots = [f"{run_dir}/secrets", f"{run_dir}/caddy-admin", f"{state}/caddy", f"{state}/www", "/run/paas-edge",
-                 "/var/log/paas-edge"]
+        # what pctl renders itself: materialised secrets (compose file secrets), the files of managed services
+        # (Supabase-compatible stacks render their gateway, auth and TLS configuration under run_dir/svc/<name>; found
+        # on a live server before its upgrade to 0.18.0) and the edge proxy's files and sockets
+        roots = [f"{run_dir}/secrets", f"{run_dir}/svc", f"{run_dir}/caddy-admin", f"{state}/caddy", f"{state}/www",
+                 "/run/paas-edge", "/var/log/paas-edge"]
         for g in (conf.get("host_dirs") or {}).values():
             if isinstance(g, dict) and isinstance(g.get("path"), str):
                 roots.append(g["path"])
@@ -112,38 +209,129 @@ class Policy:
         n = os.path.normpath(src)
         if n != src.rstrip("/") and n != src:
             return False                                  # "..", "//": spelled differently from what it names
-        return any(n == r or n.startswith(r + "/") for r in self.bind_roots)
+        if not any(n == r or n.startswith(r + "/") for r in self.bind_roots):
+            return False
+        return self._no_links(n)
 
-    def check(self, method: str, path: str, query: dict, body) -> None:
-        """Raise Denied with the reason, or return for a request that may pass."""
+    def _no_links(self, path: str) -> bool:
+        """The kernel follows symbolic links in a bind source, so a link under an allowed root (written there by
+        whoever can write the root: the broker can write /run/paas and /var/lib/paas) would mount whatever it points
+        at, the host's / included (0.19 audit, reproduced on Docker 29.9.3). Every existing component must be a real
+        directory or file; a missing tail is created by dockerd as root."""
+        cur = ""
+        for part in path.strip("/").split("/"):
+            cur += "/" + part
+            try:
+                st = self.lstat(cur)
+            except FileNotFoundError:
+                return True
+            except OSError:
+                return False
+            if stat.S_ISLNK(st.st_mode):
+                return False
+        return True
+
+    def check(self, method: str, path: str, query: dict, body):
+        """Raise Denied with the reason, or return what may be forwarded: for a checked JSON body, its canonical form
+        (see canonical()), which is what the guard sends dockerd instead of the client's bytes; None otherwise."""
         if REFUSED_ALWAYS.match(path) and method != "GET":
             kind = path.split('/')[1]
             raise (Quiet if kind in ("grpc", "session") else Denied)(f"{kind} is not available through the guard")
+        if method in ("GET", "HEAD") and TARGETED_READ.match(path):
+            self.target(path.split("/")[2], f"{method} {path}")
+            return None
         if method == "GET":
             if READ_ONLY.match(path) or path.startswith("/images/") or path.startswith("/distribution/"):
-                return
+                return None
             raise Denied(f"GET {path} is not on the guard's list")
         rx = WRITE.get(method)
         if not rx or not rx.match(path):
             raise Denied(f"{method} {path} is not on the guard's list")
+        if body is not None and not isinstance(body, dict):
+            raise Denied("the request body must be a JSON object")
         if path == "/containers/create":
-            self.container(body if isinstance(body, dict) else {})
-        elif re.fullmatch(r"/containers/[^/]+/start", path):
-            if body not in (None, {}, b"", ""):
+            body = canonical(body or {}, SCHEMAS["create"])
+            self.container(body)
+            return body
+        if TARGETED_WRITE.fullmatch(path):
+            self.target(path.split("/")[2], f"{method} {path}")
+        if re.fullmatch(r"/containers/[^/]+/start", path):
+            if body not in (None, {}):
                 raise Denied("start may not carry a host configuration")
         elif re.fullmatch(r"/containers/[^/]+/update", path):
-            self.update(body if isinstance(body, dict) else {})
+            body = canonical(body or {}, SCHEMAS["update"])
+            self.update(body)
+            return body
         elif re.fullmatch(r"/containers/[^/]+/exec", path):
-            if isinstance(body, dict) and body.get("Privileged"):
+            body = canonical(body or {}, SCHEMAS["exec"])
+            if body.get("Privileged"):
                 raise Denied("privileged exec is refused")
+            return body
         elif path == "/volumes/create":
-            self.volume(body if isinstance(body, dict) else {})
+            body = canonical(body or {}, SCHEMAS["volume"])
+            self.volume(body)
+            return body
         elif path == "/networks/create":
-            self.network(body if isinstance(body, dict) else {})
+            body = canonical(body or {}, SCHEMAS["network"])
+            self.network(body)
+            return body
+        elif path == "/commit":
+            self.target((query.get("container") or [""])[0], "commit")
         elif path == "/build":
+            for k, v in query.items():
+                if len(v) > 1:
+                    raise Denied(f"build: {k} is given twice")
             nm = (query.get("networkmode") or [""])[0]
-            if nm == "host" or nm.startswith("container:"):
+            if nm not in ("", "default", "bridge", "none"):
                 raise Denied(f"builds may not use the {nm} network")
+            if (query.get("remote") or [""])[0]:
+                raise Denied("builds from a remote context are refused (dockerd would fetch it on the host's network)")
+        elif path == "/images/create":
+            src = (query.get("fromSrc") or [""])[0]
+            if src not in ("", "-"):
+                raise Denied("images/create may not fetch a URL (fromSrc); pull by name or load a file")
+        return None
+
+    def target(self, name: str, what: str) -> None:
+        """An operation on an existing container (start, exec, attach, copying files in or out, commit) is held to the
+        same floor as creating it: a container made outside the policy (by hand, by another tool, before the guard)
+        with the host's / or the Docker socket mounted, or privileged, would otherwise be a way around it."""
+        if not name:
+            raise Denied(f"{what}: no container named")
+        c = self.inspect("container", name)
+        if c is None:
+            return                                        # dockerd answers 404 itself: there is nothing to reach
+        if not isinstance(c, dict):
+            raise Denied(f"{what}: container {name[:64]!r} could not be checked")
+        hc = c.get("HostConfig") or {}
+        why = None
+        if hc.get("Privileged"):
+            why = "is privileged"
+        elif any(str(hc.get(k) or "") == "host" for k in NS_MODES if k != "CgroupnsMode"):
+            why = "runs in a host namespace"      # (a cgroup namespace "host" is dockerd's own default on cgroup v1)
+        elif {str(x).upper().removeprefix("CAP_") for x in hc.get("CapAdd") or []} - SAFE_CAPS:
+            why = "holds extra capabilities"
+        elif hc.get("Devices") or hc.get("DeviceRequests"):
+            why = "has host devices"
+        elif any(not SAFE_SECURITY_OPT.match(str(o)) for o in hc.get("SecurityOpt") or []):
+            why = "runs with a relaxed security profile"
+        elif str(hc.get("Runtime") or "") not in SAFE_RUNTIMES:
+            why = "uses another runtime"
+        if why is None:
+            for m in c.get("Mounts") or []:
+                if not isinstance(m, dict):
+                    continue
+                if m.get("Type") == "bind" and not self.allowed_path(str(m.get("Source") or "")):
+                    why = f"mounts the host path {str(m.get('Source'))[:120]}"
+                    break
+                if m.get("Type") == "volume" and m.get("Name"):
+                    try:
+                        self._named_volume(str(m["Name"]))
+                    except Denied as e:
+                        why = f"mounts a volume outside the policy ({e})"
+                        break
+        if why:
+            raise Denied(f"{what}: container {name[:64]!r} {why}, outside the policy: the guard does not reach into it")
 
     def container(self, b: dict) -> None:
         hc = b.get("HostConfig") or {}
@@ -172,6 +360,19 @@ class Policy:
                 raise Denied(f"{key} may not be changed (it would unmask /proc and /sys paths)")
         if str(hc.get("Runtime") or "") not in SAFE_RUNTIMES:
             raise Denied(f"runtime {hc.get('Runtime')!r} is refused")
+        if str(hc.get("VolumeDriver") or "local") != "local":
+            raise Denied(f"volume driver {hc.get('VolumeDriver')!r} is refused")
+        if str(hc.get("Isolation") or "default") != "default":
+            raise Denied(f"isolation {hc.get('Isolation')!r} is refused")
+        if hc.get("Annotations"):
+            raise Denied("runtime annotations are refused")
+        cg = str(hc.get("Cgroup") or "")
+        if cg:
+            if not cg.startswith("container:"):
+                raise Denied(f"Cgroup={cg[:40]} is refused")
+            self._peer("Cgroup", cg.split(":", 1)[1])
+        if isinstance(hc.get("OomScoreAdj"), int) and hc["OomScoreAdj"] < 0:
+            raise Denied("a negative OomScoreAdj is refused (the host's own processes would be killed first)")
         for opt in hc.get("SecurityOpt") or []:
             if not SAFE_SECURITY_OPT.match(str(opt)):
                 raise Denied(f"security option {str(opt)[:60]!r} is refused")
@@ -258,6 +459,8 @@ class Policy:
         if not name:
             return
         v = self.inspect("volume", name)
+        if v is UNCHECKED:
+            raise Denied(f"volume {name[:64]} could not be checked")
         if isinstance(v, dict):
             if str(v.get("Driver") or "local") != "local":
                 raise Denied(f"volume {name[:64]} uses driver {v.get('Driver')!r}")
@@ -270,7 +473,7 @@ class Policy:
         o = str(opts.get("o") or "")
         dev = str(opts.get("device") or "")
         label = f"volume {name[:64]}" if name else "the volume"
-        if kind == "tmpfs" and not dev.startswith("/"):
+        if kind == "tmpfs" and not dev.startswith("/") and "bind" not in o.split(","):
             return
         if "bind" in o.split(",") or kind in ("none", "") and dev:
             if not self.allowed_path(dev):
@@ -332,13 +535,27 @@ class _Reader:
         return out
 
 
+METHODS = frozenset({"GET", "HEAD", "POST", "PUT", "DELETE"})
+_BAD_HEAD = re.compile(rb"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|\r(?!\n)|(?<!\r)\n")
+_TARGET = re.compile(r"^/[\x21-\x7e]*$")
+
+
 def parse_head(raw: bytes) -> tuple[str, str, str, list[tuple[str, str]]]:
+    """Strict HTTP/1.1 request head. dockerd's Go parser ends a line at a bare LF; this one would have kept it inside a
+    header's value and forwarded it, so a hidden `Transfer-Encoding` reached dockerd unseen (0.19 audit). Bare CR or
+    LF, control characters, absolute or asterisk targets and fragments are refused rather than interpreted."""
+    if raw.startswith(b"PRI * HTTP/2.0\r\n"):
+        raise Quiet("HTTP/2 is not spoken here")
+    if _BAD_HEAD.search(raw):
+        raise Denied("malformed request head (bare CR or LF, or a control character)")
     lines = raw.decode("latin-1").split("\r\n")
     parts = lines[0].split(" ")
-    if lines[0] == "PRI * HTTP/2.0":
-        raise Quiet("HTTP/2 is not spoken here")
-    if len(parts) != 3 or not parts[2].startswith("HTTP/1."):
+    if len(parts) != 3 or parts[2] not in ("HTTP/1.1", "HTTP/1.0"):
         raise Denied("malformed request line")
+    if parts[0] not in METHODS:
+        raise Denied(f"method {parts[0][:12]!r} is refused")
+    if not _TARGET.match(parts[1]) or "#" in parts[1]:
+        raise Denied("malformed request target")
     headers = []
     for ln in lines[1:]:
         if not ln:
@@ -369,9 +586,15 @@ class Guard:
         self._lock = threading.Lock()
 
     def inspect(self, kind: str, name: str):
+        """dockerd's view of a container or volume: a dict, None when it does not exist, UNCHECKED when it could
+        not be asked (0.18.0 treated that like "does not exist", so a slow dockerd let a bind-backed volume pass)."""
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,254}", name):
-            return None
-        path = {"container": f"/containers/{name}/json", "volume": f"/volumes/{name}"}[kind]
+            return None                                   # not a name dockerd can hold
+        v = self.get({"container": f"/containers/{name}/json", "volume": f"/volumes/{name}"}[kind])
+        return v if isinstance(v, dict) or v is None else UNCHECKED
+
+    def get(self, path: str):
+        """GET a JSON answer from dockerd itself: the value, None for 404, UNCHECKED for anything else."""
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         try:
             s.settimeout(10)
@@ -384,20 +607,22 @@ class Guard:
                     break
                 data += chunk
                 if len(data) > 8 * 1024 * 1024:
-                    return None
+                    return UNCHECKED
         except OSError:
-            return None
+            return UNCHECKED
         finally:
             s.close()
         head, _, body = data.partition(b"\r\n\r\n")
-        if not head.startswith(b"HTTP/1.1 200") and not head.startswith(b"HTTP/1.0 200"):
+        if head.startswith((b"HTTP/1.1 404", b"HTTP/1.0 404")):
             return None
+        if not head.startswith(b"HTTP/1.1 200") and not head.startswith(b"HTTP/1.0 200"):
+            return UNCHECKED
         if b"transfer-encoding: chunked" in head.lower():
             body = _dechunk(body)
         try:
             return json.loads(body)
         except ValueError:
-            return None
+            return UNCHECKED
 
     # ------------------------------------------------------------------ one connection
     def handle(self, client: socket.socket) -> None:
@@ -453,7 +678,9 @@ class Guard:
                     except ValueError:
                         raise Denied("the request body is not JSON") from None
             policy = self.policy_factory(self.inspect)
-            policy.check(method, path, query, body)
+            canon = policy.check(method, path, query, body)
+            if canon is not None:
+                body_raw = json.dumps(canon, separators=(",", ":")).encode()
         except Denied as e:
             self._refuse(client, method, path, str(e), record=not isinstance(e, Quiet))
             return
@@ -670,6 +897,28 @@ def findings(state_dir: Path, installed: bool, now: float | None = None) -> list
     return out
 
 
+def precheck(guard: "Guard", policy: "Policy") -> dict:
+    """Before switching the guard on, or upgrading to a stricter one: which existing containers and volumes would it
+    refuse to reach (start, exec, copy) or to re-create? An upgrade that skips this can leave a stack that worked
+    unable to come back (0.18.0 and the Supabase files under run_dir/svc)."""
+    rows = guard.get("/containers/json?all=1")
+    if not isinstance(rows, list):
+        raise Denied("dockerd could not be asked for its containers")
+    out = []
+    for r in rows:
+        name = ((r.get("Names") or ["?"])[0]).lstrip("/")
+        labels = r.get("Labels") or {}
+        try:
+            policy.target(name, "reach")
+            why = None
+        except Denied as e:
+            why = str(e)
+        if why:
+            out.append({"container": name, "state": r.get("State"), "managed": any(k.startswith("paas.") for k in labels),
+                        "compose_project": labels.get("com.docker.compose.project"), "refused": why})
+    return {"checked": len(rows), "refused": out}
+
+
 def installed() -> bool:
     return Path(GUARD_SOCKET).is_socket() if hasattr(Path, "is_socket") else os.path.exists(GUARD_SOCKET)
 
@@ -722,4 +971,13 @@ def serve(*, path: str = GUARD_SOCKET, upstream: str = UPSTREAM, idle: int = 0, 
         except OSError:
             return 1
         guard.last = time.time()
-        threading.Thread(target=guard.handle, args=(c,), daemon=True).start()
+        if guard.active >= MAX_CONNECTIONS:      # bounded: a flood is answered 503, never a crash of the guard
+            with contextlib.suppress(OSError):
+                c.sendall(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                c.close()
+            continue
+        try:
+            threading.Thread(target=guard.handle, args=(c,), daemon=True).start()
+        except RuntimeError:                     # no thread to spare (TasksMax): refuse this one, keep serving
+            with contextlib.suppress(OSError):
+                c.close()

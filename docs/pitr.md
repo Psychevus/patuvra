@@ -53,6 +53,13 @@ Bridge shows the window on the Data page ("Any second recoverable").
      the new database is dropped and `DB` is put back as it was;
 6. removes the throw-away engine and its volume (`--keep` leaves them for a look).
 
+**A replace that is cut off.** Before the first change, `--replace` writes a journal
+(`state/pitr/<service>.replace.json`, fsynced). If the server or pctl dies in the middle, the next watchdog run (or
+the next restore) reads the journal and the engine's catalog and settles it: a copy that finished loading gets its
+owner and grants, and the swap is complete; anything less is undone (the partial copy dropped, `DB` renamed back,
+connections allowed again). One it cannot settle, for example because the engine is down, stays a **high** Doctor
+finding and blocks new restores of that service until `pctl service pitr NAME resume` succeeds.
+
 Copies a restore made are listed in the service record and removed with `pctl service pitr NAME drop COPY
 --confirm COPY` (a bound database can never be dropped this way).
 
@@ -62,4 +69,4 @@ Copies a restore made are listed in the service record and removed with `pctl se
 * The window is limited by disk: a busy database writes many segments. `pctl service pitr NAME` shows the archive's
   size; lower `keep_days` (turn off, then on with the new value) when it grows too large.
 * Proven on real PostgreSQL 17 in `tests/realistic/pitr_e2e.py` (archive, restore to a second between two writes,
-  beside, replace, refusals, pruning, dropping a copy).
+  beside, replace, a replace killed midway and undone, refusals, pruning, dropping a copy).

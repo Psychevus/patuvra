@@ -14,11 +14,11 @@ import pctl  # noqa: E402
 
 READ = {"access devices", "access status", "actions", "ask", "audit", "autodeploy status", "automation status",
         "build log", "build recipe", "build status", "canary status", "capacity", "catalog list", "config show", "console", "context",
-        "crypto", "diff", "docker-guard status", "doctor", "domain status", "drift", "events", "explain", "guide", "ingress",
-        "integrations list", "jobs history", "jobs list", "logs", "mcp", "metrics export", "net", "notify", "plan", "readiness", "releases", "repo check", "report", "setup",
+        "crypto", "diff", "docker-guard status", "docker-guard check", "doctor", "domain status", "drift", "events", "explain", "guide", "ingress",
+        "integrations list", "jobs history", "jobs list", "logs", "mcp", "metrics export", "net", "notify", "plan", "readiness", "releases", "release-step status", "repo check", "report", "setup",
         "signals", "situation", "standby status", "status", "users list", "users sso", "validate", "vault status", "watch"}
 DEPLOY = {"approve", "autodeploy run", "canary abort", "canary promote", "build reset-cache", "build run", "build stop", "build work", "confirm", "deploy", "jobs run",
-          "reconcile", "rollback", "routes refresh"}
+          "reconcile", "release-step done", "release-step rerun", "rollback", "routes refresh"}
 NONE = {"init", "version", "convert"}
 
 

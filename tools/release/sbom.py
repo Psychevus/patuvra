@@ -52,7 +52,7 @@ def shipped_files(root: Path) -> list[Path]:
         if p.is_file():
             out.append(p)
         elif p.is_dir():
-            out += [f for f in sorted(p.rglob("*")) if f.is_file() and "__pycache__" not in f.parts
+            out += [f for f in sorted(p.rglob("*"), key=lambda f: f.relative_to(p).parts) if f.is_file() and "__pycache__" not in f.parts
                     and f.suffix in ("", ".py", ".sh", ".toml", ".yaml", ".yml", ".json", ".service", ".conf")]
     return out
 
@@ -103,8 +103,8 @@ def components(root: Path) -> list[dict]:
             found[key] = image(name, tag, digest, where, key[3])
 
     for f in shipped_files(root):
-        rel = str(f.relative_to(root))
-        text = f.read_text(errors="replace")
+        rel = f.relative_to(root).as_posix()                # "/" on every system (Windows wrote "\\")
+        text = f.read_text(encoding="utf-8", errors="replace")
         joined = re.sub(r'"\s*\n\s*"', "", text)              # "a" "b" split across lines, as Python joins them
         joined = re.sub(r'"\s*\+\s*([A-Z_]+)', lambda m: _constant(text, m.group(1)) + '"', joined)
         for m in REF_RE.finditer(joined):
@@ -170,7 +170,7 @@ def main() -> int:
     a = ap.parse_args()
     text = json.dumps(sbom(Path(a.root)), indent=1) + "\n"
     if a.out:
-        Path(a.out).write_text(text)
+        Path(a.out).write_bytes(text.encode())
     else:
         sys.stdout.write(text)
     return 0

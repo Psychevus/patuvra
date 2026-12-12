@@ -75,6 +75,49 @@ class Deploy(unittest.TestCase):
         self.assertEqual(self.order, ["release", "up"])
         self.assertEqual(self.ctx.active("shop", "production")["release"], self.spec["release"])
 
+    # ---- the ledger (0.19): at most one finished run per release; a run that was cut off waits for a person
+    def again(self):
+        """Deploy the same release once more, as a rollback or a re-deploy would (active.json removed)."""
+        (self.ctx.env_dir("shop", "production") / "active.json").unlink()
+        self.order.clear()
+        return self.deploy({"ok": True, "exit": 0, "seconds": 0.1, "output": ""})
+
+    def test_a_finished_command_is_not_run_again(self):
+        self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""})
+        self.assertEqual(self.again(), "deployed")
+        self.assertEqual(self.order, ["up"])                                     # skipped: it finished before
+        led = jobs.step_state(pctl, self.ctx, "shop", "production", self.spec["release"])
+        self.assertEqual(led["phase"], "done")
+
+    def test_a_release_that_was_active_before_the_ledger_is_not_run_again(self):
+        pctl.record(self.ctx, self.spec, "active", source="test")               # history from 0.18: no ledger entry
+        self.assertEqual(self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""}), "deployed")
+        self.assertEqual(self.order, ["up"])
+
+    def test_a_command_cut_off_half_way_holds_the_deploy_until_a_person_decides(self):
+        jobs.step_mark(pctl, self.ctx, "shop", "production", self.spec["release"], "started", source="test")
+        with self.assertRaisesRegex(pctl.PctlError, "held"):
+            self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""})
+        self.assertEqual(self.order, ["teardown"])                               # nothing ran, nothing started
+        self.assertEqual(self.events[-1][0], "deploy.release_step_interrupted")
+        jobs.step_mark(pctl, self.ctx, "shop", "production", self.spec["release"], "resolved-rerun", by="ops")
+        self.order.clear()
+        self.assertEqual(self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""}), "deployed")
+        self.assertEqual(self.order, ["release", "up"])
+
+    def test_a_command_marked_done_by_a_person_is_skipped(self):
+        jobs.step_mark(pctl, self.ctx, "shop", "production", self.spec["release"], "started", source="test")
+        jobs.step_mark(pctl, self.ctx, "shop", "production", self.spec["release"], "resolved-done", by="ops")
+        self.assertEqual(self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""}), "deployed")
+        self.assertEqual(self.order, ["up"])
+
+    def test_a_failed_command_runs_again_when_a_person_deploys_it_again(self):
+        with self.assertRaises(pctl.PctlError):
+            self.deploy({"ok": False, "exit": 2, "seconds": 1.0, "output": "x"})
+        self.order.clear()
+        self.assertEqual(self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""}), "deployed")
+        self.assertEqual(self.order, ["release", "up"])
+
 
 if __name__ == "__main__":
     unittest.main()

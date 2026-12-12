@@ -43,8 +43,9 @@ ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "vault": {"statu
                "catalog": {"list": "read"}, "config": {"show": "read"}, "repo": {"check": "read"},
                "users": {"list": "read", "sso": "read"}, "routes": {"refresh": "deploy"},
                "jobs": {"list": "read", "history": "read", "run": "deploy"},                 # tick, exec: admin
-               "docker-guard": {"status": "read"},                                          # serve: admin
+               "docker-guard": {"status": "read", "check": "read"},                                          # serve: admin
                "canary": {"status": "read", "promote": "deploy", "abort": "deploy"},
+               "release-step": {"status": "read", "rerun": "deploy", "done": "deploy"},
                "metrics": {"export": "read"},
                "standby": {"status": "read"}}                                               # the rest: admin                                               # collect: admin
 

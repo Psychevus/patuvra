@@ -404,6 +404,20 @@ class TestHttp(Base):
         r = c.getresponse()
         return r.status, json.loads(r.read())
 
+    def test_a_refused_request_reads_its_small_body_first(self):
+        # a client that sends its body after the headers (http.client does) must see the 401, not a broken pipe
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.connect(self.sock_path)
+        c.sendall(f"POST {intake.PREFIX}/begin HTTP/1.1\r\nHost: intake\r\nContent-Type: application/json\r\n"
+                  "Content-Length: 2\r\n\r\n".encode())
+        time.sleep(0.3)
+        c.sendall(b"{}")
+        out = b""
+        while chunk := c.recv(65536):
+            out += chunk
+        c.close()
+        self.assertTrue(out.startswith(b"HTTP/1.0 401") or out.startswith(b"HTTP/1.1 401"), out[:80])
+
     def test_http_flow(self):
         self.assertEqual(self.req("GET", "/health")[0], 200)
         self.assertEqual(self.req("POST", "/begin", b"{}")[0], 401)

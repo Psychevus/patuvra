@@ -19,7 +19,21 @@ edge all go through it. The Bridge broker cannot reach dockerd at all: its unit 
 `/run/docker.sock`.
 
 Every request is parsed, checked, and relayed one per connection (`Connection: close`), so nothing can ride behind
-a checked request. Attach and exec streams are relayed after the upgrade, and nothing more is parsed from them. The
+a checked request. The head must be strict HTTP/1.x: GET, HEAD, POST, PUT or DELETE, a printable target, no
+control characters, no bare CR or LF (Go splits headers on a bare LF, so such a line could hide a header the guard
+never saw). At most 192 connections are relayed at once.
+
+**One reading of every body.** Docker decodes JSON with Go's `encoding/json`, which matches keys without regard to
+case: `hostconfig.privileged` is `HostConfig.Privileged` to dockerd. The guard therefore rebuilds the body of every
+create, update, exec, volume and network request into one canonical form against a schema of the fields Docker
+reads, checks that form, and sends dockerd that form and nothing else. Two spellings of one field, a non-ASCII key,
+a body that is not a JSON object and an unknown field with a value are refused; an unknown field that is empty is
+dropped.
+
+**Existing containers.** A request that acts on a container that already exists (start, restart, unpause, attach,
+exec, copying files in or out, export, commit) is checked against that container as dockerd reports it: one that is
+privileged, shares a host namespace, has extra capabilities, devices, relaxed security options, another runtime or
+mounts outside the allowed roots is refused, wherever it came from. An inspect that fails refuses. Attach and exec streams are relayed after the upgrade, and nothing more is parsed from them. The
 floor below cannot be lowered by platform.toml, by signed state, or by any Bridge action:
 
 * no privileged container, and no host network, PID, IPC, UTS, user or cgroup namespace;
@@ -31,8 +45,12 @@ floor below cannot be lowered by platform.toml, by signed state, or by any Bridg
   `FSETID`, `KILL`, `SETGID`, `SETUID`, `SETPCAP`, `NET_BIND_SERVICE`, `NET_RAW`, `SYS_CHROOT`, `MKNOD`,
   `AUDIT_WRITE` and `SETFCAP`;
 * host paths may be mounted only from directories the platform renders itself and from directories that
-  platform.toml grants (`[host_dirs]`). The rendered directories are materialised secrets and the edge proxy's
-  files and sockets;
+  platform.toml grants (`[host_dirs]`, or `[docker_guard] bind_roots`). The rendered directories are materialised
+  secrets, the files of managed services (`/run/paas/svc`: a Supabase-compatible stack's gateway, auth and TLS
+  configuration) and the edge proxy's files and sockets. No component of the path may be a symbolic link: the
+  broker can write under `/run/paas` and `/var/lib/paas`, and the kernel would follow a link there to `/`;
+* a build may not fetch a remote context, and an image import may not fetch a URL; builds use the default, bridge
+  or no network;
 * volumes may not be backed by a host path outside those roots, by a network mount, or by another volume driver;
 * published ports bind `127.0.0.1` or `::1` only. Docker's own iptables rules would otherwise bypass the host
   firewall;
@@ -47,6 +65,10 @@ floor below cannot be lowered by platform.toml, by signed state, or by any Bridg
 A refusal answers `403` with the reason. The guard logs it to `journalctl -u paas-docker-guard` and counts it in
 `/var/lib/paas/docker-guard.json`. Doctor reports any refusal from the last day as **high**, because it means that
 something asked Docker for more than the policy allows. `pctl docker-guard status` lists the latest refusals.
+
+`pctl docker-guard check` lists the containers on this server that the guard would refuse to start or enter. Run
+it before upgrading a server to a release with a stricter guard; 0.18.0 is the reason: it refused to re-create
+stopped Supabase-compatible stacks whose files lived under `/run/paas/svc`.
 
 Proof: `tests/unit/test_dockerguard.py` covers the floor, request framing and smuggling, chunked bodies, and
 upgraded streams. `tests/realistic/docker_guard_e2e.py` runs against a real dockerd and checks two things for every
@@ -89,3 +111,9 @@ a writable `/var` offers: cron spools, dockerd's container configs, and other se
 * The edge proxy's admin socket is an allowed bind root. A forged container could mount it and change routes, but
   it could not reach the host.
 * Root on the host, or membership of the `docker` group, bypasses the guard by design. Keep that group empty.
+* Between the guard's check of a bind source and dockerd's mount there is a short window. A root process that swaps
+  a directory for a link in that window could still mount what the link points to. The guard checks the
+  container's mounts again when it is started, so the window is the create-to-start gap of one request; closing it
+  fully would need dockerd to open the path itself with `O_NOFOLLOW`, which it does not offer.
+* The schema follows the Docker Engine API as of 1.5x. A field a later Docker adds is refused until the schema
+  knows it, which is the safe direction; an upgrade of Docker that brings one shows up as a refusal in Doctor.

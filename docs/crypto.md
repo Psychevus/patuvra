@@ -68,9 +68,31 @@ exchange.
   files written by 1.3.2 decrypt with 1.4.0; `tests/realistic/vault.sh` checks this on every run
   with 1.4.0 on the "owner's computer" side.
 
+## Signature checks for sign-in (passkeys and OpenID Connect)
+
+Encryption, key exchange and transport are left to age, OpenSSH, WireGuard, OpenSSL and restic. One piece is
+Patuvra's own: checking signatures when someone signs in. A passkey's assertion (ECDSA P-256, Ed25519, RSA
+PKCS#1 v1.5) and an identity provider's ID token (RS256, ES256, EdDSA) are verified by Python code in pctl, and the
+passkey's CBOR/COSE data is parsed by pctl. It verifies only, with public keys and public inputs: no secret key
+lives in this code, so timing side channels do not reveal anything.
+
+Because it is our own, it is checked against outside references on every test run (`tests/unit/test_crypto_vectors.py`):
+
+- **Project Wycheproof** (Apache-2.0, vendored in `tests/vectors/wycheproof/`, each file pinned by SHA-256):
+  ECDSA P-256 with SHA-256 in DER and raw form, Ed25519, and RSA PKCS#1 v1.5 signatures with 2048, 3072 and 4096 bit
+  keys; 1,732 vectors, each verdict must match ("acceptable" vectors may go either way). 0 mismatches.
+- **Differential tests** against pyca/cryptography (used by the tests only, skipped when it is not installed):
+  random keys and messages, and mutated signatures, keys and messages; both must agree on every case.
+- **A CBOR fuzzer**: random and mutated input to the decoder must either parse or raise its own error, never crash,
+  hang or recurse without bound.
+
+Replacing this code with a dependency was considered and not done: the verifiers are small, agree with the
+reference on every vector, and a dependency would add compiled code (and its updates) to every install.
+
 ## Not implemented
 
-- No custom cryptography: age, OpenSSH, WireGuard, OpenSSL and restic do all of it.
+- No custom encryption or key exchange: age, OpenSSH, WireGuard, OpenSSL and restic do all of it. The one exception
+  in signature checking is above.
 - No post-quantum TLS on Bridge (needs OpenSSL 3.5+).
 - No post-quantum signatures anywhere (the tools do not ship them yet).
 - The Cloudflare Tunnel's post-quantum status is not measured, because no tunnel runs. When one runs,

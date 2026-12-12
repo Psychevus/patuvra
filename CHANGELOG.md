@@ -1,5 +1,49 @@
 # Changelog
 
+## 0.19.0 (unreleased)
+
+An adversarial review of the trusted core (docs/threat-model.md, Review #6). Upgrading servers: run
+`pctl docker-guard check` first; it lists any existing container the stricter guard would refuse.
+
+* **Security, critical (R6-1): the Docker guard reads a body the way Docker does.** Docker matches JSON keys without
+  regard to case; the guard did not, so `"hostconfig": {"privileged": true}` slipped past it. Reaching this needed
+  a process allowed to use the guard (the Bridge broker) to be taken over first. Bodies of create, update, exec,
+  volume and network requests are now rebuilt into one canonical form, checked, and only that form reaches dockerd;
+  two spellings of one field, non-ASCII keys and unknown fields with a value are refused. (docs/docker-guard.md)
+* **Docker guard: links, existing containers, strict heads.** A bind source with a symbolic link anywhere in its path
+  is refused (R6-2). Start, exec, attach, copying files and export are checked against the container they name, so
+  a container made outside the policy cannot be started or entered through the guard (R6-3). Request heads must be
+  strict HTTP/1.x (no bare LF), inspect errors refuse, remote build contexts and URL imports are refused, and at most
+  192 connections are relayed at once. New: `pctl docker-guard check`.
+* **A release's command runs once (R6-5).** A ledger records each release command: a rollback, a redeploy or
+  reconcile never runs a finished migration again, and one cut off while running holds the deploy until a person
+  says `pctl release-step APP ENV rerun` or `done`. (docs/jobs.md)
+* **Automatic rollbacks are integrity first (R6-7).** When the database state cannot be compared, the watchdog now
+  holds instead of rolling back, and says why. `recovery = "availability"` in an environment keeps the old rule.
+  A person's rollback is unchanged. (docs/rollback.md)
+* **Canary releases and the database (R6-6).** A promoted canary records the database state, so later rollbacks
+  can compare; a retreat reports when the canary's migrations changed the schema the previous release now uses.
+* **Canary errors judged by an exact test (R6-8).** The 5xx rule is a one-sided binomial test against the previous
+  release (p < 0.01) and works at any traffic size: 10 failures in 10 requests is a regression, no longer "too few
+  requests". (docs/canary.md)
+* **Point-in-time replace survives a crash (R6-9).** `pitr restore --replace` keeps a durable journal; a replace cut
+  off midway is finished or undone by the next watchdog run, and Doctor reports one it cannot settle.
+  `pctl service pitr NAME resume`. (docs/pitr.md)
+* **Warm standby: no split brain the standby can see (R6-10).** The heartbeat's age no longer trusts the primary's
+  clock alone; promote refuses while the primary's public names still answer with a Patuvra release; promote
+  revokes the primary's shipping key, and the old primary reports that as a critical Doctor finding.
+  (docs/standby.md)
+* **Crypto verified against outside vectors (R6-11).** The passkey and sign-in verifiers pass 1,732 Project Wycheproof
+  vectors (ECDSA P-256, Ed25519, RSA 2048-4096) with no mismatch, agree with pyca/cryptography on random and mutated
+  inputs, and the CBOR decoder survives a fuzzer; all three now run in the unit suite. (docs/crypto.md)
+* **Release gate.** The VM gate now also runs the guard's adversarial checks against the test server's real dockerd
+  under systemd, and `pctl docker-guard check` on a fresh install.
+* Docker guard: the files a Supabase-compatible stack mounts from `/run/paas/svc/<name>` are allowed. 0.18.0
+  refused to re-create such a stack (its gateway, auth, REST, storage and TLS parts); servers on 0.18.0 can add
+  `bind_roots = ["/run/paas/svc"]` under `[docker_guard]` in platform.toml until they upgrade.
+* Release files made on Windows are now byte for byte the ones made on Linux (`tools/release/attest.py`: LF line
+  ends in SHA256SUMS, "/" paths in the SBOM).
+
 ## 0.18.0 (2026-12-11)
 
 * **Warm standby.** `pctl standby pair` on this server and `pctl standby accept` on a second one: every minute the

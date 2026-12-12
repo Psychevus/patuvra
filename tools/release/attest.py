@@ -125,7 +125,7 @@ def attest(repo: Path, tag: str, out: Path, require_evidence: bool = True) -> di
     for name, data in files.items():
         (out / name).write_bytes(data)
     sums = "".join(f"{sha256(b)}  {n}\n" for n, b in sorted(files.items()))
-    (out / "SHA256SUMS").write_text(sums)
+    (out / "SHA256SUMS").write_bytes(sums.encode())      # LF on every system: the same bytes on Windows
     return {"version": version, "commit": commit, "files": sorted(files), "evidence": evidence is not None}
 
 

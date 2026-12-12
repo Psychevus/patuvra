@@ -7,6 +7,7 @@
 | `pctl/vault_restore.py`: `_bech32_polymod` | bech32 checksum as specified in BIP-173 (Pieter Wuille, Greg Maxwell) | BSD-2-Clause; full text in the file |
 | `console/bridge-sans.woff2` | "Bridge Sans": a subset of Geist 1.800 (Basic Latin and common punctuation; weight axis cut to 300 to 600; kerning, ligatures and tabular figures kept), Copyright 2024 The Geist Project Authors | SIL Open Font License 1.1; full text in `console/bridge-sans.OFL.txt` |
 | `pctl/supabase_gateway.py`: `ENVOY_YAML`, `CDS_YAML`, `LDS_TEMPLATE_YAML` | Envoy API-gateway configuration of Supabase's self-hosted setup (`docker/volumes/api/envoy/`, supabase/supabase@833a875ea2ea), included unchanged, Copyright (c) Supabase, Inc. | Apache-2.0; notice in the file |
+| `tests/vectors/wycheproof/` (tests only) | Project Wycheproof test vectors (C2SP/wycheproof, `testvectors_v1/`), Copyright Google LLC and the Wycheproof authors | Apache-2.0 |
 
 ## Installed from upstream, not included
 | Component | Licence | How it is installed |

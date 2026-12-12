@@ -84,12 +84,45 @@ class Promote(unittest.TestCase):
         self.assertTrue(any("heard from" in b for b in plan["blockers"]))
         self.assertFalse(sb.plan_promote(None, pctl, None, incoming=self.inc, force=True)["blockers"])
         self.beat(sb.STALE_HEARTBEAT + 5)
+        (self.t / "observed.json").unlink()          # a standby that first hears of the primary now
         self.assertFalse(sb.plan_promote(None, pctl, None, incoming=self.inc)["blockers"])
         with self.assertRaisesRegex(sb.StandbyError, "type PROMOTE"):
             sb.promote(None, pctl, None, "promote", incoming=self.inc)
         shutil.rmtree(self.inc / "heartbeat")
         with self.assertRaisesRegex(sb.StandbyError, "nothing has been received"):
             sb.plan_promote(None, pctl, None, incoming=self.inc)
+
+    def test_a_primary_whose_clock_runs_behind_is_still_heard(self):
+        """0.19 audit: the 3-minute rule read the primary's own clock; ten minutes slow, it looked long gone."""
+        self.beat(600)
+        sb.observe(self.inc)                         # the warm timer: first sight, taken at its word
+        self.assertFalse(sb.plan_promote(None, pctl, None, incoming=self.inc, probe=False)["blockers"])
+        self.beat(601)                               # it ships again a minute later: the content changed just now
+        plan = sb.plan_promote(None, pctl, None, incoming=self.inc, probe=False)
+        self.assertTrue(any("heard from" in b for b in plan["blockers"]), plan)
+
+    def test_a_primary_that_still_serves_its_names_blocks_promote(self):
+        (self.inc / "heartbeat" / "heartbeat.json").write_text(json.dumps(
+            {"epoch": time.time() - 900, "primary_time": "x", "hosts": [{"host": "shop.example.com", "path": "/health"},
+                                                                       {"host": "bad host", "path": "/"}]}))
+        asked = []
+        plan = sb.plan_promote(None, pctl, None, incoming=self.inc,
+                               probe=lambda h, path: asked.append((h, path)) or "f" * 64)
+        self.assertEqual(asked, [("shop.example.com", "/health")])     # a malformed name is never dialled
+        self.assertTrue(any("still served" in b for b in plan["blockers"]))
+        self.assertFalse(sb.plan_promote(None, pctl, None, incoming=self.inc, probe=lambda h, path: None)["blockers"])
+
+    def test_promote_revokes_the_primarys_key_first(self):
+        ak = self.t / "authorized_keys"
+        ak.write_text("ssh-ed25519 AAAA mine\nrestrict,command=\"rrsync -wo /x\" ssh-ed25519 BBBB paas-standby\n")
+        self.assertTrue(sb.revoke_primary(pctl, ak))
+        self.assertEqual(ak.read_text(), "ssh-ed25519 AAAA mine\n")
+        self.assertFalse(sb.revoke_primary(pctl, ak))
+
+    def test_the_old_primary_is_told_when_its_key_is_refused(self):
+        f = sb.ship_findings({"heartbeat": {"ok": False, "age": 400, "error": "root@sb: Permission denied (publickey)."}})
+        self.assertEqual(f[0]["severity"], "critical")
+        self.assertIn("fence", f[0]["action"])
 
     def test_links_are_put_back_as_the_primary_had_them(self):
         d = self.t / "vol"

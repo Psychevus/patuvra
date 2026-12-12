@@ -181,7 +181,8 @@ def ship(p, ctx, force: bool = False, now: float | None = None) -> dict:
                          **({} if ok else {"error": (r.stderr or "")[-300:], "failed_ts": p.iso()})}
         (shipped if ok else failed).append(s["name"])
     beat = {"primary_time": p.iso(), "epoch": now, "version": getattr(p, "VERSION", None), "streams": {k: {x: v.get(x) for x in ("ok", "ts")}
-                                                                                        for k, v in st.items()}}
+                                                                                        for k, v in st.items()},
+            "hosts": _public_hosts(p, ctx)}
     hb = ctx.state / "standby" / "heartbeat"
     hb.mkdir(parents=True, exist_ok=True)
     p.write_atomic(hb / "heartbeat.json", json.dumps(beat))
@@ -192,6 +193,23 @@ def ship(p, ctx, force: bool = False, now: float | None = None) -> dict:
     if failed or r.returncode != 0:
         ctx.event("standby.ship_failed", streams=failed + ([] if r.returncode == 0 else ["heartbeat"]))
     return {"shipped": shipped, "failed": failed, "heartbeat": r.returncode == 0}
+
+
+def _public_hosts(p, ctx, limit: int = 6) -> list[dict]:
+    """A few names this server serves publicly, with their health paths: the standby asks the internet whether
+    anyone still answers on them before it takes over (plan_promote)."""
+    out = []
+    with contextlib.suppress(Exception):
+        for key, r in sorted((p.routes_from_state(ctx) or {}).items()):
+            if not r or r.get("gate") or r.get("private"):
+                continue
+            app, _, env = key.partition("/")
+            spec = p.read_json(ctx.release_dir(app, env, r.get("release", "-")) / "spec.json") or {}
+            for h in (r.get("hosts") or [])[:1]:
+                out.append({"host": h, "path": (spec.get("meta") or {}).get("health_path") or "/"})
+            if len(out) >= limit:
+                break
+    return out
 
 
 def primary_status(p, ctx, now: float | None = None) -> dict:
@@ -208,6 +226,15 @@ def primary_status(p, ctx, now: float | None = None) -> dict:
 
 def ship_findings(rows: dict) -> list[dict]:
     out = []
+    refused = [n for n, r in rows.items() if not r.get("ok") and "Permission denied" in (r.get("error") or "")]
+    if refused:            # the standby answers but no longer takes this server's key: promote revokes it
+        out.append({"severity": "critical", "title": "The standby refuses this server's shipping key: it may have taken over",
+                    "observations": [f"{', '.join(refused[:4])}: {rows[refused[0]].get('error', '')[-120:]}"],
+                    "why": "After `pctl standby promote` the standby revokes the primary's key. If it was promoted, it "
+                           "serves these names now, and this server must not keep serving them with its old data: two "
+                           "servers writing to the same names split the data.",
+                    "action": "pctl standby status on the standby; if it was promoted, stop this server's apps and edge "
+                              "(fence it) before anything else"})
     for name, r in rows.items():
         limit = WAL_EVERY * 5 if name.startswith("wal/") or name == "heartbeat" else BULK_EVERY * 4
         if r.get("age") is None or r["age"] > limit or not r.get("ok"):
@@ -250,6 +277,71 @@ def heartbeat(incoming: Path = INCOMING) -> dict | None:
     return None
 
 
+def observe(incoming: Path = INCOMING, now: float | None = None) -> dict | None:
+    """When THIS server last saw the heartbeat change, by its own clock. The heartbeat's epoch is the primary's
+    clock; a primary whose clock runs minutes behind would look silent while it still ships (0.19 audit: promote's
+    3-minute rule trusted the other server's clock). Called by the warm timer every minute and by status/plan."""
+    now = time.time() if now is None else now
+    hb = heartbeat(incoming)
+    if not hb:
+        return None
+    f = incoming.parent / "observed.json"
+    seen = {}
+    with contextlib.suppress(OSError, ValueError):
+        seen = json.loads(f.read_text())
+    if seen.get("epoch") != hb.get("epoch"):
+        # a heartbeat that changed since the last look arrived just now, whatever its own clock says; the very first
+        # one seen here is taken at its word (nothing to compare with yet)
+        first = not seen
+        seen = {"epoch": hb.get("epoch"), "seen": min(now, float(hb.get("epoch") or now)) if first else now}
+        with contextlib.suppress(OSError):
+            tmp = f.with_suffix(".tmp")
+            tmp.write_text(json.dumps(seen))
+            os.replace(tmp, f)
+    return seen
+
+
+def heartbeat_age(incoming: Path = INCOMING, now: float | None = None) -> float | None:
+    """The shorter of the two ages: by the primary's clock and by this server's own observation."""
+    now = time.time() if now is None else now
+    hb = heartbeat(incoming)
+    if not hb:
+        return None
+    ages = [now - float(hb.get("epoch") or 0)]
+    seen = observe(incoming, now)
+    if seen and seen.get("seen"):
+        ages.append(now - float(seen["seen"]))
+    return min(ages)
+
+
+def serving_elsewhere(hosts: list[dict], probe=None) -> list[str]:
+    """Ask the internet: does anyone still serve the primary's names? An answer that carries X-Paas-Release comes
+    from this platform's edge, and this standby serves nothing yet, so it is the primary (or another copy of it)."""
+    probe = probe or _probe
+    out = []
+    for h in hosts[:6]:
+        host, path = str(h.get("host") or ""), str(h.get("path") or "/")
+        if not HOST_RE.match(host) or not path.startswith("/"):
+            continue
+        rel = probe(host, path)
+        if rel:
+            out.append(f"{host} answers from release {rel[:12]}")
+    return out
+
+
+def _probe(host: str, path: str, timeout: float = 5) -> str | None:
+    import http.client
+    import ssl
+    with contextlib.suppress(Exception):
+        c = http.client.HTTPSConnection(host, 443, timeout=timeout, context=ssl.create_default_context())
+        c.request("GET", path, headers={"User-Agent": "paas-standby-witness", "Cache-Control": "no-cache"})
+        r = c.getresponse()
+        rel = r.getheader("X-Paas-Release")
+        c.close()
+        return rel
+    return None
+
+
 def shipped_services(incoming: Path = INCOMING) -> list[dict]:
     out = []
     base = incoming / "state" / "services"
@@ -288,6 +380,7 @@ def warm(svcmod, p, ctx, incoming: Path = INCOMING) -> dict:
     """Keep one recovering engine per shipped PostgreSQL service, replaying the WAL that keeps arriving."""
     import pitr
     out = {}
+    observe(incoming)                               # this server's own clock on the heartbeat (heartbeat_age)
     for rec in shipped_services(incoming):
         if rec.get("kind") != "postgres" or not (rec.get("pitr") or {}).get("on"):
             continue
@@ -348,7 +441,8 @@ def standby_status(svcmod, p, ctx, incoming: Path = INCOMING, now: float | None 
     now = time.time() if now is None else now
     hb = heartbeat(incoming)
     out = {"incoming": str(incoming), "heartbeat": hb and {"primary_time": hb.get("primary_time"),
-                                                          "age": round(now - float(hb.get("epoch") or 0)),
+                                                          "age": round(heartbeat_age(incoming, now)),
+                                                          "by_primary_clock": round(now - float(hb.get("epoch") or 0)),
                                                           "version": hb.get("version")},
            "services": {}, "not_covered": [], "volumes": []}
     for rec in shipped_services(incoming):
@@ -365,16 +459,22 @@ def standby_status(svcmod, p, ctx, incoming: Path = INCOMING, now: float | None 
 
 
 # ------------------------------------------------------------------------------------------ standby: promote
-def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False, now: float | None = None) -> dict:
+def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False, now: float | None = None,
+                 probe=None) -> dict:
     now = time.time() if now is None else now
     hb = heartbeat(incoming)
     if not hb:
         raise StandbyError("nothing has been received from a primary here")
-    age = now - float(hb.get("epoch") or 0)
+    age = heartbeat_age(incoming, now)
     steps, blockers = [], []
     if age < STALE_HEARTBEAT and not force:
         blockers.append(f"the primary was heard from {round(age)} s ago: it is probably still serving. Two servers serving "
                         f"the same names split the data. Stop it first, or --force when you know it is down for good")
+    alive = serving_elsewhere(hb.get("hosts") or [], probe) if probe is not False else []
+    if alive and not force:  # a silent heartbeat proves only that shipping stopped, not that the primary did
+        blockers.append("the primary's names are still served by this platform's edge (" + "; ".join(alive[:3]) + "): the "
+                        "primary, or something in front of it, is up. Fence it first (stop its apps and edge, or its "
+                        "tunnel), or --force when you know these answers come from elsewhere")
     st = standby_status(svcmod, p, ctx, incoming, now)
     for name, r in st["services"].items():
         if r.get("in_recovery") is not True:
@@ -387,7 +487,10 @@ def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False,
               *[f"restore volume {v}" for v in st["volumes"]],
               "start the services and the apps (boot), then reconcile",
               "point DNS or the tunnel here; keep the old primary off for good (it would serve old data)"]
-    return {"heartbeat_age": round(age), "steps": steps, "blockers": blockers, "not_covered": st["not_covered"]}
+    steps.append("revoke the primary's shipping key here, so a primary that comes back cannot write into this "
+                 "server and is told (Doctor, critical) that it was replaced")
+    return {"heartbeat_age": round(age), "steps": steps, "blockers": blockers, "not_covered": st["not_covered"],
+            "served_elsewhere": alive}
 
 
 def unmunge_links(root: str) -> int:
@@ -411,15 +514,37 @@ def _copy_tree(p, src: str, dst: str) -> None:
     unmunge_links(dst)
 
 
+def revoke_primary(p, authorized: Path) -> bool:
+    """Remove the primary's shipping key (the paas-standby line accept() wrote)."""
+    if not authorized.exists():
+        return False
+    old = authorized.read_text().splitlines()
+    keep = [ln for ln in old if not ln.rstrip().endswith(" paas-standby")]
+    if keep == old:
+        return False
+    p.write_atomic(authorized, "\n".join(keep) + ("\n" if keep else ""), mode=0o600)
+    return True
+
+
 def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = INCOMING, etc: Path | None = None,
-            who: str = "cli", start: bool = True) -> dict:
+            who: str = "cli", start: bool = True, probe=None,
+            authorized: Path = Path("/root/.ssh/authorized_keys")) -> dict:
     if confirm != CONFIRM:
         raise StandbyError(f"type {CONFIRM} to confirm (--confirm {CONFIRM})")
-    plan = plan_promote(svcmod, p, ctx, incoming, force)
+    plan = plan_promote(svcmod, p, ctx, incoming, force, probe=probe)
     if plan["blockers"]:
         raise StandbyError("; ".join(plan["blockers"]))
     t0 = time.time()
     done = []
+    # first, before any data moves: the old primary can no longer write here (its next ship fails and says why)
+    if revoke_primary(p, authorized):
+        done.append("the primary's shipping key is revoked here")
+    hb = heartbeat(incoming) or {}
+    gen_file = incoming.parent / "promoted.json"
+    prev = p.read_json(gen_file, {}) or {}
+    p.write_atomic(gen_file, json.dumps({"generation": int(prev.get("generation") or 0) + 1, "at": p.iso(), "by": who,
+                                         "primary_last_heard": hb.get("primary_time"), "forced": bool(force),
+                                         "heartbeat_age": plan["heartbeat_age"]}))
     for name in standby_status(svcmod, p, ctx, incoming)["services"]:
         eng = {"container": warm_name(name), "kind": "postgres"}
         svcmod._exec(p, eng, "SELECT pg_promote(wait => true, wait_seconds => 300);", timeout=330)

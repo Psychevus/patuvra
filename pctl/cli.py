@@ -350,7 +350,8 @@ HELP = {
     "guide": "getting started: what is set up on this server and the one next step (changes nothing)",
     "report": "this server's kind, versions and health counts for a bug or beta report, without names or addresses",
     "canary": "evidence-gated canaries (strategy = \"canary\"): status [APP] | promote APP ENV | abort APP ENV [--reason]",
-    "docker-guard": "the policy proxy in front of the Docker socket: status (refusals) | serve (paas-docker-guard.socket)",
+    "release-step": "a release command that was cut off half way: status | rerun (run it again) | done (it completed)",
+    "docker-guard": "the policy proxy in front of the Docker socket: status (refusals) | check (existing containers it would refuse) | serve",
     "hostctl": "the broker's only way to systemd: serve (paas-hostctl.socket; checks every systemctl/systemd-run)",
     "jobs": "scheduled jobs of live releases ([jobs.NAME] in paas.toml): list [APP] | history APP ENV JOB [-n N] | run APP ENV JOB"
             " (deploy) | tick (the timer, admin)",
@@ -548,7 +549,10 @@ def build_parser() -> argparse.ArgumentParser:
     p = cmd("canary"); p.add_argument("action", nargs="?", default="status", choices=["status", "promote", "abort"])
     p.add_argument("words", nargs="*", metavar="APP [ENV]")
     p.add_argument("--reason", default="", help="abort: why (kept in the history)")
-    p = cmd("docker-guard"); p.add_argument("action", nargs="?", default="status", choices=["status", "serve"])
+    p = cmd("release-step"); p.add_argument("action", nargs="?", default="status", choices=["status", "rerun", "done"])
+    p.add_argument("app"); p.add_argument("env")
+    p.add_argument("--release", default=None, help="the release (default: the one whose command was cut off)")
+    p = cmd("docker-guard"); p.add_argument("action", nargs="?", default="status", choices=["status", "check", "serve"])
     p.add_argument("--idle", type=int, default=0, help=argparse.SUPPRESS)
     p = cmd("hostctl"); p.add_argument("action", choices=["serve"]); p.add_argument("--idle", type=int, default=600)
     p = cmd("jobs"); p.add_argument("action", nargs="?", default="list", choices=["list", "history", "run", "tick", "exec"])
@@ -989,9 +993,13 @@ def main(argv: list[str] | None = None) -> int:
                                 f"({w.get('bases')} base backups, {w.get('segments')} WAL segments, "
                                 f"{pctl.fmt_bytes(w.get('bytes') or 0)})" if st["on"] else f"off (pctl service pitr {rest[0]} on)")
                                  + "".join(f"\n[{x['severity']}] {x['title']}: {x['observations'][0]}" for x in st.get("findings") or []))
-                        elif sub in ("on", "off", "base", "restore", "drop"):
+                        elif sub in ("on", "off", "base", "restore", "drop", "resume"):
                             with pctl.locked(ctx, f"service-{need(0)}"):
-                                if sub == "on":
+                                if sub == "resume":
+                                    r = _pitr.resume(_svc, me, ctx, rest[0])
+                                    emit(r, "\n".join(f"{x['database']}: {x['result']}" + (f" ({x['error']})" if x.get("error") else "")
+                                                      for x in r) or "nothing was cut off")
+                                elif sub == "on":
                                     emit(_pitr.enable(_svc, me, ctx, rest[0], args.keep_days or _pitr.DEFAULT_KEEP_DAYS, who=by))
                                 elif sub == "off":
                                     emit(_pitr.disable(_svc, me, ctx, rest[0], who=by))
@@ -1011,7 +1019,7 @@ def main(argv: list[str] | None = None) -> int:
                                          (f"\n{r['copy']['note']}" if r.get("copy") else
                                           "\nnothing in the live service changed; add --database DB to copy one back"))
                         else:
-                            raise pctl.PctlError("pctl service pitr NAME [status|on|off|base|restore|drop COPY]")
+                            raise pctl.PctlError("pctl service pitr NAME [status|on|off|base|restore|drop COPY|resume]")
                     except _pitr.PitrError as e:
                         raise pctl.PctlError(str(e)) from e
                 elif a == "reset":
@@ -1237,10 +1245,51 @@ def main(argv: list[str] | None = None) -> int:
                             emit({"promoted": st["release"], "result": canary.advance(pctl, ctx, w[0], w[1], st, ev, by=who, forced=True)})
             except canary.CanaryError as e:
                 raise pctl.PctlError(str(e)) from None
+        elif c == "release-step":
+            import jobs
+            pctl.validate_target(args.app, args.env)
+            rows = []
+            with contextlib.suppress(OSError):
+                for line in jobs.ledger_path(ctx, args.app, args.env).read_text().splitlines():
+                    with contextlib.suppress(ValueError):
+                        rows.append(json.loads(line))
+            if args.action == "status":
+                last = {}
+                for r in rows:
+                    last[r.get("release")] = r
+                emit(list(last.values())[-10:], "\n".join(f"{r.get('release', '')[:12]}  {r.get('phase'):<14} {r.get('ts')}"
+                                                          for r in list(last.values())[-10:]) or "no release command has run")
+            else:
+                rid = args.release and pctl.resolve_rid(ctx, args.app, args.env, args.release)
+                if not rid:
+                    cut = [r for r in reversed(rows) if (jobs.step_state(pctl, ctx, args.app, args.env,
+                                                                         r.get("release", "")) or {}).get("phase") == "started"]
+                    if not cut:
+                        raise pctl.PctlError(f"{args.app}/{args.env}: no release command was cut off (pctl release-step "
+                                             f"{args.app} {args.env} status)")
+                    rid = cut[0]["release"]
+                st = jobs.step_state(pctl, ctx, args.app, args.env, rid)
+                if not st or st.get("phase") != "started":
+                    raise pctl.PctlError(f"{rid[:12]}: its release command is {(st or {}).get('phase', 'not recorded')}, "
+                                         "not cut off: nothing to decide")
+                with pctl.locked(ctx):
+                    jobs.step_mark(pctl, ctx, args.app, args.env, rid, f"resolved-{args.action}", by=ctx.actor or "cli")
+                ctx.event("deploy.release_step_resolved", app=args.app, env=args.env, release=rid, decision=args.action,
+                          by=ctx.actor or "cli")
+                emit({"release": rid, "decision": args.action},
+                     f"{rid[:12]}: " + ("its release command runs again at the next reconcile" if args.action == "rerun"
+                                        else "recorded as completed; the deploy goes on without running it again"))
         elif c == "docker-guard":
             import dockerguard
             if args.action == "serve":
                 return dockerguard.serve(idle=args.idle, state_dir=ctx.state)
+            if args.action == "check":
+                gd = dockerguard.Guard(None)
+                res = dockerguard.precheck(gd, dockerguard.Policy.for_host(inspect=gd.inspect))
+                emit(res, f"checked {res['checked']} containers; the guard would refuse to reach {len(res['refused'])}" +
+                     "".join(f"\n  {r['container']} ({r['state']}{', managed' if r['managed'] else ''}): {r['refused']}"
+                             for r in res["refused"]))
+                return 1 if res["refused"] else 0
             st = {"installed": dockerguard.installed(), "socket": dockerguard.GUARD_SOCKET,
                   "docker_host": os.environ.get("DOCKER_HOST", ""), **dockerguard.stats(ctx.state),
                   "bind_roots": list(dockerguard.Policy.for_host().bind_roots)}

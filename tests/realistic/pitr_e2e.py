@@ -15,6 +15,8 @@ is json-file here (no journald in a container). One line of JSON per check, exit
   beside      --database copies the recovered database beside the live one (<db>_at_<time>), owned by the app's role
   replace     --replace puts the recovered database in place of the live one, keeps the live one as
               <db>_before_<time> with connections off; the app's role can use the new one at once
+  cut-off     (0.19) a replace killed half way (after the rename, while the copy loads) leaves the app's database
+              unusable; resume() puts it back exactly as it was, connections on, and the journal is gone
   refusals    a time in the future, a time before the first base backup, a time without a zone, --replace without
               the typed name
   status      the window runs from the base backup to the newest segment; no findings
@@ -168,6 +170,32 @@ def main() -> int:
                  "-d", "shop_production", "-Atc", "INSERT INTO orders (total) VALUES (1) RETURNING id")
         check("replace", now_rows == "250" and old_rows == "0" and allow == "f" and app.returncode == 0,
               kept=kept, app=(app.stdout + app.stderr).strip()[:120])
+
+        pitr.drop(svc, pctl, ctx, NAME, kept, kept)            # the minute's name is free again for the next replace
+        rows_before = X("SELECT count(*) FROM orders", db="shop_production").strip()
+        real_pipe = svc._pipe
+
+        def killed(*a, **k):                                 # the process dies while pg_restore loads the copy
+            raise KeyboardInterrupt("killed")
+        svc._pipe = killed
+        try:
+            pitr.restore(svc, pctl, ctx, NAME, pitr.iso(t_a), database="shop_production", replace=True,
+                         confirm="shop_production", who="e2e")
+        except KeyboardInterrupt:
+            pass
+        finally:
+            svc._pipe = real_pipe
+        cut = sh("docker", "exec", "-e", "PGPASSWORD=pw", rec["container"], "psql", "-h", "127.0.0.1", "-U",
+                 "shop_production", "-d", "shop_production", "-Atc", "SELECT count(*) FROM orders")
+        journal = pitr.journal_path(ctx, NAME).exists()
+        sh("docker", "rm", "-f", f"paas-svc-{NAME}-pitr")    # the throw-away engine a killed process leaves behind
+        res = pitr.resume(svc, pctl, ctx, NAME)
+        after = sh("docker", "exec", "-e", "PGPASSWORD=pw", rec["container"], "psql", "-h", "127.0.0.1", "-U",
+                   "shop_production", "-d", "shop_production", "-Atc", "SELECT count(*) FROM orders")
+        left = X("SELECT datname FROM pg_database WHERE datname LIKE 'shop_production_before%'").strip()
+        check("cut-off", journal and cut.returncode != 0 and res and res[0]["result"] == "undone" and
+              after.stdout.strip() == rows_before and not left and not pitr.journal_path(ctx, NAME).exists(),
+              while_cut=(cut.stdout + cut.stderr).strip()[-120:], resumed=res, rows=after.stdout.strip(), left=left)
 
         refusals = []
         for kw in ({"to": pitr.iso(dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1))},

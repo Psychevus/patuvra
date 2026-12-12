@@ -333,6 +333,10 @@ def _pick_base(bs: list[dict], target: dt.datetime) -> dict:
 
 def restore(svcmod, p, ctx, name: str, to: str, database: str | None = None, replace: bool = False,
             confirm: str = "", keep: bool = False, who: str = "cli", timeout: int = 3 * 3600) -> dict:
+    left = [r for r in resume(svcmod, p, ctx, name) if r["result"] == "pending"]
+    if left:
+        raise PitrError(f"{name}: an earlier replace of {left[0]['database']} is still cut off ({left[0]['error']}); "
+                        f"pctl service pitr {name} resume")
     svc = svcmod.load(ctx, name)
     if not svc or not on(svc):
         raise PitrError(f"{name}: point-in-time recovery is not on")
@@ -437,7 +441,10 @@ def _copy_back(svcmod, p, ctx, svc: dict, eng: dict, db: str, replace: bool, sid
         if X(f"SELECT 1 FROM pg_database WHERE datname = '{n}'").strip():
             raise PitrError(f"a database {n} already exists in {svc['name']}")
     t0 = time.time()
-    if replace:
+    jpath = journal_path(ctx, svc["name"])
+    if replace:            # durable before the first change: a crash from here on is finished or undone (resume())
+        p.write_atomic(jpath, json.dumps({"service": svc["name"], "db": db, "old": old, "role": role, "phase": "started",
+                                          "ts": p.iso()}))
         X(f"ALTER DATABASE {q(db)} WITH ALLOW_CONNECTIONS false;")
         X(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db}' AND pid <> pg_backend_pid();")
         X(f"ALTER DATABASE {q(db)} RENAME TO {q(old)};")
@@ -450,22 +457,116 @@ def _copy_back(svcmod, p, ctx, svc: dict, eng: dict, db: str, replace: bool, sid
                                         "--exit-on-error", "--single-transaction"], timeout=6 * 3600)
         except svcmod.ServiceError as e:
             raise PitrError(f"copying {db} back failed: {e}") from e
+        if replace:        # pg_restore ran as one transaction and committed: the copy is whole from here on
+            p.write_atomic(jpath, json.dumps({**json.loads(jpath.read_text()), "phase": "restored", "ts": p.iso()}))
         X(f"ALTER DATABASE {q(new)} OWNER TO {q(role)}; GRANT CONNECT, TEMPORARY ON DATABASE {q(new)} TO {q(role)};")
     except Exception:
         X(f"DROP DATABASE IF EXISTS {q(new)} WITH (FORCE);")
         if replace:
             X(f"ALTER DATABASE {q(old)} RENAME TO {q(db)};")
             X(f"ALTER DATABASE {q(db)} WITH ALLOW_CONNECTIONS true;")
+            with contextlib.suppress(FileNotFoundError):
+                jpath.unlink()
         raise
-    cur = svcmod.load(ctx, svc["name"])
-    copies = cur.setdefault("pitr", {}).setdefault("copies", [])
-    copies.append({"database": old or new, "of": db, "kind": "before" if replace else "recovered", "ts": p.iso()})
-    svcmod.save(p, ctx, cur)
+    _remember_copy(svcmod, p, ctx, svc["name"], old or new, db, "before" if replace else "recovered")
+    with contextlib.suppress(FileNotFoundError):
+        jpath.unlink()
     return {"database": db, "into": new, "kept_as": old, "bytes": moved, "seconds": round(time.time() - t0, 1),
             "note": (f"{old} keeps what {db} held before (connections off); drop it when you are sure: "
                      f"pctl service pitr {svc['name']} drop {old} --confirm {old}") if replace else
                     (f"{new} sits beside {db}; the app still uses {db}. Its role may read it; drop it when done: "
                      f"pctl service pitr {svc['name']} drop {new} --confirm {new}")}
+
+
+def _remember_copy(svcmod, p, ctx, name: str, database: str, of: str, kind: str) -> None:
+    cur = svcmod.load(ctx, name)
+    copies = cur.setdefault("pitr", {}).setdefault("copies", [])
+    if database not in {c["database"] for c in copies}:
+        copies.append({"database": database, "of": of, "kind": kind, "ts": p.iso()})
+    svcmod.save(p, ctx, cur)
+
+
+# ------------------------------------------------------------------------------------ an interrupted --replace
+def journal_path(ctx, name: str):
+    return ctx.state / "pitr" / f"{name}.replace.json"
+
+
+def resume(svcmod, p, ctx, name: str | None = None) -> list[dict]:
+    """Finish or undo a `restore --replace` that was cut off (pctl killed, out of memory, a reboot, power lost).
+
+    The journal says how far it got; the database catalog says what is really there. Until the recovered copy was
+    whole (pg_restore committed), the replace is undone: the partial copy is dropped and the original database gets its
+    name and its connections back, as it was. Once the copy was whole, it is finished: the copy is given to the app's
+    role and the original stays beside it as DB_before_<time>. Either way nothing is lost. Runs from the watchdog (every
+    30 s), at the start of every restore, and by hand: `pctl service pitr NAME resume`."""
+    out = []
+    jdir = ctx.state / "pitr"
+    for j in sorted(jdir.glob("*.replace.json")) if jdir.is_dir() else []:
+        try:
+            rec = json.loads(j.read_text())
+        except (OSError, ValueError):
+            continue
+        if name and rec.get("service") != name:
+            continue
+        svc = svcmod.load(ctx, rec.get("service", ""))
+        db, old, role = rec.get("db", ""), rec.get("old", ""), rec.get("role", "")
+        if not svc or not all(DB_RE.match(x or "") for x in (db, old, role)):
+            continue
+        q = svcmod._q
+        X = lambda sql: svcmod._exec(p, svc, sql, timeout=600)  # noqa: E731
+        try:
+            have = set(X("SELECT datname FROM pg_database;").split())
+            if rec.get("phase") == "restored" and db in have and old in have:
+                X(f"ALTER DATABASE {q(db)} OWNER TO {q(role)}; GRANT CONNECT, TEMPORARY ON DATABASE {q(db)} TO {q(role)};")
+                _remember_copy(svcmod, p, ctx, svc["name"], old, db, "before")
+                done = {"service": svc["name"], "database": db, "result": "finished", "kept_as": old}
+            elif old in have:
+                if db in have:
+                    X(f"DROP DATABASE IF EXISTS {q(db)} WITH (FORCE);")
+                X(f"ALTER DATABASE {q(old)} RENAME TO {q(db)};")
+                X(f"ALTER DATABASE {q(db)} WITH ALLOW_CONNECTIONS true;")
+                done = {"service": svc["name"], "database": db, "result": "undone"}
+            else:                                   # cut off before the rename: only connections were turned off
+                if db in have:
+                    X(f"ALTER DATABASE {q(db)} WITH ALLOW_CONNECTIONS true;")
+                done = {"service": svc["name"], "database": db, "result": "undone"}
+        except Exception as e:  # noqa: BLE001 - the engine may be down: the journal stays, Doctor says so, retried
+            out.append({"service": svc["name"], "database": db, "result": "pending", "error": str(e)[:200]})
+            continue
+        with contextlib.suppress(FileNotFoundError):
+            j.unlink()
+        ctx.event("service.pitr_resumed", **done)
+        out.append(done)
+    return out
+
+
+def watchdog_resume(svcmod, p, ctx) -> list[str]:
+    """The watchdog's part: resume what was cut off, never what is still running (its restore holds the lock)."""
+    out = []
+    jdir = ctx.state / "pitr"
+    for j in sorted(jdir.glob("*.replace.json")) if jdir.is_dir() else []:
+        name = j.name.removesuffix(".replace.json")
+        try:
+            with p.locked(ctx, f"service-{name}", blocking=False):
+                for r in resume(svcmod, p, ctx, name):
+                    out.append(f"{name}: point-in-time replace of {r['database']} {r['result']}")
+        except BlockingIOError:
+            continue                                      # a restore is running: it is not cut off
+    return out
+
+
+def pending_findings(ctx) -> list[dict]:
+    jdir = ctx.state / "pitr"
+    out = []
+    for j in sorted(jdir.glob("*.replace.json")) if jdir.is_dir() else []:
+        with contextlib.suppress(OSError, ValueError):
+            rec = json.loads(j.read_text())
+            out.append({"severity": "high", "kind": "pitr_replace_interrupted",
+                        "title": f"a point-in-time replace of {rec.get('db')} in {rec.get('service')} was cut off",
+                        "observations": [f"stopped at '{rec.get('phase')}' on {rec.get('ts')}; the app may not reach "
+                                         f"its database until this is finished or undone"],
+                        "actions": [f"sudo pctl service pitr {rec.get('service')} resume"]})
+    return out
 
 
 def drop(svcmod, p, ctx, name: str, copy: str, confirm: str, who: str = "cli") -> dict:

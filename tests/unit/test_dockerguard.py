@@ -141,6 +141,8 @@ class Floor(unittest.TestCase):
                                "host_dirs": {"media": {"path": "/srv/media", "grants": ["a/prod:rw"]},
                                              "bad": {"path": "/"}}})
         self.assertIn("/run/paas/secrets", p.bind_roots)
+        self.assertIn("/run/paas/svc", p.bind_roots)      # managed services' rendered files (Supabase stacks)
+        self.assertTrue(p.allowed_path("/run/paas/svc/main/gw"))
         self.assertIn("/srv/media", p.bind_roots)
         self.assertIn("/run/paas-edge", p.bind_roots)
         self.assertNotIn("/", p.bind_roots)
@@ -258,6 +260,12 @@ class Relay(unittest.TestCase):
         self.assertIn(b"Connection: close", posts[0])
         self.assertTrue(any(x.startswith(b"GET /volumes/data") for x in self.up.seen))     # the named volume was looked at
 
+    def test_dockerd_receives_the_checked_body_not_the_clients(self):
+        out = self.post("/v1.47/containers/create", {"image": "x", "hostconfig": {"readonlyrootfs": True}})
+        self.assertIn(b"200 OK", out)
+        posts = [x for x in self.up.seen if x.startswith(b"POST")]
+        self.assertEqual(posts[0].partition(b"\r\n\r\n")[2], b'{"Image":"x","HostConfig":{"ReadonlyRootfs":true}}')
+
     def test_refused_request_never_reaches_docker_and_is_counted(self):
         out = self.post("/v1.47/containers/create", create(Privileged=True))
         self.assertIn(b"403 Forbidden", out)
@@ -329,3 +337,104 @@ class Relay(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Audit019(unittest.TestCase):
+    """0.19 audit: findings reproduced against dockerd 29.9.3 (tests/realistic/docker_guard_e2e.py), kept here."""
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        (self.tmp / "root").mkdir()
+        self.containers = {
+            "app": {"HostConfig": {"NetworkMode": "paas.a.p", "CgroupnsMode": "host"},
+                    "Mounts": [{"Type": "bind", "Source": str(self.tmp / "root")}, {"Type": "volume", "Name": "data"}]},
+            "outside": {"HostConfig": {"Privileged": True}, "Mounts": []},
+            "sock": {"HostConfig": {}, "Mounts": [{"Type": "bind", "Source": "/var/run/docker.sock"}]},
+            "evilvol": {"HostConfig": {}, "Mounts": [{"Type": "volume", "Name": "evil"}]},
+            "unconfined": {"HostConfig": {"SecurityOpt": ["seccomp=unconfined"]}, "Mounts": []}}
+        self.vols = {"data": {"Driver": "local"}, "evil": {"Driver": "local", "Options": {"type": "none", "o": "bind",
+                                                                                          "device": "/"}}}
+        self.p = g.Policy([str(self.tmp / "root")], self.inspect)
+
+    def inspect(self, kind, name):
+        if name == "flaky":
+            return g.UNCHECKED
+        return (self.containers if kind == "container" else self.vols).get(name)
+
+    def test_keys_are_read_the_way_dockerd_reads_them(self):
+        for hc in ({"privileged": True}, {"PRIVILEGED": True}, {"binds": ["/:/h"]}, {"usernsmode": "host"},
+                   {"Mounts": [{"type": "bind", "source": "/"}]}, {"capadd": ["SYS_ADMIN"]}):
+            with self.assertRaises(g.Denied, msg=hc):
+                self.p.check("POST", "/containers/create", {}, {"Image": "x", "hostconfig": hc})
+        with self.assertRaises(g.Denied):        # two spellings of one field: refused, whichever dockerd would take
+            self.p.check("POST", "/containers/create", {}, {"Image": "x", "HostConfig": {}, "hostConfig": {}})
+        with self.assertRaises(g.Denied):        # Go folds some non-ASCII letters onto ASCII ones (U+017F onto s)
+            self.p.check("POST", "/containers/create", {}, {"Image": "x", "Hoſtconfig": {"Privileged": True}})
+        with self.assertRaises(g.Denied):        # a field the guard does not know, with a value: not passed unchecked
+            self.p.check("POST", "/containers/create", {}, {"Image": "x", "HostConfig": {"NewThing": "x"}})
+        with self.assertRaises(g.Denied):
+            self.p.check("POST", "/containers/x/exec", {}, {"privileged": True, "cmd": ["sh"]})
+        with self.assertRaises(g.Denied):
+            self.p.check("POST", "/containers/create", {}, ["not", "an", "object"])
+        out = self.p.check("POST", "/containers/create", {}, {"image": "x", "hostconfig": {"readonlyrootfs": True,
+                                                                                          "NewEmpty": None},
+                                                             "Labels": {"lower.case": "kept"}})
+        self.assertEqual(out, {"Image": "x", "HostConfig": {"ReadonlyRootfs": True}, "Labels": {"lower.case": "kept"}})
+
+    def test_existing_containers_are_held_to_the_floor(self):
+        self.p.check("POST", "/containers/app/start", {}, None)
+        self.p.check("POST", "/containers/app/exec", {}, {"Cmd": ["true"]})
+        self.p.check("GET", "/containers/app/archive", {}, None)
+        self.p.check("POST", "/containers/missing/start", {}, None)          # dockerd answers 404 itself
+        for name in ("outside", "sock", "evilvol", "unconfined", "flaky"):
+            for method, path in (("POST", f"/containers/{name}/start"), ("POST", f"/containers/{name}/exec"),
+                                 ("POST", f"/containers/{name}/attach"), ("PUT", f"/containers/{name}/archive"),
+                                 ("GET", f"/containers/{name}/archive"), ("GET", f"/containers/{name}/export"),
+                                 ("HEAD", f"/containers/{name}/archive"), ("POST", f"/containers/{name}/restart")):
+                with self.assertRaises(g.Denied, msg=(name, method, path)):
+                    self.p.check(method, path, {}, {"Cmd": ["true"]} if path.endswith("exec") else None)
+        with self.assertRaises(g.Denied):
+            self.p.check("POST", "/commit", {"container": ["outside"]}, None)
+
+    def test_a_symlink_under_an_allowed_root_is_not_followed(self):
+        os.symlink("/", self.tmp / "root" / "up")
+        (self.tmp / "root" / "real").mkdir()
+        os.symlink(self.tmp / "root" / "real", self.tmp / "root" / "alias")
+        self.assertTrue(self.p.allowed_path(str(self.tmp / "root" / "real")))
+        self.assertTrue(self.p.allowed_path(str(self.tmp / "root" / "not-yet")))
+        for src in ("up", "alias", "up/etc", "alias/x"):
+            self.assertFalse(self.p.allowed_path(str(self.tmp / "root" / src)), src)
+        with self.assertRaises(g.Denied):
+            self.p.check("POST", "/volumes/create", {}, {"Name": "v", "DriverOpts": {"type": "none", "o": "bind",
+                                                                                     "device": str(self.tmp / "root" / "up")}})
+
+    def test_a_volume_that_cannot_be_checked_is_refused(self):
+        with self.assertRaises(g.Denied):
+            self.p.check("POST", "/containers/create", {}, {"Image": "x", "HostConfig": {"Binds": ["flaky:/d"]}})
+
+    def test_more_of_the_floor(self):
+        for hc in ({"VolumeDriver": "rclone"}, {"Annotations": {"a": "b"}}, {"Cgroup": "host"},
+                   {"OomScoreAdj": -1000}, {"Isolation": "hyperv"}):
+            with self.assertRaises(g.Denied, msg=hc):
+                self.p.check("POST", "/containers/create", {}, {"Image": "x", "HostConfig": hc})
+        with self.assertRaises(g.Denied):
+            self.p.check("POST", "/volumes/create", {}, {"Name": "v", "DriverOpts": {"type": "tmpfs", "o": "bind",
+                                                                                     "device": "tmpfs"}})
+        with self.assertRaises(g.Denied):
+            self.p.check("POST", "/images/create", {"fromSrc": ["http://169.254.169.254/x"]}, None)
+        with self.assertRaises(g.Denied):
+            self.p.check("POST", "/build", {"remote": ["http://192.0.2.1/ctx.tar"]}, None)
+        with self.assertRaises(g.Denied):
+            self.p.check("POST", "/build", {"networkmode": ["bridge", "host"]}, None)
+
+    def test_strict_request_heads(self):
+        for raw in (b"POST /containers/json HTTP/1.1\r\nX: a\nTransfer-Encoding: chunked\r\n\r\n",
+                    b"POST /containers/json HTTP/1.1\r\nX: a\rb\r\n\r\n",
+                    b"GET http://docker/containers/json HTTP/1.1\r\n\r\n",
+                    b"GET /containers/json#frag HTTP/1.1\r\n\r\n",
+                    b"GET /a\x00b HTTP/1.1\r\n\r\n",
+                    b"CONNECT /x HTTP/1.1\r\n\r\n",
+                    b"GET /x HTTP/1.2\r\n\r\n"):
+            with self.assertRaises(g.Denied, msg=raw):
+                g.parse_head(raw)
+        self.assertEqual(g.parse_head(b"GET /v1.45/info HTTP/1.1\r\nHost: d\r\n\r\n")[1], "/v1.45/info")

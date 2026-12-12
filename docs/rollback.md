@@ -34,7 +34,7 @@ The database as it is now is compared with what the target release saw the last 
 |---|---|---|
 | **unchanged** | goes ahead | goes ahead |
 | **changed** | refused until you confirm that the older code works with the schema as it is now | **held**: the crash loop stays visible and an alert (`rollback.held`) says what changed. An outage you can see beats wrong data you cannot. |
-| **not recorded** (a release from before 0.17, or not measurable) | goes ahead, and says it could not compare | goes ahead, as before |
+| **not recorded** (a release from before 0.17, or not measurable) | goes ahead, and says it could not compare | **held** (since 0.19): it could not be compared, so it is treated like a change. With `recovery = "availability"` it goes ahead. |
 | no PostgreSQL binding | goes ahead | goes ahead |
 
 ```bash
@@ -53,6 +53,33 @@ shop/production: the database changed since 3f2a9c1e04d1 ran:
   db (pg/shop_production): schema changed (tables and columns)
   db (pg/shop_production): Prisma migrations applied since: 20261210_rename_email
 ```
+
+### Integrity first, or availability first
+
+An automatic rollback has to choose when it cannot prove the database is unchanged. Since 0.19 the default is
+**integrity first**: it holds, shows why, and a person decides. An environment that prefers to be back up even
+then says so:
+
+```toml
+[environments.production]
+recovery = "availability"   # default "integrity"
+```
+
+| | integrity (default) | availability |
+|---|---|---|
+| unchanged | rolls back | rolls back |
+| not recorded | holds | rolls back |
+| changed | holds | holds |
+
+A changed schema always holds: running older code on a newer schema is how data goes wrong quietly. A rollback by
+a person is never held by this setting; it asks for `--schema-changed-ok` when the database changed.
+
+### Canary releases record the database too
+
+A promoted canary records the database as a plain deploy does, so a later rollback past it can compare. A canary
+that retreats compares the previous release's record with now; when the canary's migrations changed the schema,
+the retreat says so and raises `deploy.schema_changed`, because the previous release now runs on the canary's
+schema.
 
 ## A release that fails after migrating
 

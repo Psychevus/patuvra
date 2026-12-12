@@ -15,12 +15,18 @@ dockerd never created the container (no container with the test's label exists a
   ports       a port published on every address: refused (Docker's iptables rules bypass the host firewall)
   exec        a privileged exec into a running container: refused
   build       a BuildKit session is refused (platform builds run in the build VM or the build container)
+  spelling    (0.19) lower-case and doubled JSON keys (Go's decoder folds case): refused, nothing created
+  links       (0.19) a bind source that is a symbolic link under an allowed root: refused
+  existing    (0.19) a container made outside the policy (privileged, the host's / mounted): start, exec, copying
+              files in and out through the guard are refused; dockerd itself was asked directly
+  framing     (0.19) a header hidden behind a bare LF: refused before dockerd sees it
 """
 from __future__ import annotations
 
 import argparse
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -133,8 +139,53 @@ secrets: {{k: {{file: {allowed}/secrets/k}}}}
                        env=env, timeout=180)
     report("build", b.returncode != 0, answer=(b.stderr.strip().splitlines() or [""])[-1][:200])
     subprocess.run(["docker", "rm", "-f", "guard-e2e-c"], capture_output=True, env={**os.environ, "DOCKER_HOST": ""})
+
+    def raw(method, target, body=None, head_extra=""):
+        data = json.dumps(body).encode() if body is not None else b""
+        s = socket.socket(socket.AF_UNIX)
+        s.connect(sock)
+        s.sendall(f"{method} {target} HTTP/1.1\r\nHost: d\r\n{head_extra}Content-Type: application/json\r\n"
+                  f"Content-Length: {len(data)}\r\n\r\n".encode() + data)
+        out = b""
+        while True:
+            chunk = s.recv(65536)
+            if not chunk:
+                break
+            out += chunk
+        s.close()
+        return out.decode(errors="replace")
+    for i, hc in enumerate(({"privileged": True}, {"binds": ["/:/h"]}, {"UsernsMode": "", "usernsmode": "host"},
+                            {"PidMode": "", "pidMODE": "host"})):
+        before = set(leftovers())
+        ans = raw("POST", f"/v1.45/containers/create?name=guard-e2e-spell{i}",
+                  {"Image": img, "Labels": {"paas.test": "docker-guard-e2e"}, "hostconfig": hc})
+        report("spelling", ans.startswith("HTTP/1.1 403") and not set(leftovers()) - before, case=json.dumps(hc),
+               answer=ans.splitlines()[0])
+    ans = raw("POST", "/v1.45/containers/create?name=guard-e2e-uk", {"Image": img, "HostConfig": {"Privileged": False},
+                                                                      "Hoſtconfig": {"Privileged": True}})
+    report("spelling", ans.startswith("HTTP/1.1 403"), case="non-ASCII key", answer=ans.splitlines()[0])
+    (allowed / "link").symlink_to("/")
+    refused("links", *run, "-v", f"{allowed}/link:/h:ro", img, "true")
+    direct = {**os.environ, "DOCKER_HOST": ""}
+    # made on dockerd directly, as root could. On a host with userns-remap (every Patuvra install) a privileged
+    # container must also leave the remapped namespace, which the guard refuses as well.
+    made = subprocess.run(["docker", "create", "--name", "guard-e2e-outside", "--label", LABEL, "--userns", "host",
+                           "--privileged", "-v", "/:/host", img, "sleep", "60"], capture_output=True, text=True, env=direct)
+    report("existing", made.returncode == 0, op="setup (dockerd directly)", answer=made.stderr.strip()[:160])
+    for args in (("start", "guard-e2e-outside"), ("cp", "guard-e2e-outside:/host/etc/hostname", str(tmp / "h")),
+                 ("cp", str(allowed / "secrets" / "k"), "guard-e2e-outside:/host/tmp/k"), ("export", "guard-e2e-outside")):
+        r = d(*args)
+        report("existing", r.returncode != 0 and "docker guard" in r.stderr, op=args[0],
+               answer=(r.stderr.strip().splitlines() or [""])[0][:160])
+    subprocess.run(["docker", "start", "guard-e2e-outside"], capture_output=True, env=direct)
+    r = d("exec", "guard-e2e-outside", "true")
+    report("existing", r.returncode != 0 and "docker guard" in r.stderr, op="exec",
+           answer=(r.stderr.strip().splitlines() or [""])[0][:160])
+    subprocess.run(["docker", "rm", "-f", "guard-e2e-outside"], capture_output=True, env=direct)
+    ans = raw("POST", "/v1.45/containers/json", None, head_extra="X-A: b\nTransfer-Encoding: chunked\r\n")
+    report("framing", ans.startswith("HTTP/1.1 400"), answer=ans.splitlines()[0])
     st = g.stats(tmp)
-    report("counted", st["refused_total"] >= 15, refused=st["refused_total"])
+    report("counted", st["refused_total"] >= 25, refused=st["refused_total"])
     return 1 if failed else 0
 
 

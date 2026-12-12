@@ -413,6 +413,54 @@ def check_release(paas: dict, compose: dict | None, env: str, preview: bool) -> 
     return {"command": list(cmd), "service": svc, "timeout": timeout}, []
 
 
+# ------------------------------------------------------------------------------------- release-step ledger
+# A release command (a migration, as a rule) changes the database; running it twice is not always harmless (a data
+# migration, a seed, a one-off notification), and a run that was cut off half way (pctl killed, the host lost power) may
+# have done part of its work. Up to 0.18 a rollback re-ran the older release's command and a retry re-ran an
+# interrupted one blindly (0.19 audit). The ledger (fsync'd, one line per transition) says, per environment and
+# release, whether the command started, finished or failed, so that:
+#   * a command that finished is never run again for that release: rollbacks and re-deploys skip it;
+#   * a command that started and never finished holds the deploy for a person: rerun it, or mark it done;
+#   * a release that was once active ran its command then (releases from before the ledger), so rollbacks skip it.
+LEDGER = "release-steps.jsonl"
+
+
+def ledger_path(ctx, app: str, env: str):
+    return ctx.env_dir(app, env) / LEDGER
+
+
+def step_state(p, ctx, app: str, env: str, rid: str) -> dict | None:
+    """The newest ledger entry of one release ({"phase": started|done|failed|resolved-*, ...}), or None."""
+    last = None
+    with contextlib.suppress(OSError):
+        for line in ledger_path(ctx, app, env).read_text().splitlines():
+            with contextlib.suppress(ValueError):
+                rec = json.loads(line)
+                if isinstance(rec, dict) and rec.get("release") == rid:
+                    last = rec
+    return last
+
+
+def step_mark(p, ctx, app: str, env: str, rid: str, phase: str, **kv) -> None:
+    p.append_jsonl(ledger_path(ctx, app, env), {"ts": p.iso(), "release": rid, "phase": phase, **kv})
+
+
+def step_decision(p, ctx, app: str, env: str, rid: str, history: list[dict]) -> tuple[str, str]:
+    """('run' | 'skip' | 'hold', why) for the release step of `rid` in this environment."""
+    st = step_state(p, ctx, app, env, rid)
+    phase = (st or {}).get("phase")
+    if phase in ("done", "resolved-done"):
+        return "skip", f"it finished for this release on {st.get('ts')}; not run again"
+    if phase == "started":
+        return "hold", (f"it started on {st.get('ts')} and never reported back (pctl or the host stopped while it ran): "
+                        "it may have done part of its work")
+    if phase in ("failed", "resolved-rerun") or phase is None and not any(
+            r.get("release") == rid and r.get("result") == "active" for r in history):
+        return "run", "first run" if phase is None else ("a person asked for it to run again" if phase == "resolved-rerun"
+                                                         else "its last run failed")
+    return "skip", "this release was active before: its command ran then"
+
+
 def run_release_step(p, ctx, spec: dict, rdir, runner=None) -> dict:
     """Run a release's step and wait for it: {"ok", "exit", "seconds", "output"}. Never raises for the app's own
     failure; the deploy decides what a failure means."""

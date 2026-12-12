@@ -522,6 +522,17 @@ notify_off() {
   kill "$(cat "$HOOK/pid")" 2>/dev/null || true
 }
 
+# ---------------------------------------------------------------- the Docker guard on a real host (0.19)
+guard_check_clean() {   # nothing the platform itself runs is refused by the guard (0.18.0 refused Supabase stacks)
+  local out rc=0; out=$(pctl docker-guard check 2>&1) || rc=$?; echo "$out"; [[ $rc == 0 ]]
+}
+guard_e2e_real() {      # the adversarial checks against this host's dockerd, under real systemd and cgroup v2
+  cd "$P"; local out rc=0
+  out=$(python3 -I tests/realistic/docker_guard_e2e.py 2>&1) || rc=$?
+  grep -v '"ok": true' <<<"$out" || true; tail -n 2 <<<"$out"
+  [[ $rc == 0 ]]
+}
+
 # ---------------------------------------------------------------- the unit tests on a real host, then removal
 unit_tests() {
   cd "$P"; local out rc=0        # all of the output first: under set -e a failing run must still show why
@@ -591,6 +602,8 @@ step "notify: --set and --test reach the address"    notify_test
 step "notify: a serious finding is told once, then resolved" alert_on_a_serious_finding
 step "notify: an address connected in Bridge"        notify_bridge
 step "notify: --off"                                 notify_off
+step "docker guard: nothing of the platform refused" guard_check_clean
+step "docker guard: adversarial checks on real dockerd" guard_e2e_real
 step "unit tests on the installed host"             unit_tests
 step "doctor after everything"                      doctor_quiet
 [[ ${INSTALL_TEST_KEEP:-0} == 1 ]] || step "uninstall" uninstall

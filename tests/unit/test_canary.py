@@ -220,6 +220,41 @@ class Life(unittest.TestCase):
         self.assertIsNone(self.state())
         self.assertNotIn("canary", json.loads(self.calls[-1][1])["shop/prod"])
 
+    def with_database(self, state):
+        import datastate
+        saved = datastate.measure
+        datastate.measure = lambda p, ctx, spec: state
+        self.addCleanup(setattr, datastate, "measure", saved)
+        self.ctx.history = lambda app, env: [json.loads(x) for x in
+                                            (self.ctx.env_dir(app, env) / "history.jsonl").read_text().splitlines()]
+        for rid in (OLD, NEW):
+            sp = self.spec(rid)
+            sp["meta"]["bindings"] = {"db": {"service": "pg", "database": "shop_prod"}}
+            (self.ctx.release_dir("shop", "prod", rid) / "spec.json").write_text(json.dumps(sp))
+        self.p.load_release = lambda ctx, app, env, rid: json.loads(
+            (self.ctx.release_dir(app, env, rid) / "spec.json").read_text())
+
+    def test_a_promoted_canary_records_the_database_it_went_live_on(self):
+        """0.19 audit: 0.18 recorded no schema for a promoted canary, so any later rollback to it was "unknown"."""
+        db = {"db": {"service": "pg", "database": "shop_prod", "schema": "s2", "sections": {}, "ledgers": {}}}
+        self.with_database(db)
+        self.start()
+        canary.advance(self.p, self.ctx, "shop", "prod", self.state(), {"verdict": "ok"}, by="owner", forced=True)
+        hist = self.ctx.history("shop", "prod")
+        self.assertEqual((hist[-1]["result"], hist[-1]["data"]), ("active", db))
+
+    def test_a_retreat_says_when_the_canary_changed_the_database(self):
+        then = {"db": {"service": "pg", "database": "shop_prod", "schema": "s1", "sections": {"columns": [1, "a"]},
+                       "ledgers": {}}}
+        pctl.record(self.ctx, self.spec(OLD), "active", source="git", data=then)
+        self.with_database({"db": {**then["db"], "schema": "s2", "sections": {"columns": [2, "b"]}}})
+        self.start()
+        out = canary.abort(self.p, self.ctx, "shop", "prod", "regression", by="watchdog")
+        self.assertEqual(out["database"]["state"], "changed")
+        ev = dict(self.ctx.events)["deploy.schema_changed"]
+        self.assertEqual((ev["during"], ev["serving"]), ("canary", OLD))
+        self.assertIn("schema_changed", self.ctx.history("shop", "prod")[-1])
+
     def test_status(self):
         self.start()
         self.t += 60
@@ -232,3 +267,30 @@ class Life(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Statistics(unittest.TestCase):
+    """0.19: the 5xx comparison is an exact one-sided binomial test, run on thin windows too."""
+
+    def v(self, k, n, k_old, n_old):
+        return intel.regression_verdict({"requests": n, "errors_5xx": k, "p95_ms": 10},
+                                        {"requests": n_old, "errors_5xx": k_old, "p95_ms": 10})["verdict"]
+
+    def test_a_failing_canary_is_caught_however_little_traffic_it_had(self):
+        self.assertEqual(self.v(10, 10, 0, 500), "regression")        # 0.18: "insufficient-data", then promoted thin
+        self.assertEqual(self.v(4, 6, 0, 30), "regression")
+
+    def test_noise_is_not_a_regression(self):
+        self.assertEqual(self.v(1, 50, 0, 500), "ok")                 # 0.18: 2 % > 1 %: retreated on one bad request
+        self.assertEqual(self.v(12, 1000, 10, 1000), "ok")
+        self.assertEqual(self.v(0, 20, 0, 20), "insufficient-data")
+
+    def test_a_real_rise_is_a_regression(self):
+        self.assertEqual(self.v(5, 50, 0, 500), "regression")
+        self.assertEqual(self.v(60, 1000, 10, 1000), "regression")
+
+    def test_the_tail_is_exact(self):
+        self.assertAlmostEqual(intel.binomial_tail(9, 10, 0.5), 11 / 1024)
+        self.assertAlmostEqual(intel.binomial_tail(3, 10, 0.5), 1 - 56 / 1024)
+        self.assertEqual(intel.binomial_tail(0, 5, 0.1), 1.0)
+        self.assertEqual(intel.binomial_tail(6, 5, 0.1), 0.0)

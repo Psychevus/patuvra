@@ -123,3 +123,117 @@ class Findings(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Resume(unittest.TestCase):
+    """0.19 audit: a `restore --replace` cut off between its steps left the app's database renamed or empty, with no
+    record. The journal plus the catalog decide: undone until the copy was whole, finished after."""
+
+    def setUp(self):
+        import types
+        self.tmp = tempfile.TemporaryDirectory()
+        t = Path(self.tmp.name)
+        self.ctx = types.SimpleNamespace(state=t / "state", run=t / "run", events=[])
+        self.ctx.event = lambda kind, **kv: self.ctx.events.append((kind, kv))
+        self.dbs = {"shop": {"conn": True, "owner": "shop"}}
+        self.rec = {"name": "main", "kind": "postgres", "databases": {"shop": {"role": "shop"}}, "pitr": {"on": True}}
+        me = self
+
+        class Svc:
+            ServiceError = Exception
+
+            @staticmethod
+            def load(ctx, name):
+                return me.rec if name == "main" else None
+
+            @staticmethod
+            def save(p, ctx, rec):
+                me.rec = rec
+
+            @staticmethod
+            def _q(x):
+                return f'"{x}"'
+
+            @staticmethod
+            def _exec(p, svc, sql, db="postgres", timeout=60):
+                if me.down:
+                    raise Exception("engine down")
+                out = []
+                for st in filter(None, (x.strip() for x in sql.split(";"))):
+                    w = st.replace('"', "").split()
+                    if st.startswith("SELECT datname"):
+                        out.append("\n".join(sorted(me.dbs)))
+                    elif w[:2] == ["DROP", "DATABASE"]:
+                        me.dbs.pop(w[-3] if "WITH" in w else w[-1], None)
+                    elif w[:2] == ["ALTER", "DATABASE"] and w[3] == "RENAME":
+                        me.dbs[w[5]] = me.dbs.pop(w[2])
+                    elif w[:2] == ["ALTER", "DATABASE"] and "ALLOW_CONNECTIONS" in w:
+                        me.dbs[w[2]]["conn"] = w[-1] == "true"
+                    elif w[:2] == ["ALTER", "DATABASE"] and w[3] == "OWNER":
+                        me.dbs[w[2]]["owner"] = w[5]
+                return "\n".join(out)
+        self.svc, self.down = Svc, False
+        self.p = types.SimpleNamespace(write_atomic=lambda path, data, **k: (path.parent.mkdir(parents=True, exist_ok=True),
+                                                                           path.write_text(data)),
+                                       iso=lambda: "2026-12-12T14:00:00Z", locked=pitr_locked)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def journal(self, phase):
+        self.p.write_atomic(pitr.journal_path(self.ctx, "main"), json.dumps(
+            {"service": "main", "db": "shop", "old": "shop_before_20261212t1400", "role": "shop", "phase": phase}))
+
+    def test_cut_off_after_the_rename_is_undone(self):
+        self.journal("started")
+        self.dbs = {"shop_before_20261212t1400": {"conn": False, "owner": "shop"},
+                    "shop": {"conn": True, "owner": "postgres"}}           # a partial copy, owned by the superuser
+        out = pitr.resume(self.svc, self.p, self.ctx)
+        self.assertEqual(out[0]["result"], "undone")
+        self.assertEqual(self.dbs, {"shop": {"conn": True, "owner": "shop"}})
+        self.assertFalse(pitr.journal_path(self.ctx, "main").exists())
+
+    def test_cut_off_before_the_rename_gives_connections_back(self):
+        self.journal("started")
+        self.dbs = {"shop": {"conn": False, "owner": "shop"}}
+        self.assertEqual(pitr.resume(self.svc, self.p, self.ctx)[0]["result"], "undone")
+        self.assertTrue(self.dbs["shop"]["conn"])
+
+    def test_cut_off_after_the_copy_was_whole_is_finished(self):
+        self.journal("restored")
+        self.dbs = {"shop_before_20261212t1400": {"conn": False, "owner": "shop"},
+                    "shop": {"conn": True, "owner": "postgres"}}
+        out = pitr.resume(self.svc, self.p, self.ctx)
+        self.assertEqual((out[0]["result"], out[0]["kept_as"]), ("finished", "shop_before_20261212t1400"))
+        self.assertEqual(self.dbs["shop"]["owner"], "shop")
+        self.assertIn("shop_before_20261212t1400", {c["database"] for c in self.rec["pitr"]["copies"]})
+
+    def test_an_engine_that_is_down_keeps_the_journal_and_is_a_finding(self):
+        self.journal("started")
+        self.down = True
+        self.assertEqual(pitr.resume(self.svc, self.p, self.ctx)[0]["result"], "pending")
+        self.assertTrue(pitr.journal_path(self.ctx, "main").exists())
+        self.assertEqual(pitr.pending_findings(self.ctx)[0]["severity"], "high")
+
+    def test_the_watchdog_leaves_a_running_restore_alone(self):
+        self.journal("started")
+        self.dbs = {"shop_before_20261212t1400": {"conn": False, "owner": "shop"}}
+        self.p.locked = lambda ctx, name, blocking=True: busy()
+        self.assertEqual(pitr.watchdog_resume(self.svc, self.p, self.ctx), [])
+        self.assertTrue(pitr.journal_path(self.ctx, "main").exists())
+        self.p.locked = pitr_locked
+        self.assertIn("undone", pitr.watchdog_resume(self.svc, self.p, self.ctx)[0])
+
+
+import contextlib  # noqa: E402
+
+
+@contextlib.contextmanager
+def pitr_locked(ctx, name, blocking=True):
+    yield
+
+
+@contextlib.contextmanager
+def busy():
+    raise BlockingIOError()
+    yield

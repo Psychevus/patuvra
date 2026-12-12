@@ -9,6 +9,7 @@ Vocabulary (used by CLI, API, console and MCP):
 from __future__ import annotations
 
 import json
+import math
 import os
 import time
 import re
@@ -311,15 +312,55 @@ def fold_files(store: dict, path: str, cursor: dict | None, since_ts: float, max
     return new
 
 
+def binomial_tail(k: int, n: int, p: float) -> float:
+    """P(X >= k) for X ~ Binomial(n, p), exact (log space; terms past the mode only shrink)."""
+    if k <= 0:
+        return 1.0
+    if k > n or p <= 0:
+        return 0.0
+    if p >= 1:
+        return 1.0
+    lp, lq = math.log(p), math.log1p(-p)
+    def term(i):
+        return math.exp(math.lgamma(n + 1) - math.lgamma(i + 1) - math.lgamma(n - i + 1) + i * lp + (n - i) * lq)
+    if k <= n * p:                                    # the bulk: 1 - P(X < k), summed the short way
+        return max(0.0, min(1.0, 1.0 - sum(term(i) for i in range(0, k))))
+    total, i = 0.0, k
+    while i <= n:
+        t = term(i)
+        total += t
+        if t < total * 1e-12:
+            break
+        i += 1
+    return min(1.0, total)
+
+
+# A canary's 5xx rate is a regression when it is above what the previous release would explain: twice its rate, and
+# at least half a percentage point more, with 99 % confidence (one-sided exact binomial test). Tested on every
+# window, even a thin one: ten failed requests out of ten are evidence however few they are (0.18 called that
+# "insufficient data" and, after waiting, promoted the release as thin).
+ERROR_CONFIDENCE = 0.01
+
+
 def regression_verdict(new: dict, old: dict, min_requests: int = 50) -> dict:
-    """Compare two release summaries. Conservative: needs enough traffic on both sides."""
-    if new.get("requests", 0) < min_requests or old.get("requests", 0) < min_requests:
-        return {"verdict": "insufficient-data",
-                "reason": f"need >= {min_requests} requests per release (have {new.get('requests', 0)} vs {old.get('requests', 0)})"}
+    """Compare two release summaries. A regression can be shown on any amount of traffic; 'ok' needs enough of it."""
+    n_new, n_old = int(new.get("requests", 0) or 0), int(old.get("requests", 0) or 0)
     findings = []
-    if new["error_rate"] > max(0.01, 3 * old["error_rate"]):
-        findings.append(f"5xx rate {new['error_rate']:.1%} vs {old['error_rate']:.1%}")
-    if new["p95_ms"] > max(old["p95_ms"] * 1.5, old["p95_ms"] + 50):
+    if n_new:
+        def errors(d, n):
+            return round(float(d["error_rate"]) * n) if "error_rate" in d else int(d.get("errors_5xx") or 0)
+        k, k_old = errors(new, n_new), errors(old, n_old) if n_old else 0
+        base = (k_old + 1) / (n_old + 2)              # the previous release's rate, never taken as exactly zero
+        allowed = max(2 * base, base + 0.005)
+        pv = binomial_tail(k, n_new, min(allowed, 0.999))
+        if k / n_new > allowed and pv < ERROR_CONFIDENCE:
+            findings.append(f"5xx rate {k / n_new:.1%} ({k} of {n_new}) vs {k_old / n_old if n_old else 0:.1%}: "
+                            f"p = {pv:.2g} that the previous release's rate explains it")
+    if not findings and (n_new < min_requests or n_old < min_requests):
+        return {"verdict": "insufficient-data",
+                "reason": f"need >= {min_requests} requests per release (have {n_new} vs {n_old})"}
+    if n_new >= min_requests and n_old >= min_requests and \
+            new.get("p95_ms", 0) > max(old.get("p95_ms", 0) * 1.5, old.get("p95_ms", 0) + 50):
         findings.append(f"p95 {new['p95_ms']} ms vs {old['p95_ms']} ms")
     if findings:
         return {"verdict": "regression", "reason": "; ".join(findings)}

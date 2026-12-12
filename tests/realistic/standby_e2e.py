@@ -18,6 +18,8 @@ openssh-server and the postgres image in both daemons. One line of JSON per chec
   promote     with --force: the engine is promoted, configuration, state and the volume are in place (its symlink
               as the primary had it), and the service starts on the standby from the shipped record with every row,
               writable
+  fence       (0.19) promote revoked the primary's shipping key first: the primary's next ship is refused by sshd and
+              its Doctor says, as critical, that the standby may have taken over
 """
 from __future__ import annotations
 
@@ -260,7 +262,8 @@ def main() -> int:
                     break
                 time.sleep(1)
             (tmp / "standby-etc").mkdir()
-            pr = sb.promote(svc, pctl, stby, "PROMOTE", force=True, incoming=incoming, etc=tmp / "standby-etc", start=False)
+            pr = sb.promote(svc, pctl, stby, "PROMOTE", force=True, incoming=incoming, etc=tmp / "standby-etc", start=False,
+                            authorized=tmp / "sshd" / "authorized_keys", probe=lambda h, path: None)
             started = svc.start(pctl, stby, NAME, wait=120)
             final = X("SELECT count(*), max(total) FROM orders", db="shop_production").strip()
             X('SET ROLE "shop_production"; INSERT INTO orders (total) VALUES (1000);', db="shop_production")
@@ -271,6 +274,11 @@ def main() -> int:
         check("promote", final == "421\t999" and after == "422" and link == ["img/logo.svg", "logo", "10001"] and
               marker == "from the primary" and started.get("name") == NAME,
               steps=pr["steps"], rows=final, link=link)
+        shipped = sb.ship(pctl, prim, force=True)            # the old primary comes back and ships again
+        fs = sb.primary_status(pctl, prim)["findings"]
+        check("fence", "paas-standby" not in (tmp / "sshd" / "authorized_keys").read_text() and not shipped["heartbeat"]
+              and any(f["severity"] == "critical" for f in fs) and "revoked" in " ".join(pr["steps"]),
+              findings=[f["title"] for f in fs][:2])
     finally:
         daemon.terminate()
         cleanup(S)

@@ -21,17 +21,23 @@ canary_require_traffic = false # true: never pass a step on thin evidence
    `X-Paas-Release` header names the release that really produced it.
 3. Every 30 seconds the watchdog compares the two releases over the current step. It uses the edge's own access
    log, which is the same comparison `pctl signals` and Bridge's Signals tab show:
-   * **regression**: the canary's 5xx rate is above 1 % and above three times the previous release's, or its p95 is
-     more than 1.5x and 50 ms above it. The canary retreats at once.
+   * **regression**: the canary's 5xx rate is significantly above what the previous release would allow, or its p95
+     is more than 1.5x and 50 ms above it (the p95 rule only once the step has `canary_min_requests` requests).
+     The allowed rate is twice the previous release's (smoothed: `(errors + 1) / (requests + 2)`) and at least half
+     a point above it; "significantly" is an exact one-sided binomial test at p < 0.01. It holds at any traffic
+     size: 10 failures in 10 requests is a regression, 1 in 10 against a clean baseline is not yet. The canary
+     retreats at once.
    * **unhealthy containers**: the canary also retreats at once.
    * **ok**: when the step's time is up, the next step starts.
-   * **too few requests**: the step waits up to three times its length and then passes, with its evidence marked
+   * **too few requests**: no finding could be made either way (no significant error rate, too few requests for a
+     latency comparison). The step waits up to three times its length and then passes, with its evidence marked
      *thin*. With `canary_require_traffic = true` it keeps waiting.
 4. After the last step the release is promoted like a blue/green switch: active.json, drain, the previous release
-   stopped. The history entry keeps the evidence of every step (requests, 5xx rate, p50/p95/p99 on both sides).
+   stopped, and the database state recorded ([rollback.md](rollback.md)). The history entry keeps the evidence of every step (requests, 5xx rate, p50/p95/p99 on both sides).
 
 A retreat sends all traffic back to the previous release, removes the canary and marks it failed, so reconcile
-does not start it again. It also sends `deploy.canary_aborted`. A new commit pushed while a canary runs replaces
+does not start it again. It also sends `deploy.canary_aborted`, and `deploy.schema_changed` when the canary's
+release command changed the database the previous release now serves from. A new commit pushed while a canary runs replaces
 the canary. A rollback while a canary runs is a retreat.
 
 ## Trying it before your share comes

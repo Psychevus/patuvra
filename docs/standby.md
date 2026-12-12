@@ -47,15 +47,25 @@ replayed. A takeover does not restore anything: it ends recovery.
 `pctl standby promote --confirm PROMOTE`:
 
 1. refuses while the primary's heartbeat is younger than 3 minutes (two servers serving the same names split the
-   data), unless `--force`; refuses when nothing has arrived or a database has no recovering engine;
-2. ends recovery on each engine (`pg_promote`): the engine's data becomes the service's data volume;
-3. keeps this server's own `/etc/paas` aside, then puts the shipped configuration, state, state repository and
+   data), unless `--force`; refuses when nothing has arrived or a database has no recovering engine. The age is
+   the younger of two readings: the primary's own time stamp, and this server's record of when it last saw a new
+   heartbeat, so a primary with a wrong clock does not look dead (or alive) by mistake;
+2. asks the public names the primary serves (shipped in the heartbeat) over HTTPS; if any still answers with a
+   Patuvra release header, the primary is serving through a path the standby cannot see, and promote refuses.
+   `--force` skips this too;
+3. removes the primary's shipping key from this server's `authorized_keys`, so the old primary cannot write into
+   the promoted server. The old primary's next shipment is refused, and it shows that as a **critical** Doctor
+   finding: "the standby has been promoted, stop serving";
+4. ends recovery on each engine (`pg_promote`): the engine's data becomes the service's data volume;
+5. keeps this server's own `/etc/paas` aside, then puts the shipped configuration, state, state repository and
    volumes in place (symlinks as the primary had them); starts the image registry when one was shipped;
-4. turns archiving on again with a fresh archive, starts the services and the apps (`boot`), and takes a first
+6. turns archiving on again with a fresh archive, starts the services and the apps (`boot`), and takes a first
    base backup, so this server has a recovery window of its own from then on.
 
 Then: `pctl reconcile`, point DNS or the tunnel at this server, and **keep the old primary off**: if it comes back
-with its old data it must not serve again (fence it: stop its services, or keep it off the network).
+with its old data it must not serve again (fence it: stop its services, or keep it off the network). The witness
+and the revoked key close the split-brain paths Patuvra can see; they are not fencing. A primary that is cut off
+from the standby but not from the internet keeps its own tunnel connection until a person stops it.
 
 ## Limits
 

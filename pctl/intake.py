@@ -66,6 +66,7 @@ STATE = Path(os.environ.get("PAAS_INTAKE_STATE", "/var/lib/paas-intake"))
 FEED = Path(os.environ.get("PAAS_INTAKE_FEED", "/var/lib/paas-intake-feed"))
 REGISTRY = os.environ.get("PAAS_INTAKE_REGISTRY", "127.0.0.1:5000")
 PART_MAX = 95 * 1024 * 1024
+DRAIN_MAX = 64 * 1024        # a refused request's body up to this size is read before the answer
 JSON_MAX = 4 * 1024 * 1024
 IMAGE_MAX = 8 * 1024 ** 3
 BLOBS_MAX = 256
@@ -610,7 +611,7 @@ def _handler(intake: Intake, touch, log):
             return obj
 
         def _do(self, method: str) -> None:
-            t0, code, who, sent = time.time(), 500, {}, 0
+            t0, code, who, sent, length = time.time(), 500, {}, 0, 0
             self.body_read = False
             if not gate.acquire(blocking=False):
                 self.close_connection = True
@@ -668,6 +669,12 @@ def _handler(intake: Intake, touch, log):
             except Refused as e:
                 code = e.code
                 self.close_connection = True              # an unread body must never be parsed as a request
+                if not self.body_read and 0 < length <= DRAIN_MAX:
+                    # read a small unread body before answering: closing with it unread makes the client's send
+                    # fail (EPIPE/RST) before it sees why it was refused
+                    with contextlib.suppress(OSError, ValueError):
+                        self.connection.settimeout(5)     # an unauthenticated client gets seconds, not minutes
+                        self.rfile.read(length)
                 self._send(code, {"error": str(e), **e.extra})
             except Exception as e:  # noqa: BLE001 - logged; the client sees a generic error
                 code = 500

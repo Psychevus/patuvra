@@ -254,8 +254,9 @@ def promote(p, ctx, app, env, st, *, by: str) -> None:
     time.sleep(float(spec["env_config"].get("drain_seconds", 3)))
     p.stop_release(ctx, app, env, st["previous"])
     secs = round(p.now() - float(st.get("t0") or st["started"]), 2)
+    data = _measure(p, ctx, spec)    # what this release saw when it went live: a later rollback compares with it
     p.record(ctx, spec, "active", source=st["source"], reason=st["reason"], seconds=secs, risk=st.get("risk"),
-             canary=st["evidence"])
+             canary=st["evidence"], **({"data": data} if data else {}))
     ctx.event("deploy.canary_promoted", app=app, env=env, release=st["release"], by=by, steps=len(st["evidence"]))
     ctx.event("deploy.succeeded", app=app, env=env, release=st["release"], seconds=secs, reason=st["reason"],
               risk=st.get("risk"), secrets=st.get("secrets", 0), canary=True)
@@ -274,14 +275,38 @@ def abort(p, ctx, app, env, why: str, *, by: str, ev: dict | None = None, mark_f
     p.teardown(ctx, app, env, st["release"], st["project"])
     if mark_failed:
         p.write_atomic(ctx.env_dir(app, env) / "failed" / st["release"], p.iso())
+    # The previous release served on the same database all along, but a canary's release command may have migrated it:
+    # a retreat is a rollback of code, so it says what changed since the previous release went live (docs/rollback.md)
+    changed = None
+    with contextlib.suppress(Exception):
+        import datastate
+        prev = p.read_json(ctx.release_dir(app, env, st["previous"]) / "spec.json") or {}
+        if prev.get("meta", {}).get("bindings"):
+            cmp = datastate.compare(datastate.recorded(ctx.history(app, env), st["previous"]), _measure(p, ctx, prev))
+            if cmp["state"] in ("changed", "unknown"):
+                changed = cmp
+                ctx.event("deploy.schema_changed", app=app, env=env, release=st["release"], changes=cmp["changes"][:10],
+                          serving=st["previous"], state=cmp["state"], during="canary")
     p.record(ctx, spec, "failed", stage="canary", error=why[:400], weight=st["weight"],
-             canary=st["evidence"] + ([{"weight": st["weight"], **ev}] if ev else []), retryable=False)
+             canary=st["evidence"] + ([{"weight": st["weight"], **ev}] if ev else []), retryable=False,
+             **({"schema_changed": changed["changes"][:10]} if changed else {}))
     ctx.event("deploy.canary_aborted", app=app, env=env, release=st["release"], weight=st["weight"], reason=why[:300],
               by=by, serving=st["previous"])
     if mark_failed:
         ctx.event("deploy.failed", app=app, env=env, release=st["release"], stage="canary", error=why[:300],
                   restored=st["previous"])
-    return {"aborted": st["release"], "serving": st["previous"], "reason": why}
+    return {"aborted": st["release"], "serving": st["previous"], "reason": why,
+            **({"database": changed} if changed else {})}
+
+
+def _measure(p, ctx, spec: dict) -> dict | None:
+    if not (spec.get("meta") or {}).get("bindings"):
+        return None
+    import datastate
+    try:
+        return datastate.measure(p, ctx, spec)
+    except Exception:  # noqa: BLE001 - not measurable is recorded as such by measure; never stop a promote over it
+        return None
 
 
 def status(p, ctx, app: str | None = None) -> list[dict]:

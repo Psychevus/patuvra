@@ -34,7 +34,7 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.18.0"
+VERSION = "0.19.0"
 RENDER_VERSION = 2  # bump when override rendering changes semantics (2: init, stop_grace_period, 12-hex projects)
 CONF_PATH = Path(os.environ.get("PAAS_CONF", "/etc/paas/platform.toml"))
 
@@ -103,6 +103,10 @@ ENV_DEFAULTS = {
     "enabled": True,
 }
 
+# What the watchdog may do on its own when a crash loop calls for a rollback and the database can be compared only in
+# part (docs/rollback.md, "Who decides"): "integrity" (default) holds unless the database is known to be as the older
+# release last saw it; "availability" also goes ahead when it cannot be compared. A known change always waits.
+RECOVERY_MODES = ("integrity", "availability")
 NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}\Z")          # app names
 ENV_RE = re.compile(r"^[a-z][a-z0-9]{0,15}\Z")              # environment names (no separators)
 PREVIEW_RE = re.compile(r"^pr-[0-9]{1,6}\Z")               # preview environments
@@ -843,6 +847,8 @@ def check_policy(ctx: Ctx, app: str, paas: dict, envc: dict, compose: dict) -> l
     v += _canary.violations(envc)
     if envc.get("compat") is not None and envc.get("compat") not in COMPAT:
         v.append(f"compat must be one of {', '.join(COMPAT)}, not {envc['compat']!r}")
+    if envc.get("recovery", "integrity") not in RECOVERY_MODES:
+        v.append(f"recovery must be one of {', '.join(RECOVERY_MODES)}, not {envc['recovery']!r}")
     if envc.get("egress", "open") not in ("open", "none"):
         v.append(f"egress must be \"open\" or \"none\", not {envc['egress']!r}")
     v += variable_violations(envc.get("variables"))
@@ -2495,11 +2501,28 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
     if spec["meta"].get("bindings"):
         import datastate
         data_before = datastate.measure(_SELF, ctx, spec)
+    rs_decision = None
     if spec["meta"].get("release_step"):     # migrations and the like: once, on the new image, before anything starts
         import jobs as _jobs
         rs = spec["meta"]["release_step"]
+        rs_decision, rs_why = _jobs.step_decision(_SELF, ctx, app, env, rid, ctx.history(app, env))
+        if rs_decision == "hold":            # cut off half way: a person decides (docs/jobs.md, "Release command")
+            teardown(ctx, app, env, rid, project)
+            journal_clear(ctx, app, env)
+            if once_per(ctx, app, env, f"release-held:{rid}", 3600):
+                ctx.event("deploy.release_step_interrupted", app=app, env=env, release=rid, detail=rs_why,
+                          serving=active["release"] if active else None)
+            raise PctlError(f"{app}/{env}: release {rid[:12]} held: its release command {rs_why}",
+                            hint=f"check the database, then: pctl release-step {app} {env} rerun (run it again) or "
+                                 f"pctl release-step {app} {env} done (it completed)")
+    if rs_decision == "skip":
+        step(ctx, "release", f"skipped: {rs_why}")
+    elif rs_decision == "run":
         step(ctx, "release", " ".join(rs["command"])[:120])
+        _jobs.step_mark(_SELF, ctx, app, env, rid, "started", source=source)
         out = _jobs.run_release_step(_SELF, ctx, spec, rdir)
+        _jobs.step_mark(_SELF, ctx, app, env, rid, "done" if out["ok"] else "failed", exit=out["exit"],
+                        seconds=out["seconds"])
         if not out["ok"]:
             teardown(ctx, app, env, rid, project)
             journal_clear(ctx, app, env)
@@ -2668,6 +2691,12 @@ def schema_check(ctx: Ctx, app: str, env: str, spec: dict) -> dict:
     return datastate.compare(datastate.recorded(ctx.history(app, env), spec["release"]), now_state)
 
 
+def active_spec_env(ctx: Ctx, app: str, env: str) -> dict:
+    """The live release's environment settings (what the owner chose for it), or {}."""
+    act = ctx.active(app, env) or {}
+    return (read_json(ctx.release_dir(app, env, act.get("release", "-")) / "spec.json") or {}).get("env_config") or {}
+
+
 def rollback(ctx: Ctx, app: str, env: str, to: str | None = None, reason: str = "manual",
              schema_changed_ok: bool = False) -> str:
     active = ctx.active(app, env)
@@ -2697,6 +2726,13 @@ def rollback(ctx: Ctx, app: str, env: str, to: str | None = None, reason: str = 
     if check["state"] != "none":
         ctx.event("rollback.schema", app=app, env=env, release=target, state=check["state"], changes=check["changes"][:10],
                   accepted=bool(schema_changed_ok))
+    if check["state"] == "unknown" and reason == "watchdog" and not schema_changed_ok and \
+            (active_spec_env(ctx, app, env).get("recovery", "integrity") == "integrity"):
+        what = "; ".join(check["changes"][:3])
+        raise RollbackHeld(f"{app}/{env}: not rolled back to {target[:12]} automatically: the database could not be "
+                           f"compared with what it ran on ({what})", check,
+                           hint=f"decide: pctl rollback {app} {env} (a person sees the comparison), or fix forward; "
+                                f"recovery = \"availability\" in paas.toml lets the watchdog go ahead (docs/rollback.md)")
     if check["state"] == "changed" and not schema_changed_ok:
         what = "; ".join(check["changes"][:5])
         if reason == "watchdog":
@@ -3846,6 +3882,13 @@ def watchdog(ctx: Ctx) -> dict:
     actions = recover(ctx) + [f"gc: {x}" for x in gc(ctx)]
     import canary as _canary
     actions += _canary.tick(_SELF, ctx)        # promote, step up or retreat running canaries
+    if (ctx.state / "pitr").is_dir():           # a point-in-time replace cut off by a crash or a reboot (pitr.py)
+        try:
+            import pitr as _pitr
+            import services as _svcmod
+            actions += _pitr.watchdog_resume(_svcmod, _SELF, ctx)
+        except Exception as e:  # noqa: BLE001 - the watchdog's other duties come first
+            log("warn", "pitr resume failed", error=str(e)[:200])
     window, max_restarts = 3600, 3
     if not container_running(ctx.p["proxy_container"]):
         run(["docker", "compose", "-p", ctx.p["edge_project"], "-f", ctx.p["edge_compose"], "up", "-d"], check=False)
@@ -5283,6 +5326,11 @@ def doctor_findings(ctx: Ctx, st: dict | None = None, cap: dict | None = None, f
     with contextlib.suppress(Exception):          # scheduled jobs: a failing or missed job (jobs.py)
         import jobs as _jobs
         out += _jobs.findings(_SELF, ctx)
+    with contextlib.suppress(Exception):          # a point-in-time replace that was cut off (pitr.py)
+        import pitr as _pitr
+        for f in _pitr.pending_findings(ctx):
+            out.append(intel.finding(f["severity"], f["title"], f["observations"],
+                                     actions=[intel.act(a, "safe") for a in f.get("actions", [])], subject=f["kind"]))
     with contextlib.suppress(Exception):          # the warm standby falling behind (standby.py)
         import standby as _sb
         for f in _sb.primary_status(_SELF, ctx).get("findings") or []:

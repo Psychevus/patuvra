@@ -124,7 +124,7 @@ privately as described there.
 ## Limits today
 
 - One active server, Ubuntu 24.04 or Debian 12 on x86_64; a warm standby can take over ([docs/standby.md](docs/standby.md)).
-- Pre-release (0.18.0): the interfaces in [docs/interfaces.md](docs/interfaces.md) are kept stable, everything
+- Pre-release (0.19.0): the interfaces in [docs/interfaces.md](docs/interfaces.md) are kept stable, everything
   else may change before 1.0.
 - With direct HTTPS alone, wildcard routes are not served ([docs/network.md](docs/network.md)).
 

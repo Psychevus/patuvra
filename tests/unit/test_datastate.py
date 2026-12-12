@@ -191,15 +191,44 @@ class RollbackDecisions(unittest.TestCase):
         self.assertIn("not rolled back", str(e.exception))
         self.assertEqual(self.deployed, [])
 
-    def test_unknown_and_no_database_go_ahead(self):
+    def test_no_database_goes_ahead(self):
         self.now_is(None)                                    # no PostgreSQL binding
         self.assertEqual(pctl.rollback(self.ctx, "shop", "production", reason="watchdog"), "deployed")
+
+    def unknown(self, recovery=None):
         hist = self.ctx.env_dir("shop", "production") / "history.jsonl"
         hist.write_text(pctl.json.dumps({"release": self.old, "result": "active"}) + "\n" +
                         pctl.json.dumps({"release": self.new, "result": "active"}) + "\n")
+        if recovery:
+            rdir = self.ctx.release_dir("shop", "production", self.new)
+            rdir.mkdir(parents=True)
+            (rdir / "spec.json").write_text(pctl.json.dumps({"env_config": {"recovery": recovery}}))
         self.now_is(self.changed())                          # recorded before 0.17: nothing to compare with
-        self.assertEqual(pctl.rollback(self.ctx, "shop", "production", reason="watchdog"), "deployed")
 
+    def test_the_watchdog_holds_when_it_cannot_compare(self):
+        """0.19: integrity first. Up to 0.18 an automatic rollback went ahead on a database it could not compare."""
+        self.unknown()
+        with self.assertRaises(pctl.RollbackHeld) as e:
+            pctl.rollback(self.ctx, "shop", "production", reason="watchdog")
+        self.assertIn("could not be compared", str(e.exception))
+        self.assertIn('recovery = "availability"', e.exception.hint)
+        self.assertEqual(self.deployed, [])
+
+    def test_availability_first_and_a_person_go_ahead_when_it_cannot_compare(self):
+        self.unknown("availability")
+        self.assertEqual(pctl.rollback(self.ctx, "shop", "production", reason="watchdog"), "deployed")
+        self.assertEqual(pctl.rollback(self.ctx, "shop", "production"), "deployed")      # a person, told it was unknown
+
+    def test_a_person_goes_ahead_when_it_cannot_compare(self):
+        self.unknown()
+        self.assertEqual(pctl.rollback(self.ctx, "shop", "production"), "deployed")
+
+    def test_availability_first_still_holds_on_a_known_change(self):
+        self.unknown("availability")
+        hist = self.ctx.env_dir("shop", "production") / "history.jsonl"
+        hist.write_text(pctl.json.dumps({"release": self.old, "result": "active", "data": self.then}) + "\n")
+        with self.assertRaises(pctl.RollbackHeld):
+            pctl.rollback(self.ctx, "shop", "production", reason="watchdog")
 
 if __name__ == "__main__":
     unittest.main()
