@@ -27,9 +27,12 @@ What a clone is:
   old file plus the new environment, or nothing is written.
 * **Private by default.** Host names are replaced (default `<app>-<to>.<platform domain>`); `private = true` unless
   `--public`. A clone of production is never public by accident.
-* **Secrets only when asked.** `--secrets copy` commits the same ciphertext as `secrets.<to>.env.age` (same
-  recipients, nothing is decrypted). Without it the clone has no secrets until you add them. A copy means payment, mail
-  and API keys act on the same accounts as the source: the review says so.
+* **Secrets only when asked.** `--secrets copy` decrypts the source's secrets, **reseals them to the new
+  environment** (each environment's file carries its own scope and opens nowhere else) and checks the new file by
+  decrypting it, before anything is committed. Without it the clone has no secrets until you add them. A copy means
+  payment, mail and API keys act on the same accounts as the source: the review names the keys that look like live
+  credentials (names only, never values) as a high risk. `--drop-secret KEY` (repeatable) leaves keys out.
+  Before 0.20 the copy was the source's ciphertext, which the new environment refused to open.
 * **Data only when asked.** `--data` writes `seed = "<from>"` into the new environment (below).
 * **Its own databases.** Bindings stay environment-scoped: the clone gets `<db>_<to>` and the role `<app>_<to>`,
   never the source's.

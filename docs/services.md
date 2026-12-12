@@ -14,6 +14,14 @@ Engines today:
 Both are pinned by image digest in `pctl/services.py` (`CATALOG`). A minor update changes only that
 table.
 
+## Records root trusts only after checking (`pctl service check`)
+
+`/var/lib/paas/services/<name>/service.json` can be written by the Bridge broker, so root reads it as a claim: the
+container, volume and network names must be the ones pctl derives from the name, the image the official repository
+pinned by digest, the address inside the service's own /24 of 172.30.0.0/16, CPU and memory in range. A record that
+differs is refused ("changed outside pctl") and the service is left alone. `pctl service check` lists such records;
+run it before upgrading a server to 0.20.
+
 ## Model
 | Decision | Choice | Why |
 |---|---|---|

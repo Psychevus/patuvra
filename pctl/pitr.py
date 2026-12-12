@@ -491,53 +491,142 @@ def journal_path(ctx, name: str):
     return ctx.state / "pitr" / f"{name}.replace.json"
 
 
-def resume(svcmod, p, ctx, name: str | None = None) -> list[dict]:
+def _catalog(svcmod, p, svc) -> dict[str, dict]:
+    """{datname: {"conn": bool, "owner": role}} as the engine says now."""
+    out = {}
+    for line in svcmod._exec(p, svc, "SELECT datname, datallowconn, pg_get_userbyid(datdba) FROM pg_database;",
+                             timeout=600).splitlines():
+        parts = line.split("\t")
+        if len(parts) == 3:
+            out[parts[0]] = {"conn": parts[1] == "t", "owner": parts[2]}
+    return out
+
+
+def journal_problems(svc: dict | None, rec: dict) -> list[str]:
+    """A journal is in the state tree, which the broker may write: it is only acted on when it describes a replace
+    that this service's record makes possible (its own database and role, a kept name of the form a restore uses)."""
+    if not svc:
+        return [f"no service {rec.get('service')!r}"]
+    db, old, role = rec.get("db"), rec.get("old"), rec.get("role")
+    if not all(isinstance(x, str) and DB_RE.match(x) for x in (db, old, role)):
+        return ["names in the journal are not database names"]
+    if db not in (svc.get("databases") or {}):
+        return [f"{db} is not a database of {svc['name']}"]
+    if (svc["databases"][db] or {}).get("role") != role:
+        return [f"{role} is not the role of {db}"]
+    stamp_re = rf"{re.escape(db)}_before_[0-9]{{8}}t[0-9]{{4}}"            # _copy_back: f"{db}_before_{when}"[:60]
+    cut = len(old) == 60 and any(re.fullmatch(stamp_re, old + tail) for tail in ("0", "00", "000", "0000", "t0000",
+                                                                                 "0t0000", "00t0000"))
+    if not (re.fullmatch(stamp_re, old) or cut):
+        return [f"{old} is not a name a restore keeps {db} under"]
+    return []
+
+
+def resume(svcmod, p, ctx, name: str | None = None, discard: bool = False) -> list[dict]:
     """Finish or undo a `restore --replace` that was cut off (pctl killed, out of memory, a reboot, power lost).
 
     The journal says how far it got; the database catalog says what is really there. Until the recovered copy was
     whole (pg_restore committed), the replace is undone: the partial copy is dropped and the original database gets its
     name and its connections back, as it was. Once the copy was whole, it is finished: the copy is given to the app's
-    role and the original stays beside it as DB_before_<time>. Either way nothing is lost. Runs from the watchdog (every
-    30 s), at the start of every restore, and by hand: `pctl service pitr NAME resume`."""
+    role and the original stays beside it as DB_before_<time>. Runs from the watchdog (every 30 s), at the start of
+    every restore, and by hand: `pctl service pitr NAME resume`.
+
+    Since 0.20 (Review #7, R7-4) the outcome is what the catalog shows afterwards, not what was attempted: the
+    postcondition (the app's database exists under its name, accepts connections, belongs to its role, and the kept
+    original is there when the replace finished) is read back, and a replace whose postcondition cannot be established
+    is "unsettled": the journal stays, Doctor reports it as critical, and nothing claims success. 0.19 reported
+    "undone" when neither the database nor its kept original existed. `discard=True` (`resume --discard-journal`)
+    retires an unsettled journal once a person has looked; the record of what was seen is kept."""
     out = []
     jdir = ctx.state / "pitr"
     for j in sorted(jdir.glob("*.replace.json")) if jdir.is_dir() else []:
         try:
             rec = json.loads(j.read_text())
         except (OSError, ValueError):
-            continue
+            rec = {"service": j.name.removesuffix(".replace.json"), "unreadable": True}
         if name and rec.get("service") != name:
             continue
-        svc = svcmod.load(ctx, rec.get("service", ""))
-        db, old, role = rec.get("db", ""), rec.get("old", ""), rec.get("role", "")
-        if not svc or not all(DB_RE.match(x or "") for x in (db, old, role)):
-            continue
-        q = svcmod._q
-        X = lambda sql: svcmod._exec(p, svc, sql, timeout=600)  # noqa: E731
         try:
-            have = set(X("SELECT datname FROM pg_database;").split())
-            if rec.get("phase") == "restored" and db in have and old in have:
-                X(f"ALTER DATABASE {q(db)} OWNER TO {q(role)}; GRANT CONNECT, TEMPORARY ON DATABASE {q(db)} TO {q(role)};")
-                _remember_copy(svcmod, p, ctx, svc["name"], old, db, "before")
-                done = {"service": svc["name"], "database": db, "result": "finished", "kept_as": old}
-            elif old in have:
-                if db in have:
+            svc = svcmod.load(ctx, rec.get("service", ""))
+        except Exception:  # noqa: BLE001 - a refused service record (R7-3) is not acted on either
+            svc = None
+        bad = ["the journal cannot be read"] if rec.get("unreadable") else journal_problems(svc, rec)
+        db, old, role = rec.get("db", ""), rec.get("old", ""), rec.get("role", "")
+        done = {"service": rec.get("service"), "database": db}
+        if bad:
+            done.update(result="unsettled", why="; ".join(bad))
+        else:
+            q = svcmod._q
+            X = lambda sql: svcmod._exec(p, svc, sql, timeout=600)  # noqa: E731
+            try:
+                have = _catalog(svcmod, p, svc)
+                plan = _resume_plan(rec.get("phase"), db in have, old in have)
+                if plan == "finish":
+                    X(f"ALTER DATABASE {q(db)} OWNER TO {q(role)}; GRANT CONNECT, TEMPORARY ON DATABASE {q(db)} TO {q(role)};"
+                      f" ALTER DATABASE {q(db)} WITH ALLOW_CONNECTIONS true;")
+                elif plan == "drop-copy-and-rename":
                     X(f"DROP DATABASE IF EXISTS {q(db)} WITH (FORCE);")
-                X(f"ALTER DATABASE {q(old)} RENAME TO {q(db)};")
-                X(f"ALTER DATABASE {q(db)} WITH ALLOW_CONNECTIONS true;")
-                done = {"service": svc["name"], "database": db, "result": "undone"}
-            else:                                   # cut off before the rename: only connections were turned off
-                if db in have:
+                    X(f"ALTER DATABASE {q(old)} RENAME TO {q(db)};")
                     X(f"ALTER DATABASE {q(db)} WITH ALLOW_CONNECTIONS true;")
-                done = {"service": svc["name"], "database": db, "result": "undone"}
-        except Exception as e:  # noqa: BLE001 - the engine may be down: the journal stays, Doctor says so, retried
-            out.append({"service": svc["name"], "database": db, "result": "pending", "error": str(e)[:200]})
+                elif plan == "rename":
+                    X(f"ALTER DATABASE {q(old)} RENAME TO {q(db)};")
+                    X(f"ALTER DATABASE {q(db)} WITH ALLOW_CONNECTIONS true;")
+                elif plan == "allow":
+                    X(f"ALTER DATABASE {q(db)} WITH ALLOW_CONNECTIONS true;")
+                after = _catalog(svcmod, p, svc)
+                cur = after.get(db) or {}
+                ok = bool(cur) and cur.get("conn") is True and cur.get("owner") == role
+                if plan == "finish":
+                    ok = ok and old in after
+                if plan == "none" or not ok:
+                    seen = {k: after[k] for k in (db, old) if k in after}
+                    done.update(result="unsettled", seen=seen,
+                                why=("neither the database nor its kept original exists" if not seen else
+                                     f"after '{plan}' the catalog shows {json.dumps(seen, sort_keys=True)}"))
+                elif plan == "finish":
+                    _remember_copy(svcmod, p, ctx, svc["name"], old, db, "before")
+                    done.update(result="finished", kept_as=old)
+                else:
+                    done.update(result="undone")
+            except Exception as e:  # noqa: BLE001 - the engine may be down: the journal stays, Doctor says so, retried
+                out.append({**done, "result": "pending", "error": str(e)[:200]})
+                continue
+        if done["result"] == "unsettled":
+            if discard:
+                _settle(p, j, rec, {**done, "discarded_by_person": True})
+                done["result"] = "discarded"
+                ctx.event("service.pitr_journal_discarded", **done)
+            else:
+                p.write_atomic(j, json.dumps({**rec, "unsettled": done.get("why"), "checked": p.iso()}))
+                if not rec.get("unsettled"):
+                    ctx.event("service.pitr_unsettled", **done)
+            out.append(done)
             continue
-        with contextlib.suppress(FileNotFoundError):
-            j.unlink()
+        _settle(p, j, rec, done)
         ctx.event("service.pitr_resumed", **done)
         out.append(done)
     return out
+
+
+def _resume_plan(phase, has_db: bool, has_old: bool) -> str:
+    """What to do for a journal's phase and what the catalog holds (the table is in docs/pitr.md)."""
+    if phase == "restored":
+        if has_db and has_old:
+            return "finish"                  # the copy is whole: give it to the role, keep the original beside it
+        if has_old:
+            return "rename"                  # the copy vanished: the original back under its name
+        return "none"                        # no original (dropped by hand?): nothing safe to do automatically
+    if has_old:
+        return "drop-copy-and-rename" if has_db else "rename"
+    return "allow" if has_db else "none"     # cut off before the rename, or nothing left at all
+
+
+def _settle(p, j: Path, rec: dict, done: dict) -> None:
+    """A settled journal is kept beside the live ones as history (never acted on again), not deleted."""
+    p.write_atomic(j.with_name(j.name.removesuffix(".replace.json") + f".replace.{int(time.time())}.settled.json"),
+                   json.dumps({**rec, "outcome": done, "settled": p.iso()}))
+    with contextlib.suppress(FileNotFoundError):
+        j.unlink()
 
 
 def watchdog_resume(svcmod, p, ctx) -> list[str]:
@@ -561,6 +650,15 @@ def pending_findings(ctx) -> list[dict]:
     for j in sorted(jdir.glob("*.replace.json")) if jdir.is_dir() else []:
         with contextlib.suppress(OSError, ValueError):
             rec = json.loads(j.read_text())
+            if rec.get("unsettled"):
+                out.append({"severity": "critical", "kind": "pitr_replace_unsettled",
+                            "title": f"a point-in-time replace of {rec.get('db')} in {rec.get('service')} cannot be settled",
+                            "observations": [f"stopped at '{rec.get('phase')}' on {rec.get('ts')}: {rec['unsettled']}",
+                                             "nothing was changed automatically; the journal is kept"],
+                            "actions": [f"sudo pctl service pitr {rec.get('service')} status",
+                                        f"after checking the databases: sudo pctl service pitr {rec.get('service')} "
+                                        "resume --discard-journal"]})
+                continue
             out.append({"severity": "high", "kind": "pitr_replace_interrupted",
                         "title": f"a point-in-time replace of {rec.get('db')} in {rec.get('service')} was cut off",
                         "observations": [f"stopped at '{rec.get('phase')}' on {rec.get('ts')}; the app may not reach "

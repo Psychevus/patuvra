@@ -257,9 +257,28 @@ class Run(unittest.TestCase):
         self.ctx = Ctx(Path(self.tmp.name))
         self.spec = live(self.ctx)
         self.calls = []
+        self.violations = []
+        self.staged = Path(self.tmp.name) / "exec"
+        # a job runs the live release as current policy sees it, from files rendered for it (R7-1)
+        self.patch = mock.patch.multiple(
+            pctl, load_release=lambda ctx, a, e, r: {**json.loads(json.dumps(self.spec)), "violations": self.violations},
+            materialize_secrets=lambda ctx, spec: [], stage_release=lambda ctx, spec, override=None: self.staged)
+        self.patch.start()
 
     def tearDown(self):
+        self.patch.stop()
         self.tmp.cleanup()
+
+    def test_a_release_current_policy_refuses_runs_no_job(self):
+        self.violations = ["service web: privileged is not allowed"]
+        with self.assertRaisesRegex(jobs.JobError, "refused by current policy"):
+            jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner())
+        self.assertEqual(self.calls, [])
+
+    def test_compose_reads_the_rendered_files_not_the_state_tree(self):
+        jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner())
+        cmd = self.calls[0]
+        self.assertEqual(cmd[cmd.index("--project-directory") + 1], str(self.staged))
 
     def runner(self, code=0, out="done\n", timeout=False):
         def run(cmd, check=False, timeout_=None, **kw):
@@ -397,7 +416,7 @@ class ReleaseStep(unittest.TestCase):
                 if cmd[:2] == ["docker", "compose"]:
                     ov = json.loads(Path(cmd[cmd.index("run") - 1]).read_text())
                     self.assertEqual(ov["services"]["web"]["labels"]["paas.job"], "release")
-                    if len(seen) > 1:
+                    if len(seen) > 2:
                         raise subprocess.TimeoutExpired(cmd, 60, output=b"half way")
                     return subprocess.CompletedProcess(cmd, 1, "token=s3cr3tvalue1234567890 migration 3 failed", "")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -406,7 +425,10 @@ class ReleaseStep(unittest.TestCase):
             self.assertEqual(seen[0][-5:], ["web", "npx", "prisma", "migrate", "deploy"])
             self.assertNotIn("sh", seen[0])
             self.assertIn("migration 3 failed", out["output"])
+            self.assertNotIn("--rm", seen[0])                     # kept until its exit code is read (R7-5) ...
+            self.assertEqual(seen[1][:3], ["docker", "rm", "-f"])  # ... then removed
+            n = len(seen)
             out = jobs.run_release_step(pctl, ctx, spec, Path(t), runner=runner)
             self.assertEqual(out["exit"], 124)
-            self.assertEqual([c[:2] for c in seen[2:]], [["docker", "stop"], ["docker", "rm"]])
+            self.assertEqual([c[:2] for c in seen[n + 1:]], [["docker", "stop"], ["docker", "rm"]])
             self.assertEqual(list((ctx.run / "jobs").iterdir()), [])

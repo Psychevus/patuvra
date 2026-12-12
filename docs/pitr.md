@@ -63,6 +63,25 @@ finding and blocks new restores of that service until `pctl service pitr NAME re
 Copies a restore made are listed in the service record and removed with `pctl service pitr NAME drop COPY
 --confirm COPY` (a bound database can never be dropped this way).
 
+## Resume after a crash: only what the catalog shows
+
+A replace cut off midway is settled by `pctl service pitr NAME resume` (or the next watchdog run). It does not
+trust the journal for what happened: it reads the catalog, acts, and reads the catalog again.
+
+| Journal | Catalog: new db | renamed old db | Resume does | Then it must see |
+|---|---|---|---|---|
+| restored | yes | yes | finish (grants, connections on) | db present, connections allowed, owner = the app's role, old db kept |
+| restored | no | yes | put the old one back | the old name present, connections allowed |
+| started | yes | yes | drop the half copy, put the old one back | as above |
+| started | no | yes | put the old one back | as above |
+| started | yes | no | allow connections (nothing was renamed) | db present, connections allowed |
+| any | no | no | nothing it can do | (unsettled) |
+
+When the read-back does not hold, the journal is kept as **unsettled**, Doctor shows a critical finding and nothing
+reports success. A journal is refused when it names a database or role that is not this service's, or an old name
+pctl would not have made (a forged journal cannot make resume drop another database). After checking by hand:
+`pctl service pitr NAME resume --discard-journal`. Settled journals are kept as `*.settled.json`.
+
 ## Limits
 
 * PostgreSQL services only. A Supabase plane is restored from its nightly backups.

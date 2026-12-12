@@ -67,6 +67,20 @@ with its old data it must not serve again (fence it: stop its services, or keep 
 and the revoked key close the split-brain paths Patuvra can see; they are not fencing. A primary that is cut off
 from the standby but not from the internet keeps its own tunnel connection until a person stops it.
 
+## A promotion that stops half way
+
+Each step of promote (revoke the key, the generation, each database, this server's own configuration kept aside,
+configuration, state, each volume, the state repository, registry, archives, networks) is written to
+`/var/lib/paas-standby/promote.journal.json` once it is done and checked. If promote stops (a lost SSH session, a
+full disk, a failed copy), run it again: it resumes from the first step not done, never bumps the generation twice
+and never takes the shipped configuration for this server's own. A database counts as promoted only once its
+engine answers that it has left recovery; an engine that is gone before that is reported, not assumed.
+`pctl standby status` shows the journal.
+
+Promote first turns `paas-standby-warm.timer` off and holds its lock, and warm refuses once a promotion exists:
+before 0.20 the timer started a recovering engine again on the promoted data, beside the service (two PostgreSQL
+servers on one data folder).
+
 ## Limits
 
 * Database writes since the last shipped segment are lost (at most about a minute while anything is written); files

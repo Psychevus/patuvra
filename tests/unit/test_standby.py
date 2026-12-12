@@ -134,5 +134,136 @@ class Promote(unittest.TestCase):
         self.assertEqual(os.readlink(d / "keep"), "plain")
 
 
+class FakeP:
+    """pctl as promote uses it, with docker, rsync and systemctl recorded instead of run."""
+    def __init__(self, fail_on=None):
+        self.calls, self.fail_on, self.containers = [], fail_on, set()
+        self.write_atomic, self.read_json, self.iso = pctl.write_atomic, pctl.read_json, pctl.iso
+
+    def run(self, argv, check=True, timeout=None):
+        self.calls.append(argv)
+        if self.fail_on and self.fail_on(argv):
+            self.fail_on = None
+            raise pctl.PctlError("rsync: connection unexpectedly closed")
+        rc = 0
+        if argv[:2] == ["docker", "rm"]:
+            self.containers.discard(argv[-1])
+        if argv[:2] == ["docker", "inspect"]:
+            rc = 0 if argv[-1] in self.containers else 1
+        return type("R", (), {"returncode": rc, "stdout": "", "stderr": ""})()
+
+
+class FakeSvc:
+    def __init__(self, p, names):
+        self.p, self.recovering = p, {n: True for n in names}
+        p.containers |= {sb.warm_name(n) for n in names}
+
+    def _exec(self, p, eng, sql, timeout=None):
+        name = eng["container"][len("paas-standby-"):]
+        if eng["container"] not in p.containers:
+            raise pctl.PctlError("no such container")
+        if "pg_promote" in sql:
+            self.recovering[name] = False
+            return "t"
+        return ("t" if self.recovering[name] else "f") + "\t2026-12-12T20:00:00Z"
+
+    def all_services(self, ctx):
+        return []
+
+
+class Ctx:
+    def __init__(self, state):
+        self.state, self.events = state, []
+
+    def event(self, kind, **kw):
+        self.events.append((kind, kw))
+
+
+class ResumablePromote(unittest.TestCase):
+    """0.20 (R7-7): a promotion that stopped half way could not be finished: run again, it asked for the recovering
+    engines it had removed, bumped the generation a second time and kept the shipped /etc/paas as this server's own."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t, True)
+        self.inc = self.t / "in"
+        (self.inc / "heartbeat").mkdir(parents=True)
+        (self.inc / "heartbeat" / "heartbeat.json").write_text(json.dumps({"epoch": time.time() - 900, "primary_time": "x"}))
+        for name in ("main", "shop"):
+            d = self.inc / "state" / "services" / name
+            d.mkdir(parents=True)
+            (d / "service.json").write_text(json.dumps({"name": name, "kind": "postgres", "pitr": {"on": True}}))
+        (self.inc / "etc").mkdir()
+        self.ak = self.t / "authorized_keys"
+        self.ak.write_text("ssh-ed25519 AAAA mine\nrestrict ssh-ed25519 BBBB paas-standby\n")
+        self.ctx = Ctx(self.t / "state")
+
+    def go(self, p, svc, **kw):
+        return sb.promote(svc, p, self.ctx, "PROMOTE", incoming=self.inc, etc=self.t / "etc", start=False, probe=False,
+                          authorized=self.ak, **kw)
+
+    def test_an_interrupted_promotion_resumes_where_it_stopped(self):
+        p = FakeP(fail_on=lambda a: a[0] == "rsync" and str(self.inc / "state") in " ".join(a))
+        svc = FakeSvc(p, ["main", "shop"])
+        with self.assertRaisesRegex(sb.StandbyError, "stopped at state.*again to resume"):
+            self.go(p, svc)
+        j = sb.promotion(self.inc)
+        self.assertEqual(j["status"], "running")
+        self.assertEqual(j["failed"]["step"], "state")
+        self.assertIn("db:main", j["done"])
+        self.assertEqual(j["generation"], 1)
+        keep = j["keep"]
+        self.assertEqual(sb.warm(svc, p, self.ctx, incoming=self.inc)["_promotion"]["state"], "refused")
+        p.calls.clear()
+        r = self.go(p, svc)                                   # the engines are gone: resumed, not refused
+        self.assertTrue(r["resumed"])
+        self.assertEqual(r["generation"], 1)
+        self.assertEqual(json.loads((self.t / "promoted.json").read_text())["generation"], 1)
+        self.assertFalse([c for c in p.calls if "pg_promote" in " ".join(c)])
+        self.assertFalse([c for c in p.calls if c[0] == "rsync" and f"{self.t / 'etc'}/" == c[-2]])   # own copy kept once
+        self.assertEqual(sb.promotion(self.inc)["keep"], keep)
+        self.assertEqual(sb.promotion(self.inc)["status"], "done")
+        with self.assertRaisesRegex(sb.StandbyError, "was promoted at"):
+            self.go(p, svc)
+
+    def test_a_database_counts_as_promoted_only_when_it_says_so(self):
+        p = FakeP()
+        svc = FakeSvc(p, ["main", "shop"])
+        svc._exec_real = svc._exec
+
+        def stuck(p_, eng, sql, timeout=None):                # pg_promote returns, the engine stays in recovery
+            if "pg_promote" in sql:
+                return "f"
+            return svc._exec_real(p_, eng, sql, timeout)
+        svc._exec = stuck
+        with self.assertRaisesRegex(sb.StandbyError, "stopped at db:main.*still says it is in recovery"):
+            self.go(p, svc)
+        self.assertIn(sb.warm_name("main"), p.containers)     # never removed while unconfirmed
+        self.assertNotIn("db:main", sb.promotion(self.inc)["done"])
+
+    def test_an_engine_that_vanished_before_confirmation_is_not_taken_as_promoted(self):
+        p = FakeP()
+        svc = FakeSvc(p, ["main", "shop"])
+        j = {"status": "running", "generation": 3, "started": "x", "services": ["main", "shop"], "done": ["revoke"],
+             "keep": None}
+        sb.journal_path(self.inc).write_text(json.dumps(j))
+        p.containers.discard(sb.warm_name("main"))
+        with self.assertRaisesRegex(sb.StandbyError, "never confirmed"):
+            self.go(p, svc)
+
+    def test_an_unreadable_journal_stops_everything(self):
+        sb.journal_path(self.inc).write_text("{")
+        p = FakeP()
+        with self.assertRaisesRegex(sb.StandbyError, "cannot be read"):
+            self.go(p, FakeSvc(p, ["main"]))
+        self.assertEqual(sb.warm(None, p, self.ctx, incoming=self.inc)["_promotion"]["state"], "refused")
+
+    def test_the_warm_timer_is_turned_off_before_anything_moves(self):
+        p = FakeP()
+        self.go(p, FakeSvc(p, ["main", "shop"]))
+        first = [c for c in p.calls if c[0] in ("systemctl", "docker", "rsync")][0]
+        self.assertEqual(first, ["systemctl", "disable", "--now", "paas-standby-warm.timer"])
+
+
 if __name__ == "__main__":
     unittest.main()

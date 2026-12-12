@@ -94,6 +94,17 @@ except ImportError:
     HAVE = False
 
 
+# The release gate sets PAAS_CRYPTO_DIFFERENTIAL=1 (poc/install-test-guest.sh): there the differential run is
+# required, a missing pyca/cryptography is a failure and not a skip (0.20: a skip had been as quiet as a pass).
+REQUIRED = os.environ.get("PAAS_CRYPTO_DIFFERENTIAL") == "1"
+
+
+class DifferentialRequired(unittest.TestCase):
+    @unittest.skipUnless(REQUIRED, "set PAAS_CRYPTO_DIFFERENTIAL=1 to require the differential run")
+    def test_the_reference_implementation_is_present(self):
+        self.assertTrue(HAVE, "the release gate requires pyca/cryptography for the differential signature tests")
+
+
 @unittest.skipUnless(HAVE, "pyca/cryptography is not installed (tests only)")
 class Differential(unittest.TestCase):
     """Fresh keys and messages, signed by pyca/cryptography, then mutated: both sides must agree every time."""

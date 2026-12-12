@@ -162,7 +162,7 @@ class Resume(unittest.TestCase):
                 for st in filter(None, (x.strip() for x in sql.split(";"))):
                     w = st.replace('"', "").split()
                     if st.startswith("SELECT datname"):
-                        out.append("\n".join(sorted(me.dbs)))
+                        out.append("\n".join(f"{n}\t{'t' if d['conn'] else 'f'}\t{d['owner']}" for n, d in sorted(me.dbs.items())))
                     elif w[:2] == ["DROP", "DATABASE"]:
                         me.dbs.pop(w[-3] if "WITH" in w else w[-1], None)
                     elif w[:2] == ["ALTER", "DATABASE"] and w[3] == "RENAME":
@@ -214,6 +214,54 @@ class Resume(unittest.TestCase):
         self.assertEqual(pitr.resume(self.svc, self.p, self.ctx)[0]["result"], "pending")
         self.assertTrue(pitr.journal_path(self.ctx, "main").exists())
         self.assertEqual(pitr.pending_findings(self.ctx)[0]["severity"], "high")
+
+    # ---- 0.20 (Review #7, R7-4): the outcome is what the catalog shows afterwards
+    def test_no_database_and_no_original_is_never_reported_as_undone(self):
+        self.journal("started")
+        self.dbs = {}                                   # both gone (dropped by hand, a broken disk)
+        out = pitr.resume(self.svc, self.p, self.ctx)
+        self.assertEqual(out[0]["result"], "unsettled")  # 0.19: "undone", and the journal deleted
+        self.assertTrue(pitr.journal_path(self.ctx, "main").exists())
+        f = pitr.pending_findings(self.ctx)[0]
+        self.assertEqual((f["severity"], f["kind"]), ("critical", "pitr_replace_unsettled"))
+        self.assertEqual(pitr.resume(self.svc, self.p, self.ctx)[0]["result"], "unsettled")   # stays so, quietly
+        self.assertEqual([k for k, _ in self.ctx.events].count("service.pitr_unsettled"), 1)
+
+    def test_a_finished_copy_without_its_original_is_unsettled(self):
+        self.journal("restored")
+        self.dbs = {"shop": {"conn": True, "owner": "postgres"}}   # the kept original is missing
+        self.assertEqual(pitr.resume(self.svc, self.p, self.ctx)[0]["result"], "unsettled")
+        self.assertEqual(self.dbs["shop"]["owner"], "postgres")     # nothing changed automatically
+
+    def test_a_forged_journal_drops_nothing(self):
+        self.rec["databases"]["blog"] = {"role": "blog"}
+        self.dbs = {"shop": {"conn": True, "owner": "shop"}, "blog": {"conn": True, "owner": "blog"}}
+        for forged in ({"db": "shop", "old": "blog", "role": "shop"},                  # old is another app's database
+                       {"db": "shop", "old": "shop_before_20261212t1400", "role": "blog"},   # not shop's role
+                       {"db": "other", "old": "other_before_20261212t1400", "role": "x"}):  # not a database of main
+            with self.subTest(forged):
+                self.p.write_atomic(pitr.journal_path(self.ctx, "main"),
+                                    json.dumps({"service": "main", "phase": "started", **forged}))
+                self.assertEqual(pitr.resume(self.svc, self.p, self.ctx)[0]["result"], "unsettled")
+                self.assertEqual(set(self.dbs), {"shop", "blog"})
+
+    def test_a_person_can_retire_an_unsettled_journal_and_its_record_is_kept(self):
+        self.journal("started")
+        self.dbs = {}
+        pitr.resume(self.svc, self.p, self.ctx)
+        self.assertEqual(pitr.resume(self.svc, self.p, self.ctx, discard=True)[0]["result"], "discarded")
+        self.assertFalse(pitr.journal_path(self.ctx, "main").exists())
+        kept = list((self.ctx.state / "pitr").glob("main.replace.*.settled.json"))
+        self.assertEqual(len(kept), 1)
+        self.assertTrue(json.loads(kept[0].read_text())["outcome"]["discarded_by_person"])
+
+    def test_settled_journals_are_kept_as_history(self):
+        self.journal("started")
+        self.dbs = {"shop": {"conn": False, "owner": "shop"}}
+        pitr.resume(self.svc, self.p, self.ctx)
+        kept = list((self.ctx.state / "pitr").glob("main.replace.*.settled.json"))
+        self.assertEqual(json.loads(kept[0].read_text())["outcome"]["result"], "undone")
+        self.assertEqual(pitr.pending_findings(self.ctx), [])
 
     def test_the_watchdog_leaves_a_running_restore_alone(self):
         self.journal("started")

@@ -718,7 +718,8 @@ class Api:
         hosts = body.get("hosts")
         return {"hosts": [str(h) for h in hosts][:21] if isinstance(hosts, list) else None,
                 "private": body.get("private", True) is not False, "secrets": str(body.get("secrets") or "none"),
-                "data": body.get("data") is True}
+                "data": body.get("data") is True,
+                "drop": [str(k) for k in body.get("drop_secrets")][:200] if isinstance(body.get("drop_secrets"), list) else None}
 
     def clone_propose(self, body, who):
         import envclone

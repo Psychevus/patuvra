@@ -82,7 +82,11 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", default="mirror.gcr.io/library/postgres:17-alpine")
     a = ap.parse_args()
-    image = sh("docker", "image", "inspect", a.image, "--format", "{{index .RepoDigests 0}}").stdout.strip() or a.image
+    digest = sh("docker", "image", "inspect", a.image, "--format", "{{index .RepoDigests 0}}").stdout.strip()
+    # a record must be pinned (0.20, R7-3); pulled through a mirror here, so the record names the mirror's repository
+    # (fixture only: the docker.io rule itself is unit-tested in test_review7)
+    svc.IMAGE_REPOS["postgres"] = digest.split("@")[0]
+    image = a.image if "@" in a.image else f"{a.image}@{digest.split('@')[1]}"
     tmp = Path(tempfile.mkdtemp(prefix="paas-pitr-e2e-"))
     conf = tmp / "platform.toml"
     conf.write_text(f'[platform]\nstate_dir = "{tmp}/state"\nrun_dir = "{tmp}/run"\nrepo_dir = "{tmp}/repo"\n'

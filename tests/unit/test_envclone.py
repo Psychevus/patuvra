@@ -1,5 +1,6 @@
 """Cloning an app environment: a new [env.<to>] copied from another, with its own host names (private by default),
 secrets and data only when asked, committed signed like a settings change (docs/environments.md)."""
+import json
 import os
 import shutil
 import subprocess
@@ -148,7 +149,14 @@ class ProposeAndApply(unittest.TestCase):
         a.mkdir(parents=True)
         (a / "paas.toml").write_text(PAAS)
         (a / "compose.yaml").write_text(COMPOSE)
-        (a / "secrets.production.env.age").write_bytes(b"age-encryption.org/v1\n-> X25519 abc\nciphertext")
+        # a real sealed file for shop/production, to this server's key (resealing decrypts it, R7-6)
+        self.agekey = t / "host.agekey"
+        subprocess.run(["age-keygen", "-o", str(self.agekey)], check=True, capture_output=True)
+        rcp = subprocess.run(["age-keygen", "-y", str(self.agekey)], check=True, capture_output=True, text=True).stdout.strip()
+        (a / "secrets.production.env.age").write_bytes(subprocess.run(
+            ["age", "-r", rcp], input=b"PAAS_SCOPE=shop/production\nDATABASE_URL=postgres://x\n"
+                                     b"STRIPE_SECRET_KEY=sk_live_abcdefgh\nNOTE=\"quoted value\"\n",
+            check=True, capture_output=True).stdout)
         git("add", ".", cwd=seed)
         git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-q", "-m", "seed", cwd=seed)
         git("push", "-q", "origin", "HEAD:main", cwd=seed)
@@ -159,6 +167,7 @@ class ProposeAndApply(unittest.TestCase):
                         f'repo_url = "{origin}"\nrepo_dir = "{t}/repo"\nrepo_branch = "main"\nmemory_budget = "2g"\n'
                         'onboarding_local_commit = true\n[policy]\nallowed_registries = ["127.0.0.1:5000/"]\n')
         self.ctx = pctl.Ctx(conf)
+        self.ctx.p["age_identity"] = str(self.agekey)
         self.ctx.run.mkdir(parents=True, exist_ok=True)
         git("clone", "-q", str(origin), str(self.ctx.repo))
         self.origin, self.runs, self.events = origin, [], []
@@ -217,7 +226,12 @@ class ProposeAndApply(unittest.TestCase):
         d = tomllib.loads((a / "paas.toml").read_text())
         self.assertEqual(d["env"]["staging"]["seed"], "production")
         self.assertEqual(d["env"]["staging"]["secrets"], "secrets.staging.env.age")
-        self.assertEqual((a / "secrets.staging.env.age").read_bytes(), (a / "secrets.production.env.age").read_bytes())
+        # resealed: a new ciphertext bound to shop/staging, the same values (0.19 copied the bytes, bound to production)
+        self.assertNotEqual((a / "secrets.staging.env.age").read_bytes(), (a / "secrets.production.env.age").read_bytes())
+        got = pctl.decrypt_secrets(self.ctx, (a / "secrets.staging.env.age").read_bytes(), "shop/staging")
+        self.assertEqual(got, {"DATABASE_URL": "postgres://x", "STRIPE_SECRET_KEY": "sk_live_abcdefgh", "NOTE": "quoted value"})
+        with self.assertRaisesRegex(pctl.PctlError, "scope mismatch"):      # and it opens for staging only
+            pctl.decrypt_secrets(self.ctx, (a / "secrets.staging.env.age").read_bytes(), "shop/production")
         allowed = self.t / "allowed"
         allowed.write_text("host@test " + " ".join(self.key.with_suffix(".pub").read_text().split()[:2]) + "\n")
         v = subprocess.run(["git", "-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={allowed}", "verify-commit",
@@ -229,6 +243,36 @@ class ProposeAndApply(unittest.TestCase):
         self.assertEqual(self.events[-1][0], "env.cloned")
         with self.assertRaisesRegex(ec.CloneError, "already exists|changed since|newer"):
             ec.apply(pctl, self.ctx, "shop", "production", "staging", pr["base"], "admin")
+
+    def test_a_copied_ciphertext_could_never_deploy(self):
+        """Why 0.20 reseals: the scope line inside the file names the source environment (decrypt refuses it)."""
+        ct = (self.ctx.repo / "apps" / "shop" / "secrets.production.env.age").read_bytes()
+        with self.assertRaisesRegex(pctl.PctlError, "scope mismatch"):
+            pctl.decrypt_secrets(self.ctx, ct, "shop/staging")
+
+    def test_live_credentials_are_named_and_can_be_left_out(self):
+        pr = ec.propose(pctl, self.ctx, "shop", "production", "staging", secrets="copy")
+        high = [r["text"] for r in pr["risks"] if r["level"] == "high"]
+        self.assertTrue(high and "STRIPE_SECRET_KEY" in high[0], pr["risks"])
+        self.assertNotIn("sk_live_", json.dumps(ec.public(pr), default=str))          # names only, never values
+        self.assertEqual(pr["secret_keys"], ["DATABASE_URL", "NOTE", "STRIPE_SECRET_KEY"])
+        pr = ec.propose(pctl, self.ctx, "shop", "production", "staging", secrets="copy", drop=["STRIPE_SECRET_KEY"])
+        self.assertEqual((pr["secret_keys"], pr["dropped_secrets"]), (["DATABASE_URL", "NOTE"], ["STRIPE_SECRET_KEY"]))
+        self.assertFalse([r for r in pr["risks"] if r["level"] == "high"])
+        got = pctl.decrypt_secrets(self.ctx, pr["_files"]["apps/shop/secrets.staging.env.age"], "shop/staging")
+        self.assertNotIn("STRIPE_SECRET_KEY", got)
+        with self.assertRaisesRegex(ec.CloneError, "does not have"):
+            ec.propose(pctl, self.ctx, "shop", "production", "staging", secrets="copy", drop=["NOPE"])
+        with self.assertRaisesRegex(ec.CloneError, "goes with --secrets copy"):
+            ec.propose(pctl, self.ctx, "shop", "production", "staging", drop=["NOTE"])
+
+    def test_a_source_file_with_another_scope_is_not_resealed(self):
+        a = self.ctx.repo / "apps" / "shop"
+        rcp = subprocess.run(["age-keygen", "-y", str(self.agekey)], check=True, capture_output=True, text=True).stdout.strip()
+        (a / "secrets.production.env.age").write_bytes(subprocess.run(
+            ["age", "-r", rcp], input=b"PAAS_SCOPE=blog/production\nK=v\n", check=True, capture_output=True).stdout)
+        with self.assertRaisesRegex(ec.CloneError, "could not be opened"):
+            ec.propose(pctl, self.ctx, "shop", "production", "staging", secrets="copy")
 
     def test_only_a_standalone_server_commits_itself(self):
         pctl.gitops_status = lambda ctx: {"repo": {"kind": "remote"}, "signers": [], "reconcile_paused": False}

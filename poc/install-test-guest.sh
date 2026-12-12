@@ -536,7 +536,9 @@ guard_e2e_real() {      # the adversarial checks against this host's dockerd, un
 # ---------------------------------------------------------------- the unit tests on a real host, then removal
 unit_tests() {
   cd "$P"; local out rc=0        # all of the output first: under set -e a failing run must still show why
-  out=$(PAAS_TEST_CADDY=/usr/local/lib/paas/caddy python3 -m unittest discover -s tests/unit 2>&1) || rc=$?
+  # the differential signature tests need the reference implementation: test-only, on this throw-away guest
+  python3 -c 'import cryptography' 2>/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-cryptography >/dev/null
+  out=$(PAAS_CRYPTO_DIFFERENTIAL=1 PAAS_TEST_CADDY=/usr/local/lib/paas/caddy python3 -m unittest discover -s tests/unit 2>&1) || rc=$?
   grep -E '^(FAIL|ERROR):' <<<"$out" || true
   tail -n 60 <<<"$out"
   [[ $rc == 0 ]] && grep -q "^OK" <<<"$out"

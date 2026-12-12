@@ -379,6 +379,10 @@ def _sync_archive(src: Path, dst: str) -> int:
 def warm(svcmod, p, ctx, incoming: Path = INCOMING) -> dict:
     """Keep one recovering engine per shipped PostgreSQL service, replaying the WAL that keeps arriving."""
     import pitr
+    j = promotion(incoming)
+    if j is not None:                               # R7-7: a promoted engine must never be opened a second time
+        return {"_promotion": {"state": "refused", "why": f"a promotion is {j['status']} here: nothing is kept warm "
+                               "any more (the data volumes belong to the services now)"}}
     out = {}
     observe(incoming)                               # this server's own clock on the heartbeat (heartbeat_age)
     for rec in shipped_services(incoming):
@@ -444,7 +448,7 @@ def standby_status(svcmod, p, ctx, incoming: Path = INCOMING, now: float | None 
                                                           "age": round(heartbeat_age(incoming, now)),
                                                           "by_primary_clock": round(now - float(hb.get("epoch") or 0)),
                                                           "version": hb.get("version")},
-           "services": {}, "not_covered": [], "volumes": []}
+           "services": {}, "not_covered": [], "volumes": [], "promotion": promotion(incoming)}
     for rec in shipped_services(incoming):
         if rec.get("kind") == "postgres" and (rec.get("pitr") or {}).get("on"):
             out["services"][rec["name"]] = replay(svcmod, p, rec["name"])
@@ -526,85 +530,185 @@ def revoke_primary(p, authorized: Path) -> bool:
     return True
 
 
+def journal_path(incoming: Path = INCOMING) -> Path:
+    return incoming.parent / "promote.journal.json"
+
+
+def promotion(incoming: Path = INCOMING) -> dict | None:
+    """The promotion journal: None before any promote, status running (interrupted: run promote again, it resumes)
+    or done. 0.20 (R7-7): a promotion that stopped half way left no record of how far it got; run again, it asked for
+    recovering engines it had already removed, bumped the generation again and kept the shipped /etc/paas as "this
+    server's own"."""
+    with contextlib.suppress(FileNotFoundError, ValueError):
+        j = json.loads(journal_path(incoming).read_text())
+        if isinstance(j, dict) and j.get("status") in ("running", "done"):
+            return j
+    if journal_path(incoming).exists():
+        return {"status": "running", "unreadable": True, "done": []}
+    return None
+
+
 def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = INCOMING, etc: Path | None = None,
             who: str = "cli", start: bool = True, probe=None,
             authorized: Path = Path("/root/.ssh/authorized_keys")) -> dict:
+    """Each step is recorded in the promotion journal when it has been done and checked; an interrupted promotion is
+    resumed by running promote again (it skips what is done, never bumps the generation twice, never takes the
+    shipped configuration for this server's own). A database step counts as done only once the engine answers that
+    it has left recovery."""
     if confirm != CONFIRM:
         raise StandbyError(f"type {CONFIRM} to confirm (--confirm {CONFIRM})")
-    plan = plan_promote(svcmod, p, ctx, incoming, force, probe=probe)
+    jf = journal_path(incoming)
+    j = promotion(incoming)
+    if j and j.get("unreadable"):
+        raise StandbyError(f"{jf} cannot be read: a promotion was started here and how far it got is unknown. Check the "
+                           f"services by hand (pctl service list) before you remove that file")
+    if j and j["status"] == "done":
+        raise StandbyError(f"this server was promoted at {j.get('finished')} (generation {j.get('generation')}): it is "
+                           f"the primary now")
+    resuming = j is not None
+    services = list(standby_status(svcmod, p, ctx, incoming)["services"]) if not resuming else list(j.get("services") or [])
+    if resuming:
+        force = force or bool(j.get("forced"))
+        plan = plan_promote(svcmod, p, ctx, incoming, True, probe=False)
+        # the heartbeat can only age once the key is gone; the engines already promoted have left recovery on purpose
+        plan["blockers"] = [b for b in plan["blockers"] if not any(b.startswith(f"{n}: ") for n in services)
+                            and "heard from" not in b and "still served" not in b]
+    else:
+        plan = plan_promote(svcmod, p, ctx, incoming, force, probe=probe)
     if plan["blockers"]:
         raise StandbyError("; ".join(plan["blockers"]))
     t0 = time.time()
-    done = []
+    done_ids: list[str] = list(j.get("done") or []) if resuming else []
+    log: list[str] = []
+    if not resuming:
+        hb = heartbeat(incoming) or {}
+        prev = p.read_json(incoming.parent / "promoted.json", {}) or {}
+        j = {"status": "running", "generation": int(prev.get("generation") or 0) + 1, "started": p.iso(), "by": who,
+             "forced": bool(force), "heartbeat_age": plan["heartbeat_age"], "primary_last_heard": hb.get("primary_time"),
+             "services": services, "done": [], "keep": None}
+    j["resumed"] = (j.get("resumed") or 0) + (1 if resuming else 0)
+    if resuming:
+        log.append(f"resumed: done before ({', '.join(done_ids) or 'nothing'}) is not done again")
+
+    def save():
+        j["done"] = done_ids
+        p.write_atomic(jf, json.dumps(j, indent=1))
+
+    def step(sid: str, fn, say: str | None = None):
+        if sid in done_ids:
+            return None
+        try:
+            r = fn()
+        except Exception as e:
+            j["failed"] = {"step": sid, "error": str(e)[:300], "at": p.iso()}
+            save()
+            raise StandbyError(f"promotion stopped at {sid}: {str(e)[:300]}. What was done is recorded in {jf}; run "
+                               f"`pctl standby promote --confirm {CONFIRM}` again to resume from this step") from e
+        done_ids.append(sid)
+        j.pop("failed", None)
+        save()
+        if say:
+            log.append(say)
+        return r
+
+    save()                                          # the journal exists before anything moves
+    # never again a recovering engine here, whatever the timer thinks: it would open the promoted data a second time
+    p.run(["systemctl", "disable", "--now", "paas-standby-warm.timer"], check=False)
     # first, before any data moves: the old primary can no longer write here (its next ship fails and says why)
-    if revoke_primary(p, authorized):
-        done.append("the primary's shipping key is revoked here")
-    hb = heartbeat(incoming) or {}
-    gen_file = incoming.parent / "promoted.json"
-    prev = p.read_json(gen_file, {}) or {}
-    p.write_atomic(gen_file, json.dumps({"generation": int(prev.get("generation") or 0) + 1, "at": p.iso(), "by": who,
-                                         "primary_last_heard": hb.get("primary_time"), "forced": bool(force),
-                                         "heartbeat_age": plan["heartbeat_age"]}))
-    for name in standby_status(svcmod, p, ctx, incoming)["services"]:
-        eng = {"container": warm_name(name), "kind": "postgres"}
-        svcmod._exec(p, eng, "SELECT pg_promote(wait => true, wait_seconds => 300);", timeout=330)
-        p.run(["docker", "stop", "-t", "120", warm_name(name)], check=False)
-        p.run(["docker", "rm", "-f", warm_name(name)], check=False)
-        done.append(f"promoted {name}")
+    step("revoke", lambda: revoke_primary(p, authorized), "the primary's shipping key is revoked here")
+    step("generation", lambda: p.write_atomic(incoming.parent / "promoted.json", json.dumps(
+        {"generation": j["generation"], "at": j["started"], "by": who, "primary_last_heard": j.get("primary_last_heard"),
+         "forced": bool(j.get("forced")), "heartbeat_age": j.get("heartbeat_age")})))
+    for name in services:
+        def end_recovery(name=name):
+            if f"db:{name}:left-recovery" not in done_ids:
+                r = replay(svcmod, p, name)
+                if r["in_recovery"] is None:
+                    raise StandbyError(f"{name}: the recovering engine {warm_name(name)} does not answer and its "
+                                       f"promotion was never confirmed; volume paas-svc-{name}-data is untouched since "
+                                       f"the last replay: start it with `pctl standby warm` and resume")
+                if r["in_recovery"]:
+                    svcmod._exec(p, {"container": warm_name(name), "kind": "postgres"},
+                                 "SELECT pg_promote(wait => true, wait_seconds => 300);", timeout=330)
+                    if replay(svcmod, p, name)["in_recovery"] is not False:
+                        raise StandbyError(f"{name}: pg_promote returned but the engine still says it is in recovery")
+                done_ids.append(f"db:{name}:left-recovery")
+                save()
+            p.run(["docker", "stop", "-t", "120", warm_name(name)], check=False)
+            p.run(["docker", "rm", "-f", warm_name(name)], check=False)
+            if p.run(["docker", "inspect", warm_name(name)], check=False).returncode == 0:
+                raise StandbyError(f"{name}: {warm_name(name)} could not be removed")
+        step(f"db:{name}", end_recovery, f"promoted {name}")
     etc = etc or etc_dir(ctx)
-    keep = Path(str(ctx.state) + f"-standby-own-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
-    keep.mkdir(parents=True, exist_ok=True)
-    p.run(["rsync", "-a", "--numeric-ids", f"{etc}/", f"{keep}/etc/"])
-    _copy_tree(p, str(incoming / "etc"), str(etc))
-    _copy_tree(p, str(incoming / "state"), str(ctx.state))
-    done.append(f"configuration and state in place (this server's own kept in {keep})")
+
+    def keep_own():
+        keep = Path(str(ctx.state) + f"-standby-own-{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}")
+        keep.mkdir(parents=True, exist_ok=True)
+        p.run(["rsync", "-a", "--numeric-ids", f"{etc}/", f"{keep}/etc/"])
+        j["keep"] = str(keep)
+    step("keep", keep_own)
+    step("etc", lambda: _copy_tree(p, str(incoming / "etc"), str(etc)))
+    step("state", lambda: _copy_tree(p, str(incoming / "state"), str(ctx.state)),
+         f"configuration and state in place (this server's own kept in {j.get('keep')})")
     vols = incoming / "volumes"
     with contextlib.suppress(FileNotFoundError):
         for d in sorted(vols.iterdir()):
             if not d.is_dir():
                 continue
-            if p.run(["docker", "volume", "inspect", d.name], check=False).returncode != 0:
-                labels = []
-                if d.name.startswith("paas.") and d.name.count(".") >= 3:
-                    _, app, env, _v = d.name.split(".", 3)
-                    labels = ["--label", f"paas.app={app}", "--label", f"paas.env={env}", "--label", "paas.backup=true"]
-                p.run(["docker", "volume", "create", *labels, d.name])
-            mp = json.loads(p.run(["docker", "volume", "inspect", d.name]).stdout)[0]["Mountpoint"]
-            _copy_tree(p, str(d), mp)
-            done.append(f"volume {d.name}")
+
+            def restore_volume(d=d):
+                if p.run(["docker", "volume", "inspect", d.name], check=False).returncode != 0:
+                    labels = []
+                    if d.name.startswith("paas.") and d.name.count(".") >= 3:
+                        _, app, env, _v = d.name.split(".", 3)
+                        labels = ["--label", f"paas.app={app}", "--label", f"paas.env={env}", "--label", "paas.backup=true"]
+                    p.run(["docker", "volume", "create", *labels, d.name])
+                mp = json.loads(p.run(["docker", "volume", "inspect", d.name]).stdout)[0]["Mountpoint"]
+                _copy_tree(p, str(d), mp)
+            step(f"vol:{d.name}", restore_volume, f"volume {d.name}")
     import standalone
     if (incoming / "git").is_dir():
-        standalone.STATE_REPO.parent.mkdir(parents=True, exist_ok=True)
-        _copy_tree(p, str(incoming / "git"), str(standalone.STATE_REPO))
-        done.append(f"state repository in {standalone.STATE_REPO}")
+        def git():
+            standalone.STATE_REPO.parent.mkdir(parents=True, exist_ok=True)
+            _copy_tree(p, str(incoming / "git"), str(standalone.STATE_REPO))
+        step("git", git, f"state repository in {standalone.STATE_REPO}")
     if (incoming / "volumes" / standalone.REGISTRY_NAME).is_dir():
-        standalone._start_registry(p)
-        done.append("local image registry started")
+        step("registry", lambda: standalone._start_registry(p), "local image registry started")
     import pitr
-    for rec in svcmod.all_services(ctx):
-        if pitr.on(rec):                                 # archiving goes on here: a fresh archive, a base after boot
-            pitr.init_volume(svcmod, p, rec["name"], rec["image"])
-            p.run(["docker", "volume", "rm", "-f", f"paas-standby-{rec['name']}-archive"], check=False)
-    for rec in svcmod.all_services(ctx):                # each service's own network, as create made it
-        if p.run(["docker", "network", "inspect", rec["network"]], check=False).returncode != 0:
-            p.run(["docker", "network", "create", "--internal", "--subnet", rec["subnet"], "--gateway",
-                   rec["subnet"].replace(".0/24", ".1"), "--label", "paas.platform=true", "--label",
-                   f"paas.stateful={rec['kind']}", "--label", f"paas.service-name={rec['name']}", rec["network"]])
+
+    def archives():
+        for rec in svcmod.all_services(ctx):            # archiving goes on here: a fresh archive, a base after boot
+            if pitr.on(rec):
+                pitr.init_volume(svcmod, p, rec["name"], rec["image"])
+                p.run(["docker", "volume", "rm", "-f", f"paas-standby-{rec['name']}-archive"], check=False)
+    step("pitr", archives)
+
+    def networks():
+        for rec in svcmod.all_services(ctx):            # each service's own network, as create made it
+            if p.run(["docker", "network", "inspect", rec["network"]], check=False).returncode != 0:
+                p.run(["docker", "network", "create", "--internal", "--subnet", rec["subnet"], "--gateway",
+                       rec["subnet"].replace(".0/24", ".1"), "--label", "paas.platform=true", "--label",
+                       f"paas.stateful={rec['kind']}", "--label", f"paas.service-name={rec['name']}", rec["network"]])
+    step("networks", networks)
     booted = None
     if start:
         try:
             booted = p.boot(ctx)
-            done.append(f"booted: {len(booted['started'])} app environments started, {len(booted['failed'])} failed")
+            log.append(f"booted: {len(booted['started'])} app environments started, {len(booted['failed'])} failed")
         except Exception as e:                          # the data is in place: say what is left, do not hide it
             booted = {"error": str(e)[:300]}
-            done.append(f"boot failed: {str(e)[:200]} (run pctl boot)")
+            log.append(f"boot failed: {str(e)[:200]} (run pctl boot)")
         for rec in svcmod.all_services(ctx):            # a recovery window on this server from now on
             if pitr.on(rec) and isinstance(booted, dict) and "error" not in booted:
                 with contextlib.suppress(Exception):
                     pitr.base_backup(svcmod, p, ctx, rec["name"])
-                    done.append(f"first base backup of {rec['name']} here")
-    ctx.event("standby.promoted", heartbeat_age=plan["heartbeat_age"], by=who, steps=len(done))
-    return {"promoted": True, "steps": done, "seconds": round(time.time() - t0, 1), "boot": booted,
+                    log.append(f"first base backup of {rec['name']} here")
+    j["status"], j["finished"] = "done", p.iso()
+    save()
+    ctx.event("standby.promoted", heartbeat_age=j.get("heartbeat_age"), by=who, steps=len(done_ids),
+              generation=j["generation"], resumed=j["resumed"])
+    return {"promoted": True, "generation": j["generation"], "resumed": bool(resuming), "steps": log, "done": done_ids,
+            "seconds": round(time.time() - t0, 1), "boot": booted,
             "next": ["pctl reconcile (and pctl doctor)",
                      "point DNS or the tunnel at this server",
                      "keep the old primary off: it must never serve again with its old data"],

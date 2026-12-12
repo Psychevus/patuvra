@@ -62,7 +62,7 @@ def main() -> int:
     tmp = Path(tempfile.mkdtemp(prefix="paas-jobs-e2e-"))
     conf = tmp / "platform.toml"
     conf.write_text(f'[platform]\nstate_dir = "{tmp}/state"\nrun_dir = "{tmp}/run"\nrepo_dir = "{tmp}/repo"\n'
-                    'domain = "example.test"\n')
+                    'domain = "example.test"\n[policy]\nallowed_registries = ["ghcr.io/", "mirror.gcr.io/"]\n')
     ctx = pctl.Ctx(conf)
     events: list[tuple[str, dict]] = []
     ctx.event = lambda kind, **kv: events.append((kind, kv))
@@ -70,7 +70,7 @@ def main() -> int:
     compose = {"services": {"web": {
         "image": image, "user": "10001:10001",
         "command": ["sh", "-c", "mkdir -p /tmp/www && echo ok > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"],
-        "healthcheck": {"test": ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:8080/"], "interval": "2s", "retries": 3}}}}
+        "healthcheck": {"test": ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:8080/"], "interval": "5s", "start_period": "30s", "start_interval": "1s", "retries": 3}}}}
     table = {
         "argv": {"schedule": "* * * * *", "command": ["sh", "-c", 'printf "%s|" "$@"', "_", "a;b", "$(id -u)", "`x`", "> /tmp/p"],
                  "timezone": "UTC", "service": "web", "timeout": 60, "catch_up": False},
@@ -91,14 +91,25 @@ def main() -> int:
     spec = {**identity, "release": rid, "project": f"{app}-{env}-{rid[:12]}"}
     rdir = ctx.release_dir(app, env, rid)
     rdir.mkdir(parents=True)
-    sdir = ctx.run / "secrets" / spec["project"]
-    sdir.mkdir(parents=True)
-    (sdir / "API_KEY").write_text("k-123")
-    (sdir / "API_KEY").chmod(0o444)
-    spec["_secret_keys"] = ["API_KEY"]
+    # a real sealed secrets file: jobs decrypt it and render their files themselves, as root does since 0.20 (R7-1)
+    key = tmp / "host.agekey"
+    subprocess.run(["age-keygen", "-o", str(key)], check=True, capture_output=True)
+    ctx.p["age_identity"] = str(key)
+    recipient = subprocess.run(["age-keygen", "-y", str(key)], check=True, capture_output=True, text=True).stdout.strip()
+    ct = subprocess.run(["age", "-r", recipient], input=f"PAAS_SCOPE={app}/{env}\nAPI_KEY=k-123\n".encode(),
+                        check=True, capture_output=True).stdout
+    (rdir / "secrets.env.age").write_bytes(ct)
+    spec["_secrets_ct"] = ct
+    render = pctl.render_override
+
+    def json_logs(ctx_, spec_):                  # the one difference from the platform: no journald in the sandbox
+        o = render(ctx_, spec_)
+        for s in o["services"].values():
+            s["logging"] = {"driver": "json-file"}
+        return o
+    pctl.render_override = json_logs
+    pctl.materialize_secrets(ctx, spec)
     override = pctl.render_override(ctx, spec)
-    for s in override["services"].values():
-        s["logging"] = {"driver": "json-file"}
     (rdir / "compose.json").write_text(json.dumps(compose))
     (rdir / "override.json").write_text(json.dumps(override))
     (rdir / "spec.json").write_text(json.dumps({k: v for k, v in spec.items() if not k.startswith("_")}))
@@ -186,19 +197,16 @@ def main() -> int:
         check("tick", sorted(started) == ["argv", "inspect"] and again.get("already") is True, started=started)
 
         # the release step ([release] command): the release's own rendering, secrets and limits; argv untouched
-        sdir.mkdir(parents=True, exist_ok=True)                 # "retire" tore the release down with its secrets
-        if not (sdir / "API_KEY").exists():
-            (sdir / "API_KEY").write_text("k-123")
-            (sdir / "API_KEY").chmod(0o444)
+        pctl.materialize_secrets(ctx, spec)                     # "retire" tore the release down with its secrets
         rs_spec = {**spec, "meta": {**meta, "release_step": {"command": ["sh", "-c", 'cat /run/secrets/API_KEY; touch /x 2>/dev/null'
                                                                         ' && echo rw || echo ro; printf "%s|" "$@"', "_", "a;b"],
                                                             "service": "web", "timeout": 60}}}
-        out = jobs.run_release_step(pctl, ctx, rs_spec, rdir)
+        out = jobs.run_release_step(pctl, ctx, rs_spec, pctl.stage_release(ctx, rs_spec))
         left = subprocess.run(["docker", "ps", "-aq", "--filter", "label=paas.job=release"], capture_output=True, text=True).stdout.strip()
         check("release-step", out["ok"] and "k-123" in out["output"] and "ro" in out["output"] and "a;b|" in out["output"] and not left,
               output=out["output"][-200:], left=left)
         rs_spec["meta"]["release_step"] = {"command": ["sh", "-c", "echo migration 7 failed >&2; exit 4"], "service": "web", "timeout": 60}
-        out = jobs.run_release_step(pctl, ctx, rs_spec, rdir)
+        out = jobs.run_release_step(pctl, ctx, rs_spec, pctl.stage_release(ctx, rs_spec))
         check("release-step-failure", not out["ok"] and out["exit"] == 4 and "migration 7 failed" in out["output"], got=out)
     finally:
         if not a.keep:

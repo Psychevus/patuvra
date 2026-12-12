@@ -72,9 +72,11 @@ timeout = "10m"            # optional, 10s .. 1h
 - **When.** After the new release's images are on the host and its secrets are in place, before any of its
   containers start and before traffic moves. With `strategy = "recreate"` it runs while the old release still
   serves, so a slow migration is not downtime.
-- **How.** Exactly like a job: `docker compose run --rm --no-deps` of the release's own rendering (read-only root,
-  no capabilities, its memory limit, its secrets on tmpfs, its network), as a list of arguments with no shell, no
-  health check and no restart.
+- **How.** Like a job: `docker compose run --no-deps` of the release's own rendering, made by root from the checked
+  release (never from files in the release folder), with read-only root, no capabilities, its memory limit, its
+  secrets on tmpfs, its network, as a list of arguments with no shell, no health check and no restart. The
+  container is named and removed only after its exit code is read, so a command whose pctl was killed still says
+  how it ended.
 - **When it fails** (non-zero exit or timeout), nothing of the new release starts, the previous release keeps
   serving, and the release is marked failed: it is not retried by itself. Its output is in the release history and
   `deploy.failed` (stage `release`) reaches notifications. If the command changed a bound database before failing,
@@ -84,9 +86,13 @@ timeout = "10m"            # optional, 10s .. 1h
   started, done or failed. A release whose command finished is never run again, not by a rollback to it, a
   redeploy or reconcile. A release that was already active before the ledger existed counts as done. A failed one
   runs again only when you deploy it again.
-- **Cut off while running** (power loss, OOM, a killed pctl): nobody knows whether the migration finished, so the
-  next deploy of that release **holds** instead of guessing, and `deploy.release_step_interrupted` says so. Look at
-  the database, then:
+- **Cut off while running**: the ledger records the run, its container, pid and boot. If pctl was killed but the
+  container finished, its exit code settles the step (0 done, anything else failed). If it is still running, the
+  deploy waits for it. Killed itself (137, 143, out of memory) or lost with a reboot: nobody knows whether the
+  migration finished, so the next deploy of that release **holds** instead of guessing, and
+  `deploy.release_step_interrupted` says so. `rerun` and `done` are decided under the platform lock and refused
+  while the command still runs. Exactly once is not promised: a command with side effects outside the database can
+  have done them before it was cut off. Look at the database, then:
 
   ```bash
   pctl release-step shop production status     # what the ledger says

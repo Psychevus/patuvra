@@ -33,6 +33,7 @@ class Deploy(unittest.TestCase):
         self.spec = {**identity, "release": rid, "project": f"shop-production-{rid[:12]}", "violations": []}
         self.rdir = Path(self.tmp.name) / "rdir"
         self.rdir.mkdir()
+        self.containers = {}                          # docker inspect answers: name -> State
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -40,10 +41,17 @@ class Deploy(unittest.TestCase):
     def run_cmd(self, cmd, check=True, timeout=None, **kw):
         if "up" in cmd:
             self.order.append("up")
+        if cmd[:2] == ["docker", "inspect"]:
+            st = self.containers.get(cmd[-1])
+            return subprocess.CompletedProcess(cmd, 0 if st else 1, json.dumps(st) if st else "", "")
+        if cmd[:3] == ["docker", "rm", "-f"]:
+            self.containers.pop(cmd[-1], None)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     def deploy(self, step_result):
-        def step(p, ctx, spec, rdir, runner=None):
+        def step(p, ctx, spec, rdir, runner=None, on_start=None):
+            if on_start:
+                on_start("r1", f"paas-release-shop-production-r1")
             self.order.append("release")
             return step_result
         with mock.patch.multiple(pctl, assess_risk=lambda *a: {"level": "low", "score": 0, "reasons": []},
@@ -117,6 +125,58 @@ class Deploy(unittest.TestCase):
         self.order.clear()
         self.assertEqual(self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""}), "deployed")
         self.assertEqual(self.order, ["release", "up"])
+
+    # ---- 0.20 (Review #7, R7-5): an execution identity, the container's own exit code, decisions under the lock
+    def cut_off(self, container="paas-release-shop-production-r9"):
+        jobs.step_mark(pctl, self.ctx, "shop", "production", self.spec["release"], "started", source="test",
+                       run="r9", container=container)
+
+    def test_the_ledger_names_the_run_and_its_container_before_it_starts(self):
+        self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""})
+        rows = [json.loads(x) for x in jobs.ledger_path(self.ctx, "shop", "production").read_text().splitlines()]
+        self.assertEqual([r["phase"] for r in rows], ["started", "done"])
+        self.assertEqual((rows[0]["run"], rows[0]["container"], rows[1]["run"]),
+                         ("r1", "paas-release-shop-production-r1", "r1"))
+
+    def test_a_command_still_running_holds_and_cannot_be_decided(self):
+        self.cut_off()
+        self.containers["paas-release-shop-production-r9"] = {"Running": True, "ExitCode": 0}
+        with self.assertRaisesRegex(pctl.PctlError, "still running"):
+            self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""})
+        for action in ("rerun", "done"):
+            with self.assertRaisesRegex(jobs.JobError, "still running"), mock.patch.object(pctl, "run", self.run_cmd):
+                jobs.resolve_step(pctl, self.ctx, "shop", "production", None, action, "ops")
+
+    def test_a_command_that_finished_after_pctl_died_is_recorded_done_from_its_exit_code(self):
+        self.cut_off()
+        self.containers["paas-release-shop-production-r9"] = {"Running": False, "ExitCode": 0}
+        self.assertEqual(self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""}), "deployed")
+        self.assertEqual(self.order, ["up"])                                     # not run again
+        st = jobs.step_state(pctl, self.ctx, "shop", "production", self.spec["release"])
+        self.assertEqual((st["phase"], st["settled"]), ("done", "from the container's exit code"))
+        self.assertNotIn("paas-release-shop-production-r9", self.containers)    # removed once read
+
+    def test_a_killed_command_still_waits_for_a_person(self):
+        for state in ({"Running": False, "ExitCode": 137}, {"Running": False, "ExitCode": 1, "OOMKilled": True}):
+            with self.subTest(state):
+                self.cut_off()
+                self.containers["paas-release-shop-production-r9"] = state
+                with self.assertRaisesRegex(pctl.PctlError, "stopped part way"):
+                    self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""})
+
+    def test_a_command_that_failed_on_its_own_is_recorded_failed(self):
+        self.cut_off()
+        self.containers["paas-release-shop-production-r9"] = {"Running": False, "ExitCode": 2}
+        self.assertEqual(self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""}), "deployed")
+        self.assertEqual(self.order, ["release", "up"])                          # its own failure: like any failure
+
+    def test_a_decision_meant_for_a_cut_off_run_cannot_land_on_the_next_one(self):
+        self.cut_off(container=None)
+        jobs.resolve_step(pctl, self.ctx, "shop", "production", None, "rerun", "ops")
+        # the rerun has failed since; a second "done" typed for the first cut-off run finds nothing to decide
+        jobs.step_mark(pctl, self.ctx, "shop", "production", self.spec["release"], "failed", exit=2)
+        with self.assertRaisesRegex(jobs.JobError, "not cut off"):
+            jobs.resolve_step(pctl, self.ctx, "shop", "production", self.spec["release"], "done", "ops")
 
 
 if __name__ == "__main__":

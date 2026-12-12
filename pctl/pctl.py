@@ -23,6 +23,7 @@ import re
 import secrets as _secrets
 import shutil
 import signal
+import stat
 import socket
 import sqlite3
 import subprocess
@@ -34,7 +35,7 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.19.0"
+VERSION = "0.20.0"
 RENDER_VERSION = 2  # bump when override rendering changes semantics (2: init, stop_grace_period, 12-hex projects)
 CONF_PATH = Path(os.environ.get("PAAS_CONF", "/etc/paas/platform.toml"))
 
@@ -339,14 +340,43 @@ def validate_target(app: str, env: str) -> None:
 
 def under(root: Path, path: Path) -> Path:
     """Resolve path and require it to stay inside root (no traversal/symlink escape)."""
+    link_free(path)                     # and no link at all inside a tree another process may write (R7-2)
     rp, rr = path.resolve(), root.resolve()
     if rp != rr and rr not in rp.parents:
         raise PctlError(f"path escapes {root}: {path}")
     return rp
 
 
+# ---- writes into trees another process may change (0.20, Review #7 R7-2) ----
+# The broker (Bridge's root half, sandboxed by systemd) may write the state and run directories. A process outside its
+# sandbox (reconcile, watchdog, boot, jobs: root with every right) that follows a symbolic link the broker left there
+# would write wherever the link points, /etc included. Ctx registers both trees; every write below them first checks
+# that no part of the path under the tree is a link. Inside the broker's own sandbox the check costs nothing it needs.
+_UNTRUSTED_TREES: set[Path] = set()
+
+
+def link_free(path: Path) -> None:
+    """Refuse a path that goes through a symbolic link below a registered tree (a missing tail is fine)."""
+    path = Path(os.path.abspath(path))
+    for tree in _UNTRUSTED_TREES:
+        if path != tree and tree not in path.parents:
+            continue
+        cur = tree
+        if cur.is_symlink():
+            raise PctlError(f"refusing to write through a symbolic link: {cur}")
+        for part in path.relative_to(tree).parts:
+            cur = cur / part
+            try:
+                st = os.lstat(cur)
+            except FileNotFoundError:
+                break
+            if stat.S_ISLNK(st.st_mode):
+                raise PctlError(f"refusing to write through a symbolic link: {cur}")
+
+
 def write_atomic(path: Path, data: str | bytes, mode: int = 0o600, uid: int | None = None) -> None:
     """Crash-safe replace: temp file + fsync + fchmod/fchown on the fd + rename + dir fsync."""
+    link_free(path.parent)
     path.parent.mkdir(parents=True, exist_ok=True)
     fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
     try:
@@ -380,6 +410,7 @@ def read_json(path: Path, default=None):
 
 
 def append_jsonl(path: Path, rec: dict) -> None:
+    link_free(path.parent)
     path.parent.mkdir(parents=True, exist_ok=True)
     line = (redact(json.dumps(rec, default=str)) + "\n").encode()
     fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
@@ -425,6 +456,8 @@ class Ctx:
         self.state = Path(p["state_dir"])
         self.run = Path(p["run_dir"])
         self.repo = Path(p["repo_dir"])
+        if os.environ.get("PAAS_SANDBOXED") != "1":
+            _UNTRUSTED_TREES.update({Path(os.path.abspath(self.state)), Path(os.path.abspath(self.run))})
         self._remap: int | None | bool = False
         self.actor: str | None = None          # who triggered mutations (audit trail)
         self._notify_ig: tuple[float, dict] | None = None
@@ -2135,6 +2168,54 @@ def persist_release(ctx: Ctx, spec: dict, override: dict) -> Path:
     return rdir
 
 
+# ---- what a process outside the broker's sandbox runs (0.20, Review #7 R7-1) ----
+# A release directory lives in the state tree, which the broker may write. Up to 0.19 reconcile, the watchdog, boot and
+# the job runner (root, the real Docker socket, no guard) ran `docker compose` on the compose.json and override.json
+# kept there, and only spec.json was checked against policy: an override.json edited by a broker that was taken over
+# (privileged, the host's / mounted) reached dockerd unchecked when the watchdog revived a container. Now those
+# processes render both files again from the release's checked spec, in memory, into a directory only they can write
+# (/run/paas-exec/<project>), and compose reads them from there. The broker itself keeps using the release directory:
+# everything it asks of Docker passes the Docker guard.
+def exec_root(ctx: Ctx) -> Path:
+    if ctx.p.get("exec_dir"):
+        return Path(ctx.p["exec_dir"])
+    return ctx.run.with_name(ctx.run.name + "-exec")          # /run/paas -> /run/paas-exec (outside the broker's paths)
+
+
+def _private_dir(d: Path) -> None:
+    d.mkdir(mode=0o700, exist_ok=True)
+    st = os.lstat(d)
+    if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise PctlError(f"{d} is not a private directory of this user (link, owner or mode): refusing to run from it")
+
+
+def stage_release(ctx: Ctx, spec: dict, override: dict | None = None) -> Path:
+    """The directory `docker compose` reads this release from. Outside the broker's sandbox: the release's compose file
+    and override rendered from the checked spec (never read back from the state tree) into a root-only directory."""
+    if os.environ.get("PAAS_SANDBOXED") == "1":
+        return ctx.release_dir(spec["app"], spec["env"], spec["release"])
+    if spec.get("project") != f"{spec['app']}-{spec['env']}-{spec['release'][:12]}":
+        raise PctlError(f"{spec['app']}/{spec['env']}: release {spec['release'][:12]} names another project")
+    if override is None:
+        override = render_override(ctx, spec)
+    base = exec_root(ctx)
+    base.parent.mkdir(parents=True, exist_ok=True)
+    _private_dir(base)
+    d = base / spec["project"]
+    _private_dir(d)
+    for name, body in (("compose.json", spec["compose"]), ("override.json", override)):
+        fd = os.open(d / f".{name}.tmp", os.O_WRONLY | os.O_CREAT | os.O_TRUNC | os.O_NOFOLLOW, 0o600)
+        with os.fdopen(fd, "w") as f:
+            f.write(json.dumps(body, indent=2))
+        os.replace(d / f".{name}.tmp", d / name)
+    return d
+
+
+def unstage_release(ctx: Ctx, project: str) -> None:
+    if os.environ.get("PAAS_SANDBOXED") != "1" and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,80}", project or ""):
+        shutil.rmtree(exec_root(ctx) / project, ignore_errors=True)
+
+
 def load_release(ctx: Ctx, app: str, env: str, rid: str) -> dict:
     validate_target(app, env)
     if not RID_RE.match(rid or ""):  # review H5: no paths, only release ids
@@ -2152,6 +2233,17 @@ def load_release(ctx: Ctx, app: str, env: str, rid: str) -> dict:
     meta = spec["meta"]
     spec["violations"] = check_policy(ctx, app, {"route_service": meta["route_service"]},
                                       spec["env_config"], spec["compose"])
+    if spec.get("project") != f"{app}-{env}-{rid[:12]}":
+        spec["violations"].append("the stored release names another project")
+    # host directories come from this host's grants (platform.toml), never from what the stored release says (R7-1)
+    mounts, bad = host_dir_mounts(ctx, app, env, spec["env_config"])
+    if meta.get("host_dirs") and meta["host_dirs"] != mounts:
+        bad = [*bad, "the stored release mounts host directories this host does not grant"]
+    if mounts:
+        meta["host_dirs"] = mounts
+    else:
+        meta.pop("host_dirs", None)
+    spec["violations"] += bad
     return spec
 
 
@@ -2317,6 +2409,7 @@ def teardown(ctx: Ctx, app: str, env: str, rid: str, project: str | None = None)
             run(["docker", "stop", "--time", "10", c["Id"]], check=False, timeout=120)
         run(["docker", "rm", "-f", c["Id"]], check=False)
     remove_secrets(ctx, project or f"{app}-{env}-{rid[:12]}")
+    unstage_release(ctx, project or f"{app}-{env}-{rid[:12]}")
 
 
 def stop_release(ctx: Ctx, app: str, env: str, rid: str) -> None:
@@ -2469,6 +2562,7 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
         step(ctx, "secrets", f"{len(secret_keys)} on tmpfs")
         override = render_override(ctx, spec)
         rdir = persist_release(ctx, spec, override)
+        xdir = stage_release(ctx, spec, override)        # what compose reads: never the state tree's copy (R7-1)
         egress = spec["env_config"].get("egress", "open")
         ensure_network(ctx, net_name(app, env, egress), {"paas.app": app, "paas.env": env}, internal=egress == "none")
         for vname in spec["compose"].get("volumes", {}) or {}:
@@ -2485,7 +2579,7 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
                    if run(["docker", "image", "inspect", s["image"]], check=False).returncode != 0]
         step(ctx, "pull", f"{len(missing)} image(s)" if missing else "images already on host")
         if missing:
-            run(compose_cmd(project, rdir, "pull", "--quiet"), timeout=300)
+            run(compose_cmd(project, xdir, "pull", "--quiet"), timeout=300)
     except Exception as e:
         teardown(ctx, app, env, rid, project)
         journal_clear(ctx, app, env)
@@ -2519,10 +2613,16 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
         step(ctx, "release", f"skipped: {rs_why}")
     elif rs_decision == "run":
         step(ctx, "release", " ".join(rs["command"])[:120])
-        _jobs.step_mark(_SELF, ctx, app, env, rid, "started", source=source)
-        out = _jobs.run_release_step(_SELF, ctx, spec, rdir)
+        ident = {}
+
+        def started(run_id, cname):          # durable before the container exists: who runs it, where (R7-5)
+            ident.update(run=run_id)
+            boot = (read_text(Path("/proc/sys/kernel/random/boot_id")) or "").strip()
+            _jobs.step_mark(_SELF, ctx, app, env, rid, "started", source=source, run=run_id, container=cname,
+                            pid=os.getpid(), boot=boot or None)
+        out = _jobs.run_release_step(_SELF, ctx, spec, xdir, on_start=started)
         _jobs.step_mark(_SELF, ctx, app, env, rid, "done" if out["ok"] else "failed", exit=out["exit"],
-                        seconds=out["seconds"])
+                        seconds=out["seconds"], run=ident.get("run"))
         if not out["ok"]:
             teardown(ctx, app, env, rid, project)
             journal_clear(ctx, app, env)
@@ -2550,7 +2650,7 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
     with contextlib.suppress(Exception):   # the new container may take a stale address: drop stale ones first
         refresh_live(ctx)
     step(ctx, "start", f"{project}, waiting for health (<= {wt}s)")
-    up = run(compose_cmd(project, rdir, "up", "-d", "--wait", "--wait-timeout", str(wt), "--pull", "never",
+    up = run(compose_cmd(project, xdir, "up", "-d", "--wait", "--wait-timeout", str(wt), "--pull", "never",
                          "--remove-orphans"), check=False, timeout=wt + 120)
     healthy, stage, err = up.returncode == 0, "health", up.stderr or ""
     fault("after-start")
@@ -2588,14 +2688,16 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
                 apply_routes(ctx, routes_from_state(ctx))  # back to what active.json says
 
     if not healthy:
-        logs = redact(run(compose_cmd(project, rdir, "logs", "--no-color", "--tail", "40"), check=False).stdout)
+        logs = redact(run(compose_cmd(project, xdir, "logs", "--no-color", "--tail", "40"), check=False).stdout)
         teardown(ctx, app, env, rid, project)
         restored = None
         if recreate and active:  # recreate strategy: the old release was stopped; bring it back
             try:
                 restore_spec = load_release(ctx, app, env, active["release"])
+                if restore_spec["violations"]:
+                    raise PctlError("; ".join(restore_spec["violations"]))
                 materialize_secrets(ctx, restore_spec)
-                rr = run(compose_cmd(restore_spec["project"], ctx.release_dir(app, env, active["release"]),
+                rr = run(compose_cmd(restore_spec["project"], stage_release(ctx, restore_spec),
                                      "up", "-d", "--wait", "--pull", "never"), check=False, timeout=600)
                 restored = active["release"] if rr.returncode == 0 else f"FAILED:{active['release'][:12]}"
             except Exception as e:
@@ -3905,8 +4007,14 @@ def watchdog(ctx: Ctx) -> dict:
             age = now() - dt.datetime.fromisoformat(act["since"].replace("Z", "+00:00")).timestamp()
             if expected and len(cs) < expected:  # containers vanished (manual rm, failed restore): revive
                 full = load_release(ctx, app, env, rel)
+                if full["violations"]:           # never revive what current policy refuses (R7-1)
+                    if once_per(ctx, app, env, f"revive-refused:{rel}", 3600):
+                        ctx.event("watchdog.revive_refused", app=app, env=env, release=rel,
+                                  reasons=full["violations"][:5])
+                    actions.append(f"{app}/{env}: not revived: " + "; ".join(full["violations"][:2]))
+                    continue
                 materialize_secrets(ctx, full)
-                run(compose_cmd(full["project"], ctx.release_dir(app, env, rel), "up", "-d", "--pull", "never"),
+                run(compose_cmd(full["project"], stage_release(ctx, full), "up", "-d", "--pull", "never"),
                     check=False, timeout=600)
                 ctx.event("watchdog.revived", app=app, env=env, release=rel, had=len(cs), expected=expected)
                 actions.append(f"{app}/{env}: revived {expected - len(cs)} missing container(s)")
@@ -5011,10 +5119,13 @@ def boot(ctx: Ctx) -> dict:
             continue
         try:
             spec = load_release(ctx, app, env, act["release"])
+            if spec["violations"]:
+                raise PctlError("refused by current policy: " + "; ".join(spec["violations"][:3]))
             materialize_secrets(ctx, spec)
+            override = render_override(ctx, spec)
             rdir = ctx.release_dir(app, env, act["release"])
-            write_atomic(rdir / "override.json", json.dumps(render_override(ctx, spec), indent=2))
-            run(compose_cmd(spec["project"], rdir, "up", "-d", "--wait", "--wait-timeout",
+            write_atomic(rdir / "override.json", json.dumps(override, indent=2))
+            run(compose_cmd(spec["project"], stage_release(ctx, spec, override), "up", "-d", "--wait", "--wait-timeout",
                             str(int(spec["env_config"]["wait_timeout"])), "--pull", "never"), timeout=600)
             started.append(f"{app}/{env}")
         except Exception as e:

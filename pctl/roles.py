@@ -47,7 +47,8 @@ ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "vault": {"statu
                "canary": {"status": "read", "promote": "deploy", "abort": "deploy"},
                "release-step": {"status": "read", "rerun": "deploy", "done": "deploy"},
                "metrics": {"export": "read"},
-               "standby": {"status": "read"}}                                               # the rest: admin                                               # collect: admin
+               "standby": {"status": "read"},
+               "service": {"check": "read"}}                                               # the rest: admin                                               # collect: admin
 
 
 MCP_ROLE = {"remote": "read", "status": "read", "grants": "read", "revoke": "deploy"}     # on, off, key: admin

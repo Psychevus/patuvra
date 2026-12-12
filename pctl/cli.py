@@ -332,7 +332,7 @@ HELP = {
     "watch": "outside-in check of public hostnames (DNS, HTTPS, certificate, provider failures)",
     "host": "what this machine really does: measured storage, flush latency, CPU, a safe memory budget (--measure)",
     "net": "network per address family: addresses, gateways, firewall parity, what is reachable (--probe: egress tests)",
-    "service": "stateful services: list | show | create KIND NAME | backup | drill | start | stop | delete | resize NAME",
+    "service": "stateful services: list | show | create KIND NAME | backup | drill | start | stop | delete | resize NAME | check",
     "destroy": "remove an app environment (keeps volumes unless --purge-volumes)",
     "watchdog": "policy-driven self-healing pass (timer)",
     "boot": "restore edge and active releases after a host start",
@@ -685,7 +685,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--host", action="append", dest="hosts", metavar="HOST",
                    help="a host name of the clone (repeat; default <app>-<to>.<platform domain>)")
     p.add_argument("--public", action="store_true", help="reachable by anyone (default: private, opened from the console)")
-    p.add_argument("--secrets", choices=["none", "copy"], default="none", help="copy: the same sealed secrets as FROM")
+    p.add_argument("--secrets", choices=["none", "copy"], default="none",
+                   help="copy: FROM's secrets resealed for the new environment (decrypted here, scope changed, encrypted again)")
+    p.add_argument("--drop-secret", action="append", metavar="KEY", help="with --secrets copy: leave this key out "
+                   "(live payment or mail keys); repeat for more")
     p.add_argument("--data", action="store_true", help="start the clone's databases and volumes as copies of FROM's")
     p.add_argument("--apply", action="store_true", help="commit it (standalone servers) and deploy")
     p = cmd("convert"); p.add_argument("path", type=Path, help="the repository folder")
@@ -700,7 +703,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = cmd("host"); p.add_argument("--measure", action="store_true", help="run the ~12 s self-test now (storage, CPU, steal)")
     p = cmd("net"); p.add_argument("--probe", action="store_true", help="also test gateway, DNS, HTTPS and full-size packets per family")
     p = cmd("routes"); p.add_argument("action", choices=["refresh"])
-    p = cmd("service"); p.add_argument("action", choices=["list", "show", "create", "backup", "drill", "start", "stop", "delete", "import", "import-login", "catch-up", "reset", "migrate", "jobs", "configure", "functions", "resize", "pitr"])
+    p = cmd("service"); p.add_argument("action", choices=["list", "show", "create", "backup", "drill", "start", "stop", "delete", "import", "import-login", "catch-up", "reset", "migrate", "jobs", "configure", "functions", "resize", "pitr", "check"])
     p.add_argument("args", nargs="*", help="create: KIND NAME; others: NAME")
     p.add_argument("--no-auth", action="store_true", help="create supabase: without the Auth component (Data API only)")
     p.add_argument("--storage", action="store_true", help="create supabase: with Supabase Storage (files on a backed-up volume)")
@@ -723,6 +726,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--smtp-password-file", help="configure supabase: file holding the relay's password; '-' asks for it "
                    "without echo (or reads one line from a pipe). Sealed with age, never shown or logged")
     p.add_argument("--smtp-off", action="store_true", help="configure supabase: remove the relay and its sealed password")
+    p.add_argument("--discard-journal", action="store_true", help="pitr resume: retire a replace journal that cannot be "
+                   "settled, after a person checked the databases (what was seen is kept as history)")
     p.add_argument("--source-key-file", help="import: file holding the source project's secret (service role) key, for Storage "
                    "files; '-' reads one line from stdin")
     p.add_argument("--source-url-file", help="import, catch-up: file holding the hosted project's postgresql:// URL (Session pooler); '-' reads one line from stdin")
@@ -953,6 +958,11 @@ def main(argv: list[str] | None = None) -> int:
             me, a, rest = pctl, args.action, args.args
             need = lambda n: rest[n] if len(rest) > n else (_ for _ in ()).throw(pctl.PctlError(f"pctl service {a}: missing argument"))
             try:
+                if a == "check":             # before upgrading to 0.20: which records root would now refuse (R7-3)
+                    res = _svc.check_records(ctx)
+                    emit(res, f"checked {res['checked']} service records; {len(res['refused'])} would be refused" +
+                         "".join(f"\n  {r['service']}: {'; '.join(r['refused'])}" for r in res["refused"]))
+                    return 1 if res["refused"] else 0
                 if a == "list":
                     rows = _svc.all_services(ctx)
                     emit(rows, "\n".join(f"{s['kind']:8} {s['name']:20} {s['version']:7} {s['memory']:>6}  {s['ip']:15} "
@@ -996,7 +1006,7 @@ def main(argv: list[str] | None = None) -> int:
                         elif sub in ("on", "off", "base", "restore", "drop", "resume"):
                             with pctl.locked(ctx, f"service-{need(0)}"):
                                 if sub == "resume":
-                                    r = _pitr.resume(_svc, me, ctx, rest[0])
+                                    r = _pitr.resume(_svc, me, ctx, rest[0], discard=bool(args.discard_journal))
                                     emit(r, "\n".join(f"{x['database']}: {x['result']}" + (f" ({x['error']})" if x.get("error") else "")
                                                       for x in r) or "nothing was cut off")
                                 elif sub == "on":
@@ -1261,19 +1271,10 @@ def main(argv: list[str] | None = None) -> int:
                                                           for r in list(last.values())[-10:]) or "no release command has run")
             else:
                 rid = args.release and pctl.resolve_rid(ctx, args.app, args.env, args.release)
-                if not rid:
-                    cut = [r for r in reversed(rows) if (jobs.step_state(pctl, ctx, args.app, args.env,
-                                                                         r.get("release", "")) or {}).get("phase") == "started"]
-                    if not cut:
-                        raise pctl.PctlError(f"{args.app}/{args.env}: no release command was cut off (pctl release-step "
-                                             f"{args.app} {args.env} status)")
-                    rid = cut[0]["release"]
-                st = jobs.step_state(pctl, ctx, args.app, args.env, rid)
-                if not st or st.get("phase") != "started":
-                    raise pctl.PctlError(f"{rid[:12]}: its release command is {(st or {}).get('phase', 'not recorded')}, "
-                                         "not cut off: nothing to decide")
-                with pctl.locked(ctx):
-                    jobs.step_mark(pctl, ctx, args.app, args.env, rid, f"resolved-{args.action}", by=ctx.actor or "cli")
+                try:
+                    rid = jobs.resolve_step(pctl, ctx, args.app, args.env, rid, args.action, ctx.actor or "cli")
+                except jobs.JobError as e:
+                    raise pctl.PctlError(str(e)) from None
                 ctx.event("deploy.release_step_resolved", app=args.app, env=args.env, release=rid, decision=args.action,
                           by=ctx.actor or "cli")
                 emit({"release": rid, "decision": args.action},
@@ -1512,6 +1513,12 @@ def main(argv: list[str] | None = None) -> int:
                         lines += [f"  {k}: {'replaying' if v.get('in_recovery') else 'NOT replaying'}, until {v.get('replayed_until')}"
                                   for k, v in here["services"].items()]
                         lines += [f"  volume {v}" for v in here["volumes"]] + [f"  not covered: {x}" for x in here["not_covered"]]
+                        pj = here.get("promotion")
+                        if pj:
+                            lines.append(f"  PROMOTION {pj['status']} (generation {pj.get('generation')}, done: "
+                                         f"{', '.join(pj.get('done') or []) or 'nothing'})"
+                                         + (f"; stopped at {pj['failed']['step']}: {pj['failed']['error']}" if pj.get("failed") else "")
+                                         + ("; run promote again to resume" if pj["status"] == "running" else ""))
                     emit({"primary": prim, "standby": here}, "\n".join(lines) or
                          "no standby: on this server `pctl standby pair HOST`, on the standby `pctl standby accept`")
                 elif a == "pair":
@@ -1539,14 +1546,16 @@ def main(argv: list[str] | None = None) -> int:
                         emit(r, "\n".join([f"heartbeat {r['heartbeat_age']} s ago"] + [f"  - {x}" for x in r["steps"]] +
                                           [f"BLOCKED: {x}" for x in r["blockers"]] + [f"not covered: {x}" for x in r["not_covered"]]))
                     else:
-                        with pctl.locked(ctx):
+                        with pctl.locked(ctx), pctl.locked(ctx, "standby-warm"):   # no replay while it moves
                             r = sb.promote(_svc, pctl, ctx, args.confirm or "", force=args.force, who=who)
-                        emit(r, "\n".join(r["steps"] + ["next:"] + [f"  {x}" for x in r["next"]]))
+                        emit(r, "\n".join([f"generation {r['generation']}" + (" (resumed)" if r["resumed"] else "")]
+                                          + r["steps"] + ["next:"] + [f"  {x}" for x in r["next"]]))
             except sb.StandbyError as e:
                 raise pctl.PctlError(str(e)) from e
         elif c == "env":
             import envclone
-            kw = {"hosts": args.hosts, "private": not args.public, "secrets": args.secrets, "data": args.data}
+            kw = {"hosts": args.hosts, "private": not args.public, "secrets": args.secrets, "data": args.data,
+                  "drop": args.drop_secret or None}
             try:
                 pr = envclone.propose(pctl, ctx, args.app, args.source, args.target, **kw)
                 if args.apply:

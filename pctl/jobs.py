@@ -445,12 +445,64 @@ def step_mark(p, ctx, app: str, env: str, rid: str, phase: str, **kv) -> None:
     p.append_jsonl(ledger_path(ctx, app, env), {"ts": p.iso(), "release": rid, "phase": phase, **kv})
 
 
+# An execution identity (0.20, Review #7 R7-5). "started" names the run and its container. The command's container is
+# kept after it exits (no --rm) until its exit code is read, because Docker removes an --rm container together with
+# its exit code, and a command whose pctl was killed keeps running on its own (measured: compose killed, the container
+# ran on and vanished at exit). So a run that was cut off can be told apart later:
+#   still running             -> held; nobody may rerun it or mark it done while it runs
+#   exited 0                  -> it finished: recorded as done from the exit code, never run again
+#   killed (137, 143, OOM)    -> held for a person: it stopped part way
+#   exited with another code  -> it failed on its own: recorded as failed, like a failure pctl saw
+#   no container left         -> held for a person (nothing to tell what happened)
+INTERRUPTED_EXITS = (137, 143)
+
+
+def probe(p, cname: str | None) -> dict | None:
+    """What Docker knows of a release command's container: {"running", "exit", "oom"}, or None (gone or unnamed)."""
+    if not cname or not re.fullmatch(r"paas-release-[a-z0-9-]{1,120}", cname):
+        return None
+    r = p.run(["docker", "inspect", "-f", "{{json .State}}", cname], check=False)
+    if getattr(r, "returncode", 1) != 0:
+        return None
+    with contextlib.suppress(ValueError, TypeError):
+        st = json.loads(r.stdout)
+        return {"running": bool(st.get("Running")), "exit": int(st.get("ExitCode", -1)), "oom": bool(st.get("OOMKilled"))}
+    return None
+
+
+def settle_from_container(p, ctx, app: str, env: str, rid: str, st: dict) -> dict:
+    """A "started" entry checked against its container: the entry to decide on (maybe a new one written here)."""
+    seen = probe(p, st.get("container"))
+    if seen is None:
+        return st
+    if seen["running"]:
+        return {**st, "running": True}
+    if seen["exit"] == 0 and not seen["oom"]:
+        step_mark(p, ctx, app, env, rid, "done", exit=0, settled="from the container's exit code", run=st.get("run"))
+    elif not seen["oom"] and seen["exit"] not in INTERRUPTED_EXITS:
+        step_mark(p, ctx, app, env, rid, "failed", exit=seen["exit"], settled="from the container's exit code",
+                  run=st.get("run"))
+    else:
+        return {**st, "exit": seen["exit"], "oom": seen["oom"]}
+    p.run(["docker", "rm", "-f", st["container"]], check=False)
+    return step_state(p, ctx, app, env, rid) or st
+
+
 def step_decision(p, ctx, app: str, env: str, rid: str, history: list[dict]) -> tuple[str, str]:
-    """('run' | 'skip' | 'hold', why) for the release step of `rid` in this environment."""
+    """('run' | 'skip' | 'hold', why) for the release step of `rid` in this environment. Call with the deploy lock."""
     st = step_state(p, ctx, app, env, rid)
+    if (st or {}).get("phase") == "started":
+        st = settle_from_container(p, ctx, app, env, rid, st)
     phase = (st or {}).get("phase")
     if phase in ("done", "resolved-done"):
         return "skip", f"it finished for this release on {st.get('ts')}; not run again"
+    if phase == "started" and st.get("running"):
+        return "hold", (f"it started on {st.get('ts')} and is still running in {st.get('container')} although the pctl "
+                        "that started it is gone: wait for it to end")
+    if phase == "started" and "exit" in st:
+        return "hold", (f"it started on {st.get('ts')} and was stopped part way "
+                        f"({'out of memory' if st.get('oom') else 'exit ' + str(st['exit'])}): it may have done part of "
+                        "its work")
     if phase == "started":
         return "hold", (f"it started on {st.get('ts')} and never reported back (pctl or the host stopped while it ran): "
                         "it may have done part of its work")
@@ -461,9 +513,41 @@ def step_decision(p, ctx, app: str, env: str, rid: str, history: list[dict]) -> 
     return "skip", "this release was active before: its command ran then"
 
 
-def run_release_step(p, ctx, spec: dict, rdir, runner=None) -> dict:
+def resolve_step(p, ctx, app: str, env: str, rid: str | None, action: str, by: str) -> str:
+    """A person's decision on a command that was cut off (`pctl release-step APP ENV rerun|done`). The state is read
+    and written under the deploy lock, so it cannot change between the check and the mark (0.19 read it before taking
+    the lock: a "done" meant for one cut-off run could land on the next run, still going or failed)."""
+    if action not in ("rerun", "done"):
+        raise JobError(f"unknown decision {action!r}")
+    with p.locked(ctx):
+        rows = []
+        with contextlib.suppress(OSError):
+            for line in ledger_path(ctx, app, env).read_text().splitlines():
+                with contextlib.suppress(ValueError):
+                    rows.append(json.loads(line))
+        if not rid:
+            cut = [r.get("release", "") for r in reversed(rows)
+                   if (step_state(p, ctx, app, env, r.get("release", "")) or {}).get("phase") == "started"]
+            if not cut:
+                raise JobError(f"{app}/{env}: no release command was cut off (pctl release-step {app} {env} status)")
+            rid = cut[0]
+        st = step_state(p, ctx, app, env, rid)
+        if (st or {}).get("phase") == "started":
+            st = settle_from_container(p, ctx, app, env, rid, st)
+        if not st or st.get("phase") != "started":
+            raise JobError(f"{rid[:12]}: its release command is {(st or {}).get('phase', 'not recorded')}, not cut off: "
+                           "nothing to decide")
+        if st.get("running"):
+            raise JobError(f"{rid[:12]}: its release command is still running in {st.get('container')}: wait for it to end "
+                           "(docker logs -f " + str(st.get("container")) + ")")
+        step_mark(p, ctx, app, env, rid, f"resolved-{action}", by=by, run=st.get("run"))
+    return rid
+
+
+def run_release_step(p, ctx, spec: dict, rdir, runner=None, on_start=None) -> dict:
     """Run a release's step and wait for it: {"ok", "exit", "seconds", "output"}. Never raises for the app's own
-    failure; the deploy decides what a failure means."""
+    failure; the deploy decides what a failure means. `on_start(run_id, container)` is called before the container
+    exists, so the ledger names it (R7-5)."""
     rs = spec["meta"]["release_step"]
     runner = runner or p.run
     run_id = secrets.token_hex(4)
@@ -474,12 +558,16 @@ def run_release_step(p, ctx, spec: dict, rdir, runner=None) -> dict:
         "healthcheck": {"disable": True}, "restart": "no", "labels": {"paas.job": "release", "paas.job.run": run_id}}}}))
     cname = f"paas-release-{spec['app']}-{spec['env']}-{run_id}"
     base = p.compose_cmd(project, rdir)
-    cmd = [*base[:2], "--progress", "quiet", *base[2:], "-f", str(ov), "run", "--rm", "--no-deps", "-T",
+    # no --rm: the container (and its exit code) outlives a pctl that is killed; removed below once read
+    cmd = [*base[:2], "--progress", "quiet", *base[2:], "-f", str(ov), "run", "--no-deps", "-T",
            "--name", cname, rs["service"], *rs["command"]]
+    if on_start:
+        on_start(run_id, cname)
     t0 = time.monotonic()
     try:
         r = runner(cmd, check=False, timeout=int(rs["timeout"]))
         code, output = r.returncode, (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
+        runner(["docker", "rm", "-f", cname], check=False, timeout=60)
     except subprocess.TimeoutExpired as e:
         code = 124
         output = ((e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""))
@@ -529,11 +617,14 @@ def execute(p, ctx, app: str, env: str, job: str, *, slot: int | None = None, tr
                 ctx.event("job.skipped", app=app, env=env, job=job, why="previous run still going")
             return rec
         run_id = secrets.token_hex(4)
-        rdir = ctx.release_dir(app, env, spec["release"])
-        project = spec["project"]
-        sdir = ctx.run / "secrets" / project
-        if (spec.get("secrets_sha256") or (spec.get("meta") or {}).get("bindings")) and not sdir.is_dir():
-            p.materialize_secrets(ctx, p.load_release(ctx, app, env, spec["release"]))   # after a reboot, before restore
+        full = p.load_release(ctx, app, env, spec["release"])    # checked against current policy (R7-1)
+        if full["violations"]:
+            raise JobError(f"{app}/{env}: the live release is refused by current policy: " +
+                           "; ".join(full["violations"][:3]))
+        project = full["project"]
+        p.materialize_secrets(ctx, full)         # the override names its secret files: render from what is decrypted
+        j = (full["meta"].get("jobs") or {}).get(job) or j      # the checked release's own definition
+        rdir = p.stage_release(ctx, full)
         ov = ctx.run / "jobs" / f"{project}.{job}.{run_id}.json"
         ov.parent.mkdir(parents=True, exist_ok=True)
         p.write_atomic(ov, json.dumps(_job_override(spec, job, j, run_id)))

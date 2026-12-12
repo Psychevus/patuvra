@@ -10,6 +10,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from svcrec import full  # noqa: E402
 import services as S  # noqa: E402
 import supabase as SB  # noqa: E402
 
@@ -776,7 +778,7 @@ class ConfigureMailRelay(unittest.TestCase):
         svc = {"name": "x", "kind": "supabase", "network": "paas-svc-x", "subnet": "172.30.240.0/24", "container": "paas-svc-x",
                "components": ["egress", "auth", "rest", "gw", "tls"], "egress_allow": [], "auth": {"site_url": "https://www.shop.test"}}
         (root / "state" / "services" / "x").mkdir(parents=True)
-        (root / "state" / "services" / "x" / "service.json").write_text(json.dumps(svc))
+        (root / "state" / "services" / "x" / "service.json").write_text(json.dumps(full(svc)))
         events = self.events
 
         class Ctx:
@@ -837,7 +839,7 @@ class ConfigureMailRelay(unittest.TestCase):
                            smtp_password="two\nlines")
         svc = json.loads(self.saved())
         svc["components"] = ["auth", "rest", "gw", "tls"]
-        (Path(self.ctx.state) / "services" / "x" / "service.json").write_text(json.dumps(svc))
+        (Path(self.ctx.state) / "services" / "x" / "service.json").write_text(json.dumps(full(svc)))
         with self.assertRaisesRegex(S.ServiceError, "auth and egress"):
             self.configure(smtp={"relay": "smtp.example.net:465", "user": "mailer", "sender": "info@shop.test"}, smtp_password=self.PW)
         self.assertFalse(self.sealed.exists())

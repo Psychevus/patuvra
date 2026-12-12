@@ -5,7 +5,10 @@ A clone is a change to paas.toml in the state repository, like a settings change
 
 * every setting of the source environment, its tables ([env.<from>.variables], [env.<from>.bindings.NAME], ...)
   included, with the host names replaced and `private = true` unless asked otherwise;
-* the sealed secrets, only when asked (`secrets = "copy"`): the same ciphertext under secrets.<to>.env.age;
+* the sealed secrets, only when asked (`secrets = "copy"`): resealed for the new environment under
+  secrets.<to>.env.age (decrypted on this server with the source's scope checked, the scope line changed to the new
+  environment, encrypted again to the state repository's recipients); `drop` leaves named keys out. 0.18 and 0.19
+  copied the ciphertext, whose scope line names the source, so the clone's every deploy was refused (R7-6);
 * the data, only when asked (`data = true`): `seed = "<from>"`, so each new PostgreSQL database and each volume of the
   clone starts as a copy of the source's, once, when the clone's first release creates it. Never over existing data.
 
@@ -20,6 +23,12 @@ import appsettings as _as
 from product import PRODUCT
 
 SECRETS = ("none", "copy")
+# Values that act on real money or real people: a clone that keeps them pays, mails and posts like production does.
+# Only the key NAMES are ever reported.
+LIVE_VALUE = re.compile(r"^(sk_live_|rk_live_|pk_live_|whsec_|AKIA[0-9A-Z]{16}|ASIA[0-9A-Z]{16}|xox[abposr]-|SG\.|"
+                        r"key-[0-9a-f]{32}|re_[A-Za-z0-9]{8,}|live_[A-Za-z0-9]{8,}|AC[0-9a-f]{32}|SK[0-9a-f]{32})")
+LIVE_NAME = re.compile(r"(STRIPE|PAYPAL|BRAINTREE|ADYEN|SQUARE|MOLLIE|SMTP|MAIL|SENDGRID|POSTMARK|RESEND|TWILIO|"
+                       r"VONAGE|SLACK|DISCORD|TELEGRAM|WEBHOOK|FIREBASE|APNS|FCM|ONESIGNAL|SEGMENT|OPENAI|ANTHROPIC)")
 
 
 class CloneError(Exception):
@@ -133,8 +142,52 @@ def _sizes(pctl, ctx, app: str, src: str, spec: dict | None) -> dict:
     return out
 
 
+def _recipients(pctl, ctx) -> tuple[list[str], str]:
+    """Who the resealed file is encrypted to: the state repository's keys/recipients.txt (so its owners can still
+    open and edit it), and always this server's own key (so it can deploy it)."""
+    from pathlib import Path
+    out, where = [], "this server's key"
+    rec = ctx.repo / "keys" / "recipients.txt"
+    if rec.is_file() and not rec.is_symlink():
+        out = [ln.strip() for ln in rec.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
+        where = "keys/recipients.txt"
+    ident = Path(ctx.p["age_identity"])
+    host = next((f for f in (ident.with_suffix(".recipient"), ident.parent / "host.recipient") if f.is_file()), None)
+    host_key = host.read_text().strip() if host else \
+        pctl.run(["age-keygen", "-y", str(ident)]).stdout.strip()
+    if host_key and host_key not in out:
+        out.append(host_key)
+    if out:
+        pctl.native_age_recipients(out)
+    return out, where
+
+
+def reseal(pctl, ctx, ct: bytes, app: str, src: str, dst: str, drop: list[str] | tuple = ()) -> dict:
+    """The source's secrets for the new environment: {"ciphertext", "keys", "dropped", "live", "recipients"}. The
+    source's scope line is checked before anything is read (decrypt_secrets), and the new file carries the new scope:
+    a ciphertext is never valid for two environments, so the isolation that R2/H2 built stays an invariant."""
+    try:
+        values = pctl.decrypt_secrets(ctx, ct, f"{app}/{src}")
+    except pctl.PctlError as e:
+        raise CloneError(f"{src}'s secrets could not be opened on this server for resealing: {e}") from e
+    unknown = sorted(set(drop) - set(values))
+    if unknown:
+        raise CloneError(f"--drop-secret names keys {src} does not have: {', '.join(unknown)}")
+    kept = {k: v for k, v in values.items() if k not in set(drop)}
+    live = sorted(k for k, v in kept.items() if LIVE_VALUE.match(v or "") or LIVE_NAME.search(k))
+    body = f"PAAS_SCOPE={app}/{dst}\n" + "".join(f'{k}="{v}"\n' for k, v in sorted(kept.items()))
+    recips, where = _recipients(pctl, ctx)
+    if not recips:
+        raise CloneError("no age recipient to seal the clone's secrets to (keys/recipients.txt or this server's key)")
+    out = pctl.run(["age", *sum((["-r", r] for r in recips), [])], input=body.encode(), binary=True).stdout
+    check = pctl.decrypt_secrets(ctx, out, f"{app}/{dst}")           # the server can open it under the new scope
+    if check != kept:
+        raise CloneError("the resealed secrets did not read back the same: nothing written")
+    return {"ciphertext": out, "keys": sorted(kept), "dropped": sorted(drop), "live": live, "recipients": where}
+
+
 def propose(pctl, ctx, app: str, src: str, dst: str, hosts: list[str] | None = None, private: bool = True,
-            secrets: str = "none", data: bool = False) -> dict:
+            secrets: str = "none", data: bool = False, drop: list[str] | None = None) -> dict:
     pctl.validate_target(app, src)
     if not isinstance(dst, str) or not pctl.ENV_RE.match(dst) or dst == "preview":
         raise CloneError(f"the new environment's name must match {pctl.ENV_RE.pattern} (letters and digits)")
@@ -152,13 +205,17 @@ def propose(pctl, ctx, app: str, src: str, dst: str, hosts: list[str] | None = N
     new = clone_text(text, src, dst, hs, bool(private), secrets, bool(data))
     files = {f"apps/{app}/paas.toml": new}
     src_secret = (paas["env"][src].get("secrets") or None)
+    sealed = None
+    if drop and secrets != "copy":
+        raise CloneError("--drop-secret goes with --secrets copy")
     if secrets == "copy" and src_secret:
         sp = ctx.repo / "apps" / app / src_secret
         if sp.is_symlink() or not sp.is_file():
             raise CloneError(f"{src_secret} is missing in the state repository")
         if (ctx.repo / "apps" / app / f"secrets.{dst}.env.age").exists():
             raise CloneError(f"secrets.{dst}.env.age already exists in the state repository")
-        files[f"apps/{app}/secrets.{dst}.env.age"] = sp.read_bytes()
+        sealed = reseal(pctl, ctx, sp.read_bytes(), app, src, dst, tuple(drop or ()))
+        files[f"apps/{app}/secrets.{dst}.env.age"] = sealed["ciphertext"]
     valid = {"ok": True, "errors": []}
     src_spec = new_spec = None
     try:
@@ -172,8 +229,13 @@ def propose(pctl, ctx, app: str, src: str, dst: str, hosts: list[str] | None = N
         valid = {"ok": False, "errors": [f"validator error: {type(e).__name__}: {str(e)[:120]}"]}
     risks = []
     if src_secret and secrets == "copy":
-        risks.append({"level": "medium", "text": f"the clone gets {src}'s secrets: payment, mail and API keys act on the "
-                                                 "same accounts as the source does"})
+        risks.append({"level": "medium", "text": f"the clone gets {src}'s secrets, resealed for {dst} "
+                                                 f"({len(sealed['keys'])} keys, sealed to {sealed['recipients']}): payment, "
+                                                 "mail and API keys act on the same accounts as the source does"})
+        if sealed["live"]:
+            risks.append({"level": "high", "text": "these look like live payment, mail or messaging credentials: "
+                                                   f"{', '.join(sealed['live'])}. Leave them out with --drop-secret KEY "
+                                                   "(or replace them with test keys) unless the copy must act for real"})
     elif src_secret:
         risks.append({"level": "info", "text": f"no secrets: add secrets.{dst}.env.age before the app needs them"})
     if not private:
@@ -202,6 +264,8 @@ def propose(pctl, ctx, app: str, src: str, dst: str, hosts: list[str] | None = N
                                         f"a/apps/{app}/paas.toml", f"b/apps/{app}/paas.toml"))
     return {"app": app, "from": src, "env": dst, "base": _as._sha(text), "hosts": hs, "private": bool(private),
             "secrets": secrets if src_secret else "none", "data": bool(data), "sizes": sizes,
+            "secret_keys": sealed["keys"] if src_secret and secrets == "copy" else [],
+            "dropped_secrets": sealed["dropped"] if src_secret and secrets == "copy" else [],
             "files": sorted(files), "content": new, "diff": diff, "validation": valid, "risks": risks,
             "capacity": capacity, "mode": _as.write_mode(pctl, ctx), "_files": files}
 

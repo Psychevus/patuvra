@@ -9,6 +9,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from svcrec import full  # noqa: E402
 import services as S  # noqa: E402
 
 
@@ -108,7 +110,7 @@ class Registry(unittest.TestCase):
                 state = Path(t)
             for n in ("main", ".retired-old-1"):
                 (Path(t) / "services" / n).mkdir(parents=True)
-                (Path(t) / "services" / n / "service.json").write_text(json.dumps({"name": n}))
+                (Path(t) / "services" / n / "service.json").write_text(json.dumps(full({"name": n})))
             self.assertEqual([s["name"] for s in S.all_services(Ctx)], ["main"])
 
 
@@ -119,7 +121,7 @@ class Resize(unittest.TestCase):
         svc = {"name": "shop-stg", "kind": "supabase", "memory": "900m", "container": "paas-svc-shop-stg",
                "components": ["auth", "rest", "gw", "tls"]}
         (Path(t) / "services" / "shop-stg").mkdir(parents=True)
-        (Path(t) / "services" / "shop-stg" / "service.json").write_text(json.dumps(svc))
+        (Path(t) / "services" / "shop-stg" / "service.json").write_text(json.dumps(full(svc)))
         events = []
 
         class Ctx:
@@ -185,7 +187,7 @@ class StopStart(unittest.TestCase):
         svc = {"name": "shop-stg", "kind": "postgres", "memory": "640m", "container": "paas-svc-shop-stg",
                "version": "17", "ip": "172.30.9.10"}
         (Path(t) / "services" / "shop-stg").mkdir(parents=True)
-        (Path(t) / "services" / "shop-stg" / "service.json").write_text(json.dumps(svc))
+        (Path(t) / "services" / "shop-stg" / "service.json").write_text(json.dumps(full(svc)))
         events, calls = [], []
 
         class Ctx:
@@ -300,7 +302,7 @@ class PlaneReset(unittest.TestCase):
         class Ctx:
             state = Path(t)
         (Path(t) / "services" / svc["name"]).mkdir(parents=True)
-        (Path(t) / "services" / svc["name"] / "service.json").write_text(json.dumps(svc))
+        (Path(t) / "services" / svc["name"] / "service.json").write_text(json.dumps(full(svc)))
         return Ctx
 
     def test_refusals_come_before_anything_is_touched(self):
@@ -344,7 +346,7 @@ class PlaneOwnership(unittest.TestCase):
             Ctx.active = staticmethod(lambda app, env: {"release": f"{app}-{env}"})
             Ctx.release_dir = staticmethod(lambda app, env, r: Path(t) / "rel" / r)
             svc = {"name": "shop-prod", "kind": "supabase", **({"bound_to": {"scope": bound_to, "since": "t0"}} if bound_to else {})}
-            S.save(P_, Ctx, svc)
+            S.save(P_, Ctx, full(svc))
 
             class P:
                 write_atomic = staticmethod(P_.write_atomic)

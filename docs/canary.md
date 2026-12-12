@@ -60,6 +60,31 @@ Any browser with the cookie `paas_canary=always` gets the canary on every reques
 * During the canary both releases hold memory. Admission counts both.
 * The evidence is the edge's view: status codes and latency. An error the app answers with a 200 is invisible to
   it, as it is to `pctl signals`.
+* With little or no traffic on the previous release its rate is barely known, so only a high error rate on the
+  canary (well above twice an uninformed guess) counts as a regression; such a canary waits and is then promoted
+  with its evidence marked thin (`canary_require_traffic = true` holds it instead).
+
+## How good the test is
+
+The 5xx rule is tested every 30 s on the growing window of each step, and the canary stops at the first
+regression. Repeated tests can inflate false alarms, so this was measured, not assumed:
+`python3 tools/bench/canary_sim.py 600` runs 600 simulated canaries per case through the real
+`intel.regression_verdict` (steps 10 % for 5 min, then 50 % for 5 min). Seed 1, 0.20.0:
+
+| Case | Stopped as a regression |
+|---|---|
+| same 1 % rate, 2 requests/s | 0.83 % (false alarm) |
+| same 1 % rate, 10 requests/s | 0.50 % (false alarm) |
+| same 5 % rate, 0.2 requests/s | 0.33 % (false alarm) |
+| 1 % -> 5 %, 2 requests/s | 66 % caught |
+| 1 % -> 3 %, 10 requests/s | 67 % caught |
+| 0.5 % -> 2 %, 20 requests/s | 94 % caught |
+| 1 % -> 100 %, 0.2 requests/s | 100 % caught |
+
+The margin (twice the old rate and half a point more) keeps false alarms under 1 % despite the repeated looks. A
+sequential test with alpha spending was tried and rejected: no false alarms, but it caught under 1 % of the
+1 % -> 5 % cases. Simulated traffic is independent requests at a constant rate; bursts and correlated failures are
+not modelled.
 
 Proof:
 * `tests/unit/test_canary.py` covers the settings, the routes, and the life of a canary on real signal math.

@@ -82,6 +82,40 @@ Internet | Cloudflare edge | tunnel | Caddy | app network | container | kernel/h
 9. **Provider has guest access.** qemu-guest-agent runs without RPC restrictions; the provider
    (and anyone who compromises the provider panel) can execute commands in the VM.
 
+## Review #7 (2026-12-12, before 0.20.0): what root consumes from the broker, recovery postconditions
+
+Scope: assume the Bridge broker (root, sandboxed, Docker only through the guard) is taken over, and list everything
+root later reads from the trees the broker can write: release folders, service records, journals, ledgers, links.
+Then every recovery path (point-in-time replace resume, release command, standby promote, environment clone) was
+asked one question: can it report success when its postconditions do not hold? Every "confirmed" row was reproduced
+on 0.19.0 code before the fix (real Docker 29.9.3, PostgreSQL 17, two Docker daemons and SSH where named); every
+fix has a test that fails on 0.19.0.
+
+| ID | Sev | Finding | Status |
+|---|---|---|---|
+| R7-1 | critical | Root's watchdog (revive), boot and the job runner ran `docker compose` with `compose.json` and `override.json` from the release folder under `/var/lib/paas`, which the broker can write, and trusted the stored `meta.host_dirs`. A taken-over broker rewrote them; the next watchdog run revived the app privileged, in the host PID namespace, with `/` mounted (reproduced: `tests/realistic/broker_tamper_e2e.py` 0/3 on 0.19.0). The guard never saw it: root talks to the real socket. | **Fixed.** Root renders both files from the checked spec, in memory, into a root-only folder (`/run/paas-exec/<project>`, `O_NOFOLLOW`), validates the Compose project name and re-derives host mounts from policy; a stored release that asks for more than policy grants is a violation and is not revived. (3/3 on 0.20; `test_review7.WhatRootRuns`.) |
+| R7-2 | high | Root followed symbolic links planted in `/var/lib/paas` and `/run/paas`: a link `run/secrets -> /etc` made root write secret files into `/etc`. | **Fixed:** `write_atomic`, `append_jsonl` and `under()` refuse a link in any component below those trees (the broker itself, sandboxed, is exempt). (`test_review7.NoWritesThroughLinks`, e2e "link".) |
+| R7-3 | high | Root trusted `services/<name>/service.json` (image, address, network, limits, components); the broker can write it. | **Fixed:** root re-derives every name pctl would have written and refuses a record that differs (image not the official repository pinned by digest, address outside its /24, limits out of range); `pctl service check` lists them, to run before upgrading. (`test_review7.ServiceRecords`.) |
+| R7-4 | high (data) | Point-in-time replace resume: with neither the database nor the renamed old one present, resume reported "undone"; a forged journal naming another database made resume `DROP` it and rename the old copy in its place. | **Fixed:** a journal must name a database and role of that service and an old name pctl would have made; resume acts from what the catalog shows, then reads it back (exists, connections allowed, owner) and reports "unsettled" (journal kept, critical finding) when it does not hold; `resume --discard-journal` for a person; settled journals are kept. (`test_pitr`, 5 new.) |
+| R7-5 | medium (data) | Release-command `rerun`/`done` decided on state read outside the lock; `compose run --rm` lost the command's exit code when pctl was killed, and the container went on running (measured). | **Fixed:** decisions under the lock; each run records run id, container, pid and boot id; no `--rm`, so the exit code survives and settles the step (0 done, other failed, 137/143/OOM held for a person). Exactly-once is not promised: a command with outside side effects can have run. (`test_release_step`, 6 new.) |
+| R7-6 | medium | `env clone --secrets copy` copied ciphertext sealed to the source environment (`PAAS_SCOPE`): the clone could never deploy, or an operator removed the scope check to make it work. | **Fixed:** secrets are decrypted with the source scope, resealed to the new environment and checked by decrypting; values that look like live credentials are named (names only) as a high risk; `--drop-secret KEY`. Isolation kept: one environment's file never opens in another. (`test_envclone`.) |
+| R7-7 | high (data) | Standby: the warm timer kept running after `promote` (its condition, the heartbeat file, stays) and started a recovering engine again on the promoted data volume, beside the service: two postmasters on one data directory both accept connections (measured on PostgreSQL 17). A promotion cut off half way could not be finished: run again, it asked for the engines it had removed, bumped the generation twice and kept the shipped `/etc/paas` as "this server's own". | **Fixed:** a promotion journal (`promote.journal.json`) records each step once done and checked; promote resumes from the first step not done; a database counts only once the engine says it left recovery, and an engine that vanished before that is reported, not assumed; promote turns the warm timer off and holds the warm lock; warm refuses once a promotion exists. (`test_standby.ResumablePromote`; `standby_e2e.py` 9/9 with a cut injected mid-promotion.) |
+
+Hypotheses from the brief rejected after measuring:
+
+* **Repeated canary looks inflate false alarms.** Simulated through the real `intel.regression_verdict` as the
+  canary uses it (`tools/bench/canary_sim.py`, 600 canaries a case): false alarms 0.33-0.83 % with equal rates
+  (2x-and-half-a-point margin plus p < 0.01 keeps them under 1 %). A sequential replacement (conditional two-sample
+  test with alpha spending) kept false alarms at 0 % but caught 0.7 % of 1 %->5 % regressions against 66 % now, so
+  it was not shipped. The test stays; its limit (a canary with no baseline traffic can only fail on a high rate)
+  is stated in docs/canary.md.
+* **Signature verifiers need a dependency.** Unchanged verdict (R6-11); the differential run is now required in
+  the release gate (`PAAS_CRYPTO_DIFFERENTIAL=1`: a missing reference implementation fails instead of skipping).
+
+Still open: the standby is a witness, not fencing (a primary that stays up keeps serving until a person stops it);
+root still reads release *specs* from the broker-writable tree (checked against current policy, not trusted for what
+they grant); registry credentials (R3-3).
+
 ## Review #6 (2026-12-12, before 0.19.0): the Docker guard as an adversary sees it, data safety, recovery, crypto
 
 Scope: an adversarial pass over the trusted core shipped in 0.18.0: the Docker guard's parsing and what it lets

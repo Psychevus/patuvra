@@ -1,6 +1,39 @@
 # Changelog
 
-## 0.19.0 (unreleased)
+## 0.20.0
+
+A second adversarial review of the trusted core, assuming the Bridge broker is taken over (docs/threat-model.md,
+Review #7), and every recovery path made to prove its postconditions. Upgrading servers: run
+`pctl docker-guard check` and `pctl service check` first; both list what the stricter rules would refuse.
+
+* **Security, critical (R7-1): root no longer runs release files the broker can write.** The watchdog's revive,
+  boot and the job runner ran `docker compose` with `compose.json` and `override.json` from the release folder,
+  which the broker can write, and trusted the stored list of host folders. A taken-over broker could make the next
+  revive start an app privileged, in the host's PID namespace, with `/` mounted (reproduced on Docker 29.9). Root
+  now renders both files itself from the checked release into a root-only folder (`/run/paas-exec`) and re-derives
+  host mounts from policy; a release that asks for more than policy grants is not revived and says why.
+  (`tests/realistic/broker_tamper_e2e.py`)
+* **Root writes no file through a link (R7-2)** in `/var/lib/paas` or `/run/paas`.
+* **Service records are checked, not trusted (R7-3).** A record whose image, address, names or limits differ from
+  what pctl would have written is refused. New: `pctl service check`. (docs/services.md)
+* **Point-in-time resume reports what the catalog shows (R7-4).** It reads the catalog back after acting and keeps
+  an "unsettled" journal (critical finding) instead of reporting success; a journal naming another service's
+  database is refused; `resume --discard-journal`; settled journals are kept. (docs/pitr.md)
+* **Release command (R7-5).** `rerun`/`done` are decided under the lock and refused while the command runs; each run
+  records its container, pid and boot, and the container's exit code settles a run whose pctl was killed (the
+  container is no longer started with `--rm`, which lost it). (docs/jobs.md)
+* **Environment clone reseals secrets (R7-6).** `--secrets copy` produced a file the new environment refused to
+  open; secrets are now resealed to the new environment and checked by decryption, live-looking credentials are
+  named in the review, and `--drop-secret KEY` leaves keys out. (docs/environments.md)
+* **Standby promotion is journaled and resumable (R7-7).** After a promotion the warm timer could start a second
+  PostgreSQL on the promoted data; promote now turns it off, holds its lock, and warm refuses. A promotion that
+  stops half way resumes from the first step not done; a database counts as promoted only when it says so.
+  (docs/standby.md)
+* **Canary statistics measured.** `tools/bench/canary_sim.py` simulates canaries through the real test: false
+  alarms stay under 1 % despite the repeated looks, so the test is unchanged; results in docs/canary.md.
+* **Release gate.** The differential signature tests are required (a missing reference implementation fails).
+
+## 0.19.0
 
 An adversarial review of the trusted core (docs/threat-model.md, Review #6). Upgrading servers: run
 `pctl docker-guard check` first; it lists any existing container the stricter guard would refuse.

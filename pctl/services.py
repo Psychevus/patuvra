@@ -300,16 +300,97 @@ def secret_dir(ctx) -> Path:
     return Path(ctx.p["age_identity"]).parent.parent / "services"      # /etc/paas/services
 
 
+# A service record lives in the state tree, which the broker may write, and root turns it into `docker run` arguments
+# (boot, start, resize, drills). What can be derived from the name is derived and compared, the image must be the
+# engine's own repository pinned by digest, and the address must sit in the platform's service range: a record changed
+# outside pctl is refused instead of run (Review #7, R7-3). `pctl service check` lists what a server would refuse.
+IMAGE_REPOS = {"postgres": "docker.io/library/postgres", "valkey": "docker.io/valkey/valkey",
+               "supabase": "docker.io/supabase/postgres"}
+IMAGE_RE = re.compile(r"^(?P<repo>[a-z0-9./-]+):[A-Za-z0-9._-]{1,64}@sha256:[0-9a-f]{64}$")
+REFUSED: dict[str, list[str]] = {}          # name -> problems, for Doctor (filled by all_services)
+
+
+def record_problems(svc, name: str) -> list[str]:
+    """What is wrong with a service record as root would run it (empty: nothing)."""
+    import ipaddress
+    if not isinstance(svc, dict):
+        return ["the record is not an object"]
+    out = []
+    if svc.get("name") != name or not NAME_RE.match(str(name)):
+        out.append(f"its name {svc.get('name')!r} is not the directory's {name!r}")
+        return out
+    kind = svc.get("kind")
+    if kind not in CATALOG:
+        return [f"unknown kind {kind!r}"]
+    for key, want in (("container", container(name)), ("volume", _volume(name)), ("network", f"paas-svc-{name}")):
+        if svc.get(key) != want:
+            out.append(f"{key} is {svc.get(key)!r}, not {want!r}")
+    m = IMAGE_RE.match(str(svc.get("image", "")))
+    if not m or m.group("repo") != IMAGE_REPOS[kind]:
+        out.append(f"image {svc.get('image')!r} is not {IMAGE_REPOS[kind]} pinned by digest")
+    try:
+        net = ipaddress.ip_network(str(svc.get("subnet")))
+        if not net.subnet_of(ipaddress.ip_network(f"{SUBNET_BASE}.0.0/16")) or net.prefixlen != 24 or \
+                ipaddress.ip_address(str(svc.get("ip"))) not in net:
+            raise ValueError
+    except ValueError:
+        out.append(f"address {svc.get('ip')!r} is not inside its subnet {svc.get('subnet')!r}, a /24 of {SUBNET_BASE}.0.0/16")
+    if not isinstance(svc.get("cpus"), (int, float)) or not 0 < float(svc["cpus"]) <= 256:
+        out.append(f"cpus {svc.get('cpus')!r} is not a number of CPUs")
+    if not re.fullmatch(r"[0-9]{1,6}[kmg]?", str(svc.get("memory", "")).lower()):
+        out.append(f"memory {svc.get('memory')!r} is not a size")
+    if kind == "supabase":
+        import supabase as _sb
+        comps = svc.get("components")
+        if not isinstance(comps, list) or not set(comps) <= set(_sb.ORDER):
+            out.append(f"components {comps!r} are not Supabase components")
+    return out
+
+
+def _read(f: Path, name: str) -> dict:
+    svc = json.loads(f.read_text())
+    bad = record_problems(svc, name)
+    if bad:
+        REFUSED[name] = bad
+        raise ServiceError(f"service {name}: its record was changed outside pctl, refusing to use it: " + "; ".join(bad))
+    REFUSED.pop(name, None)
+    return svc
+
+
 def load(ctx, name: str) -> dict | None:
+    if not NAME_RE.match(name or ""):
+        return None
     p = state_dir(ctx) / name / "service.json"
-    return json.loads(p.read_text()) if p.exists() else None
+    return _read(p, name) if p.exists() else None
 
 
 def all_services(ctx) -> list[dict]:
     d = state_dir(ctx)
+    out = []
     # pathlib's glob DOES match hidden directories: retired services (.retired-*) must not count anywhere
-    return [json.loads(f.read_text()) for f in sorted(d.glob("*/service.json"))
-            if not f.parent.name.startswith(".")] if d.is_dir() else []
+    for f in sorted(d.glob("*/service.json")) if d.is_dir() else []:
+        if f.parent.name.startswith("."):
+            continue
+        try:
+            out.append(_read(f, f.parent.name))
+        except (ServiceError, ValueError, OSError):
+            REFUSED.setdefault(f.parent.name, ["unreadable record"])
+    return out
+
+
+def check_records(ctx) -> dict:
+    """`pctl service check`: every service record and what 0.20's checks would refuse in it (read-only)."""
+    d = state_dir(ctx)
+    rows = []
+    for f in sorted(d.glob("*/service.json")) if d.is_dir() else []:
+        if f.parent.name.startswith("."):
+            continue
+        try:
+            bad = record_problems(json.loads(f.read_text()), f.parent.name)
+        except (ValueError, OSError) as e:
+            bad = [f"unreadable: {e}"]
+        rows.append({"service": f.parent.name, "refused": bad})
+    return {"checked": len(rows), "refused": [r for r in rows if r["refused"]]}
 
 
 def _seal(p, ctx, path: Path, value: str) -> None:

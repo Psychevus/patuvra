@@ -141,6 +141,11 @@ def main() -> int:
     try:
         # ---------------------------------------------------------------- the primary: a service with PITR, a volume
         cat = svc.CATALOG["postgres"]
+        # a pinned record is required (0.20, R7-3); this test pulls through a mirror, so the record names the mirror's
+        # repository: a fixture choice, the production rule (docker.io only) is unit-tested in test_review7
+        digest = sh("docker", "image", "inspect", a.image, "--format", "{{index .RepoDigests 0}}").stdout.strip()
+        svc.IMAGE_REPOS["postgres"] = digest.split("@")[0]
+        a.image = f"{a.image}@{digest.split('@')[1]}" if "@" not in a.image else a.image
         rec = {"name": NAME, "kind": "postgres", "image": a.image, "version": cat["version"], "major": cat["major"],
                "memory": "256m", "cpus": 1.0, "network": f"paas-svc-{NAME}", "subnet": "172.30.202.0/24", "ip": "172.30.202.10",
                "volume": f"paas-svc-{NAME}-data", "container": svc.container(NAME), "protected": True, "created": pctl.iso(),
@@ -262,8 +267,27 @@ def main() -> int:
                     break
                 time.sleep(1)
             (tmp / "standby-etc").mkdir()
-            pr = sb.promote(svc, pctl, stby, "PROMOTE", force=True, incoming=incoming, etc=tmp / "standby-etc", start=False,
-                            authorized=tmp / "sshd" / "authorized_keys", probe=lambda h, path: None)
+            real_copy, cut = sb._copy_tree, []
+
+            def copy_cut_once(p_, src, dst):                # the promotion is cut off half way (R7-7)
+                if src.endswith("/state") and not cut:
+                    cut.append(src)
+                    raise pctl.PctlError("rsync: connection unexpectedly closed (injected)")
+                return real_copy(p_, src, dst)
+            sb._copy_tree = copy_cut_once
+            try:
+                first = None
+                try:
+                    sb.promote(svc, pctl, stby, "PROMOTE", force=True, incoming=incoming, etc=tmp / "standby-etc",
+                               start=False, authorized=tmp / "sshd" / "authorized_keys", probe=lambda h, path: None)
+                except sb.StandbyError as e:
+                    first = str(e)
+                rewarm = sb.warm(svc, pctl, stby, incoming=incoming)
+                engine = sh("docker", "ps", "-aq", "-f", f"name=^{sb.warm_name(NAME)}$").stdout.strip()
+                pr = sb.promote(svc, pctl, stby, "PROMOTE", incoming=incoming, etc=tmp / "standby-etc", start=False,
+                                authorized=tmp / "sshd" / "authorized_keys", probe=lambda h, path: None)
+            finally:
+                sb._copy_tree = real_copy
             started = svc.start(pctl, stby, NAME, wait=120)
             final = X("SELECT count(*), max(total) FROM orders", db="shop_production").strip()
             X('SET ROLE "shop_production"; INSERT INTO orders (total) VALUES (1000);', db="shop_production")
@@ -271,13 +295,16 @@ def main() -> int:
             link = sh("docker", "run", "--rm", "--network", "none", "-v", f"{VOL}:/v:ro", a.busybox, "sh", "-c",
                       "readlink /v/current; cat /v/current; stat -c %u /v/img/logo.svg").stdout.split()
             marker = (tmp / "standby-etc" / "platform-marker").read_text().strip()
+        check("resume", bool(first) and "stopped at state" in first and "_promotion" in rewarm and not engine
+              and pr["resumed"] and pr["generation"] == 1 and sb.promotion(incoming)["status"] == "done",
+              first=first, rewarm=rewarm, engine=engine)
         check("promote", final == "421\t999" and after == "422" and link == ["img/logo.svg", "logo", "10001"] and
               marker == "from the primary" and started.get("name") == NAME,
               steps=pr["steps"], rows=final, link=link)
         shipped = sb.ship(pctl, prim, force=True)            # the old primary comes back and ships again
         fs = sb.primary_status(pctl, prim)["findings"]
         check("fence", "paas-standby" not in (tmp / "sshd" / "authorized_keys").read_text() and not shipped["heartbeat"]
-              and any(f["severity"] == "critical" for f in fs) and "revoked" in " ".join(pr["steps"]),
+              and any(f["severity"] == "critical" for f in fs) and "revoke" in pr["done"],
               findings=[f["title"] for f in fs][:2])
     finally:
         daemon.terminate()
