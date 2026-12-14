@@ -1,0 +1,12 @@
+{"check": "on", "ok": true, "base": "20261214T211339Z"}
+{"check": "archiving", "ok": true, "archiver": {"archived": 4, "last_archived": "000000010000000000000003", "last_archived_time": "2026-12-14T21:13:46.915571+00:00", "failed": 0, "last_failed": null, "last_failed_time": null}, "segments": 3}
+{"check": "past", "ok": true, "recovered": {"shop_production": {"tables": 1, "rows": 100}}, "replayed": "2026-12-14T21:13:40Z", "seconds": 1.0, "live_rows": "0"}
+{"check": "beside", "ok": true, "into": "shop_production_at_20261214t2113", "rows": "250\t31375"}
+{"check": "replace", "ok": true, "kept": "shop_production_before_20261214t2113", "app": "265\nINSERT 0 1"}
+{"check": "cut-off", "ok": true, "while_cut": "ort 5432 failed: FATAL:  permission denied for database \"shop_production\"\nDETAIL:  User does not have CONNECT privilege.", "resumed": [{"service": "pitre2e", "database": "shop_production", "result": "undone"}], "rows": "251", "left": ""}
+{"check": "unsettled-holds", "ok": true, "held": "pitre2e: an earlier replace of shop_production is unsettled (after 'none' the catalog shows {\"shop_production\": {\"conn\": true, \"owner\": \"shop_production\"}}); no", "rows": "251", "journal_kept": true}
+{"check": "refusals", "ok": true, "got": ["--to 2026-12-14T22:13:57Z is in the future", "no base backup finished before 2020-01-01T00:00:00Z; the earliest point is 2026-", "--to: give the time zone too (Z for UTC, or +03:30); a bare time would be guesse", "--replace: type the database name to confirm (--confirm shop_production)"]}
+{"check": "status", "ok": true, "window": {"from": "2026-12-14T21:13:40Z", "to": "2026-12-14T21:13:46Z", "bases": 1, "segments": 3, "bytes": 54647251}, "findings": []}
+{"check": "prune", "ok": true, "maintain": {"base": null, "bases_removed": [], "segments_removed": 0}}
+{"check": "drop", "ok": true}
+{"passed": 11, "failed": []}

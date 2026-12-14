@@ -333,10 +333,16 @@ def _pick_base(bs: list[dict], target: dt.datetime) -> dict:
 
 def restore(svcmod, p, ctx, name: str, to: str, database: str | None = None, replace: bool = False,
             confirm: str = "", keep: bool = False, who: str = "cli", timeout: int = 3 * 3600) -> dict:
-    left = [r for r in resume(svcmod, p, ctx, name) if r["result"] == "pending"]
-    if left:
-        raise PitrError(f"{name}: an earlier replace of {left[0]['database']} is still cut off ({left[0]['error']}); "
-                        f"pctl service pitr {name} resume")
+    left = [r for r in resume(svcmod, p, ctx, name) if r["result"] in ("pending", "unsettled")]
+    if left and database is not None:
+        # R8-6: 0.20 stopped only for a "pending" journal; an "unsettled" one (the catalog contradicts it, a person has
+        # to look) let a new --replace run and write its own journal over it, losing the only record of where the
+        # app's data went. Nothing is copied into the live service until every journal of it is settled.
+        r = left[0]
+        raise PitrError(f"{name}: an earlier replace of {r['database']} is {r['result']} "
+                        f"({r.get('error') or r.get('why') or 'see status'}); nothing is copied back until it is "
+                        f"settled: pctl service pitr {name} status, then resume (or resume --discard-journal after "
+                        "checking the databases by hand)")
     svc = svcmod.load(ctx, name)
     if not svc or not on(svc):
         raise PitrError(f"{name}: point-in-time recovery is not on")
@@ -443,8 +449,8 @@ def _copy_back(svcmod, p, ctx, svc: dict, eng: dict, db: str, replace: bool, sid
     t0 = time.time()
     jpath = journal_path(ctx, svc["name"])
     if replace:            # durable before the first change: a crash from here on is finished or undone (resume())
-        p.write_atomic(jpath, json.dumps({"service": svc["name"], "db": db, "old": old, "role": role, "phase": "started",
-                                          "ts": p.iso()}))
+        _create_journal(p, jpath, {"service": svc["name"], "db": db, "old": old, "role": role, "phase": "started",
+                                   "ts": p.iso()})
         X(f"ALTER DATABASE {q(db)} WITH ALLOW_CONNECTIONS false;")
         X(f"SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE datname = '{db}' AND pid <> pg_backend_pid();")
         X(f"ALTER DATABASE {q(db)} RENAME TO {q(old)};")
@@ -476,6 +482,24 @@ def _copy_back(svcmod, p, ctx, svc: dict, eng: dict, db: str, replace: bool, sid
                      f"pctl service pitr {svc['name']} drop {old} --confirm {old}") if replace else
                     (f"{new} sits beside {db}; the app still uses {db}. Its role may read it; drop it when done: "
                      f"pctl service pitr {svc['name']} drop {new} --confirm {new}")}
+
+
+def _create_journal(p, jpath, rec: dict) -> None:
+    """A new replace journal, never over an existing one (R8-6): an existing journal is the record of a replace that
+    is not settled, and the only one."""
+    if jpath.exists() or jpath.is_symlink():
+        raise PitrError(f"{jpath} exists: an earlier replace of this service is not settled; nothing was changed")
+    jpath.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(jpath, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(rec))
+        f.flush()
+        os.fsync(f.fileno())
+    dfd = os.open(jpath.parent, os.O_RDONLY)
+    try:
+        os.fsync(dfd)
+    finally:
+        os.close(dfd)
 
 
 def _remember_copy(svcmod, p, ctx, name: str, database: str, of: str, kind: str) -> None:

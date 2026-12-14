@@ -331,7 +331,7 @@ def commit_and_reconcile(pctl, ctx, files: dict, base: tuple[str, str | None], m
         raise SettingsError(f"automatic deploys are paused by the owner: resume them first "
                             f"({PRODUCT['cli']} automation resume reconcile)")
     key, principal = next((s["private_key_on_host"], s["principal"]) for s in go["signers"] if s.get("private_key_on_host"))
-    with tempfile.TemporaryDirectory(prefix="paas-settings-", dir=str(ctx.run) if ctx.run.is_dir() else None) as tmp:
+    with tempfile.TemporaryDirectory(prefix="paas-settings-", dir=__import__("gittrust").tmp_base(ctx)) as tmp:
         wd = Path(tmp) / "state"
         pctl.git(ctx, "clone", "--quiet", "--branch", ctx.p["repo_branch"], ctx.p["repo_url"], str(wd))
         bf = wd / base[0]

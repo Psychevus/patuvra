@@ -272,6 +272,22 @@ class Resume(unittest.TestCase):
         self.p.locked = pitr_locked
         self.assertIn("undone", pitr.watchdog_resume(self.svc, self.p, self.ctx)[0])
 
+    # ---- 0.21 (Review #8, R8-6): no copy-back while a journal is unsettled, no journal over another
+    def test_a_copy_back_is_refused_while_a_journal_is_unsettled(self):
+        self.journal("started")
+        self.dbs = {}                                       # unsettled: neither the database nor its original
+        self.rec["memory"] = "256m"
+        with self.assertRaisesRegex(pitr.PitrError, "unsettled"):
+            pitr.restore(self.svc, self.p, self.ctx, "main", "2026-12-12T13:00:00Z", "shop", True, "shop")
+        rec = json.loads(pitr.journal_path(self.ctx, "main").read_text())
+        self.assertEqual(rec["old"], "shop_before_20261212t1400")      # the record of the first replace is intact
+
+    def test_a_new_journal_never_replaces_one(self):
+        self.journal("started")
+        with self.assertRaisesRegex(pitr.PitrError, "not settled"):
+            pitr._create_journal(self.p, pitr.journal_path(self.ctx, "main"), {"phase": "started"})
+        self.assertEqual(json.loads(pitr.journal_path(self.ctx, "main").read_text())["phase"], "started")
+
 
 import contextlib  # noqa: E402
 

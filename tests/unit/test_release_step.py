@@ -49,11 +49,14 @@ class Deploy(unittest.TestCase):
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     def deploy(self, step_result):
-        def step(p, ctx, spec, rdir, runner=None, on_start=None):
+        def step(p, ctx, spec, rdir, runner=None, on_start=None, on_end=None):
             if on_start:
                 on_start("r1", f"paas-release-shop-production-r1")
             self.order.append("release")
-            return step_result
+            res = {"outcome": "done" if step_result["ok"] else "failed", **step_result}
+            if on_end:
+                on_end(res)
+            return res
         with mock.patch.multiple(pctl, assess_risk=lambda *a: {"level": "low", "score": 0, "reasons": []},
                                  materialize_secrets=lambda *a: [], render_override=lambda *a: {},
                                  persist_release=lambda *a: self.rdir, ensure_network=lambda *a, **k: None,

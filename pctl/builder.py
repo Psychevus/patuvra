@@ -49,6 +49,10 @@ import tarfile
 import time
 from pathlib import Path
 from words import plural
+import safefs
+
+# R8-12: the build tree may be written by the console broker; every write of the worker below it goes through safefs
+_TREES: set[Path] = set()
 
 ROOT = "/var/lib/paas-build"
 UNIT = "paas-build-vm"
@@ -128,6 +132,7 @@ def opt(ctx, key: str) -> int:
 class Paths:
     def __init__(self, ctx):
         r = Path(str(ctx.p.get("build_dir") or ROOT))
+        _TREES.add(Path(os.path.abspath(r)))
         self.root, self.images, self.base, self.base_meta = r, r / "images", r / "base.qcow2", r / "base.json"
         self.ssh, self.cache, self.run, self.queue = r / "ssh", r / "cache", r / "run", r / "queue"
         self.records, self.logs, self.tmp = r / "records", r / "logs", r / "tmp"
@@ -157,11 +162,7 @@ def _read(path: Path, default):
 
 
 def _write(path: Path, data, mode: int = 0o600) -> None:
-    tmp = path.with_name(f".{path.name}.{os.getpid()}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w") as f:
-        f.write(json.dumps(data, indent=1))
-    os.replace(tmp, path)
+    safefs.write_atomic(path, json.dumps(data, indent=1), _TREES, mode=mode)
 
 
 def _docker_direct() -> dict:
@@ -757,7 +758,7 @@ def setup(pctl, ctx, *, refresh: bool = False, log=print, locked: bool = False) 
         raise BuildError(f"{note}/dev/kvm is missing: this host cannot run the build VM (no hardware virtualization)")
     _layout(P)
     kind, key = P.host_key.with_suffix(".pub").read_text().split()[:2]
-    P.known.write_text(f"[127.0.0.1]:{opt(ctx, 'build_vm_ssh_port')} {kind} {key}\n")
+    safefs.write_atomic(P.known, f"[127.0.0.1]:{opt(ctx, 'build_vm_ssh_port')} {kind} {key}\n", _TREES, mode=0o644)
     if P.base.exists() and not refresh:
         return {"base": str(P.base), **_read(P.base_meta, {}), "prepared": False}
     with contextlib.nullcontext(True) if locked else worker_lock(P, wait=True):
@@ -767,11 +768,9 @@ def setup(pctl, ctx, *, refresh: bool = False, log=print, locked: bool = False) 
             f.unlink(missing_ok=True)
         uid, gid = pwd.getpwnam(USER).pw_uid, pwd.getpwnam(USER).pw_gid
         _run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(img), str(prep), "20G"])
-        work = P.tmp / "seed"
-        shutil.rmtree(work, ignore_errors=True)
-        work.mkdir(mode=0o700)
-        (work / "user-data").write_text(user_data(P))
-        (work / "meta-data").write_text("instance-id: paas-build-base\nlocal-hostname: paas-build\n")
+        work = Path(__import__("tempfile").mkdtemp(prefix="paas-build-seed-"))   # root's own, not the build tree
+        safefs.write_atomic(work / "user-data", user_data(P), ())
+        safefs.write_atomic(work / "meta-data", "instance-id: paas-build-base\nlocal-hostname: paas-build\n", ())
         _run(["cloud-localds", str(seed), str(work / "user-data"), str(work / "meta-data")])
         shutil.rmtree(work, ignore_errors=True)         # held the guest's host key
         for f in (prep, seed):
@@ -1046,10 +1045,7 @@ def ctr_ready(ctx, P: Paths, log=None) -> tuple[str, str]:
     P.ctr.mkdir(parents=True, exist_ok=True)
     os.chmod(P.ctr, 0o755)
     if not P.subid.exists() or P.subid.read_text() != CTR_SUBID:
-        tmp = P.ctr / ".subid.tmp"
-        tmp.write_text(CTR_SUBID)
-        os.chmod(tmp, 0o644)
-        os.replace(tmp, P.subid)
+        safefs.write_atomic(P.subid, CTR_SUBID, _TREES, mode=0o644)
     return image, aa
 
 
@@ -1219,7 +1215,7 @@ def import_image(tar: Path, app: str, tag: str, reg, tmpdir: Path) -> tuple[str,
             out = tmpdir / b["digest"][7:]
             h = hashlib.sha256()
             src = tf.extractfile(mem)
-            with out.open("wb") as f:
+            with safefs.fopen(out, "wb", _TREES) as f:
                 while chunk := src.read(4 * 1024 * 1024):
                     h.update(chunk)
                     f.write(chunk)
@@ -1253,7 +1249,7 @@ def source_tar(ctx, app: str, job: dict, dest: Path) -> dict | None:
     no Dockerfile to build (builder auto or recipe), a recipe's files go in under recipe/ and its plan comes back."""
     import autodeploy as ad
     import recipes
-    cache = ad._dir(ctx) / "src" / f"{app}.git"
+    cache = ad.src_cache(ctx, app)
     if not (cache / "HEAD").exists():
         cache.mkdir(parents=True, exist_ok=True)
         ad._git(ctx, "init", "--quiet", "--bare", str(cache))
@@ -1290,10 +1286,12 @@ def source_tar(ctx, app: str, job: dict, dest: Path) -> dict | None:
                                 c.get("recipe") or {})
         except recipes.RecipeError as e:
             raise BuildError(f"no Dockerfile at {df}, and {e}") from e
-    ad._git(ctx, "-C", str(cache), "archive", "--format=tar", "--prefix=src/", "-o", str(dest), job["commit"],
-            timeout=300)
+    with safefs.fopen(dest, "wb", _TREES) as out:     # git's own -o would follow a link the broker left (R8-12)
+        ad._git(ctx, "-C", str(cache), "archive", "--format=tar", "--prefix=src/", job["commit"], timeout=300,
+                out=out)
     if plan:
-        with tarfile.open(dest, "a") as tf:
+        with os.fdopen(safefs.open_file(dest, os.O_RDWR, 0o600, _TREES), "r+b") as fo, \
+                tarfile.open(fileobj=fo, mode="a") as tf:
             for name, text in sorted(plan["files"].items()):
                 data = text.encode()
                 ti = tarfile.TarInfo(f"{RECIPE_DIR}/{name}")
@@ -1342,7 +1340,7 @@ def _vm_build(ctx, P: Paths, job: dict, src: Path, img: Path, log, timeout: int,
     guest(ctx, P, f"cd /work && {build_command(job)}", timeout=timeout, log=log)
     step("build", t, "bringing the image in")
     t = time.time()
-    with img.open("wb") as f:
+    with safefs.fopen(img, "wb", _TREES) as f:
         guest(ctx, P, "cat /work/image.tar", stdout=f, timeout=900, log=log)
     os.chmod(img, 0o600)
 
@@ -1358,7 +1356,8 @@ def _container_build(ctx, P: Paths, job: dict, src: Path, img: Path, log, timeou
         env = ad.build_env_of(ctx, app, {"envs": job["cfg"]["envs"]})["env"]
         log.write(f"build variables: {', '.join(sorted(env)) or 'none'}\n".encode())
         data = dotenv(env).encode()
-        with tarfile.open(src, "a") as tf:
+        with os.fdopen(safefs.open_file(src, os.O_RDWR, 0o600, _TREES), "r+b") as fo, \
+                tarfile.open(fileobj=fo, mode="a") as tf:
             ti = tarfile.TarInfo("buildenv")
             ti.size, ti.mode, ti.mtime = len(data), 0o600, int(time.time())
             tf.addfile(ti, io.BytesIO(data))
@@ -1370,7 +1369,7 @@ def _container_build(ctx, P: Paths, job: dict, src: Path, img: Path, log, timeou
                      stdout=log, log=log, timeout=timeout)
         step("checks", t, "the Dockerfile build")
     t = time.time()
-    with src.open("rb") as f, img.open("wb") as out:
+    with os.fdopen(safefs.open_file(src, os.O_RDONLY, 0, _TREES), "rb") as f, safefs.fopen(img, "wb", _TREES) as out:
         os.chmod(img, 0o600)
         _ctr_run(ctx, P, app, image, aa, ctr_command(job, keep_mb=opt(ctx, "build_cache_keep_gb") * 1024),
                  stdin=f, stdout=out, log=log, timeout=timeout)
@@ -1412,7 +1411,7 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
         if log_print:
             log_print(f"  {name}: {steps[name]}s")
 
-    with logf.open("ab") as log:
+    with safefs.fopen(logf, "ab", _TREES) as log:
         os.chmod(logf, 0o600)
         log.write(f"build of {app} {commit} (tree {job['tree']}) from {job['cfg'].get('repo_name') or job['cfg']['github']}, {rec['at']}"
                   f"{' in a container (build_isolation)' if mode == 'container' else ''}\n".encode())
@@ -1491,14 +1490,14 @@ def _truncate(logf: Path) -> None:
     with contextlib.suppress(OSError):
         if logf.stat().st_size > LOG_MAX:
             data = logf.read_bytes()
-            logf.write_bytes(data[:LOG_MAX // 4] + b"\n[... cut ...]\n" + data[-LOG_MAX // 2:])
+            safefs.write_atomic(logf, data[:LOG_MAX // 4] + b"\n[... cut ...]\n" + data[-LOG_MAX // 2:], _TREES)
 
 
 # ----------------------------------------------------------------------------------------------- the worker
 @contextlib.contextmanager
 def worker_lock(P: Paths, wait: bool):
     P.root.mkdir(parents=True, exist_ok=True)
-    with open(P.root / "worker.lock", "w") as lk:
+    with safefs.fopen(P.root / "worker.lock", "w", _TREES) as lk:
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
         except BlockingIOError:
@@ -1580,7 +1579,7 @@ def run_once(pctl, ctx, app: str, cfg: dict, ref: str, log=print) -> dict:
     commit = out.split()[0] if out.strip() else ""
     if not HEX40.match(commit):
         raise BuildError(f"branch {ref} not found in {cfg.get('repo_name') or cfg['github']}")
-    cache = ad._dir(ctx) / "src" / f"{app}.git"
+    cache = ad.src_cache(ctx, app)
     if not (cache / "HEAD").exists():
         cache.mkdir(parents=True, exist_ok=True)
         ad._git(ctx, "init", "--quiet", "--bare", str(cache))
@@ -1612,7 +1611,7 @@ def recipe_for(ctx, app: str, cfg: dict, ref: str | None = None) -> dict:
     commit = out.split()[0] if out.strip() else ""
     if not HEX40.match(commit):
         raise BuildError(f"branch {ref} not found in {cfg.get('repo_name') or cfg['github']}")
-    cache = ad._dir(ctx) / "src" / f"{app}.git"
+    cache = ad.src_cache(ctx, app)
     if not (cache / "HEAD").exists():
         cache.mkdir(parents=True, exist_ok=True)
         ad._git(ctx, "init", "--quiet", "--bare", str(cache))

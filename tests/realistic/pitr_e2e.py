@@ -201,6 +201,27 @@ def main() -> int:
               after.stdout.strip() == rows_before and not left and not pitr.journal_path(ctx, NAME).exists(),
               while_cut=(cut.stdout + cut.stderr).strip()[-120:], resumed=res, rows=after.stdout.strip(), left=left)
 
+        # 0.21 (R8-6): an unsettled journal (the catalog contradicts it: the kept original it names is not there) stops
+        # every copy-back, and a new --replace never writes over it. 0.20 went on and replaced the live database.
+        jp = pitr.journal_path(ctx, NAME)
+        forged = {"service": NAME, "db": "shop_production", "old": "shop_production_before_20261212t1400",
+                  "role": "shop_production", "phase": "restored", "ts": "2026-12-12T14:00:00Z"}
+        jp.parent.mkdir(parents=True, exist_ok=True)
+        jp.write_text(json.dumps(forged))
+        held = None
+        try:
+            pitr.restore(svc, pctl, ctx, NAME, pitr.iso(t_a), database="shop_production", replace=True,
+                         confirm="shop_production", who="e2e")
+        except pitr.PitrError as e:
+            held = str(e)
+        still = sh("docker", "exec", "-e", "PGPASSWORD=pw", rec["container"], "psql", "-h", "127.0.0.1", "-U",
+                   "shop_production", "-d", "shop_production", "-Atc", "SELECT count(*) FROM orders").stdout.strip()
+        kept = json.loads(jp.read_text())
+        check("unsettled-holds", bool(held) and "unsettled" in held and still == rows_before and
+              kept.get("old") == forged["old"] and kept.get("unsettled"), held=(held or "")[:160], rows=still,
+              journal_kept=kept.get("old") == forged["old"])
+        pitr.resume(svc, pctl, ctx, NAME, discard=True)       # a person looked: retired, its record kept
+
         refusals = []
         for kw in ({"to": pitr.iso(dt.datetime.now(dt.timezone.utc) + dt.timedelta(hours=1))},
                    {"to": "2020-01-01T00:00:00Z"}, {"to": "2026-12-11T20:15:00"},

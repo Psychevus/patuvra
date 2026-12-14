@@ -218,6 +218,17 @@ def _dir(ctx) -> Path:
     return d
 
 
+def src_cache(ctx, app: str) -> Path:
+    """An app's bare source cache: root's below its own git home, never in a tree the broker writes (R8-11)."""
+    import gittrust
+    if not gittrust.sandboxed():
+        try:
+            gittrust.ensure_home(ctx)
+        except gittrust.GitTrustError as e:
+            raise AutodeployError(str(e)) from e
+    return gittrust.src_cache(ctx, app)
+
+
 def load_record(ctx, app: str) -> dict:
     with contextlib.suppress(OSError, ValueError):
         return json.loads((_dir(ctx) / f"{app}.json").read_text())
@@ -265,7 +276,7 @@ def _git_env(ctx, remote: dict | None = None) -> dict:
             "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_SSH_COMMAND": ssh}
 
 
-def _git(ctx, *args: str, timeout: int = 120, remote: dict | None = None) -> str:
+def _git(ctx, *args: str, timeout: int = 120, remote: dict | None = None, out=None) -> str:
     """git, hardened. `remote` (cfg["git"]) when the command talks to the app's repository: its deploy key and host
     key are checked first, and a failure is said as what to do."""
     import gitrepo
@@ -280,7 +291,18 @@ def _git(ctx, *args: str, timeout: int = 120, remote: dict | None = None) -> str
         if not gitrepo.key_path(ctx, remote["app"]).exists():
             raise AutodeployError(f"{remote['app']} has no deploy key yet: pctl repo key {remote['app']} makes it, "
                                   f"then add it to {remote.get('name') or 'the repository'} as a read-only deploy key")
-    p = subprocess.run(base + list(args), env=_git_env(ctx, remote), capture_output=True, text=True, timeout=timeout)
+    import gittrust
+    try:
+        gittrust.check(ctx, args)
+    except gittrust.GitTrustError as e:
+        raise AutodeployError(str(e)) from e
+    if out is not None:                                 # stdout straight into a file root opened (git archive)
+        p = subprocess.run(base + list(args), env=_git_env(ctx, remote), stdout=out, stderr=subprocess.PIPE,
+                           text=True, timeout=timeout)
+        p.stdout = ""
+    else:
+        p = subprocess.run(base + list(args), env=_git_env(ctx, remote), capture_output=True, text=True,
+                           timeout=timeout)
     if p.returncode != 0:
         verb = args[2] if args[0] == "-C" else args[0]
         err = (p.stderr or p.stdout).strip()
@@ -298,7 +320,7 @@ def branch_head(ctx, cfg: dict) -> str:
 
 def tree_of(ctx, app: str, cfg: dict, commit: str) -> tuple[str, str]:
     """(tree id, subject) of the branch head, from a shallow fetch into a private cache."""
-    cache = _dir(ctx) / "src" / f"{app}.git"
+    cache = src_cache(ctx, app)
     if not (cache / "HEAD").exists():
         cache.mkdir(parents=True, exist_ok=True)
         _git(ctx, "init", "--quiet", "--bare", str(cache))
@@ -385,7 +407,7 @@ def bring_in(ctx, app: str, cfg: dict, digest: str, tree: str, creds: dict | Non
     """Pull image@digest from GHCR, check platform and labels, copy it into the local registry.
     Returns (local reference pinned by digest, commit the image names)."""
     remote = f"{cfg['image']}@{digest}"
-    base = ctx.run if ctx.run.is_dir() else None
+    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root (R8-11)
     tmp = Path(tempfile.mkdtemp(prefix="paas-autodeploy-", dir=str(base) if base else None))
     try:
         os.chmod(tmp, 0o700)
@@ -620,7 +642,7 @@ def commit_state(pctl, ctx, app: str, service: str, ref: str, message: str, also
     """Record the new image in the state repository: a signed commit, pushed (never forced).
     Returns None when the state already names this image."""
     branch = ctx.p["repo_branch"]
-    base = ctx.run if ctx.run.is_dir() else None
+    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root (R8-11)
     with tempfile.TemporaryDirectory(prefix="paas-autodeploy-state-", dir=str(base) if base else None) as tmp:
         wd = Path(tmp) / "state"
         pctl.git(ctx, "clone", "--quiet", "--branch", branch, ctx.p["repo_url"], str(wd))
@@ -833,7 +855,7 @@ def open_pulls(refs: dict[str, str]) -> dict[int, str]:
 
 def pull_head(ctx, app: str, cfg: dict, n: int, commit: str) -> tuple[str, str, int]:
     """(tree id, subject, commit time) of a pull request's head, from a shallow fetch into the app's private cache."""
-    cache = _dir(ctx) / "src" / f"{app}.git"
+    cache = src_cache(ctx, app)
     if not (cache / "HEAD").exists():
         cache.mkdir(parents=True, exist_ok=True)
         _git(ctx, "init", "--quiet", "--bare", str(cache))
@@ -865,7 +887,7 @@ def commit_files(pctl, ctx, files: dict[str, str | None], message: str) -> str |
     """Write (text) or remove (None) files of the state repository in one signed commit, pushed (never forced).
     None when the repository already has exactly these files."""
     branch = ctx.p["repo_branch"]
-    base = ctx.run if ctx.run.is_dir() else None
+    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root (R8-11)
     with tempfile.TemporaryDirectory(prefix="paas-autodeploy-state-", dir=str(base) if base else None) as tmp:
         wd = Path(tmp) / "state"
         pctl.git(ctx, "clone", "--quiet", "--branch", branch, ctx.p["repo_url"], str(wd))

@@ -7,6 +7,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -145,12 +146,25 @@ class FakeP:
         if self.fail_on and self.fail_on(argv):
             self.fail_on = None
             raise pctl.PctlError("rsync: connection unexpectedly closed")
-        rc = 0
+        rc, out = 0, ""
         if argv[:2] == ["docker", "rm"]:
             self.containers.discard(argv[-1])
         if argv[:2] == ["docker", "inspect"]:
             rc = 0 if argv[-1] in self.containers else 1
-        return type("R", (), {"returncode": rc, "stdout": "", "stderr": ""})()
+            out = "true" if rc == 0 and "-f" in argv else ""
+        if argv[:3] == ["docker", "ps", "-a"]:
+            vol = next((a.split("=", 1)[1] for a in argv if a.startswith("volume=")), "")
+            out = "\n".join(self.volume_users.get(vol, []))
+        if argv[:3] == ["docker", "run", "-d"] and not self.start_fails:
+            self.containers.add(argv[argv.index("--name") + 1])
+        return type("R", (), {"returncode": rc, "stdout": out, "stderr": ""})()
+
+    volume_users: dict = {}
+    start_fails = False
+
+    @staticmethod
+    def parse_size(v):
+        return pctl.parse_size(v)
 
 
 class FakeSvc:
@@ -169,6 +183,14 @@ class FakeSvc:
 
     def all_services(self, ctx):
         return []
+
+    @staticmethod
+    def pg_settings(mb, planner=None):
+        return {"shared_buffers": f"{mb // 4}MB"}
+
+    @staticmethod
+    def mb(p, v):
+        return pctl.parse_size(v) // 2**20
 
 
 class Ctx:
@@ -192,15 +214,16 @@ class ResumablePromote(unittest.TestCase):
         for name in ("main", "shop"):
             d = self.inc / "state" / "services" / name
             d.mkdir(parents=True)
-            (d / "service.json").write_text(json.dumps({"name": name, "kind": "postgres", "pitr": {"on": True}}))
+            (d / "service.json").write_text(json.dumps({"name": name, "kind": "postgres", "pitr": {"on": True},
+                                                        "memory": "256m", "image": "postgres@sha256:" + "1" * 64}))
         (self.inc / "etc").mkdir()
         self.ak = self.t / "authorized_keys"
         self.ak.write_text("ssh-ed25519 AAAA mine\nrestrict ssh-ed25519 BBBB paas-standby\n")
         self.ctx = Ctx(self.t / "state")
 
-    def go(self, p, svc, **kw):
-        return sb.promote(svc, p, self.ctx, "PROMOTE", incoming=self.inc, etc=self.t / "etc", start=False, probe=False,
-                          authorized=self.ak, **kw)
+    def go(self, p, svc, start_override=False, **kw):
+        return sb.promote(svc, p, self.ctx, "PROMOTE", incoming=self.inc, etc=self.t / "etc", start=start_override,
+                          probe=False, authorized=self.ak, **kw)
 
     def test_an_interrupted_promotion_resumes_where_it_stopped(self):
         p = FakeP(fail_on=lambda a: a[0] == "rsync" and str(self.inc / "state") in " ".join(a))
@@ -222,7 +245,10 @@ class ResumablePromote(unittest.TestCase):
         self.assertFalse([c for c in p.calls if "pg_promote" in " ".join(c)])
         self.assertFalse([c for c in p.calls if c[0] == "rsync" and f"{self.t / 'etc'}/" == c[-2]])   # own copy kept once
         self.assertEqual(sb.promotion(self.inc)["keep"], keep)
-        self.assertEqual(sb.promotion(self.inc)["status"], "done")
+        self.assertEqual(sb.promotion(self.inc)["status"], "data-promoted")     # start=False: nothing was booted (R8-8)
+        p.boot = lambda ctx: {"started": ["shop/production"], "failed": [], "recovered": []}
+        r = self.go(p, svc, start_override=True)
+        self.assertEqual((r["promoted"], sb.promotion(self.inc)["status"]), ("complete", "done"))
         with self.assertRaisesRegex(sb.StandbyError, "was promoted at"):
             self.go(p, svc)
 
@@ -248,8 +274,74 @@ class ResumablePromote(unittest.TestCase):
              "keep": None}
         sb.journal_path(self.inc).write_text(json.dumps(j))
         p.containers.discard(sb.warm_name("main"))
-        with self.assertRaisesRegex(sb.StandbyError, "never confirmed"):
+        p.start_fails = True                                  # it cannot be brought back either
+        with mock.patch.object(sb, "ENGINE_WAIT", 0):
+            with self.assertRaisesRegex(sb.StandbyError, "never confirmed.*run promote again"):
+                self.go(p, svc)
+        self.assertNotIn("db:main", sb.promotion(self.inc)["done"])
+
+    # ---- 0.21 (Review #8)
+    def test_a_vanished_engine_is_started_again_by_promote_not_by_warm(self):
+        """R8-7: 0.20 told the operator to run `pctl standby warm`, which refuses once a promotion exists."""
+        p = FakeP()
+        svc = FakeSvc(p, ["main", "shop"])
+        sb.journal_path(self.inc).write_text(json.dumps({"status": "running", "generation": 1, "started": "x",
+                                                          "services": ["main", "shop"], "done": ["revoke"], "keep": None}))
+        p.containers.discard(sb.warm_name("main"))
+        self.assertEqual(sb.warm(svc, p, self.ctx, incoming=self.inc)["_promotion"]["state"], "refused")
+        r = self.go(p, svc)
+        self.assertIn("db:main", r["done"])
+        started = [c for c in p.calls if c[:3] == ["docker", "run", "-d"] and sb.warm_name("main") in c]
+        self.assertEqual(len(started), 1)
+        checked = [c for c in p.calls if c[:3] == ["docker", "ps", "-a"] and "volume=paas-svc-main-data" in c]
+        self.assertTrue(checked)                              # exclusivity was checked before it started (R8-9)
+
+    def test_no_second_engine_on_a_data_volume(self):
+        """R8-9: before any engine starts on a standby, nothing else may mount its data volume."""
+        p = FakeP()
+        p.volume_users = {"paas-svc-main-data": ["paas-svc-main"]}          # e.g. the service started by hand
+        svc = FakeSvc(p, ["main"])
+        with self.assertRaisesRegex(sb.StandbyError, "mounted by paas-svc-main"):
+            sb.start_recovering_engine(svc, p, {"name": "main", "memory": "256m", "image": "postgres@sha256:" + "1" * 64})
+        self.assertFalse([c for c in p.calls if c[:3] == ["docker", "run", "-d"]])
+
+    def test_a_promotion_with_failing_apps_is_not_complete(self):
+        """R8-8: 0.20 returned promoted: True and wrote done while every app failed to boot."""
+        p = FakeP()
+        svc = FakeSvc(p, ["main", "shop"])
+        p.boot = lambda ctx: {"started": [], "failed": ["shop/production: image missing"], "recovered": []}
+        r = self.go(p, svc, start_override=True)
+        self.assertEqual((r["promoted"], r["complete"]), ("data", False))
+        self.assertEqual(r["ready"]["data"], True)
+        self.assertFalse(r["ready"]["applications"])
+        self.assertTrue(r["ready"]["external"].startswith("unverified"))
+        self.assertEqual(sb.promotion(self.inc)["status"], "data-promoted")
+        self.assertIn("standby.promotion_incomplete", [k for k, _ in self.ctx.events])
+        p.boot = lambda ctx: {"started": ["shop/production"], "failed": [], "recovered": []}
+        r = self.go(p, svc, start_override=True)                         # resumes at the boot, moves no data again
+        self.assertEqual(r["promoted"], "complete")
+        self.assertTrue(r["resumed"])
+
+    def test_a_fence_command_runs_before_anything_moves_and_a_failure_stops_it(self):
+        """R8-10: with a fence command stored, promote stops the old primary through it first."""
+        etc = self.t / "etc"
+        etc.mkdir(exist_ok=True)
+        flag = self.t / "fenced"
+        script = self.t / "fence.sh"
+        script.write_text(f"#!/bin/sh\ntest -e {self.t}/allow || exit 7\ntouch {flag}\n")
+        script.chmod(0o755)
+        (etc / "standby-fence.json").write_text(json.dumps({"command": [str(script)]}))
+        p = FakeP()
+        svc = FakeSvc(p, ["main", "shop"])
+        with self.assertRaisesRegex(sb.StandbyError, "exited 7.*nothing was moved"):
             self.go(p, svc)
+        self.assertEqual(sb.promotion(self.inc)["done"], [])                  # not even the key revoked
+        self.assertIn("paas-standby", self.ak.read_text())
+        (self.t / "allow").write_text("")
+        r = self.go(p, svc)
+        self.assertTrue(flag.exists())
+        self.assertEqual(r["done"][0], "fence")
+        self.assertEqual(r["fencing"], "stonith")
 
     def test_an_unreadable_journal_stops_everything(self):
         sb.journal_path(self.inc).write_text("{")

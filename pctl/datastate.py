@@ -77,13 +77,24 @@ def measure_db(q, schema_sql: str) -> dict:
 
 
 def measure(p, ctx, spec: dict) -> dict | None:
-    """{binding: state} for every PostgreSQL binding of a release; None when it has none. Never raises."""
+    """{binding: state} for every PostgreSQL binding of a release; None when it has no binding at all. Never raises.
+
+    A binding whose service cannot be found or read is recorded as unknown, never left out (Review #8 R8-5): 0.20
+    skipped it, so a release whose only database service had been removed, renamed or refused looked like a release
+    with no database, and a rollback onto it went ahead as "nothing to compare". A binding to a kind without a schema
+    (Valkey) is recorded as such and not compared."""
     import services as svcs
     out = {}
     for name, b in sorted(((spec.get("meta") or {}).get("bindings") or {}).items()):
+        b = b if isinstance(b, dict) else {}
         try:
-            svc = svcs.load(ctx, b["service"])
-            if not svc or svc.get("kind") not in ("postgres", "supabase"):
+            svc = svcs.load(ctx, b.get("service") or "")
+            if not svc:
+                out[name] = {"service": b.get("service"), "database": b.get("database"),
+                             "unknown": f"service {b.get('service')!r} is not on this server"}
+                continue
+            if svc.get("kind") not in ("postgres", "supabase"):
+                out[name] = {"service": svc["name"], "kind": svc.get("kind"), "schemaless": True}
                 continue
             db = "postgres" if svc["kind"] == "supabase" else b["database"]
             q = lambda sql, _svc=svc, _db=db: svcs._exec(p, _svc, sql, db=_db, timeout=20).strip()
@@ -103,17 +114,26 @@ def recorded(history: list[dict], release: str) -> dict | None:
 
 def compare(then: dict | None, now: dict | None) -> dict:
     """{'state': 'same' | 'changed' | 'unknown' | 'none', 'changes': [plain sentences]}."""
-    if not now:
-        return {"state": "none", "changes": []}           # no PostgreSQL binding: nothing to compare
+    def schema(d):
+        return {k: v for k, v in (d or {}).items() if isinstance(v, dict) and not v.get("schemaless")}
+    now_s, then_s = schema(now), schema(then)
+    if not now_s and not then_s:
+        return {"state": "none", "changes": []}           # no PostgreSQL binding then or now: nothing to compare
     if then is None:
         return {"state": "unknown", "changes": ["no schema was recorded when this release ran (before 0.17, or not measured)"]}
     changes, unknown = [], False
-    for name, cur in now.items():
-        old = then.get(name)
+    for name in sorted(set(then_s) - set(now_s)):          # R8-5: a database it ran with that cannot be seen now
+        was = then_s[name]
+        unknown = True
+        changes.append(f"{name} ({was.get('service')}/{was.get('database')}): it ran with this database, which cannot "
+                       "be measured now (binding or service removed, renamed or unreadable)")
+    for name, cur in now_s.items():
+        old = then_s.get(name)
         where = f"{name} ({cur.get('service')}/{cur.get('database')})"
         if not old or "unknown" in old or "unknown" in cur:
             unknown = True
-            changes.append(f"{where}: not measured " + ("then" if not old or "unknown" in old else "now"))
+            changes.append(f"{where}: not measured " + ("then" if not old or "unknown" in old else
+                                                        f"now ({cur['unknown']})"))
             continue
         if old["schema"] != cur["schema"]:
             diff = sorted(k for k in set(old.get("sections") or {}) | set(cur.get("sections") or {})

@@ -1,0 +1,7 @@
+{"check": "split", "ok": true, "canary_pct": 10.0, "counts": {"000000000000000000000000000000000000000000000000000000000000000a": 360, "000000000000000000000000000000000000000000000000000000000000000b": 40}}
+{"check": "label", "ok": true, "mislabelled": 0}
+{"check": "sticky", "ok": true}
+{"check": "optin", "ok": true}
+{"check": "step", "ok": true, "canary_pct": 50.0}
+{"check": "healthy", "ok": true, "verdict": {"verdict": "ok", "reason": "error rate and p95 within thresholds"}, "requests": {"a": 770, "b": 260}}
+{"check": "regress", "ok": true, "verdict": {"verdict": "regression", "reason": "5xx rate 100.0% (150 of 150) vs 0.0%: p = 7.6e-283 that the previous release's rate explains it"}}

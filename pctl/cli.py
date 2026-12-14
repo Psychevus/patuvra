@@ -670,8 +670,12 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--out", required=True); p.add_argument("--scope", required=True, help="<app>/<env> the file is bound to")
     p = cmd("init"); p.add_argument("path", type=Path); p.add_argument("--name", required=True); p.add_argument("--write", action="store_true")
     p = cmd("standby"); p.add_argument("action", nargs="?", default="status",
-                                        choices=["status", "pair", "accept", "ship", "warm", "promote"])
-    p.add_argument("host", nargs="?", help="pair: the standby's host name or address")
+                                        choices=["status", "pair", "accept", "ship", "warm", "promote", "lease",
+                                                 "fence-command", "unfence"])
+    p.add_argument("host", nargs="?", help="pair: the standby's host name or address; lease: SECONDS or off")
+    p.add_argument("--run", nargs="+", metavar="ARG", help="fence-command: the command (absolute path, then its arguments) "
+                   "that stops the old primary (a provider API call); `--run off` removes it")
+    p.add_argument("--check", nargs="+", metavar="ARG", help="fence-command: a second command that confirms the fence held")
     p.add_argument("--port", type=int, default=22, help="pair: the standby's SSH port")
     p.add_argument("--primary-key", help="accept: the public key `pctl standby pair` printed on the primary")
     p.add_argument("--from", dest="from_addr", help="accept: the primary's address (only it may write here)")
@@ -1535,6 +1539,25 @@ def main(argv: list[str] | None = None) -> int:
                         r = sb.ship(pctl, ctx, force=args.force)
                     emit(r, f"shipped {', '.join(r['shipped']) or 'nothing due'}" + (f"; FAILED {', '.join(r['failed'])}" if r["failed"] else "")
                          + ("" if r["heartbeat"] else "; heartbeat FAILED"))
+                elif a in ("lease", "fence-command", "unfence"):
+                    import fencing
+                    try:
+                        if a == "lease":
+                            v = (args.host or "").strip()
+                            if not (v == "off" or v.isdigit()):
+                                raise pctl.PctlError("usage: pctl standby lease SECONDS|off (on the primary)")
+                            r = fencing.set_lease(pctl, ctx, None if v == "off" else int(v))
+                            emit(r, f"lease: {r['lease_seconds'] or 'off'} ({r['note']})")
+                        elif a == "fence-command":
+                            run_ = [] if (args.run or []) == ["off"] else list(args.run or [])
+                            r = fencing.set_fence_command(pctl, ctx, run_, args.check)
+                            emit(r, "fence command: " + (" ".join(r["fence"]["command"]) if r["fence"] else "none"))
+                        else:
+                            with pctl.locked(ctx, "standby-ship"):
+                                r = fencing.unfence(pctl, ctx, args.confirm or "")
+                            emit(r, r["note"])
+                    except fencing.FenceError as e:
+                        raise pctl.PctlError(str(e)) from e
                 elif a == "warm":
                     with pctl.locked(ctx, "standby-warm"):
                         r = sb.warm(_svc, pctl, ctx)
@@ -1548,8 +1571,16 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         with pctl.locked(ctx), pctl.locked(ctx, "standby-warm"):   # no replay while it moves
                             r = sb.promote(_svc, pctl, ctx, args.confirm or "", force=args.force, who=who)
-                        emit(r, "\n".join([f"generation {r['generation']}" + (" (resumed)" if r["resumed"] else "")]
+                        rd = r["ready"]
+                        emit(r, "\n".join([f"generation {r['generation']}" + (" (resumed)" if r["resumed"] else "") +
+                                           f": promoted {r['promoted']} (fencing: {r.get('fencing')})",
+                                           f"  data {'ok' if rd['data'] else 'NO'}, infrastructure "
+                                           f"{'ok' if rd['infrastructure'] else 'NO'}, applications "
+                                           f"{'ok' if rd['applications'] else 'NO'}, outside: {rd['external']}"]
                                           + r["steps"] + ["next:"] + [f"  {x}" for x in r["next"]]))
+                        if not r["complete"]:
+                            raise pctl.PctlError("the promotion is not complete (see above): run promote again once "
+                                                 "what failed is fixed")
             except sb.StandbyError as e:
                 raise pctl.PctlError(str(e)) from e
         elif c == "env":

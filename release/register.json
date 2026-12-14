@@ -1,0 +1,631 @@
+{
+ "schema": 1,
+ "updated": "2026-12-14",
+ "product_version": "0.21.0",
+ "statuses": {
+  "verified": "implemented and verified by the evidence listed (tests in this repository, measured runs)",
+  "implemented": "implemented; its verification is still to run",
+  "partial": "part of it is implemented and verified; the residual says what is not",
+  "awaiting-independent": "needs validation by people outside this project",
+  "blocked-external": "needs something outside the code: an approval, a machine, a setting",
+  "excluded": "decided out of scope; the residual says why",
+  "open": "not started"
+ },
+ "items": [
+  {
+   "id": "R8-1",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Job and release-command overrides read by root's Compose from a broker-writable folder",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_jobs.py",
+    "tests/realistic/apex_boundary_e2e.py",
+    "release/evidence/review8/apex_boundary_e2e-0.20.0.jsonl",
+    "release/evidence/review8/apex_boundary_e2e-fixed.jsonl"
+   ],
+   "severity": "critical",
+   "ref": "docs/threat-model.md#review-8"
+  },
+  {
+   "id": "R8-2",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Teardown ran compose down with broker-writable lifecycle hooks (privileged pre_stop)",
+   "status": "verified",
+   "evidence": [
+    "tests/realistic/apex_boundary_e2e.py",
+    "release/evidence/review8/apex_boundary_e2e-0.20.0.jsonl",
+    "release/evidence/review8/apex_boundary_e2e-fixed.jsonl"
+   ],
+   "severity": "high"
+  },
+  {
+   "id": "R8-3",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Docker guard name TOCTOU: request forwarded by name after a check by name",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_dockerguard.py",
+    "tests/realistic/apex_boundary_e2e.py",
+    "release/evidence/review8/apex_boundary_e2e-fixed.jsonl"
+   ],
+   "severity": "high",
+   "residual": "bind-source check to mount: create-to-start window remains (dockerd has no O_NOFOLLOW mount)"
+  },
+  {
+   "id": "R8-4",
+   "area": "P0 release correctness",
+   "priority": "P0",
+   "title": "Release-command outcome lost on removal; interrupted runs recorded as failed",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_jobs.py",
+    "tests/unit/test_release_step.py",
+    "tests/realistic/jobs_e2e.py",
+    "release/evidence/review8/jobs_e2e.jsonl"
+   ],
+   "severity": "medium",
+   "residual": "exactly-once is not promised: a command with outside side effects can have run"
+  },
+  {
+   "id": "R8-5",
+   "area": "P0 release correctness",
+   "priority": "P0",
+   "title": "Missing database binding classified as no database (automatic rollback went ahead)",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_datastate.py"
+   ],
+   "severity": "high"
+  },
+  {
+   "id": "R8-6",
+   "area": "P0 database integrity",
+   "priority": "P0",
+   "title": "PITR copy-back over an unsettled journal replaced the live DB and lost the journal",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_pitr.py",
+    "tests/realistic/pitr_e2e.py",
+    "release/evidence/review8/pitr_e2e-0.20.0.jsonl",
+    "release/evidence/review8/pitr_e2e.jsonl"
+   ],
+   "severity": "high"
+  },
+  {
+   "id": "R8-7",
+   "area": "P0 standby",
+   "priority": "P0",
+   "title": "Promote pointed at warm, which refuses after a promotion; engine restart now in promote",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_standby.py",
+    "tests/realistic/standby_e2e.py",
+    "release/evidence/review8/standby_e2e.jsonl"
+   ],
+   "severity": "medium"
+  },
+  {
+   "id": "R8-8",
+   "area": "P0 standby",
+   "priority": "P0",
+   "title": "Promotion reported done despite failed boot; four readiness levels",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_standby.py",
+    "tests/realistic/standby_e2e.py",
+    "release/evidence/review8/standby_e2e.jsonl"
+   ],
+   "severity": "medium",
+   "residual": "external readiness (DNS, tunnel, outside reachability) is never verified by promote"
+  },
+  {
+   "id": "R8-9",
+   "area": "P0 standby",
+   "priority": "P0",
+   "title": "No exclusivity check before starting a standby engine on a data volume",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_standby.py"
+   ],
+   "severity": "high"
+  },
+  {
+   "id": "R8-10",
+   "area": "P0 standby",
+   "priority": "P0",
+   "title": "Fencing: STONITH fence command in promote, lease self-fencing on the primary",
+   "status": "partial",
+   "evidence": [
+    "tests/unit/test_fencing.py",
+    "tests/unit/test_standby.py"
+   ],
+   "severity": "high",
+   "residual": "a frozen primary that resumes, and Docker restarts at daemon start, are not covered by the lease; only a provider fence gives exclusive writes; not exercised on two real servers",
+   "blocking": "1.0",
+   "needs": "two separate servers and a provider API for a real fence test"
+  },
+  {
+   "id": "R8-11",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Root ran git in broker-writable repositories (config names programs: fsmonitor, alternateRefsCommand)",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_gittrust.py",
+    "tests/realistic/git_trust_e2e.py",
+    "release/evidence/review8/git_trust_e2e-0.20.0.jsonl",
+    "release/evidence/review8/git_trust_e2e-fixed.jsonl"
+   ],
+   "severity": "critical"
+  },
+  {
+   "id": "R8-12",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Writes below broker trees followed links (build tree unchecked; check-then-open race; hard links)",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_safefs.py",
+    "tests/realistic/build_tree_links_probe.py",
+    "release/evidence/review8/build_tree_links-0.20.0.jsonl",
+    "release/evidence/review8/build_tree_links-fixed.jsonl"
+   ],
+   "severity": "high",
+   "residual": "reads below broker trees still follow links (a broker can already read what root reads)"
+  },
+  {
+   "id": "R8-13",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Signature check trusted a PGP-signed commit carrying the SSH marker, with a broker-writable keyring",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_gittrust.py",
+    "tests/realistic/git_trust_e2e.py",
+    "release/evidence/review8/git_trust_e2e-0.20.0.jsonl",
+    "release/evidence/review8/git_trust_e2e-fixed.jsonl"
+   ],
+   "severity": "high"
+  },
+  {
+   "id": "R8-14",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Applied-commit record in the state tree: a broker could mark an unsigned head already applied (signature skipped) or lower the floor",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_gittrust.py",
+    "tests/realistic/applied_floor_probe.py",
+    "release/evidence/review8/applied_floor-0.20.0.jsonl",
+    "release/evidence/review8/applied_floor-fixed.jsonl"
+   ],
+   "severity": "high",
+   "residual": "needs push access to the state repository as well; the first run after an upgrade adopts the old copy as a floor and checks its signature once"
+  },
+  {
+   "id": "R8-15",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "A FIFO, a device link or JSON nested too deep in broker-writable state hung or crashed root's readers (watchdog, fencing)",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_bounded_reads.py"
+   ],
+   "severity": "medium",
+   "residual": "read_json, read_text, history, events and the release ledger are bounded; other direct reads in modules are not all converted"
+  },
+  {
+   "id": "B-WATCHDOG-BOOT",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Watchdog and boot render from checked specs into root-only staging (R7-1)",
+   "status": "verified",
+   "evidence": [
+    "tests/realistic/broker_tamper_e2e.py",
+    "release/evidence/review8/broker_tamper_e2e.jsonl"
+   ]
+  },
+  {
+   "id": "B-SPECS",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Root reads release specs from the broker-writable tree, re-checked against policy",
+   "status": "partial",
+   "evidence": [
+    "tests/unit/test_review7.py"
+   ],
+   "residual": "a broker can choose among policy-compliant releases; it can already deploy those through Bridge"
+  },
+  {
+   "id": "B-MONOTONIC",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "last_commit and last_trust.json live in the state tree: a broker can lower the fast-forward floor",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_gittrust.py"
+   ],
+   "residual": "closed by R8-14: root's floor is below git_home; last_trust.json stays a copy for readers"
+  },
+  {
+   "id": "B-ENV",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Subprocess environment injection across every root helper",
+   "status": "partial",
+   "evidence": [
+    "tests/unit/test_entrypoints.py"
+   ],
+   "residual": "reviewed by reading: Python entry points run -I (no user site from HOME=/var/lib/paas), git ignores global config, Docker's client reads /etc/paas/docker (paas-vault.service did not set it: fixed), restic's cache is content-addressed, ssh reads root's own home; no harness runs every helper"
+  },
+  {
+   "id": "B-REGISTRY",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Registry credential isolation between apps (R3-3)",
+   "status": "open",
+   "evidence": []
+  },
+  {
+   "id": "B-EXHAUST",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Resource exhaustion of root's parsers on broker-written state (size, depth)",
+   "status": "partial",
+   "evidence": [
+    "tests/unit/test_bounded_reads.py"
+   ],
+   "residual": "see R8-15: the shared readers are bounded; per-module reads and jsonl writers' growth are not"
+  },
+  {
+   "id": "B-INSTALL",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "install.sh and upgrade as an adversary sees them",
+   "status": "open",
+   "evidence": []
+  },
+  {
+   "id": "B-BACKUP",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Backup and restore paths re-reviewed with the broker assumed taken over",
+   "status": "open",
+   "evidence": []
+  },
+  {
+   "id": "B-GC",
+   "area": "P0 release correctness",
+   "priority": "P0",
+   "title": "GC against the release ledger, recovery and teardown (no removal of evidence still needed)",
+   "status": "open",
+   "evidence": []
+  },
+  {
+   "id": "B-HOSTCTL",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Host control: settings keys are a closed list, units allow-listed",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_hostctl.py"
+   ]
+  },
+  {
+   "id": "V-REGRESSION",
+   "area": "Verification",
+   "priority": "P0",
+   "title": "A regression test failing on the vulnerable code for every Review #8 finding",
+   "status": "verified",
+   "evidence": [
+    "release/evidence/review8/apex_boundary_e2e-0.20.0.jsonl",
+    "release/evidence/review8/git_trust_e2e-0.20.0.jsonl",
+    "release/evidence/review8/pitr_e2e-0.20.0.jsonl",
+    "release/evidence/review8/build_tree_links-0.20.0.jsonl",
+    "release/evidence/review8/applied_floor-0.20.0.jsonl"
+   ],
+   "residual": "findings before Review #6 have tests, not all were run against the vulnerable tree"
+  },
+  {
+   "id": "V-VMGATE-0.21",
+   "area": "Release integrity",
+   "priority": "P0",
+   "title": "VM release gate (Ubuntu, Debian, upgrade from 0.20.0) on this tree",
+   "status": "blocked-external",
+   "evidence": [],
+   "blocking": "0.21.0",
+   "needs": "his typed approval to run the gate on the VPS"
+  },
+  {
+   "id": "REL-PROTECTED",
+   "area": "Release integrity",
+   "priority": "P0",
+   "title": "Enforced protected release: branch protection, required checks, signed tags only",
+   "status": "blocked-external",
+   "evidence": [],
+   "blocking": "1.0",
+   "needs": "GitHub settings on Psychevus/patuvra (owner only)"
+  },
+  {
+   "id": "REL-EVIDENCE",
+   "area": "Release integrity",
+   "priority": "P0",
+   "title": "Release evidence sealed by the gate, digest over the tree, checked before publishing",
+   "status": "verified",
+   "evidence": [
+    "tools/release/evidence.py",
+    "release/evidence/0.20.0.json"
+   ]
+  },
+  {
+   "id": "REL-REGISTER",
+   "area": "Release integrity",
+   "priority": "P0",
+   "title": "This register: no item silently disappears, verified needs evidence",
+   "status": "verified",
+   "evidence": [
+    "tools/register.py",
+    "tests/unit/test_register.py"
+   ]
+  },
+  {
+   "id": "A-CONSOLIDATE",
+   "area": "P1 architecture",
+   "priority": "P1",
+   "title": "Split pctl.py (about 6000 lines) along the trust boundaries",
+   "status": "open",
+   "evidence": []
+  },
+  {
+   "id": "C-AUTH",
+   "area": "P1 auth and crypto",
+   "priority": "P1",
+   "title": "WebAuthn, OIDC, JOSE/COSE verifiers with differential tests (R6-11)",
+   "status": "partial",
+   "evidence": [
+    "tests/unit/test_crypto_vectors.py"
+   ],
+   "residual": "not re-reviewed in 0.21"
+  },
+  {
+   "id": "C-PQ",
+   "area": "P1 auth and crypto",
+   "priority": "P1",
+   "title": "Post-quantum migration plan (hybrid TLS at the edge, signatures)",
+   "status": "open",
+   "evidence": [],
+   "residual": "no quantum-resistance claim is made anywhere"
+  },
+  {
+   "id": "D-CANARY",
+   "area": "P1 progressive delivery",
+   "priority": "P1",
+   "title": "Canary with an exact test; false alarms measured by simulation",
+   "status": "verified",
+   "evidence": [
+    "tests/realistic/canary_e2e.py",
+    "release/evidence/review8/canary_e2e.jsonl",
+    "tools/bench/canary_sim.py"
+   ]
+  },
+  {
+   "id": "D-PROGRESSIVE",
+   "area": "P1 progressive delivery",
+   "priority": "P1",
+   "title": "Weighted traffic steps, automatic promotion by SLO, feature flags",
+   "status": "open",
+   "evidence": []
+  },
+  {
+   "id": "L-ENVCLONE",
+   "area": "P1 environment lifecycle",
+   "priority": "P1",
+   "title": "Environment clone with resealed secrets and seed-only data",
+   "status": "verified",
+   "evidence": [
+    "tests/realistic/clone_e2e.py",
+    "release/evidence/review8/clone_e2e.jsonl"
+   ]
+  },
+  {
+   "id": "L-SOVEREIGNTY",
+   "area": "P1 environment lifecycle",
+   "priority": "P1",
+   "title": "Data export, residency statement, deletion proofs",
+   "status": "open",
+   "evidence": []
+  },
+  {
+   "id": "W-A-REMOTE-BUILD",
+   "area": "P1 competitive",
+   "priority": "P1",
+   "title": "Remote builders (build on another machine)",
+   "status": "open",
+   "evidence": []
+  },
+  {
+   "id": "W-B-ARM64",
+   "area": "P1 competitive",
+   "priority": "P1",
+   "title": "ARM64 hosts",
+   "status": "open",
+   "evidence": [],
+   "residual": "no ARM64 support is claimed without execution evidence"
+  },
+  {
+   "id": "W-C-FLEET",
+   "area": "P1 competitive",
+   "priority": "P1",
+   "title": "Fleet: many servers from one Bridge",
+   "status": "open",
+   "evidence": []
+  },
+  {
+   "id": "W-D-SCALE",
+   "area": "P1 competitive",
+   "priority": "P1",
+   "title": "Scaling: replicas (up to 8) on one host",
+   "status": "partial",
+   "evidence": [
+    "tests/realistic/replicas_e2e.py",
+    "release/evidence/review8/replicas_e2e.jsonl"
+   ],
+   "residual": "no multi-host scaling or autoscaling"
+  },
+  {
+   "id": "W-E-API-IAC",
+   "area": "P1 competitive",
+   "priority": "P1",
+   "title": "Public API (documented), Terraform provider",
+   "status": "partial",
+   "evidence": [
+    "docs/api.md"
+   ],
+   "residual": "no Terraform provider"
+  },
+  {
+   "id": "W-F-SUPPLY",
+   "area": "P1 competitive",
+   "priority": "P1",
+   "title": "Supply chain: SBOM and provenance, signed tags; Sigstore, in-toto, SLSA level",
+   "status": "partial",
+   "evidence": [
+    "tools/release/sbom.py",
+    "tools/release/attest.py"
+   ],
+   "residual": "no Sigstore or in-toto attestation, no SLSA level claimed"
+  },
+  {
+   "id": "W-G-OBSERVE",
+   "area": "P1 competitive",
+   "priority": "P1",
+   "title": "Observability: OpenMetrics, events, Doctor",
+   "status": "partial",
+   "evidence": [
+    "tests/unit/test_openmetrics.py"
+   ],
+   "residual": "no traces, no log search"
+  },
+  {
+   "id": "W-H-EDGE",
+   "area": "P1 competitive",
+   "priority": "P1",
+   "title": "Networking: TCP/UDP ingress, per-app egress allow-list",
+   "status": "open",
+   "evidence": []
+  },
+  {
+   "id": "W-I-DATA",
+   "area": "P1 competitive",
+   "priority": "P1",
+   "title": "Data services beyond PostgreSQL (Redis, MySQL, object storage) with PITR-grade recovery",
+   "status": "open",
+   "evidence": []
+  },
+  {
+   "id": "W-J-DX",
+   "area": "P1 competitive",
+   "priority": "P1",
+   "title": "Developer experience: CLI login from a laptop, preview URLs per PR, logs streaming",
+   "status": "partial",
+   "evidence": [
+    "docs/autodeploy.md"
+   ],
+   "residual": "previews and push-to-deploy exist; no laptop CLI login, no log streaming to a laptop"
+  },
+  {
+   "id": "W-K-ORG",
+   "area": "P1 competitive",
+   "priority": "P1",
+   "title": "Organizations, roles per app, audit export, billing hooks",
+   "status": "partial",
+   "evidence": [
+    "docs/team.md",
+    "docs/access.md"
+   ],
+   "residual": "users, passkeys, SSO and per-app access exist; no organizations, audit export or billing hooks"
+  },
+  {
+   "id": "W-L-PORTABLE",
+   "area": "P1 competitive",
+   "priority": "P1",
+   "title": "Portable cloud: same app spec on another provider, migration tooling",
+   "status": "partial",
+   "evidence": [
+    "docs/migrate.md"
+   ],
+   "residual": "importers from other platforms exist; moving a running platform to another provider is not tooled"
+  },
+  {
+   "id": "W-MATRIX",
+   "area": "P1 competitive",
+   "priority": "P1",
+   "title": "Competitive matrix with a disposition for every gap, refreshed with current sources",
+   "status": "open",
+   "evidence": []
+  },
+  {
+   "id": "AI-SAFETY",
+   "area": "P1 AI-native operations",
+   "priority": "P1",
+   "title": "Platform safety independent of AI: MCP mutations only create requests a person confirms",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_roles.py"
+   ]
+  },
+  {
+   "id": "P-BENCH",
+   "area": "Performance",
+   "priority": "P2",
+   "title": "Benchmarks: deploy latency, footprint, guard overhead, PITR restore time",
+   "status": "partial",
+   "evidence": [
+    "docs/footprint.md"
+   ],
+   "residual": "only footprint is measured (0.17); the rest are open"
+  },
+  {
+   "id": "X-BETA",
+   "area": "External validation",
+   "priority": "P0",
+   "title": "Independent beta with at least 10 real external operators",
+   "status": "awaiting-independent",
+   "evidence": [],
+   "blocking": "1.0",
+   "needs": "real operators; simulated users do not count"
+  },
+  {
+   "id": "X-AUDIT",
+   "area": "External validation",
+   "priority": "P1",
+   "title": "Independent security review of the trusted core",
+   "status": "awaiting-independent",
+   "evidence": [],
+   "blocking": "1.0"
+  },
+  {
+   "id": "X-STANDBY-2HOST",
+   "area": "External validation",
+   "priority": "P0",
+   "title": "Standby between two real servers: RPO and RTO measured",
+   "status": "blocked-external",
+   "evidence": [],
+   "blocking": "1.0",
+   "needs": "a second server"
+  },
+  {
+   "id": "DOD-1.0",
+   "area": "Definition of done",
+   "priority": "P0",
+   "title": "1.0 criteria met (acceptance matrix, beta, protected release, residual register)",
+   "status": "open",
+   "evidence": [],
+   "residual": "1.0 cannot be claimed: zero beta users, items above open",
+   "blocking": "1.0"
+  }
+ ]
+}

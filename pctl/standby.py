@@ -34,6 +34,7 @@ KEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]{68}(={0,2})( [A-Za-z0-9@._-]{1,
 WAL_EVERY, BULK_EVERY = 60, 900
 STALE_HEARTBEAT = 180               # promote refuses while the primary was heard from more recently than this
 CONFIRM = "PROMOTE"
+ENGINE_WAIT = 120                   # promote waits this long for a recovering engine it started again (R8-7)
 
 
 class StandbyError(Exception):
@@ -180,9 +181,10 @@ def ship(p, ctx, force: bool = False, now: float | None = None) -> dict:
         st[s["name"]] = {"ok": ok, "epoch": now if ok else last.get("epoch"), "ts": p.iso(), "seconds": round(time.time() - t0, 1),
                          **({} if ok else {"error": (r.stderr or "")[-300:], "failed_ts": p.iso()})}
         (shipped if ok else failed).append(s["name"])
+    import fencing
     beat = {"primary_time": p.iso(), "epoch": now, "version": getattr(p, "VERSION", None), "streams": {k: {x: v.get(x) for x in ("ok", "ts")}
                                                                                         for k, v in st.items()},
-            "hosts": _public_hosts(p, ctx)}
+            "hosts": _public_hosts(p, ctx), "lease_seconds": fencing.lease_seconds(conf)}
     hb = ctx.state / "standby" / "heartbeat"
     hb.mkdir(parents=True, exist_ok=True)
     p.write_atomic(hb / "heartbeat.json", json.dumps(beat))
@@ -192,7 +194,12 @@ def ship(p, ctx, force: bool = False, now: float | None = None) -> dict:
     p.write_atomic(sfile, json.dumps(st, indent=1))
     if failed or r.returncode != 0:
         ctx.event("standby.ship_failed", streams=failed + ([] if r.returncode == 0 else ["heartbeat"]))
-    return {"shipped": shipped, "failed": failed, "heartbeat": r.returncode == 0}
+    fence = None
+    if fencing.lease_seconds(conf):
+        if r.returncode == 0 and not fencing.fenced(ctx):
+            fencing.renewed(p, ctx)                 # the standby took the heartbeat: this server may go on writing
+        fence = fencing.check(p, ctx)               # R8-10: a lease not renewed in time stops this server's writes
+    return {"shipped": shipped, "failed": failed, "heartbeat": r.returncode == 0, **({"fenced": fence} if fence else {})}
 
 
 def _public_hosts(p, ctx, limit: int = 6) -> list[dict]:
@@ -418,18 +425,43 @@ def warm(svcmod, p, ctx, incoming: Path = INCOMING) -> dict:
             created = True
         running = p.run(["docker", "inspect", "-f", "{{.State.Running}}", cname], check=False).stdout.strip()
         if running != "true":
-            p.run(["docker", "rm", "-f", cname], check=False)
-            settings = {**svcmod.pg_settings(svcmod.mb(p, rec["memory"]), rec.get("planner")), "archive_mode": "off",
-                        "listen_addresses": "", "hot_standby": "on", "restore_command": "cp /archive/%f %p"}
-            mem = str(p.parse_size(rec["memory"]))
-            p.run(["docker", "run", "-d", "--name", cname, "--network", "none", "--user", "70:70", "--read-only",
-                   "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", mem, "--memory-swap", mem,
-                   "--pids-limit", "256", "--restart", "unless-stopped", *labels,
-                   "--tmpfs", "/var/run/postgresql:uid=70,gid=70,mode=0700", "--tmpfs", "/tmp", "--shm-size", "64m",
-                   "-v", f"{data}:/var/lib/postgresql/data", "-v", f"{arch}:/archive:ro", rec["image"], "postgres",
-                   *[x for k, v in settings.items() for x in ("-c", f"{k}={v}")]])
+            try:
+                start_recovering_engine(svcmod, p, rec)
+            except StandbyError as e:
+                out[name] = {"state": "refused", "why": str(e)}
+                continue
         out[name] = {"state": "replaying", "created": created, "new_segments": copied, **replay(svcmod, p, name)}
     return out
+
+
+def exclusive(p, volume: str, allow: str) -> None:
+    """No container but `allow` (running or stopped: a stopped one can be started again, by a person or by dockerd's
+    restart policy) may mount a PostgreSQL data volume: two postmasters on one data directory both accept writes
+    (measured on PostgreSQL 17, R7-7). Checked before any engine is started on a standby (R8-9)."""
+    r = p.run(["docker", "ps", "-a", "--filter", f"volume={volume}", "--format", "{{.Names}}"], check=False)
+    others = sorted(n for n in (getattr(r, "stdout", "") or "").split() if n != allow)
+    if others:
+        raise StandbyError(f"{volume} is mounted by {', '.join(others[:3])}: no second engine is started on it")
+
+
+def start_recovering_engine(svcmod, p, rec: dict) -> str:
+    """The one recovering engine of a shipped PostgreSQL service (warm keeps it; promote starts it again when it is
+    gone before its promotion was confirmed). No network, read-only root, its data volume and the shipped archive."""
+    name = rec["name"]
+    data, arch, cname = f"paas-svc-{name}-data", f"paas-standby-{name}-archive", warm_name(name)
+    exclusive(p, data, cname)
+    labels = ["--label", "paas.platform=true", "--label", f"paas.service-name={name}", "--label", "paas.standby=true"]
+    p.run(["docker", "rm", "-f", cname], check=False)
+    settings = {**svcmod.pg_settings(svcmod.mb(p, rec["memory"]), rec.get("planner")), "archive_mode": "off",
+                "listen_addresses": "", "hot_standby": "on", "restore_command": "cp /archive/%f %p"}
+    mem = str(p.parse_size(rec["memory"]))
+    p.run(["docker", "run", "-d", "--name", cname, "--network", "none", "--user", "70:70", "--read-only",
+           "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", mem, "--memory-swap", mem,
+           "--pids-limit", "256", "--restart", "unless-stopped", *labels,
+           "--tmpfs", "/var/run/postgresql:uid=70,gid=70,mode=0700", "--tmpfs", "/tmp", "--shm-size", "64m",
+           "-v", f"{data}:/var/lib/postgresql/data", "-v", f"{arch}:/archive:ro", rec["image"], "postgres",
+           *[x for k, v in settings.items() for x in ("-c", f"{k}={v}")]])
+    return cname
 
 
 def replay(svcmod, p, name: str) -> dict:
@@ -471,8 +503,12 @@ def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False,
         raise StandbyError("nothing has been received from a primary here")
     age = heartbeat_age(incoming, now)
     steps, blockers = [], []
-    if age < STALE_HEARTBEAT and not force:
-        blockers.append(f"the primary was heard from {round(age)} s ago: it is probably still serving. Two servers serving "
+    import fencing
+    need = fencing.required_silence(hb, STALE_HEARTBEAT)
+    if age < need and not force:
+        blockers.append(f"the primary was heard from {round(age)} s ago (promote waits {need} s"
+                        + (f": its lease is {hb.get('lease_seconds')} s" if need > STALE_HEARTBEAT else "") +
+                        "): it is probably still serving. Two servers serving "
                         f"the same names split the data. Stop it first, or --force when you know it is down for good")
     alive = serving_elsewhere(hb.get("hosts") or [], probe) if probe is not False else []
     if alive and not force:  # a silent heartbeat proves only that shipping stopped, not that the primary did
@@ -493,8 +529,15 @@ def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False,
               "point DNS or the tunnel here; keep the old primary off for good (it would serve old data)"]
     steps.append("revoke the primary's shipping key here, so a primary that comes back cannot write into this "
                  "server and is told (Doctor, critical) that it was replaced")
+    lvl = fencing.level(ctx, hb)
+    if lvl == "stonith":
+        steps.insert(0, "fence the old primary with the stored fence command (and its check), before anything moves")
     return {"heartbeat_age": round(age), "steps": steps, "blockers": blockers, "not_covered": st["not_covered"],
-            "served_elsewhere": alive}
+            "served_elsewhere": alive, "fencing": lvl, "required_silence": need,
+            "fencing_means": {"stonith": "the old primary is stopped by the stored provider command before anything moves",
+                              "lease": f"the old primary stopped its own writes within about {fencing.LEASE_MARGIN} s "
+                                       "past its lease, if its timers ran (not a proof of exclusive writes)",
+                              "none": "witness only: nothing stops the old primary; keep it off yourself"}[lvl]}
 
 
 def unmunge_links(root: str) -> int:
@@ -541,7 +584,7 @@ def promotion(incoming: Path = INCOMING) -> dict | None:
     server's own"."""
     with contextlib.suppress(FileNotFoundError, ValueError):
         j = json.loads(journal_path(incoming).read_text())
-        if isinstance(j, dict) and j.get("status") in ("running", "done"):
+        if isinstance(j, dict) and j.get("status") in ("running", "data-promoted", "done"):
             return j
     if journal_path(incoming).exists():
         return {"status": "running", "unreadable": True, "done": []}
@@ -565,6 +608,7 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
     if j and j["status"] == "done":
         raise StandbyError(f"this server was promoted at {j.get('finished')} (generation {j.get('generation')}): it is "
                            f"the primary now")
+    import fencing
     resuming = j is not None
     services = list(standby_status(svcmod, p, ctx, incoming)["services"]) if not resuming else list(j.get("services") or [])
     if resuming:
@@ -614,6 +658,18 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
     save()                                          # the journal exists before anything moves
     # never again a recovering engine here, whatever the timer thinks: it would open the promoted data a second time
     p.run(["systemctl", "disable", "--now", "paas-standby-warm.timer"], check=False)
+    fconf = fencing.fence_conf(ctx, etc)
+    if fconf:                                       # R8-10: the old primary stopped by the provider, before any data moves
+        def fence():
+            try:
+                return fencing.fence_other(p, ctx, fconf)
+            except fencing.FenceError as e:
+                if not force:
+                    raise StandbyError(f"{e}; nothing was moved (--force only when you know the old primary is off)") from e
+                j["fence_skipped"] = str(e)[:200]
+                return None
+        step("fence", fence, "the old primary was fenced by the stored fence command")
+    j["fencing"] = fencing.level(ctx, heartbeat(incoming), etc)
     # first, before any data moves: the old primary can no longer write here (its next ship fails and says why)
     step("revoke", lambda: revoke_primary(p, authorized), "the primary's shipping key is revoked here")
     step("generation", lambda: p.write_atomic(incoming.parent / "promoted.json", json.dumps(
@@ -624,9 +680,25 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
             if f"db:{name}:left-recovery" not in done_ids:
                 r = replay(svcmod, p, name)
                 if r["in_recovery"] is None:
-                    raise StandbyError(f"{name}: the recovering engine {warm_name(name)} does not answer and its "
-                                       f"promotion was never confirmed; volume paas-svc-{name}-data is untouched since "
-                                       f"the last replay: start it with `pctl standby warm` and resume")
+                    # R8-7: 0.20 said "start it with `pctl standby warm`", which refuses once a promotion exists (R7-7).
+                    # Promote starts the one engine itself, after checking that nothing else mounts the data volume,
+                    # and waits for it to answer; the database counts only once it says it left recovery.
+                    rec = next((x for x in shipped_services(incoming) if x.get("name") == name), None)
+                    if not rec or p.run(["docker", "inspect", warm_name(name)], check=False).returncode == 0 and \
+                            p.run(["docker", "inspect", "-f", "{{.State.Running}}", warm_name(name)],
+                                  check=False).stdout.strip() == "true":
+                        raise StandbyError(f"{name}: the recovering engine {warm_name(name)} does not answer and its "
+                                           "promotion was never confirmed; it is still running: look at it "
+                                           f"(docker logs {warm_name(name)}), then run promote again")
+                    start_recovering_engine(svcmod, p, rec)
+                    deadline = time.time() + ENGINE_WAIT
+                    while (r := replay(svcmod, p, name))["in_recovery"] is None and time.time() < deadline:
+                        time.sleep(2)
+                    if r["in_recovery"] is None:
+                        raise StandbyError(f"{name}: the recovering engine was started again by promote but does not "
+                                           f"answer after {ENGINE_WAIT} s and its promotion was never confirmed; volume "
+                                           f"paas-svc-{name}-data is untouched since the last replay: see docker logs "
+                                           f"{warm_name(name)}, then run promote again (it resumes from this step)")
                 if r["in_recovery"]:
                     svcmod._exec(p, {"container": warm_name(name), "kind": "postgres"},
                                  "SELECT pg_promote(wait => true, wait_seconds => 300);", timeout=330)
@@ -697,20 +769,36 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
             log.append(f"booted: {len(booted['started'])} app environments started, {len(booted['failed'])} failed")
         except Exception as e:                          # the data is in place: say what is left, do not hide it
             booted = {"error": str(e)[:300]}
-            log.append(f"boot failed: {str(e)[:200]} (run pctl boot)")
+            log.append(f"boot failed: {str(e)[:200]} (run promote again: it resumes at the boot)")
         for rec in svcmod.all_services(ctx):            # a recovery window on this server from now on
             if pitr.on(rec) and isinstance(booted, dict) and "error" not in booted:
                 with contextlib.suppress(Exception):
                     pitr.base_backup(svcmod, p, ctx, rec["name"])
                     log.append(f"first base backup of {rec['name']} here")
-    j["status"], j["finished"] = "done", p.iso()
+    # R8-8: four different facts, never one "promoted". 0.20 wrote "done" and returned promoted: True with every app
+    # failing to boot. The data takeover cannot be undone and is "data"; the promotion is "done" only when the apps
+    # came up too; whether the world reaches this server pctl cannot tell (both servers hold the same releases).
+    ready = {"data": True,
+             "infrastructure": bool(start) and isinstance(booted, dict) and "error" not in booted,
+             "applications": bool(start) and isinstance(booted, dict) and "error" not in booted
+             and not booted.get("failed"),
+             "external": "unverified: point DNS or the tunnel here, then check the public names answer from this server"}
+    complete = ready["applications"]
+    j["ready"] = ready
+    j["status"] = "done" if complete else "data-promoted"
+    if complete:
+        j["finished"] = p.iso()
     save()
-    ctx.event("standby.promoted", heartbeat_age=j.get("heartbeat_age"), by=who, steps=len(done_ids),
-              generation=j["generation"], resumed=j["resumed"])
-    return {"promoted": True, "generation": j["generation"], "resumed": bool(resuming), "steps": log, "done": done_ids,
-            "seconds": round(time.time() - t0, 1), "boot": booted,
-            "next": ["pctl reconcile (and pctl doctor)",
-                     "point DNS or the tunnel at this server",
+    ctx.event("standby.promoted" if complete else "standby.promotion_incomplete", heartbeat_age=j.get("heartbeat_age"),
+              by=who, steps=len(done_ids), generation=j["generation"], resumed=j["resumed"], ready=ready)
+    return {"promoted": "complete" if complete else "data", "complete": complete, "ready": ready,
+            "fencing": j.get("fencing"), "generation": j["generation"], "resumed": bool(resuming), "steps": log,
+            "done": done_ids, "seconds": round(time.time() - t0, 1), "boot": booted,
+            "next": (["pctl reconcile (and pctl doctor)"] if complete else
+                     ["the data is promoted but the platform is not serving everything: " +
+                      ("; ".join((booted or {}).get("failed") or []) or (booted or {}).get("error") or "boot not run")[:300],
+                      "fix what failed, then run promote again (it resumes at the boot)"]) +
+                    ["point DNS or the tunnel at this server",
                      "keep the old primary off: it must never serve again with its old data"],
             "not_covered": plan["not_covered"]}
 

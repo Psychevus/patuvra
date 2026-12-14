@@ -315,7 +315,7 @@ def _launch_unit(p, app: str, env: str, job: str, minute: int, trigger: str, tim
 
 def _launch_inline(p, app: str, env: str, job: str, minute: int, trigger: str, timeout: int) -> str:
     """Without systemd (development hosts): a detached child process."""
-    cmd = [sys.executable, str(Path(p.__file__).resolve()), "jobs", "exec", app, env, job,
+    cmd = [sys.executable, "-I", str(Path(p.__file__).resolve()), "jobs", "exec", app, env, job,   # -I: no user site
            "--slot", str(minute), "--trigger", trigger]
     subprocess.Popen(cmd, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
                      start_new_session=True)
@@ -429,11 +429,19 @@ def ledger_path(ctx, app: str, env: str):
     return ctx.env_dir(app, env) / LEDGER
 
 
+def _lines(p, path: Path) -> list[str]:
+    """The ledger's lines through pctl's bounded reader (a FIFO or a huge file planted there must not hang root)."""
+    f = getattr(p, "read_lines", None)
+    if f is not None:
+        return f(path)
+    return path.read_text().splitlines() if path.exists() else []
+
+
 def step_state(p, ctx, app: str, env: str, rid: str) -> dict | None:
     """The newest ledger entry of one release ({"phase": started|done|failed|resolved-*, ...}), or None."""
     last = None
     with contextlib.suppress(OSError):
-        for line in ledger_path(ctx, app, env).read_text().splitlines():
+        for line in _lines(p, ledger_path(ctx, app, env)):
             with contextlib.suppress(ValueError):
                 rec = json.loads(line)
                 if isinstance(rec, dict) and rec.get("release") == rid:
@@ -455,13 +463,14 @@ def step_mark(p, ctx, app: str, env: str, rid: str, phase: str, **kv) -> None:
 #   exited with another code  -> it failed on its own: recorded as failed, like a failure pctl saw
 #   no container left         -> held for a person (nothing to tell what happened)
 INTERRUPTED_EXITS = (137, 143)
+CUT_OFF = ("started", "interrupted")      # phases a person resolves (rerun | done); "interrupted" since 0.21 (R8-4)
 
 
-def probe(p, cname: str | None) -> dict | None:
+def probe(p, cname: str | None, runner=None) -> dict | None:
     """What Docker knows of a release command's container: {"running", "exit", "oom"}, or None (gone or unnamed)."""
     if not cname or not re.fullmatch(r"paas-release-[a-z0-9-]{1,120}", cname):
         return None
-    r = p.run(["docker", "inspect", "-f", "{{json .State}}", cname], check=False)
+    r = (runner or p.run)(["docker", "inspect", "-f", "{{json .State}}", cname], check=False)
     if getattr(r, "returncode", 1) != 0:
         return None
     with contextlib.suppress(ValueError, TypeError):
@@ -503,6 +512,10 @@ def step_decision(p, ctx, app: str, env: str, rid: str, history: list[dict]) -> 
         return "hold", (f"it started on {st.get('ts')} and was stopped part way "
                         f"({'out of memory' if st.get('oom') else 'exit ' + str(st['exit'])}): it may have done part of "
                         "its work")
+    if phase == "interrupted":
+        return "hold", (f"it was stopped part way on {st.get('ts')} ({st.get('settled') or 'interrupted'}"
+                        f"{', exit ' + str(st['exit']) if 'exit' in st else ''}{', out of memory' if st.get('oom') else ''}"
+                        "): it may have done part of its work")
     if phase == "started":
         return "hold", (f"it started on {st.get('ts')} and never reported back (pctl or the host stopped while it ran): "
                         "it may have done part of its work")
@@ -522,19 +535,19 @@ def resolve_step(p, ctx, app: str, env: str, rid: str | None, action: str, by: s
     with p.locked(ctx):
         rows = []
         with contextlib.suppress(OSError):
-            for line in ledger_path(ctx, app, env).read_text().splitlines():
+            for line in _lines(p, ledger_path(ctx, app, env)):
                 with contextlib.suppress(ValueError):
                     rows.append(json.loads(line))
         if not rid:
             cut = [r.get("release", "") for r in reversed(rows)
-                   if (step_state(p, ctx, app, env, r.get("release", "")) or {}).get("phase") == "started"]
+                   if (step_state(p, ctx, app, env, r.get("release", "")) or {}).get("phase") in CUT_OFF]
             if not cut:
                 raise JobError(f"{app}/{env}: no release command was cut off (pctl release-step {app} {env} status)")
             rid = cut[0]
         st = step_state(p, ctx, app, env, rid)
         if (st or {}).get("phase") == "started":
             st = settle_from_container(p, ctx, app, env, rid, st)
-        if not st or st.get("phase") != "started":
+        if not st or st.get("phase") not in CUT_OFF:
             raise JobError(f"{rid[:12]}: its release command is {(st or {}).get('phase', 'not recorded')}, not cut off: "
                            "nothing to decide")
         if st.get("running"):
@@ -544,41 +557,81 @@ def resolve_step(p, ctx, app: str, env: str, rid: str | None, action: str, by: s
     return rid
 
 
-def run_release_step(p, ctx, spec: dict, rdir, runner=None, on_start=None) -> dict:
-    """Run a release's step and wait for it: {"ok", "exit", "seconds", "output"}. Never raises for the app's own
-    failure; the deploy decides what a failure means. `on_start(run_id, container)` is called before the container
-    exists, so the ledger names it (R7-5)."""
+def run_release_step(p, ctx, spec: dict, rdir, runner=None, on_start=None, on_end=None) -> dict:
+    """Run a release's step and wait for it: {"ok", "exit", "seconds", "output", "outcome"}. Never raises for the app's
+    own failure; the deploy decides what a failure means. `on_start(run_id, container)` is called before the container
+    exists, so the ledger names it (R7-5); `on_end(result)` is called once the outcome is known and BEFORE the
+    container (the only other witness of it) is removed (R8-4: 0.20 removed it first, so a pctl killed in between
+    left a run that nothing could settle).
+
+    outcome: "done" (exit 0), "failed" (it ended on its own with another code), "interrupted" (stopped part way: its
+    time limit, SIGKILL/SIGTERM, out of memory). 0.20 recorded an interrupted run as failed, so the next deploy ran a
+    half-finished migration again; settle_from_container already held the same exits for a person (R8-4)."""
     rs = spec["meta"]["release_step"]
     runner = runner or p.run
     run_id = secrets.token_hex(4)
     project = spec["project"]
-    ov = ctx.run / "jobs" / f"{project}.release.{run_id}.json"
-    ov.parent.mkdir(parents=True, exist_ok=True)
-    p.write_atomic(ov, json.dumps({"services": {rs["service"]: {
-        "healthcheck": {"disable": True}, "restart": "no", "labels": {"paas.job": "release", "paas.job.run": run_id}}}}))
+    # in the private staging directory, never in /run/paas/jobs, which the broker can write (R8-1)
+    ov = p.stage_extra(ctx, rdir, f"{project}.release.{run_id}.json", {"services": {rs["service"]: {
+        "healthcheck": {"disable": True}, "restart": "no", "labels": {"paas.job": "release", "paas.job.run": run_id}}}})
     cname = f"paas-release-{spec['app']}-{spec['env']}-{run_id}"
-    base = p.compose_cmd(project, rdir)
-    # no --rm: the container (and its exit code) outlives a pctl that is killed; removed below once read
-    cmd = [*base[:2], "--progress", "quiet", *base[2:], "-f", str(ov), "run", "--no-deps", "-T",
+    base = p.compose_cmd(project, rdir, extra=[ov])
+    # no --rm: the container (and its exit code) outlives a pctl that is killed; removed below once recorded
+    cmd = [*base[:2], "--progress", "quiet", *base[2:], "run", "--no-deps", "-T",
            "--name", cname, rs["service"], *rs["command"]]
     if on_start:
         on_start(run_id, cname)
     t0 = time.monotonic()
+    timed_out = False
     try:
         r = runner(cmd, check=False, timeout=int(rs["timeout"]))
         code, output = r.returncode, (r.stdout or "") + (("\n" + r.stderr) if r.stderr else "")
-        runner(["docker", "rm", "-f", cname], check=False, timeout=60)
     except subprocess.TimeoutExpired as e:
-        code = 124
+        timed_out, code = True, 124
         output = ((e.stdout or b"").decode(errors="replace") if isinstance(e.stdout, bytes) else (e.stdout or ""))
         output += f"\n(stopped after {rs['timeout']} s)"
         runner(["docker", "stop", "--time", "10", cname], check=False, timeout=60)
-        runner(["docker", "rm", "-f", cname], check=False, timeout=60)
     finally:
         with contextlib.suppress(OSError):
             ov.unlink()
-    return {"ok": code == 0, "exit": code, "seconds": round(time.monotonic() - t0, 2),
-            "output": p.tail_text(p.redact(output), OUTPUT_TAIL)}
+    seen = probe(p, cname, runner)
+    oom = bool(seen and seen.get("oom"))
+    if seen and not seen.get("running") and not timed_out:
+        code = seen["exit"]                              # the container's own exit code, not Compose's
+    outcome = "done" if code == 0 and not oom else (
+        "interrupted" if timed_out or oom or code in INTERRUPTED_EXITS else "failed")
+    res = {"ok": outcome == "done", "exit": code, "seconds": round(time.monotonic() - t0, 2), "outcome": outcome,
+           "oom": oom, "timed_out": timed_out, "container": cname,
+           "output": p.tail_text(p.redact(output), OUTPUT_TAIL)}
+    if on_end:
+        on_end(res)
+    runner(["docker", "rm", "-f", cname], check=False, timeout=60)
+    return res
+
+
+def settle_before_removal(p, ctx, app: str, env: str, rid: str, c: dict) -> None:
+    """Teardown and garbage collection are about to remove a release command's container (R8-4). If the ledger's
+    newest entry for that release is a "started" run in this container, its outcome is written first: from the exit
+    code, or as interrupted (stopped by the removal itself) when it is still running. Never raises."""
+    with contextlib.suppress(Exception):
+        st = step_state(p, ctx, app, env, rid)
+        name = str(c.get("Name") or "").lstrip("/")
+        if not st or st.get("phase") != "started" or st.get("container") != name:
+            return
+        state = c.get("State") or {}
+        if state.get("Running"):
+            step_mark(p, ctx, app, env, rid, "interrupted", settled="its release was retired while it ran",
+                      run=st.get("run"))
+            return
+        code, oom = int(state.get("ExitCode", -1)), bool(state.get("OOMKilled"))
+        if code == 0 and not oom:
+            step_mark(p, ctx, app, env, rid, "done", exit=0, settled="from the container's exit code", run=st.get("run"))
+        elif oom or code in INTERRUPTED_EXITS:
+            step_mark(p, ctx, app, env, rid, "interrupted", exit=code, oom=oom,
+                      settled="from the container's exit code", run=st.get("run"))
+        else:
+            step_mark(p, ctx, app, env, rid, "failed", exit=code, settled="from the container's exit code",
+                      run=st.get("run"))
 
 
 # -------------------------------------------------------------------------------------------------- run
@@ -625,12 +678,11 @@ def execute(p, ctx, app: str, env: str, job: str, *, slot: int | None = None, tr
         p.materialize_secrets(ctx, full)         # the override names its secret files: render from what is decrypted
         j = (full["meta"].get("jobs") or {}).get(job) or j      # the checked release's own definition
         rdir = p.stage_release(ctx, full)
-        ov = ctx.run / "jobs" / f"{project}.{job}.{run_id}.json"
-        ov.parent.mkdir(parents=True, exist_ok=True)
-        p.write_atomic(ov, json.dumps(_job_override(spec, job, j, run_id)))
+        # in the private staging directory, never in /run/paas/jobs, which the broker can write (R8-1)
+        ov = p.stage_extra(ctx, rdir, f"{project}.{job}.{run_id}.json", _job_override(spec, job, j, run_id))
         cname = f"paas-job-{app}-{env}-{job}-{run_id}"
-        base = p.compose_cmd(project, rdir)
-        cmd = [*base[:2], "--progress", "quiet", *base[2:], "-f", str(ov), "run", "--rm", "--no-deps", "-T",
+        base = p.compose_cmd(project, rdir, extra=[ov])
+        cmd = [*base[:2], "--progress", "quiet", *base[2:], "run", "--rm", "--no-deps", "-T",
                "--name", cname, j["service"], *j["command"]]          # quiet: only the job's own output is recorded
         t0 = time.monotonic()
         timed_out = False

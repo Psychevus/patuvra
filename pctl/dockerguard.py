@@ -36,7 +36,7 @@ import threading
 import time
 import tomllib
 from pathlib import Path
-from urllib.parse import parse_qs, unquote, urlsplit
+from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
 
 GUARD_SOCKET = "/run/paas-guard/docker.sock"
 UPSTREAM = "/run/docker.sock"
@@ -78,7 +78,9 @@ REFUSED_ALWAYS = re.compile(r"^/(session|grpc|swarm|nodes|services|tasks|secrets
 
 
 class Denied(Exception):
-    pass
+    def __init__(self, msg: str = "", status: int = 403):
+        super().__init__(msg)
+        self.status = status
 
 
 # ---------------------------------------------------------------------------- one reading of every checked body
@@ -184,6 +186,7 @@ class Policy:
                                         os.path.normpath(r) != "/"}))
         self.inspect = inspect or (lambda kind, name: None)     # (kind, name) -> dict from dockerd, or None
         self.lstat = os.lstat
+        self.pinned: str | None = None      # the container id target() checked: what the request is sent for (R8-3)
 
     @classmethod
     def for_host(cls, conf: dict | None = None, inspect=None) -> "Policy":
@@ -253,19 +256,22 @@ class Policy:
             body = canonical(body or {}, SCHEMAS["create"])
             self.container(body)
             return body
+        # what the request itself asks is refused before dockerd is asked about its target
+        if re.fullmatch(r"/containers/[^/]+/start", path) and body not in (None, {}):
+            raise Denied("start may not carry a host configuration")
+        if re.fullmatch(r"/containers/[^/]+/exec", path):
+            body = canonical(body or {}, SCHEMAS["exec"])
+            if body.get("Privileged"):
+                raise Denied("privileged exec is refused")
         if TARGETED_WRITE.fullmatch(path):
             self.target(path.split("/")[2], f"{method} {path}")
         if re.fullmatch(r"/containers/[^/]+/start", path):
-            if body not in (None, {}):
-                raise Denied("start may not carry a host configuration")
+            pass
         elif re.fullmatch(r"/containers/[^/]+/update", path):
             body = canonical(body or {}, SCHEMAS["update"])
             self.update(body)
             return body
         elif re.fullmatch(r"/containers/[^/]+/exec", path):
-            body = canonical(body or {}, SCHEMAS["exec"])
-            if body.get("Privileged"):
-                raise Denied("privileged exec is refused")
             return body
         elif path == "/volumes/create":
             body = canonical(body or {}, SCHEMAS["volume"])
@@ -300,9 +306,12 @@ class Policy:
             raise Denied(f"{what}: no container named")
         c = self.inspect("container", name)
         if c is None:
-            return                                        # dockerd answers 404 itself: there is nothing to reach
-        if not isinstance(c, dict):
+            # 0.20 forwarded the request by name, and dockerd answered 404 itself; but a container of that name can
+            # appear between the check and the forward. Nothing checked, nothing forwarded (R8-3).
+            raise Denied(f"{what}: no container {name[:64]!r}", status=404)
+        if not isinstance(c, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(c.get("Id") or "")):
             raise Denied(f"{what}: container {name[:64]!r} could not be checked")
+        self.pinned = c["Id"]       # names can be swapped by another connection meanwhile; an id cannot (R8-3)
         hc = c.get("HostConfig") or {}
         why = None
         if hc.get("Privileged"):
@@ -508,6 +517,24 @@ def split_target(target: str) -> tuple[str, dict, tuple | None]:
     return path.rstrip("/") or "/", parse_qs(u.query), ver
 
 
+def pin_target(target: str, cid: str) -> str:
+    """The request target with the container it names replaced by the id the guard checked (R8-3): in the path
+    (/containers/NAME/...) or, for a commit, in the query (container=NAME). Everything else is kept as sent."""
+    if not re.fullmatch(r"[0-9a-f]{64}", cid):
+        raise Denied("internal: not a container id")
+    u = urlsplit(target)
+    parts = u.path.split("/")
+    for i, seg in enumerate(parts[:-1]):
+        if seg == "containers" and i + 1 < len(parts):
+            parts[i + 1] = cid
+            return urlunsplit(("", "", "/".join(parts), u.query, ""))
+    q = parse_qs(u.query, keep_blank_values=True)
+    if "container" in q:
+        q["container"] = [cid]
+        return urlunsplit(("", "", u.path, urlencode(q, doseq=True), ""))
+    raise Denied("internal: the checked container is not named in the request")
+
+
 class _Reader:
     def __init__(self, sock):
         self.sock, self.buf = sock, b""
@@ -681,8 +708,10 @@ class Guard:
             canon = policy.check(method, path, query, body)
             if canon is not None:
                 body_raw = json.dumps(canon, separators=(",", ":")).encode()
+            if getattr(policy, "pinned", None):
+                target = pin_target(target, policy.pinned)
         except Denied as e:
-            self._refuse(client, method, path, str(e), record=not isinstance(e, Quiet))
+            self._refuse(client, method, path, str(e), status=getattr(e, "status", 403), record=not isinstance(e, Quiet))
             return
         upgrade = (_hget(headers, "upgrade") or "").lower() in ("tcp", "h2c") and \
             "upgrade" in (_hget(headers, "connection") or "").lower()

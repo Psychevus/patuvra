@@ -16,6 +16,11 @@ fails unless that file proves this very tree (`tools/release/evidence.py check`)
 | `reboot-ubuntu` | the acceptance VM | after a reboot every app serves again with its secrets (`poc/reboot-test.sh`) |
 | `upgrade` | a third fresh VM | the previous release installed and in use (a web app, an app with a 20,000-row PostgreSQL database), upgraded to this tree while both apps are requested continuously: no failed request, data and apps unchanged, doctor clean, a deploy afterwards records the database; then a failed upgrade goes back by itself with `/etc/paas` byte for byte as before (`poc/upgrade-test-guest.sh`) |
 
+Before any VM starts, the gate runs `tools/register.py check`: the engineering register
+([register.md](register.md)) must list every item the previous commit's register listed, and every "verified" item
+must point at evidence in the tree. Adversarial and recovery harnesses that need real Docker, PostgreSQL or two
+daemons but no VM (`tests/realistic/*_e2e.py`) record their results under `release/evidence/review<N>/`.
+
 What it does not prove, and where that is covered instead:
 
 - A restore on a machine that has never seen the server (`poc/backup-drill.sh`): it needs a real backup target

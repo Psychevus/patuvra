@@ -22,3 +22,4 @@ ProtectControlGroups=yes
 RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 Environment=HOME=/var/lib/paas
+Environment=DOCKER_CONFIG=/etc/paas/docker

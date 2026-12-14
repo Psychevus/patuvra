@@ -33,7 +33,11 @@ dropped.
 **Existing containers.** A request that acts on a container that already exists (start, restart, unpause, attach,
 exec, copying files in or out, export, commit) is checked against that container as dockerd reports it: one that is
 privileged, shares a host namespace, has extra capabilities, devices, relaxed security options, another runtime or
-mounts outside the allowed roots is refused, wherever it came from. An inspect that fails refuses. Attach and exec streams are relayed after the upgrade, and nothing more is parsed from them. The
+mounts outside the allowed roots is refused, wherever it came from. An inspect that fails refuses, and so does a
+container that does not exist (404, never forwarded). The request is then pinned to the container that was
+checked: the guard rewrites the name in the path (or `container=` of a commit) to the 64-character id it inspected,
+so renaming another container to that name between the check and the forward lands the request nowhere (0.20 let
+an exec checked against a plain container run in a privileged one swapped in under its name). Attach and exec streams are relayed after the upgrade, and nothing more is parsed from them. The
 floor below cannot be lowered by platform.toml, by signed state, or by any Bridge action:
 
 * no privileged container, and no host network, PID, IPC, UTS, user or cgroup namespace;
@@ -106,8 +110,11 @@ a writable `/var` offers: cron spools, dockerd's container configs, and other se
   settings, and start the listed background jobs. It can no longer turn that into host root through Docker or
   systemd.
 * Root pctl jobs read state that the broker can write. Whatever that state makes them ask of Docker passes the
-  guard. Git runs with hooks disabled. A crafted `.git/config` in the state checkout is the next thing to close:
-  the plan is to give the broker a separate worktree.
+  guard, and root's own Compose runs read only files root rendered into a private staging folder (0.20, 0.21).
+* Git (closed in 0.21, R8-11): a crafted `.git/config` in the state checkout was not just a residual, it ran a
+  program as root outside every sandbox (`core.fsmonitor` on checkout, `core.alternateRefsCommand` on fetch,
+  measured). Root's repositories now live in `/var/lib/paas-git`, which the broker cannot write, and root's git
+  refuses any repository or local remote below a tree the broker can write (pctl/gittrust.py).
 * The edge proxy's admin socket is an allowed bind root. A forged container could mount it and change routes, but
   it could not reach the host.
 * Root on the host, or membership of the `docker` group, bypasses the guard by design. Keep that group empty.

@@ -1,0 +1,24 @@
+{"check": "on", "ok": true, "base": "20261214T204528Z"}
+{"check": "archiving", "ok": true, "archiver": {"archived": 4, "last_archived": "000000010000000000000003", "last_archived_time": "2026-12-14T20:45:35.590683+00:00", "failed": 0, "last_failed": null, "last_failed_time": null}, "segments": 3}
+{"check": "past", "ok": true, "recovered": {"shop_production": {"tables": 1, "rows": 100}}, "replayed": "2026-12-14T20:45:29Z", "seconds": 1.0, "live_rows": "0"}
+{"check": "beside", "ok": true, "into": "shop_production_at_20261214t2045", "rows": "250\t31375"}
+{"check": "replace", "ok": true, "kept": "shop_production_before_20261214t2045", "app": "265\nINSERT 0 1"}
+{"check": "cut-off", "ok": true, "while_cut": "ort 5432 failed: FATAL:  permission denied for database \"shop_production\"\nDETAIL:  User does not have CONNECT privilege.", "resumed": [{"service": "pitre2e", "database": "shop_production", "result": "undone"}], "rows": "251", "left": ""}
+Traceback (most recent call last):
+  File "<tree>/tests/realistic/pitr_e2e.py", line 260, in <module>
+    sys.exit(main())
+             ~~~~^^
+  File "<tree>/tests/realistic/pitr_e2e.py", line 219, in main
+    kept = json.loads(jp.read_text())
+                      ~~~~~~~~~~~~^^
+  File "/usr/local/lib/python3.13/pathlib/_local.py", line 546, in read_text
+    return PathBase.read_text(self, encoding, errors, newline)
+           ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/pathlib/_abc.py", line 632, in read_text
+    with self.open(mode='r', encoding=encoding, errors=errors, newline=newline) as f:
+         ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/pathlib/_local.py", line 537, in open
+    return io.open(self, mode, buffering, encoding, errors, newline)
+           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/tmp/paas-pitr-e2e-i2ybsp0a/state/pitr/pitre2e.replace.json'
+0.20 result: restore went ahead over the unsettled journal, replaced shop_production and deleted the journal (FileNotFoundError reading it back)

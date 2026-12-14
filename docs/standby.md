@@ -63,9 +63,38 @@ replayed. A takeover does not restore anything: it ends recovery.
    base backup, so this server has a recovery window of its own from then on.
 
 Then: `pctl reconcile`, point DNS or the tunnel at this server, and **keep the old primary off**: if it comes back
-with its old data it must not serve again (fence it: stop its services, or keep it off the network). The witness
-and the revoked key close the split-brain paths Patuvra can see; they are not fencing. A primary that is cut off
-from the standby but not from the internet keeps its own tunnel connection until a person stops it.
+with its old data it must not serve again. Without fencing (below) the witness and the revoked key close only the
+split-brain paths Patuvra can see: a primary cut off from the standby but not from the internet keeps its own
+tunnel connection until a person stops it.
+
+Promote reports what it can prove, in four levels: **data** (every database left recovery, volumes in place),
+**infrastructure** (registry, networks, services started), **applications** (every app's boot answered) and
+**external** (DNS, tunnel and outside reachability: never verified by promote, always said so). It says "promoted"
+only when applications are ready; otherwise it ends as "data promoted" with what failed, and running it again
+finishes the rest. An engine that vanished before it left recovery is started again by promote itself (0.20 told
+the operator to run `warm`, which refuses once a promotion exists), and no standby engine is ever started on a data
+volume another container already mounts (two PostgreSQL servers on one data folder both accept writes).
+
+## Fencing
+
+Two mechanisms, both optional, both off until configured; `pctl standby status` shows the level (`stonith`,
+`lease`, `none`).
+
+* **A fence command on the standby** (`pctl standby fence-command --run /usr/local/bin/fence-primary ARGS
+  --check /usr/local/bin/primary-is-off ARGS`): promote runs it first, and a promotion whose fence command or check
+  fails stops there (`--force` goes on and records that fencing was skipped). Use the provider's API to power the
+  old primary off or detach its network: that is the only fencing that holds when the primary is alive but cut
+  off. Executables must be absolute paths; they run with a minimal environment and a 3 minute limit.
+* **A lease on the primary** (`pctl standby lease 600`): every shipment that reaches the standby renews it, on
+  `CLOCK_BOOTTIME` (immune to wall-clock jumps) and the boot id. When the lease runs out (the standby has not been
+  reachable for that long), the primary fences itself: restart policies off, every app and stateful container
+  stopped, a critical finding; boot, watchdog and deploy refuse while fenced. The standby waits the lease plus a
+  3 minute margin before it may promote without `--force`. `pctl standby unfence --confirm UNFENCE` lifts it, and
+  only after a shipment has reached the standby again.
+
+What fencing does not prove: a lease cannot stop a primary that is frozen (a paused VM) and resumes after the
+standby promoted; Docker restarts containers with a restart policy when the daemon starts, before pctl's boot
+runs. Exclusive write authority needs the fence command (power or network off, by the provider).
 
 ## A promotion that stops half way
 
@@ -88,5 +117,6 @@ servers on one data folder).
 * A PostgreSQL service without point-in-time recovery, and a Supabase plane, are not kept warm: promote names them,
   and they come back from their nightly backups.
 * One standby per primary; the standby does not serve while it is a standby.
+* RPO and RTO are not measured on real separate servers yet: the two-daemon test proves correctness, not timings.
 * Proven between two Docker daemons and a real SSH hop in `tests/realistic/standby_e2e.py` (pairing, shipping,
   write-only key, warm replay, follow, refusals, promote with every row and the volume's files, links and owners).

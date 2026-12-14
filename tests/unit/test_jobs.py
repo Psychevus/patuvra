@@ -259,6 +259,7 @@ class Run(unittest.TestCase):
         self.calls = []
         self.violations = []
         self.staged = Path(self.tmp.name) / "exec"
+        self.staged.mkdir(mode=0o700)          # private, as stage_release makes it (compose_cmd refuses anything else)
         # a job runs the live release as current policy sees it, from files rendered for it (R7-1)
         self.patch = mock.patch.multiple(
             pctl, load_release=lambda ctx, a, e, r: {**json.loads(json.dumps(self.spec)), "violations": self.violations},
@@ -304,7 +305,8 @@ class Run(unittest.TestCase):
         self.assertEqual((svc["healthcheck"], svc["restart"], svc["labels"]["paas.job"]), ({"disable": True}, "no", "cleanup"))
         self.assertEqual((rec["result"], rec["exit"], rec["release"], rec["trigger"]), ("ok", 0, RID, "manual"))
         self.assertEqual(rec["slot"], pctl.iso(100 * 60))
-        self.assertEqual(list((self.ctx.run / "jobs").iterdir()), [])        # the override is gone after the run
+        self.assertEqual([x.name for x in self.staged.iterdir()], [])        # the override is gone after the run
+        self.assertEqual(Path(cmd[cmd.index("run") - 1]).parent, self.staged)  # and was never in the run tree (R8-1)
         self.assertEqual(self.ctx.events, [])
 
     def test_failure_is_recorded_and_alerted(self):
@@ -420,15 +422,20 @@ class ReleaseStep(unittest.TestCase):
                         raise subprocess.TimeoutExpired(cmd, 60, output=b"half way")
                     return subprocess.CompletedProcess(cmd, 1, "token=s3cr3tvalue1234567890 migration 3 failed", "")
                 return subprocess.CompletedProcess(cmd, 0, "", "")
-            out = jobs.run_release_step(pctl, ctx, spec, Path(t), runner=runner)
-            self.assertEqual((out["ok"], out["exit"]), (False, 1))
+            stage = Path(t) / "stage"
+            stage.mkdir(mode=0o700)
+            ended = []
+            out = jobs.run_release_step(pctl, ctx, spec, stage, runner=runner,
+                                        on_end=lambda r: ended.append((r["outcome"], len(seen))))
+            self.assertEqual((out["ok"], out["exit"], out["outcome"]), (False, 1, "failed"))
             self.assertEqual(seen[0][-5:], ["web", "npx", "prisma", "migrate", "deploy"])
             self.assertNotIn("sh", seen[0])
             self.assertIn("migration 3 failed", out["output"])
             self.assertNotIn("--rm", seen[0])                     # kept until its exit code is read (R7-5) ...
-            self.assertEqual(seen[1][:3], ["docker", "rm", "-f"])  # ... then removed
+            self.assertEqual(seen[-1][:3], ["docker", "rm", "-f"])  # ... then removed,
+            self.assertEqual(ended, [("failed", len(seen) - 1)])  # after the outcome was handed over (R8-4)
             n = len(seen)
-            out = jobs.run_release_step(pctl, ctx, spec, Path(t), runner=runner)
-            self.assertEqual(out["exit"], 124)
-            self.assertEqual([c[:2] for c in seen[n + 1:]], [["docker", "stop"], ["docker", "rm"]])
-            self.assertEqual(list((ctx.run / "jobs").iterdir()), [])
+            out = jobs.run_release_step(pctl, ctx, spec, stage, runner=runner)
+            self.assertEqual((out["exit"], out["outcome"]), (124, "interrupted"))   # stopped part way: held, not failed
+            self.assertEqual([c[:2] for c in seen[n + 1:]], [["docker", "stop"], ["docker", "inspect"], ["docker", "rm"]])
+            self.assertEqual(list(stage.iterdir()), [])

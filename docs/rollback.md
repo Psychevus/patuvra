@@ -35,7 +35,11 @@ The database as it is now is compared with what the target release saw the last 
 | **unchanged** | goes ahead | goes ahead |
 | **changed** | refused until you confirm that the older code works with the schema as it is now | **held**: the crash loop stays visible and an alert (`rollback.held`) says what changed. An outage you can see beats wrong data you cannot. |
 | **not recorded** (a release from before 0.17, or not measurable) | goes ahead, and says it could not compare | **held** (since 0.19): it could not be compared, so it is treated like a change. With `recovery = "availability"` it goes ahead. |
-| no PostgreSQL binding | goes ahead | goes ahead |
+| no PostgreSQL binding, then or now | goes ahead | goes ahead |
+| **unknown** (a binding the target release had is gone now, its service is not on this server, or it cannot be measured now) | refused until you confirm, like a change | **held** |
+
+Since 0.21 a database that cannot be measured is never "no database" (R8-5): before, a binding missing from the
+current measurement made the comparison say "none" and an automatic rollback went ahead.
 
 ```bash
 pctl rollback shop production --dry-run            # the configuration diff and the database check

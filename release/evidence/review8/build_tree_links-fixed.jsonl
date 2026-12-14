@@ -1,0 +1,1 @@
+{"check": "build-tree-links", "tree": "<tree>", "ok": true, "record": "refused: refusing to write through a symbolic link: /tmp/tmpe98q3i69/build/records", "worker_lock": "refused: refusing to write through a symbolic link: /tmp/tmpe98q3i69/build/worker.lock", "outside_now_holds": []}

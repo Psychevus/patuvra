@@ -1,0 +1,4 @@
+{"check": "revive", "ok": true, "containers": 1, "privileged": false, "pid": "", "binds": ["/tmp/paas-tamper-e2e-c50dldi_/run/secrets/shop-production-ed24c82f218f/API_KEY"], "readonly": true, "capdrop": ["ALL"]}
+{"check": "policy", "ok": true, "actions": ["edge: started proxy", "shop/production: not revived: service web: 'privileged' is not allowed"]}
+{"check": "link", "ok": true, "wrote": []}
+{"summary": "3/3 passed", "failed": []}

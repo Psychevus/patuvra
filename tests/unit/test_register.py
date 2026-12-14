@@ -1,0 +1,54 @@
+"""The engineering register (tools/register.py): the repository's own register passes its rules, and the rules
+catch a dropped item, a verified item without evidence and a stale rendering."""
+from __future__ import annotations
+
+import copy
+import importlib.util
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+spec = importlib.util.spec_from_file_location("register", ROOT / "tools" / "register.py")
+register = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(register)
+
+
+class Register(unittest.TestCase):
+    def setUp(self):
+        self.reg = register.load()
+
+    def test_the_register_of_this_tree_passes(self):
+        self.assertEqual(register.problems(self.reg), [])
+        self.assertEqual(register.RENDERED.read_text(), register.render(self.reg))
+
+    def test_a_dropped_item_is_refused(self):
+        now = copy.deepcopy(self.reg)
+        now["items"] = now["items"][1:]
+        self.assertTrue(any("is gone" in p for p in register.problems(now, self.reg)))
+
+    def test_verified_needs_evidence_that_exists(self):
+        now = copy.deepcopy(self.reg)
+        now["items"][0]["evidence"] = []
+        self.assertTrue(any("without evidence" in p for p in register.problems(now)))
+        now["items"][0]["evidence"] = ["tests/unit/no_such_test.py"]
+        self.assertTrue(any("not in this tree" in p for p in register.problems(now)))
+
+    def test_partial_says_what_is_missing(self):
+        now = copy.deepcopy(self.reg)
+        it = next(i for i in now["items"] if i["status"] == "partial")
+        it.pop("residual")
+        self.assertTrue(any("needs a residual" in p for p in register.problems(now)))
+
+    def test_every_review_8_finding_is_listed(self):
+        ids = {i["id"] for i in self.reg["items"]}
+        self.assertTrue({f"R8-{n}" for n in range(1, 16)} <= ids)
+
+    def test_nothing_blocking_1_0_is_called_done(self):
+        """1.0 cannot be claimed while anything that blocks it is not verified."""
+        blockers = [i for i in self.reg["items"] if i.get("blocking") == "1.0" and i["status"] != "verified"]
+        self.assertTrue(blockers)
+        self.assertNotEqual(self.reg["product_version"].split(".")[0], "1")
+
+
+if __name__ == "__main__":
+    unittest.main()

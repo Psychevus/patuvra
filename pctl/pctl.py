@@ -35,7 +35,7 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.20.0"
+VERSION = "0.21.0"
 RENDER_VERSION = 2  # bump when override rendering changes semantics (2: init, stop_grace_period, 12-hex projects)
 CONF_PATH = Path(os.environ.get("PAAS_CONF", "/etc/paas/platform.toml"))
 
@@ -46,7 +46,8 @@ DEFAULT_CONF = {
         "run_dir": "/run/paas",
         "repo_url": "",
         "repo_branch": "main",
-        "repo_dir": "/var/lib/paas/repo",
+        "repo_dir": "",                       # empty: <git_dir>/repo. Never below the state or run tree (R8-11)
+        "git_dir": "",                        # root's own repositories; empty: beside state_dir (/var/lib/paas-git)
         "require_signed_commits": False,
         "accept_verified_merges": False,     # forge merges whose content is proven (commit_trust)
         "onboarding_local_commit": False,    # standalone setup and the test VM: Bridge may commit+sign launches with the host signer
@@ -177,6 +178,8 @@ class PctlError(Exception):
 LIB_DIR = Path(os.path.realpath(__file__)).parent
 sys.path.insert(0, str(LIB_DIR))
 from product import PRODUCT, LEGACY_APP_ENV, instance as instance_identity   # noqa: E402  (docs/brand-architecture.md)
+import gittrust   # noqa: E402  (R8-11: where root may run git)
+import safefs   # noqa: E402  (R8-12: writes below trees others can write)
 if str(LIB_DIR) not in sys.path:  # sibling modules (intel, console) live next to the real file
     sys.path.insert(0, str(LIB_DIR))
 
@@ -375,45 +378,32 @@ def link_free(path: Path) -> None:
 
 
 def write_atomic(path: Path, data: str | bytes, mode: int = 0o600, uid: int | None = None) -> None:
-    """Crash-safe replace: temp file + fsync + fchmod/fchown on the fd + rename + dir fsync."""
-    link_free(path.parent)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    fd, tmp = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.")
+    """Crash-safe replace: temp file + fsync + fchmod/fchown on the fd + rename + dir fsync. Below a registered tree the
+    directory is reached step by step without following a link (safefs, R8-12: no check-then-open race)."""
     try:
-        with os.fdopen(fd, "wb") as f:
-            f.write(data.encode() if isinstance(data, str) else data)
-            f.flush()
-            os.fchmod(f.fileno(), mode)
-            if uid is not None:
-                os.fchown(f.fileno(), uid, uid)
-            os.fsync(f.fileno())
-        os.replace(tmp, path)
-        dfd = os.open(path.parent, os.O_RDONLY | os.O_DIRECTORY)
-        try:
-            os.fsync(dfd)
-        finally:
-            os.close(dfd)
-    except BaseException:
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(tmp)
-        raise
+        safefs.write_atomic(Path(path), data, _UNTRUSTED_TREES, mode=mode, uid=uid)
+    except safefs.LinkRefused as e:
+        raise PctlError(e.strerror) from e
 
 
 def read_json(path: Path, default=None):
     try:
-        return json.loads(path.read_text())
+        return json.loads(safefs.read_bounded(path).decode())
     except FileNotFoundError:
         return default
-    except (ValueError, UnicodeDecodeError, IsADirectoryError) as e:  # torn/corrupt file: never crash readers
+    except (ValueError, UnicodeDecodeError, IsADirectoryError, RecursionError, safefs.Unreadable) as e:
+        # torn/corrupt file, or one that is not a file root should read (a FIFO, a device, too large, too deep):
+        # never crash or hang readers (B-EXHAUST)
         log("warn", "unreadable state file ignored", path=str(path), error=type(e).__name__)
         return default
 
 
 def append_jsonl(path: Path, rec: dict) -> None:
-    link_free(path.parent)
-    path.parent.mkdir(parents=True, exist_ok=True)
     line = (redact(json.dumps(rec, default=str)) + "\n").encode()
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW, 0o600)
+    try:
+        fd = safefs.open_file(Path(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600, _UNTRUSTED_TREES)
+    except safefs.LinkRefused as e:
+        raise PctlError(e.strerror) from e
     try:
         os.write(fd, line)  # one write per record: no interleaving between processes
         os.fsync(fd)
@@ -455,9 +445,20 @@ class Ctx:
         self.policy = conf["policy"]
         self.state = Path(p["state_dir"])
         self.run = Path(p["run_dir"])
-        self.repo = Path(p["repo_dir"])
+        self.build_root = Path(str(p.get("build_dir") or "/var/lib/paas-build"))
+        trees = {Path(os.path.abspath(x)) for x in (self.state, self.run, self.build_root)}
+        # R8-11: git runs what a repository's config names, so root's repositories live where the broker cannot write
+        home = Path(os.path.abspath(str(p.get("git_dir") or (str(self.state).rstrip("/") + "-git"))))
+        if any(home == t or t in home.parents for t in trees):
+            home = Path(str(self.state).rstrip("/") + "-git")
+        self.git_home = home
+        repo = Path(os.path.abspath(str(p.get("repo_dir") or (home / "repo"))))
+        self.repo_ignored: Path | None = None             # a repo_dir below a broker tree is not used (doctor says so)
+        if any(repo == t or t in repo.parents for t in trees):
+            self.repo_ignored, repo = repo, home / "repo"
+        self.repo = repo
         if os.environ.get("PAAS_SANDBOXED") != "1":
-            _UNTRUSTED_TREES.update({Path(os.path.abspath(self.state)), Path(os.path.abspath(self.run))})
+            _UNTRUSTED_TREES.update(trees)
         self._remap: int | None | bool = False
         self.actor: str | None = None          # who triggered mutations (audit trail)
         self._notify_ig: tuple[float, dict] | None = None
@@ -478,8 +479,8 @@ class Ctx:
         if not path.exists():
             return []
         out = []
-        for line in path.read_text(errors="replace").splitlines():
-            with contextlib.suppress(ValueError):  # a torn line (power loss) is skipped, not fatal
+        for line in read_lines(path):
+            with contextlib.suppress(ValueError, RecursionError):  # a torn line (power loss) is skipped, not fatal
                 if line.strip():
                     out.append(json.loads(line))
         return out
@@ -1443,9 +1444,32 @@ def remove_secrets(ctx: Ctx, project: str) -> None:
 
 # ---------------------------------------------------------------------- docker
 
-def compose_cmd(project: str, rdir: Path, *args: str) -> list[str]:
+def compose_cmd(project: str, rdir: Path, *args: str, extra: tuple | list = ()) -> list[str]:
+    """`docker compose` on a release's files. Outside the broker's sandbox (root, the real Docker socket) every file
+    Compose reads must lie in a private root-only staging directory (stage_release), never in a tree another process
+    may write: 0.20 still let root's job runner and release command read a per-run override from /run/paas/jobs, which
+    the broker can replace between pctl writing it and Compose reading it (Review #8 R8-1: a polling thread won 10
+    races of 10), and root's teardown ran `compose down` on the state tree's compose.json, whose pre_stop hooks
+    Compose runs privileged (R8-2). This check makes such a call fail instead of working."""
+    files = [rdir / "compose.json", rdir / "override.json", *[Path(x) for x in extra]]
+    if os.environ.get("PAAS_SANDBOXED") != "1":
+        _require_private_stage(rdir, files)
     return ["docker", "compose", "-p", project, "--project-directory", str(rdir),
-            "-f", str(rdir / "compose.json"), "-f", str(rdir / "override.json"), *args]
+            *[x for fp in files for x in ("-f", str(fp))], *args]
+
+
+def _require_private_stage(rdir: Path, files: list[Path]) -> None:
+    for d in (Path(rdir).parent, Path(rdir)):
+        try:
+            st = os.lstat(d)
+        except OSError:
+            raise PctlError(f"{d}: Compose files must come from a private staging directory (stage_release)") from None
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+            raise PctlError(f"{d} is not a private staging directory of this user: refusing to give its files to "
+                            "Compose as root (stage_release)")
+    for fp in files:
+        if Path(fp).parent != Path(rdir):
+            raise PctlError(f"{fp}: every file Compose reads must be in the staging directory {rdir}")
 
 
 def inspect(ids: list[str]) -> list[dict]:
@@ -2211,6 +2235,27 @@ def stage_release(ctx: Ctx, spec: dict, override: dict | None = None) -> Path:
     return d
 
 
+def stage_extra(ctx: Ctx, xdir: Path, name: str, body: dict) -> Path:
+    """One more Compose file beside a staged release (a job's or a release command's per-run override), written only
+    where the broker cannot write: in the private staging directory itself, created new (O_EXCL, never through a
+    link). Inside the broker's sandbox the release directory is its own and everything it runs passes the guard."""
+    if not re.fullmatch(r"[a-z0-9][a-z0-9.-]{0,120}\.json", name):
+        raise PctlError(f"invalid staged file name {name!r}")
+    if os.environ.get("PAAS_SANDBOXED") == "1":
+        path = ctx.run / "jobs" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        write_atomic(path, json.dumps(body))
+        return path
+    _require_private_stage(xdir, [])
+    path = Path(xdir) / name
+    with contextlib.suppress(FileNotFoundError):
+        os.unlink(path)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(json.dumps(body))
+    return path
+
+
 def unstage_release(ctx: Ctx, project: str) -> None:
     if os.environ.get("PAAS_SANDBOXED") != "1" and re.fullmatch(r"[a-z0-9][a-z0-9-]{0,80}", project or ""):
         shutil.rmtree(exec_root(ctx) / project, ignore_errors=True)
@@ -2399,17 +2444,34 @@ def refresh_live(ctx: Ctx) -> list[str]:
 
 
 def teardown(ctx: Ctx, app: str, env: str, rid: str, project: str | None = None) -> None:
-    rdir = ctx.release_dir(app, env, rid)
-    if (rdir / "override.json").exists() and (rdir / "compose.json").exists():
-        t = release_stop_timeout(read_json(rdir / "spec.json"))
-        run(compose_cmd(project or f"{app}-{env}-{rid[:12]}", rdir, "down", "--remove-orphans", "--timeout", str(t)),
-            check=False, timeout=t + 110)
-    for c in containers([f"paas.app={app}", f"paas.env={env}", f"paas.release={rid}"], jobs=True):
-        if "paas.job" in ((c.get("Config") or {}).get("Labels") or {}):   # a job of a retiring release: let it stop
-            run(["docker", "stop", "--time", "10", c["Id"]], check=False, timeout=120)
-        run(["docker", "rm", "-f", c["Id"]], check=False)
-    remove_secrets(ctx, project or f"{app}-{env}-{rid[:12]}")
-    unstage_release(ctx, project or f"{app}-{env}-{rid[:12]}")
+    """Retire a release: its containers stopped (each with its own stop grace) and removed, its Compose networks
+    removed. By labels, never by `docker compose down`: down reads the release's Compose files, and the copy in the
+    state tree is the broker's to write; Compose runs a service's pre_stop hooks on down, as root, privileged when the
+    file says so (Review #8 R8-2: measured, CapEff all ones inside a container made with cap_drop ALL). A release
+    command's container that has not been settled yet keeps its exit code until the ledger has it (R8-4)."""
+    project = project or f"{app}-{env}-{rid[:12]}"
+    if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,80}", project):
+        raise PctlError(f"invalid Compose project {project!r}")
+    t = max(1, min(int(release_stop_timeout(read_json(ctx.release_dir(app, env, rid) / "spec.json"))), 600))
+    seen: dict[str, dict] = {}
+    for filters in ([f"paas.app={app}", f"paas.env={env}", f"paas.release={rid}"],
+                    [f"com.docker.compose.project={project}"]):
+        for c in containers(filters, jobs=True):
+            seen[c["Id"]] = c
+    import jobs as _jobs
+    for cid, c in seen.items():
+        labels = (c.get("Config") or {}).get("Labels") or {}
+        if labels.get("paas.job") == "release":
+            _jobs.settle_before_removal(_SELF, ctx, app, env, rid, c)      # R8-4: the outcome first, then the container
+        grace = 10 if "paas.job" in labels else t
+        if (c.get("State") or {}).get("Running"):
+            run(["docker", "stop", "--time", str(grace), cid], check=False, timeout=grace + 110)
+        run(["docker", "rm", "-f", cid], check=False)
+    for n in run(["docker", "network", "ls", "-q", "--filter", f"label=com.docker.compose.project={project}"],
+                 check=False).stdout.split():
+        run(["docker", "network", "rm", n], check=False)
+    remove_secrets(ctx, project)
+    unstage_release(ctx, project)
 
 
 def stop_release(ctx: Ctx, app: str, env: str, rid: str) -> None:
@@ -2516,6 +2578,11 @@ def retry_due(ctx: Ctx, app: str, env: str, rid: str) -> bool:
 
 def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: str = "deploy") -> str:
     app, env, rid = spec["app"], spec["env"], spec["release"]
+    fence = fenced_now(ctx)
+    if fence:
+        raise PctlError(f"{app}/{env}: this server is fenced ({fence.get('why')}): it deploys nothing",
+                        hint="pctl standby status; pctl standby unfence --confirm UNFENCE once the standby is known "
+                             "not to have taken over")
     edir = ctx.env_dir(app, env)
     active = ctx.active(app, env)
     if active and active["release"] == rid:
@@ -2620,9 +2687,25 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
             boot = (read_text(Path("/proc/sys/kernel/random/boot_id")) or "").strip()
             _jobs.step_mark(_SELF, ctx, app, env, rid, "started", source=source, run=run_id, container=cname,
                             pid=os.getpid(), boot=boot or None)
-        out = _jobs.run_release_step(_SELF, ctx, spec, xdir, on_start=started)
-        _jobs.step_mark(_SELF, ctx, app, env, rid, "done" if out["ok"] else "failed", exit=out["exit"],
-                        seconds=out["seconds"], run=ident.get("run"))
+        def ended(res):                      # durable before the container, the other witness, is removed (R8-4)
+            _jobs.step_mark(_SELF, ctx, app, env, rid, res["outcome"], exit=res["exit"], seconds=res["seconds"],
+                            run=ident.get("run"), **({"oom": True} if res.get("oom") else {}),
+                            **({"timed_out": True} if res.get("timed_out") else {}))
+        out = _jobs.run_release_step(_SELF, ctx, spec, xdir, on_start=started, on_end=ended)
+        if out.get("outcome") == "interrupted":       # stopped part way: never "failed" (that would rerun it), a person
+            teardown(ctx, app, env, rid, project)
+            journal_clear(ctx, app, env)
+            ctx.event("deploy.release_step_interrupted", app=app, env=env, release=rid,
+                      detail=f"exit {out['exit']}" + (", out of memory" if out.get("oom") else "") +
+                             (", over its time limit" if out.get("timed_out") else ""),
+                      serving=active["release"] if active else None)
+            record(ctx, spec, "failed", stage="release", logs=out["output"][-2000:], retryable=False,
+                   error=f"release command stopped part way (exit {out['exit']}); held for a person",
+                   release_step={k: out[k] for k in ("exit", "seconds")})
+            raise PctlError(f"{app}/{env}: release {rid[:12]} held: its release command was stopped part way "
+                            f"(exit {out['exit']}) and may have done part of its work; nothing was started",
+                            hint=f"check the database, then: pctl release-step {app} {env} rerun or "
+                                 f"pctl release-step {app} {env} done")
         if not out["ok"]:
             teardown(ctx, app, env, rid, project)
             journal_clear(ctx, app, env)
@@ -2885,30 +2968,63 @@ def destroy(ctx: Ctx, app: str, env: str, purge_volumes: bool = False) -> None:
 # ------------------------------------------------------------------- GitOps sync
 
 def git(ctx: Ctx, *args: str, check: bool = True, timeout: int = 300) -> subprocess.CompletedProcess:
-    """git with a scrubbed environment: no symlinks materialised, no user/global config, no GPG keyring."""
-    empty = ctx.run / "gnupg-empty"
+    """git with a scrubbed environment: no symlinks materialised, no user/global config, no GPG keyring. For root,
+    HOME and the empty keyring are below root's own git home: in the run tree the broker could fill the keyring (R8-13)."""
+    if gittrust.sandboxed():
+        home = ctx.run
+    else:
+        try:
+            home = gittrust.ensure_home(ctx)
+        except gittrust.GitTrustError as e:
+            raise PctlError(str(e)) from e
+    empty = home / "gnupg-empty"
     empty.mkdir(parents=True, exist_ok=True)
     os.chmod(empty, 0o700)
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(ctx.state), "GNUPGHOME": str(empty), "GIT_CONFIG_NOSYSTEM": "1",
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(home), "GNUPGHOME": str(empty), "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C"}
     if os.environ.get("GIT_SSH_COMMAND"):  # set by the systemd unit (pinned key + known_hosts)
         env["GIT_SSH_COMMAND"] = os.environ["GIT_SSH_COMMAND"]
     base = ["git", "-c", "core.symlinks=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.file.allow=always",
             "-c", "submodule.recurse=false"]
+    try:
+        gittrust.check(ctx, args)
+    except gittrust.GitTrustError as e:
+        raise PctlError(str(e)) from e
     return run(base + list(args), check=check, timeout=timeout, env=env)
 
 
+def commit_signature(body: str) -> str | None:
+    """The signature in a commit object's header (gpgsig, or gpgsig-sha256), not text anywhere in the commit."""
+    head = body.split("\n\n", 1)[0].split("\n")
+    sig: list[str] = []
+    on = False
+    for line in head:
+        if line.startswith(("gpgsig ", "gpgsig-sha256 ")):
+            on = True
+            sig.append(line.split(" ", 1)[1])
+        elif on and line.startswith(" "):
+            sig.append(line[1:])
+        else:
+            on = False
+    return "\n".join(sig) if sig else None
+
+
 def ssh_signed_by_allowed(ctx: Ctx, repo: Path, rev: str) -> str | None:
-    """The allowed signer's principal if `rev` carries a valid SSH signature, else None."""
+    """The allowed signer's principal if `rev` carries a valid SSH signature, else None. The signature header must be
+    an SSH signature, git may only use ssh-keygen for it, and only ssh-keygen's own verdict naming a principal of
+    allowed_signers counts: an exit code alone never does (R8-13: a PGP-signed commit with the SSH marker in its
+    message, checked against a keyring the broker filled, was "allowed signer" on 0.20)."""
     body = git(ctx, "-C", str(repo), "cat-file", "commit", rev, check=False).stdout
-    if "-----BEGIN SSH SIGNATURE-----" not in body:
+    sig = commit_signature(body)
+    if not sig or not sig.startswith("-----BEGIN SSH SIGNATURE-----"):
         return None
     p = git(ctx, "-C", str(repo), "-c", "gpg.format=ssh", "-c", f"gpg.ssh.allowedSignersFile={ctx.p['allowed_signers']}",
-            "verify-commit", "--raw", rev, check=False)
+            "-c", "gpg.ssh.program=ssh-keygen", "-c", "gpg.program=/bin/false", "-c", "gpg.openpgp.program=/bin/false",
+            "-c", "gpg.x509.program=/bin/false", "verify-commit", "--raw", rev, check=False)
     if p.returncode != 0:
         return None
-    m = re.search(r'Good "git" signature for (\S+)', p.stderr + p.stdout)
-    return m.group(1) if m else "allowed signer"
+    m = re.search(r'Good "git" signature for (\S+) with ', p.stderr + p.stdout)
+    return m.group(1) if m else None
 
 
 def commit_trust(ctx: Ctx, repo: Path, rev: str, last: str = "", depth: int = 0) -> dict:
@@ -3807,9 +3923,20 @@ def domain_action(ctx: Ctx, action: str, domain: str | None, emails: list[str], 
 
 
 def read_text(p: Path) -> str | None:
-    with contextlib.suppress(OSError):
-        return p.read_text()
+    with contextlib.suppress(OSError, UnicodeDecodeError):
+        return safefs.read_bounded(p).decode()
     return None
+
+
+def read_lines(p: Path) -> list[str]:
+    """A JSON-lines file's lines; [] when it is missing or not a file root should read (bounded, non-blocking)."""
+    try:
+        return safefs.read_bounded(p).decode(errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
+    except (safefs.Unreadable, IsADirectoryError) as e:
+        log("warn", "unreadable state file ignored", path=str(p), error=type(e).__name__)
+        return []
 
 
 def sync_repo(ctx: Ctx) -> str:
@@ -3817,20 +3944,29 @@ def sync_repo(ctx: Ctx) -> str:
     if not url:
         raise PctlError("platform.repo_url is not configured")
     if not (repo / ".git").exists():
+        if repo.parent == ctx.git_home or ctx.git_home in repo.parents:
+            try:
+                gittrust.ensure_home(ctx)
+            except gittrust.GitTrustError as e:
+                raise PctlError(str(e)) from e
         repo.parent.mkdir(parents=True, exist_ok=True)
         git(ctx, "clone", "--quiet", "--no-checkout", "--branch", branch, url, str(repo))
     git(ctx, "-C", str(repo), "fetch", "--quiet", "origin", branch)
     target = git(ctx, "-C", str(repo), "rev-parse", f"origin/{branch}").stdout.strip()
-    last_file = ctx.state / "last_commit"
+    # R8-14: the commit root last applied is root's own record (the state tree's copy is only for readers): a broker
+    # that wrote the state copy could mark an unsigned head "already applied" or lower the fast-forward floor
+    last_file = applied_floor(ctx)
     if ctx.p["require_signed_commits"]:
         # SSH signatures only: GPG would consult a keyring we do not control (review N5)
-        last0 = last_file.read_text().strip() if last_file.exists() else ""
-        tr = commit_trust(ctx, repo, target, last0) if target != last0 else {"ok": True, "how": "already applied"}
+        rec0 = (last_file.read_text() if last_file.exists() else "").split()
+        last0, adopted = (rec0[0] if rec0 else ""), "adopted" in rec0[1:]
+        tr = (commit_trust(ctx, repo, target, "" if adopted else last0) if target != last0 or adopted
+              else {"ok": True, "how": "already applied"})
         if not tr["ok"]:
             ctx.event("deploy.failed", stage="signature", commit=target[:12], reason=tr["reason"])
             raise PctlError(f"commit {target[:12]} refused: {tr['reason']}")
         if tr["how"] != "already applied":
-            write_atomic(ctx.state / "last_trust.json", json.dumps({**tr, "ts": iso()}))
+            write_atomic(ctx.state / "last_trust.json", json.dumps({**tr, "ts": iso()}))   # for readers only
     # symlinks and submodules are never part of desired state (review N6)
     tree = git(ctx, "-C", str(repo), "ls-tree", "-r", "--full-tree", target).stdout
     bad = [l.split("\t", 1)[-1] for l in tree.splitlines() if l.startswith(("120000", "160000"))]
@@ -3839,7 +3975,7 @@ def sync_repo(ctx: Ctx) -> str:
         raise PctlError(f"commit {target[:12]} contains symlinks or submodules ({', '.join(bad[:3])}); refusing")
     # monotonic history (review M2): a force-push back to an older (signed) commit - e.g. a
     # vulnerable digest or a reverted secret rotation - is refused unless explicitly allowed
-    last = last_file.read_text().strip() if last_file.exists() else ""
+    last = ((last_file.read_text() if last_file.exists() else "").split() or [""])[0]
     if last and last != target and not ctx.p.get("allow_non_fast_forward"):
         anc = git(ctx, "-C", str(repo), "merge-base", "--is-ancestor", last, target, check=False)
         if anc.returncode != 0:
@@ -3848,7 +3984,26 @@ def sync_repo(ctx: Ctx) -> str:
     git(ctx, "-C", str(repo), "checkout", "--quiet", "--force", "--detach", target)
     git(ctx, "-C", str(repo), "clean", "-fdxq")
     write_atomic(last_file, target + "\n")
+    if last_file != ctx.state / "last_commit":
+        write_atomic(ctx.state / "last_commit", target + "\n")       # the copy Bridge and Doctor read
     return target
+
+
+def applied_floor(ctx: Ctx) -> Path:
+    """Where root records the commit it last applied: below its git home, which the broker cannot write. The first
+    run after an upgrade from 0.20 adopts the state tree's copy once (what 0.20 itself would have trusted)."""
+    if gittrust.sandboxed():
+        return ctx.state / "last_commit"
+    floor = ctx.git_home / "last_commit"
+    if not floor.exists():
+        old = read_text(ctx.state / "last_commit")
+        if old and re.fullmatch(r"[0-9a-f]{40}\s*", old):
+            try:
+                gittrust.ensure_home(ctx)
+            except gittrust.GitTrustError as e:
+                raise PctlError(str(e)) from e
+            write_atomic(floor, old.strip() + " adopted\n")   # a floor, not proof: its signature is checked once
+    return floor
 
 
 def desired_targets(ctx: Ctx, repo: Path, errors: list | None = None) -> list[tuple[str, str, dict | None]]:
@@ -3978,6 +4133,9 @@ def reconcile(ctx: Ctx, *, retry_failed: bool = False) -> dict:
 
 def watchdog(ctx: Ctx) -> dict:
     """Policy-driven self-healing with rate limits; never loops forever (review N8 fixes)."""
+    fence = fenced_now(ctx)
+    if fence:                       # R8-10: nothing is revived on a fenced primary
+        return {"actions": [f"fenced: {fence.get('why')}; nothing revived (pctl standby unfence)"], "fenced": fence}
     state_path = ctx.state / "watchdog.json"
     state = read_json(state_path, {}) or {}
     rc_seen = state.setdefault("_rc", {})
@@ -4211,6 +4369,16 @@ def audit(ctx: Ctx, emit: bool = True) -> dict:
                          "detail": "this process cannot read the firewall (no CAP_NET_ADMIN); run pctl audit as root"})
     elif not ufw_deny:
         findings.append({"severity": "high", "kind": "firewall_inactive", "detail": "ufw not active"})
+    # R8-11: root runs git only where the broker cannot write
+    if ctx.repo_ignored is not None:
+        findings.append({"severity": "info", "kind": "repo_dir_ignored",
+                         "detail": f"platform.repo_dir {ctx.repo_ignored} lies in a tree the console broker can write, "
+                                   f"so it is not used: the state repository is {ctx.repo}. Remove the setting"})
+    old_checkout = ctx.state / "repo" / ".git"
+    if old_checkout.exists() and ctx.repo != ctx.state / "repo":
+        findings.append({"severity": "info", "kind": "old_state_checkout",
+                         "detail": f"{old_checkout.parent} is the state repository's checkout of earlier releases; "
+                                   f"nothing uses it now ({ctx.repo} does), so it can be removed"})
     # plaintext secret heuristics in the desired-state repo
     if ctx.repo.exists():
         for f in ctx.repo.rglob("*"):
@@ -5099,8 +5267,30 @@ def ingress_binary(ctx: Ctx) -> dict:
     return {**meta, "binary": str(dest), "changed": True}
 
 
+def fenced_now(ctx: Ctx, renew=None) -> dict | None:
+    """The warm standby's fence on this server (fencing.py, R8-10): the record when it must not write, else None.
+    `renew` is tried first when the lease was renewed in an earlier boot (boot: one heartbeat, then the check)."""
+    try:
+        import fencing as _f
+        st = _f.lease_state(ctx)
+        if renew and st.get("on") and not st.get("valid") and not _f.fenced(ctx):
+            with contextlib.suppress(Exception):
+                renew()
+        return _f.check(_SELF, ctx)
+    except Exception:  # noqa: BLE001 - no standby configured here, or its files unreadable: nothing to enforce
+        return None
+
+
 def boot(ctx: Ctx) -> dict:
     """Host start: bring every active release back (secrets live on tmpfs and are gone)."""
+    def renew():
+        import standby as _sb
+        _sb.ship(_SELF, ctx)
+    fence = fenced_now(ctx, renew)
+    if fence:                       # a fenced primary starts nothing (docs/standby.md, "Fencing")
+        ctx.event("boot.fenced", why=fence.get("why"))
+        return {"started": [], "failed": [f"fenced: {fence.get('why')} (pctl standby unfence)"], "recovered": [],
+                "fenced": fence}
     edge_up(ctx)
     import services as _svc
     for svc in _svc.all_services(ctx):
@@ -5250,8 +5440,8 @@ def read_events(ctx: Ctx, n: int = 200) -> list[dict]:
     if not path.exists():
         return []
     out = []
-    for line in path.read_text().splitlines()[-n:]:
-        with contextlib.suppress(json.JSONDecodeError):  # a torn last line must never break readers
+    for line in read_lines(path)[-n:]:
+        with contextlib.suppress(json.JSONDecodeError, RecursionError):  # a torn last line must never break readers
             rec = json.loads(line)
             if isinstance(rec, dict):
                 out.append(rec)

@@ -1,5 +1,59 @@
 # Changelog
 
+## 0.21.0
+
+A third adversarial review of the trusted core with the broker assumed taken over (docs/threat-model.md, Review #8),
+and the recovery paths (release command, rollback, point-in-time restore, standby promotion) made to act only on
+what they can prove. Fifteen findings, each reproduced on 0.20.0 and covered by a test that fails there.
+Upgrading: nothing to run first. The first reconcile after the upgrade clones the state repository again into
+`/var/lib/paas-git/repo`; the old checkout `/var/lib/paas/repo` is no longer used (an info finding says it can be
+removed).
+
+* **Security, critical (R8-11): root no longer runs git in repositories the broker can write.** Reconcile, the
+  build worker and autodeploy ran git in `/var/lib/paas/repo`, `/var/lib/paas/autodeploy/src` and temporary clones
+  under `/run/paas`. git runs programs a repository's own config names (`core.fsmonitor`,
+  `core.alternateRefsCommand`, `gpg.ssh.program`, `core.askPass`): one line written by a taken-over broker ran a
+  program as root outside every sandbox (reproduced: `tests/realistic/git_trust_e2e.py`, 0/4 on 0.20). Root's
+  repositories now live in `/var/lib/paas-git`, root's git refuses any repository or local remote below a tree the
+  broker can write, and temporary clones use root's own `/tmp`. (pctl/gittrust.py)
+* **Security, critical (R8-1): job and release-command overrides.** Their per-run Compose override was written to
+  `/run/paas/jobs` and read back by name; a broker that swapped it in between (it won 10 of 10 real races) chose the
+  job's mounts and entrypoint. Overrides are rendered into root's private staging folder, and Compose run as root
+  refuses any file outside one. (`tests/realistic/apex_boundary_e2e.py`)
+* **Security: teardown without Compose (R8-2).** `docker compose down` ran lifecycle hooks from a broker-writable
+  `compose.json`, and a hook may be privileged. Releases are now retired by label: stop, remove, then networks.
+* **Security: the Docker guard pins what it checked (R8-3).** A request is forwarded to the container id the guard
+  inspected, so a container renamed in between is never reached; a missing container is refused (404).
+* **Security: writes in broker trees without following links, race-free (R8-12).** Each directory is opened from the
+  last with `O_NOFOLLOW`; the build tree `/var/lib/paas-build`, which had no check, is covered: records, logs,
+  archives, known_hosts, the worker lock. (pctl/safefs.py)
+* **Security: signature checks count only an SSH signature in the commit header (R8-13).** A PGP-signed commit with
+  the SSH marker in its message was "allowed signer" once its key sat in the broker-writable keyring. Only
+  ssh-keygen's verdict naming an allowed principal counts now.
+* **Security: root's own record of the applied commit (R8-14).** It was read from the state tree, so a broker could
+  mark an unsigned head "already applied" and reconcile skipped its signature check. Root keeps it below
+  `/var/lib/paas-git`; the first run after the upgrade checks the head's signature once.
+* **Root's readers neither hang nor crash on planted state (R8-15).** A FIFO or a device link where root reads its
+  state blocked the watchdog forever, and deeply nested JSON crashed it; files are now opened without blocking,
+  must be regular and at most 64 MiB, and too deep counts as unreadable. Every Python entry point runs isolated and
+  every unit with its home in the state tree points Docker's client at `/etc/paas/docker`.
+* **Release command outcome before removal (R8-4).** Exit code, out of memory and time-out reach the ledger before
+  the container is removed; time-out, OOM, 137 and 143 are "interrupted" and hold for a person instead of counting
+  as a failure a redeploy would repeat. (docs/jobs.md)
+* **Rollback: unknown is not none (R8-5).** A database binding the target release had that cannot be measured now
+  is "unknown" (held, or confirmed by a person), no longer "no database". (docs/rollback.md)
+* **Point-in-time restore (R8-6).** No copy-back while an earlier replace is pending or unsettled; journals are
+  created exclusively and fsynced. On 0.20 a second restore replaced the live database and lost the first journal.
+  (docs/pitr.md)
+* **Standby (R8-7 .. R8-10).** Promote restarts a recovering engine that vanished (instead of pointing at `warm`,
+  which refuses), reports four readiness levels and says "promoted" only when applications are up, never starts a
+  second engine on a data volume another container mounts, and supports fencing: a fence command (STONITH, run
+  first, failure stops promote) and a lease that makes a primary cut off from its standby fence itself. Neither is
+  proof of exclusive writes against a frozen primary; docs/standby.md says what each covers.
+* **Engineering register.** `release/register.json` lists every item of the 1.0 programme with its status and
+  evidence; `tools/register.py check` refuses a register that drops an item or marks one verified without evidence,
+  and the release gate runs it.
+
 ## 0.20.0
 
 A second adversarial review of the trusted core, assuming the Bridge broker is taken over (docs/threat-model.md,

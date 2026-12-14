@@ -22,6 +22,8 @@ class Floor(unittest.TestCase):
         self.peers = {"plain": {"HostConfig": {"NetworkMode": "bridge"}},
                       "hostnet": {"HostConfig": {"NetworkMode": "host"}},
                       "priv": {"HostConfig": {"Privileged": True}}}
+        for i, c in enumerate(self.peers.values()):
+            c["Id"] = f"{i + 1:x}" * 64
         self.vols = {"data": {"Driver": "local", "Options": None},
                      "evil": {"Driver": "local", "Options": {"type": "none", "o": "bind", "device": "/"}},
                      "nfs": {"Driver": "local", "Options": {"type": "nfs", "o": "addr=192.0.2.4", "device": ":/x"}}}
@@ -120,11 +122,15 @@ class Floor(unittest.TestCase):
         self.ok("GET", "/plugins/paas-svc-gone/json")    # `docker inspect NAME` of a missing container asks plugins last
         self.no("POST", "/plugins/x/enable", None, why="plugins")
         self.no("GET", "/plugins/x/privileges", None, why="not on the guard's list")
-        self.ok("POST", "/containers/x/start", None)
-        self.ok("POST", "/containers/x/exec", {"Cmd": ["sh"], "User": "0"})
+        with self.assertRaises(g.Denied) as cm:                 # a target that does not exist is not forwarded by name:
+            self.ok("POST", "/containers/x/start", None)         # one could be created under it meanwhile (R8-3)
+        self.assertEqual(cm.exception.status, 404)
+        self.ok("POST", "/containers/plain/start", None)
+        self.assertEqual(self.p.pinned, "1" * 64)
+        self.ok("POST", "/containers/plain/exec", {"Cmd": ["sh"], "User": "0"})
         self.ok("POST", "/images/create", None, {"fromImage": ["busybox"]})
         self.ok("DELETE", "/containers/abc", None)
-        self.ok("PUT", "/containers/abc/archive", None)
+        self.ok("PUT", "/containers/plain/archive", None)
 
     def test_paths_and_versions(self):
         self.assertEqual(g.split_target("/v1.47/containers/create?name=a")[0], "/containers/create")
@@ -200,7 +206,7 @@ class FakeDocker:
         except (socket.timeout, OSError):
             pass
         self.seen.append(data)
-        body = json.dumps({"Id": "abc"}).encode()
+        body = json.dumps({"Id": "a" * 64}).encode()
         try:
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
                       str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
@@ -354,6 +360,8 @@ class Audit019(unittest.TestCase):
             "unconfined": {"HostConfig": {"SecurityOpt": ["seccomp=unconfined"]}, "Mounts": []}}
         self.vols = {"data": {"Driver": "local"}, "evil": {"Driver": "local", "Options": {"type": "none", "o": "bind",
                                                                                           "device": "/"}}}
+        for i, c in enumerate(self.containers.values()):
+            c["Id"] = f"{i:x}" * 64
         self.p = g.Policy([str(self.tmp / "root")], self.inspect)
 
     def inspect(self, kind, name):
@@ -385,7 +393,8 @@ class Audit019(unittest.TestCase):
         self.p.check("POST", "/containers/app/start", {}, None)
         self.p.check("POST", "/containers/app/exec", {}, {"Cmd": ["true"]})
         self.p.check("GET", "/containers/app/archive", {}, None)
-        self.p.check("POST", "/containers/missing/start", {}, None)          # dockerd answers 404 itself
+        with self.assertRaisesRegex(g.Denied, "no container"):          # not forwarded by name (R8-3)
+            self.p.check("POST", "/containers/missing/start", {}, None)
         for name in ("outside", "sock", "evilvol", "unconfined", "flaky"):
             for method, path in (("POST", f"/containers/{name}/start"), ("POST", f"/containers/{name}/exec"),
                                  ("POST", f"/containers/{name}/attach"), ("PUT", f"/containers/{name}/archive"),
@@ -438,3 +447,24 @@ class Audit019(unittest.TestCase):
             with self.assertRaises(g.Denied, msg=raw):
                 g.parse_head(raw)
         self.assertEqual(g.parse_head(b"GET /v1.45/info HTTP/1.1\r\nHost: d\r\n\r\n")[1], "/v1.45/info")
+
+
+class Pinning(unittest.TestCase):
+    """R8-3 (Review #8): the guard sends dockerd the id of the container it checked, never the name."""
+
+    def test_the_target_is_rewritten_to_the_checked_id(self):
+        cid = "b" * 64
+        self.assertEqual(g.pin_target("/v1.47/containers/web/exec", cid), f"/v1.47/containers/{cid}/exec")
+        self.assertEqual(g.pin_target("/containers/web/archive?path=%2Fetc", cid), f"/containers/{cid}/archive?path=%2Fetc")
+        self.assertEqual(g.pin_target("/v1.47/commit?container=web&repo=x", cid), f"/v1.47/commit?container={cid}&repo=x")
+        with self.assertRaises(g.Denied):
+            g.pin_target("/containers/web/exec", "web")
+
+    def test_policy_pins_what_it_checked(self):
+        p = g.Policy([], lambda kind, name: {"Id": "c" * 64, "HostConfig": {}, "Mounts": []} if name == "web" else None)
+        p.check("POST", "/containers/web/exec", {}, {"Cmd": ["true"]})
+        self.assertEqual(p.pinned, "c" * 64)
+        p2 = g.Policy([], lambda kind, name: {"HostConfig": {}, "Mounts": []})       # no id: cannot be pinned
+        with self.assertRaisesRegex(g.Denied, "could not be checked"):
+            p2.check("POST", "/containers/web/start", {}, None)
+

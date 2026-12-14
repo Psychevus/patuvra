@@ -82,6 +82,12 @@ reports success. A journal is refused when it names a database or role that is n
 pctl would not have made (a forged journal cannot make resume drop another database). After checking by hand:
 `pctl service pitr NAME resume --discard-journal`. Settled journals are kept as `*.settled.json`.
 
+**No new replace over an unsettled one (0.21, R8-6).** A restore that would copy back (`--database`) first settles
+any journal left for that service; while one is pending or unsettled it copies nothing back and says why. A new
+journal is created exclusively (`O_EXCL`, fsynced with its folder), so one replace can never overwrite another's
+journal. On 0.20 a second restore over an unsettled journal replaced the live database and lost the first
+journal (measured on PostgreSQL 17: `tests/realistic/pitr_e2e.py`, check `unsettled-holds`).
+
 ## Limits
 
 * PostgreSQL services only. A Supabase plane is restored from its nightly backups.

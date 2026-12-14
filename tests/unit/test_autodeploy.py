@@ -496,7 +496,7 @@ class StateCommit(unittest.TestCase):
                            env={**os.environ, "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_CONFIG_NOSYSTEM": "1"})
         self.assertEqual(v.returncode, 0, v.stderr)
         self.assertIsNone(ad.commit_state(p, ctx, "shop", "web", LOCAL, "again"))     # already there: no commit
-        self.assertEqual([x.name for x in ctx.run.iterdir()], ["gnupg-empty"])        # the clone is gone
+        self.assertEqual([x.name for x in ctx.run.iterdir()], [])   # root clones nothing into the broker's run tree (R8-11)
 
 
 

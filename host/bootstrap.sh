@@ -149,7 +149,7 @@ if install_file "$REPO_DIR/host/files/journald-paas.conf" /etc/systemd/journald.
 fi
 
 # ------------------------------------------------------------ dirs, keys, conf
-for d in /etc/paas /etc/paas/keys /etc/paas/docker /var/lib/paas/backup; do
+for d in /etc/paas /etc/paas/keys /etc/paas/docker /var/lib/paas/backup /var/lib/paas-git; do   # paas-git: root's own repositories (R8-11)
   [[ -d $d ]] || { install -d -m 0700 "$d"; bump "dir $d"; }
 done
 for d in /var/lib/paas /var/lib/paas/caddy; do   # traverse-only for the proxy uid (www: see pctl edge up)

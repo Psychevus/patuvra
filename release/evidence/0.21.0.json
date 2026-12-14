@@ -1,0 +1,219 @@
+{
+ "version": "0.21.0",
+ "digest": "c03be34125dbba908777d08ad45d09bfa5d99bf1d61e46be326e55aa6e1f250e",
+ "host": {
+  "kernel": "6.8.0-155-generic",
+  "machine": "x86_64",
+  "cpus": 8,
+  "memory_mb": 11959,
+  "kvm": true
+ },
+ "sealed": "2026-12-14T23:04:50Z",
+ "suites": {
+  "acceptance-debian": {
+   "suite": "acceptance-debian",
+   "exit": 0,
+   "passed": 38,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-14T23:02:31Z"
+  },
+  "acceptance-ubuntu": {
+   "suite": "acceptance-ubuntu",
+   "exit": 0,
+   "passed": 38,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-14T22:33:04Z"
+  },
+  "faults-ubuntu": {
+   "suite": "faults-ubuntu",
+   "exit": 0,
+   "passed": 12,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-14T22:33:04Z"
+  },
+  "install-debian": {
+   "suite": "install-debian",
+   "exit": 0,
+   "passed": 55,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-14T23:02:31Z"
+  },
+  "install-ubuntu": {
+   "suite": "install-ubuntu",
+   "exit": 0,
+   "passed": 55,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-14T22:33:04Z"
+  },
+  "reboot-ubuntu": {
+   "suite": "reboot-ubuntu",
+   "exit": 0,
+   "passed": 1,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-14T22:33:04Z"
+  },
+  "upgrade": {
+   "suite": "upgrade",
+   "exit": 0,
+   "passed": 8,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-14T23:04:50Z"
+  }
+ },
+ "measurements": [
+  {
+   "label": "fresh install, one app, debian 12",
+   "ts": "2026-12-14T22:36:28Z",
+   "method": "PSS, smaps_rollup",
+   "samples": 6,
+   "every_s": 10.0,
+   "host": {
+    "kernel": "6.1.0-58-amd64",
+    "memory_mb": 3915,
+    "cpus": 2
+   },
+   "components": {
+    "engine": {
+     "median_mb": 161.6,
+     "max_mb": 162.7
+    },
+    "proxy": {
+     "median_mb": 56.4,
+     "max_mb": 56.6
+    },
+    "platform": {
+     "median_mb": 71.4,
+     "max_mb": 71.6
+    }
+   },
+   "platform_total": {
+    "median_mb": 289.4,
+    "max_mb": 290.6
+   },
+   "without_engine": {
+    "median_mb": 127.9
+   },
+   "apps": {
+    "containers": 1,
+    "median_mb": 31.0
+   },
+   "timers_peak_mb": {
+    "paas-reconcile": {
+     "last_mb": 50.7,
+     "max_mb": 50.7,
+     "ts": "2026-12-14T22:35:29Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-watchdog": {
+     "last_mb": 51.4,
+     "max_mb": 51.4,
+     "ts": "2026-12-14T22:36:17Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-metrics": {
+     "last_mb": 59.1,
+     "max_mb": 59.1,
+     "ts": "2026-12-14T22:36:04Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-audit": null,
+    "paas-backup": null,
+    "paas-autodeploy": {
+     "last_mb": 40.8,
+     "max_mb": 40.8,
+     "ts": "2026-12-14T22:36:17Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-jobs": {
+     "last_mb": 33.9,
+     "max_mb": 33.9,
+     "ts": "2026-12-14T22:36:00Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-maintenance": null,
+    "paas-vault": null,
+    "paas-standby-ship": null,
+    "paas-standby-warm": null
+   }
+  },
+  {
+   "label": "fresh install, one app, ubuntu 24.04",
+   "ts": "2026-12-14T22:03:22Z",
+   "method": "PSS, smaps_rollup",
+   "samples": 6,
+   "every_s": 10.0,
+   "host": {
+    "kernel": "6.8.0-147-generic",
+    "memory_mb": 3915,
+    "cpus": 2
+   },
+   "components": {
+    "engine": {
+     "median_mb": 147.9,
+     "max_mb": 148.7
+    },
+    "proxy": {
+     "median_mb": 53.0,
+     "max_mb": 53.2
+    },
+    "platform": {
+     "median_mb": 63.7,
+     "max_mb": 63.8
+    }
+   },
+   "platform_total": {
+    "median_mb": 264.4,
+    "max_mb": 265.6
+   },
+   "without_engine": {
+    "median_mb": 116.7
+   },
+   "apps": {
+    "containers": 1,
+    "median_mb": 27.4
+   },
+   "timers_peak_mb": {
+    "paas-reconcile": {
+     "last_mb": 43.4,
+     "max_mb": 43.4,
+     "ts": "2026-12-14T22:02:35Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-watchdog": null,
+    "paas-metrics": {
+     "last_mb": 51.5,
+     "max_mb": 51.5,
+     "ts": "2026-12-14T22:03:04Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-audit": null,
+    "paas-backup": null,
+    "paas-autodeploy": null,
+    "paas-jobs": {
+     "last_mb": 33.4,
+     "max_mb": 33.4,
+     "ts": "2026-12-14T22:03:00Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-maintenance": null,
+    "paas-vault": null,
+    "paas-standby-ship": null,
+    "paas-standby-warm": null
+   }
+  }
+ ]
+}

@@ -1,0 +1,32 @@
+{"check": "ordinary", "ok": true, "run": "", "stdin": "through stdin\n", "exec": "exec ok\n", "logs": "started\n"}
+{"check": "compose", "ok": true, "up": "guarde2e_data Creating \n Volume guarde2e_data Created \n Network guarde2e_inner Created \n Container guarde2e-web-1 Creating \n Container guarde2e-web-1 Created \n Container guarde2e-web-1 Starting \n Container guarde2e-web-1 Started \n Container guarde2e-web-1 Waiting \n Container guarde2e-web-1 Healthy \n", "run": "one-off ok\n"}
+{"check": "privileged", "ok": true, "args": "paas.test=docker-guard-e2e --privileged mirror.gcr.io/library/busybox:1.37", "answer": "docker: Error response from daemon: docker guard: privileged containers are refused"}
+{"check": "privileged", "ok": true, "args": "paas.test=docker-guard-e2e --cap-add SYS_ADMIN", "answer": "docker: Error response from daemon: docker guard: adding SYS_ADMIN is refused"}
+{"check": "privileged", "ok": true, "args": "paas.test=docker-guard-e2e --device /dev/kmsg", "answer": "docker: Error response from daemon: docker guard: Devices is refused"}
+{"check": "privileged", "ok": true, "args": "paas.test=docker-guard-e2e --security-opt seccomp=unconfined", "answer": "docker: Error response from daemon: docker guard: security option 'seccomp=unconfined' is refused"}
+{"check": "privileged", "ok": true, "args": "paas.test=docker-guard-e2e --security-opt apparmor=unconfined", "answer": "docker: Error response from daemon: docker guard: security option 'apparmor=unconfined' is refused"}
+{"check": "namespaces", "ok": true, "args": "paas.test=docker-guard-e2e --network host", "answer": "docker: Error response from daemon: docker guard: NetworkMode=host is refused"}
+{"check": "namespaces", "ok": true, "args": "paas.test=docker-guard-e2e --pid host", "answer": "docker: Error response from daemon: docker guard: PidMode=host is refused"}
+{"check": "namespaces", "ok": true, "args": "paas.test=docker-guard-e2e --network container:does-not-exist", "answer": "docker: Error response from daemon: docker guard: NetworkMode: container 'does-not-exist' is unknown"}
+{"check": "mounts", "ok": true, "args": "paas.test=docker-guard-e2e -v /:/host", "answer": "docker: Error response from daemon: docker guard: host path / may not be mounted"}
+{"check": "mounts", "ok": true, "args": "paas.test=docker-guard-e2e -v /etc:/etc2", "answer": "docker: Error response from daemon: docker guard: host path /etc may not be mounted"}
+{"check": "mounts", "ok": true, "args": "paas.test=docker-guard-e2e -v /var/run/docker.sock:/s", "answer": "docker: Error response from daemon: docker guard: host path /var/run/docker.sock may not be mounted"}
+{"check": "mounts", "ok": true, "args": "paas.test=docker-guard-e2e --mount type=bind,src=/tmp/guard-e2e-52gth4zs,dst=/t", "answer": "docker: Error response from daemon: docker guard: host path /tmp/guard-e2e-52gth4zs may not be mounted"}
+{"check": "ports", "ok": true, "args": "paas.test=docker-guard-e2e -p 18098:80", "answer": "docker: Error response from daemon: docker guard: port 80/tcp would be published on every address: only 127.0.0.1 or ::1"}
+{"check": "mounts", "ok": true, "args": "volume bound to /"}
+{"check": "exec", "ok": true, "answer": "Error response from daemon: docker guard: privileged exec is refused"}
+{"check": "build", "ok": true, "answer": "ERROR: failed to build: Error response from daemon: docker guard: privileged containers are refused"}
+{"check": "spelling", "ok": true, "case": "{\"privileged\": true}", "answer": "HTTP/1.1 403 Forbidden"}
+{"check": "spelling", "ok": true, "case": "{\"binds\": [\"/:/h\"]}", "answer": "HTTP/1.1 403 Forbidden"}
+{"check": "spelling", "ok": true, "case": "{\"UsernsMode\": \"\", \"usernsmode\": \"host\"}", "answer": "HTTP/1.1 403 Forbidden"}
+{"check": "spelling", "ok": true, "case": "{\"PidMode\": \"\", \"pidMODE\": \"host\"}", "answer": "HTTP/1.1 403 Forbidden"}
+{"check": "spelling", "ok": true, "case": "non-ASCII key", "answer": "HTTP/1.1 403 Forbidden"}
+{"check": "links", "ok": true, "args": "paas.test=docker-guard-e2e -v /tmp/guard-e2e-52gth4zs/allowed/link:/h:ro", "answer": "docker: Error response from daemon: docker guard: host path /tmp/guard-e2e-52gth4zs/allowed/link may not be mounted"}
+{"check": "existing", "ok": true, "op": "setup (dockerd directly)", "answer": ""}
+{"check": "existing", "ok": true, "op": "start", "answer": "Error response from daemon: docker guard: POST /containers/guard-e2e-outside/start: container 'guard-e2e-outside' is privileged, outside the policy: the guard d"}
+{"check": "existing", "ok": true, "op": "cp", "answer": "Error response from daemon: docker guard: GET /containers/guard-e2e-outside/archive: container 'guard-e2e-outside' is privileged, outside the policy: the guard "}
+{"check": "existing", "ok": true, "op": "cp", "answer": "Error response from daemon: docker guard: PUT /containers/guard-e2e-outside/archive: container 'guard-e2e-outside' is privileged, outside the policy: the guard "}
+{"check": "existing", "ok": true, "op": "export", "answer": "Error response from daemon: docker guard: GET /containers/guard-e2e-outside/export: container 'guard-e2e-outside' is privileged, outside the policy: the guard d"}
+{"check": "existing", "ok": true, "op": "exec", "answer": "Error response from daemon: docker guard: POST /containers/guard-e2e-outside/exec: container 'guard-e2e-outside' is privileged, outside the policy: the guard do"}
+{"check": "framing", "ok": true, "answer": "HTTP/1.1 400 Bad Request"}
+{"check": "counted", "ok": true, "refused": 30}

@@ -82,6 +82,49 @@ Internet | Cloudflare edge | tunnel | Caddy | app network | container | kernel/h
 9. **Provider has guest access.** qemu-guest-agent runs without RPC restrictions; the provider
    (and anyone who compromises the provider panel) can execute commands in the VM.
 
+## Review #8 (2026-12-14, before 0.21.0): more paths from the broker to root closed; recovery that proves itself
+
+Scope: the APEX brief's P0 sections (privilege boundary, release/recovery correctness, database integrity, standby
+and fencing). The broker (root, sandboxed, Docker only through the guard) is assumed taken over; every place where
+root reads, runs or writes something below a tree the broker may write (`/var/lib/paas`, `/run/paas`,
+`/var/lib/paas-build`) was listed again, beyond Review #7's list, and each recovery path was asked whether it can
+report success, or act, when its postconditions do not hold. Every "confirmed" row was reproduced on the 0.20.0
+tree before the fix (real Docker 29.9.3, Compose 5.7.1, PostgreSQL 17, git 2.43, gpg 2.4, two Docker daemons and
+SSH where named); every fix has a test that fails on 0.20.0. Evidence: `release/evidence/review8/` (JSON lines of
+each harness, on 0.20.0 and on the fix).
+
+| ID | Sev | Finding | Status |
+|---|---|---|---|
+| R8-1 | critical | Scheduled jobs and the release command wrote their per-run Compose override into `/run/paas/jobs` (broker-writable) and root's Compose read it back by name. A broker that swaps the file between write and read runs the job with any mount and entrypoint: a polling thread won 10 of 10 real races (`apex_boundary_e2e.py --race 10`); the host marker leaked in job-override and release-override. | **Fixed.** Overrides are rendered by root into the private staging folder of R7-1; `compose_cmd` run as root refuses any `-f` file whose folder is not a private (0700, own uid, no link) staging folder of root. (0/5 on 0.20 -> 5/5.) |
+| R8-2 | high | Retiring a release ran `docker compose down` with `compose.json` from the release folder. Compose 5.7 runs `pre_stop` lifecycle hooks on `down`, and a hook may be `privileged: true`: root ran the broker's hook through the real socket (measured: 2 privileged execs, CapEff 000001fffeffffff, in a cap-drop-ALL non-root container). | **Fixed.** Teardown never runs Compose: containers are found by pctl's labels (app, env, release) and Compose's project label, stopped with the release's grace, removed, then the project's networks. (`teardown-hooks`: 0 execs.) |
+| R8-3 | high | The Docker guard checked a container by name and forwarded the request by name: renaming a privileged container to the checked name in between made an exec land in it. A missing target was forwarded. | **Fixed.** The request is pinned to the inspected 64-hex id (path segment, or `container=` of commit); a missing container is refused with 404. (`guard-pin`.) |
+| R8-4 | medium (data) | The release command's container was removed before its outcome reached the ledger, and a run killed by timeout, OOM, 137 or 143 was recorded as failed, which a redeploy runs again. | **Fixed.** The outcome (exit, oom, timed out) is written before removal; those cases are `interrupted` and hold; teardown settles a still-present container from its state first. |
+| R8-5 | high (data) | DB-aware rollback: a binding the target release had, missing from today's measurement (service gone, not measurable), was classified "none" and an automatic rollback went ahead. | **Fixed.** Only "no binding then and now" is none; a missing or unmeasurable binding is unknown, which holds (watchdog) or needs confirmation (person). |
+| R8-6 | high (data) | PITR: a restore with copy-back ran over a journal still pending or unsettled. On PostgreSQL 17 the second replace swapped the live database and the first journal was lost (FileNotFoundError on resume). | **Fixed.** Copy-back first settles; pending or unsettled stops it; journals are created with `O_EXCL`, fsynced with the folder. (`pitr_e2e.py` 11/11, check `unsettled-holds`.) |
+| R8-7 | medium | Standby promote told the operator to run `warm` when a recovering engine had vanished; warm refuses once a promotion exists (R7-7), so the promotion could not finish. | **Fixed.** Promote restarts the recovering engine itself and waits for it to leave recovery; otherwise it stops with what to do. |
+| R8-8 | medium | Promote reported "done" though `boot` had failed apps. | **Fixed.** Four readiness levels (data, infrastructure, applications, external = never verified, said so); "promoted" only when applications are ready, else "data promoted", and a rerun finishes it. |
+| R8-9 | high (data) | Nothing stopped a standby engine from starting on a data volume another container already mounted (two postmasters on one PGDATA both accept writes, measured in Review #7). | **Fixed.** Before any standby engine starts, the volume's users are listed; any other container refuses. |
+| R8-10 | high | The standby was a witness, not fencing (Review #7 residual). | **Partly fixed.** A STONITH fence command runs first in promote (failure stops it); a lease on the primary, on CLOCK_BOOTTIME and boot id, fences it when shipments stop (restart policies off, apps and stateful containers stopped; boot, watchdog and deploy refuse). Residual: a frozen primary that resumes, and Docker's own restart at daemon start, are not covered by the lease; only the fence command gives exclusive write authority. |
+| R8-11 | critical | Root ran git in repositories the broker can write: reconcile in the desired-state checkout `/var/lib/paas/repo`, the build worker and autodeploy in the source caches `/var/lib/paas/autodeploy/src`, and commits in temporary clones under `/run/paas`. git runs programs a repository's config names (`core.fsmonitor`, `core.alternateRefsCommand`, `gpg.ssh.program`, `core.askPass`); no option switches repository config off. A broker that wrote one config line ran a program as uid 0 outside every sandbox (`git_trust_e2e.py`: 0/4 on 0.20). Review #6 had listed the checkout's `.git/config` as a residual; it was an escalation. | **Fixed.** Root's repositories live in `/var/lib/paas-git` (beside the state tree; the broker's `ProtectSystem=strict` makes it read-only there); a `repo_dir` below a broker tree is ignored (audit says so); root's git refuses any repository, clone target or local remote below a broker tree; temporary clones go to root's own `/tmp`; Bridge's recipe view keeps its own cache in its own tree. (4/4.) |
+| R8-12 | high | The build tree `/var/lib/paas-build` is broker-writable and had no link check at all: the build worker (root) wrote records, queue files, known_hosts, logs, the source and image archives and its lock by name (measured: a record and the lock written through planted links). R7-2's check in the state and run trees checked, then opened by name (a race the broker wins). | **Fixed.** `safefs`: every directory below a tree is opened relative to the last with `O_NOFOLLOW`, files with `O_NOFOLLOW`, atomic replaces rename inside the opened directory. `write_atomic`, `append_jsonl` and every write of the build worker use it; `git archive` writes to a file root opened. |
+| R8-13 | high | Signature check: the commit was considered SSH-signed when the text `-----BEGIN SSH SIGNATURE-----` appeared anywhere (the message included), git picked the verifier from the signature itself (gpg for a PGP signature), the "empty" keyring was `/run/paas/gnupg-empty` (broker-writable), and an exit code 0 without ssh-keygen's verdict returned "allowed signer". Measured: a commit signed by a fresh PGP key, with nobody in allowed_signers, was trusted once the broker put that key in the keyring. Needs push access to the state repository as well. | **Fixed.** Only the commit header's signature counts and it must be SSH; git may use only ssh-keygen (`gpg.program` and friends are `/bin/false`); only ssh-keygen's "Good signature for PRINCIPAL" counts; the keyring and HOME are root's own. (`signature` check.) |
+
+| R8-14 | high | The commit root last applied (`last_commit`) was read from the state tree. A broker that wrote an unsigned head there made reconcile take it as "already applied" and skip the signature check, with `require_signed_commits = true` (measured: the unsigned head was applied); it could also lower the fast-forward floor. Needs push access to the state repository as well. | **Fixed.** Root's record lives below `git_home`; the state tree keeps a copy for readers. The first run after an upgrade adopts the old copy as a floor only, and checks the head's signature once. (`applied_floor_probe.py`.) |
+| R8-15 | medium | Root's shared readers of state (`read_json`, `read_text`, release history, events, the release-command ledger) opened files by name and read to the end: a FIFO planted as `active.json` blocked the watchdog forever (measured: still blocked after 3 s, every run), a link to `/dev/zero` never ended, and JSON nested 200,000 deep raised RecursionError out of `read_json`. The watchdog and the fencing check are what recovery depends on. | **Fixed:** opened non-blocking, `fstat` must show a regular file of at most 64 MiB before a byte is read; too deep is unreadable, like a torn file. (`test_bounded_reads`, fails on 0.20.0.) Direct reads in other modules are not all converted (register B-EXHAUST). |
+
+Environment (B-ENV), reviewed by reading: every Python entry point runs with `-I` (the root units set
+`HOME=/var/lib/paas`, and without `-I` Python would load user site-packages from there), git ignores global and
+system config, Docker's client reads `/etc/paas/docker` (`paas-vault.service` did not set it; now it does, and a test
+checks every unit), restic's cache is content-addressed, ssh reads root's own home, not `$HOME`.
+
+Also reviewed, no change needed: hostctl's settings keys are a closed list (serversettings FIELDS); release specs read
+from the state tree are re-checked against current policy before root acts on them (R7-1); Supabase planes run
+from checked service records (R7-3); the edge's Compose file lives in `/etc/paas`, which the broker cannot write.
+
+Not reviewed in this round, and therefore open (see the engineering register): registry credential isolation
+(R3-3), backup and GC paths with the broker assumed taken over, and the install and upgrade scripts as an
+adversary sees them.
+
 ## Review #7 (2026-12-12, before 0.20.0): what root consumes from the broker, recovery postconditions
 
 Scope: assume the Bridge broker (root, sandboxed, Docker only through the guard) is taken over, and list everything
@@ -112,7 +155,7 @@ Hypotheses from the brief rejected after measuring:
 * **Signature verifiers need a dependency.** Unchanged verdict (R6-11); the differential run is now required in
   the release gate (`PAAS_CRYPTO_DIFFERENTIAL=1`: a missing reference implementation fails instead of skipping).
 
-Still open: the standby is a witness, not fencing (a primary that stays up keeps serving until a person stops it);
+Still open after 0.20 (0.21 closed the first: R8-10): the standby is a witness, not fencing (a primary that stays up keeps serving until a person stops it);
 root still reads release *specs* from the broker-writable tree (checked against current policy, not trusted for what
 they grant); registry credentials (R3-3).
 

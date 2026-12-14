@@ -91,7 +91,8 @@ def main() -> int:
     live.mkdir(parents=True)
     os.chmod(live, 0o755)
     try:
-        up = sh("docker", *pctl.compose_cmd(spec["project"], rdir, "up", "-d", "--wait", "--wait-timeout", "90")[1:],
+        up = sh("docker", *pctl.compose_cmd(spec["project"], pctl.stage_release(ctx, spec, override), "up", "-d", "--wait",
+                                            "--wait-timeout", "90")[1:],
                 check=False)
         names = sorted(sh("docker", "ps", "--filter", f"label=com.docker.compose.project={spec['project']}",
                           "--format", "{{.Names}}").stdout.split())
@@ -160,7 +161,7 @@ def main() -> int:
     finally:
         if not a.keep:
             sh("docker", "rm", "-f", "replicas-e2e-edge", "replicas-e2e-squatter", check=False)
-            sh("docker", *pctl.compose_cmd(spec["project"], rdir, "down", "--timeout", "1")[1:], check=False)
+            pctl.teardown(ctx, app, env, spec["release"], spec["project"])
             sh("docker", "network", "rm", net, check=False)
     print(json.dumps({"summary": "ok" if not failed else f"{failed} failed"}))
     return 1 if failed else 0

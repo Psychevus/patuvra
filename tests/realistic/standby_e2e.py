@@ -275,6 +275,17 @@ def main() -> int:
                     raise pctl.PctlError("rsync: connection unexpectedly closed (injected)")
                 return real_copy(p_, src, dst)
             sb._copy_tree = copy_cut_once
+            # 0.21 (R8-7): the recovering engine vanishes after the promotion began and before it confirmed anything
+            # (out of memory, a person, a crash). 0.20 said "start it with pctl standby warm", which refuses once a
+            # promotion exists; promote now starts the one engine itself (after checking nothing else mounts the data
+            # volume) and confirms it left recovery.
+            real_revoke = sb.revoke_primary
+
+            def revoke_then_lose_engine(p_, authorized):
+                out = real_revoke(p_, authorized)
+                sh("docker", "rm", "-f", sb.warm_name(NAME))
+                return out
+            sb.revoke_primary = revoke_then_lose_engine
             try:
                 first = None
                 try:
@@ -288,6 +299,7 @@ def main() -> int:
                                 authorized=tmp / "sshd" / "authorized_keys", probe=lambda h, path: None)
             finally:
                 sb._copy_tree = real_copy
+                sb.revoke_primary = real_revoke
             started = svc.start(pctl, stby, NAME, wait=120)
             final = X("SELECT count(*), max(total) FROM orders", db="shop_production").strip()
             X('SET ROLE "shop_production"; INSERT INTO orders (total) VALUES (1000);', db="shop_production")
@@ -295,9 +307,12 @@ def main() -> int:
             link = sh("docker", "run", "--rm", "--network", "none", "-v", f"{VOL}:/v:ro", a.busybox, "sh", "-c",
                       "readlink /v/current; cat /v/current; stat -c %u /v/img/logo.svg").stdout.split()
             marker = (tmp / "standby-etc" / "platform-marker").read_text().strip()
+        j = sb.promotion(incoming)
+        # start=False: the data is promoted, nothing was booted, so the promotion is "data", not complete (R8-8)
         check("resume", bool(first) and "stopped at state" in first and "_promotion" in rewarm and not engine
-              and pr["resumed"] and pr["generation"] == 1 and sb.promotion(incoming)["status"] == "done",
-              first=first, rewarm=rewarm, engine=engine)
+              and pr["resumed"] and pr["generation"] == 1 and j["status"] == "data-promoted" and pr["promoted"] == "data"
+              and pr["ready"]["data"] and not pr["ready"]["applications"] and f"db:{NAME}:left-recovery" in j["done"],
+              first=first, rewarm=rewarm, engine=engine, status=j["status"], promoted=pr["promoted"])
         check("promote", final == "421\t999" and after == "422" and link == ["img/logo.svg", "logo", "10001"] and
               marker == "from the primary" and started.get("name") == NAME,
               steps=pr["steps"], rows=final, link=link)

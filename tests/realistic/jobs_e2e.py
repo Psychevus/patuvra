@@ -116,7 +116,9 @@ def main() -> int:
     net = pctl.net_name(app, env)
     subprocess.run(["docker", "network", "create", net], capture_output=True)
     try:
-        up = subprocess.run(pctl.compose_cmd(spec["project"], rdir, "up", "-d", "--wait", "--wait-timeout", "60"),
+        # root's Compose reads only a private staged copy (R7-1, R8-1); the harness starts the release the same way
+        up = subprocess.run(pctl.compose_cmd(spec["project"], pctl.stage_release(ctx, spec, override), "up", "-d",
+                                             "--wait", "--wait-timeout", "60"),
                             capture_output=True, text=True)
         if up.returncode != 0:
             check("release-up", False, error=up.stderr[-500:])
@@ -210,7 +212,7 @@ def main() -> int:
         check("release-step-failure", not out["ok"] and out["exit"] == 4 and "migration 7 failed" in out["output"], got=out)
     finally:
         if not a.keep:
-            subprocess.run(pctl.compose_cmd(spec["project"], rdir, "down", "--timeout", "2"), capture_output=True)
+            pctl.teardown(ctx, app, env, rid, spec["project"])
             subprocess.run(["docker", "network", "rm", net], capture_output=True)
     failed = [r["check"] for r in RESULTS if not r["ok"]]
     print(json.dumps({"summary": f"{len(RESULTS) - len(failed)}/{len(RESULTS)} passed", "failed": failed}))

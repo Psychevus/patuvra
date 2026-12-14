@@ -1,0 +1,7 @@
+{"check": "fresh", "ok": true}
+{"check": "volume", "ok": true, "got": ["hello", "10001:10001 640", "/etc/shadow", "L", "3145728"], "seeded": {"volume": "media", "from": "production", "bytes": 3158016, "seconds": 0.0}}
+{"check": "not-empty", "ok": true, "error": "seed: volume paas.clonee2e.staging.media is not empty; a seed only fills a new volume"}
+{"check": "owner", "ok": true, "error": "volume paas.clonee2e.production.media exists but belongs to someone/production; refusing to reuse"}
+{"check": "database", "ok": true, "rows": "500\t125250", "seq": "501", "owners": ["shop_staging"], "invoice": "a'quote", "seeded": {"source": "shop_production", "bytes": 6046, "seconds": 0.2}}
+{"check": "tables", "ok": true, "error": "seed: shop_qa already holds tables; a seed only fills a new, empty database"}
+{"passed": 6, "failed": []}

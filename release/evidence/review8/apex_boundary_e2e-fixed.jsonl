@@ -1,0 +1,6 @@
+{"check": "job-override", "ok": true, "leaked": false, "result": "ok", "files": [{"file": "/tmp/paas-apex-e2e-248p7u53/run-exec/shop-production-1421862487bb/compose.json", "broker_writable": false}, {"file": "/tmp/paas-apex-e2e-248p7u53/run-exec/shop-production-1421862487bb/override.json", "broker_writable": false}, {"file": "/tmp/paas-apex-e2e-248p7u53/run-exec/shop-production-1421862487bb/shop-production-1421862487bb.report.cd9fb135.json", "broker_writable": false}], "output": "job-ran"}
+{"check": "release-override", "ok": true, "leaked": false, "step_ok": true, "files": [{"file": "/tmp/paas-apex-e2e-248p7u53/run-exec/shop-production-1421862487bb/compose.json", "broker_writable": false}, {"file": "/tmp/paas-apex-e2e-248p7u53/run-exec/shop-production-1421862487bb/override.json", "broker_writable": false}, {"file": "/tmp/paas-apex-e2e-248p7u53/run-exec/shop-production-1421862487bb/shop-production-1421862487bb.release.f67e3ec6.json", "broker_writable": false}], "output": "release-ran"}
+{"check": "teardown-hooks", "ok": true, "execs": 0, "left": 0, "first": null}
+{"check": "race", "ok": true, "broker_won": 0, "of": 10}
+{"check": "guard-pin", "ok": true, "status": "HTTP/1.1 409 Conflict", "exec_landed_in": null, "swapped": true}
+{"summary": "5/5 passed", "failed": []}

@@ -230,7 +230,7 @@ def _record_move(pctl, ctx, repo: Path, key: Path, olds: list[dict]) -> None:
     before any key is untrusted, and a second run continues."""
     branch = ctx.p["repo_branch"]
     names = ", ".join(s["principal"] for s in olds)
-    base = ctx.run if ctx.run.is_dir() else None
+    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root (R8-11)
     with tempfile.TemporaryDirectory(prefix="paas-setup-signer-", dir=str(base) if base else None) as tmp:
         wd = Path(tmp) / "state"
         pctl.git(ctx, "clone", "--quiet", "--branch", branch, str(repo), str(wd))
@@ -266,7 +266,7 @@ def _make_repo(pctl, ctx, repo: Path, key: Path) -> None:
     if not (repo / "HEAD").is_file():
         repo.parent.mkdir(parents=True, exist_ok=True)
         pctl.git(ctx, "init", "--quiet", "--bare", "-b", branch, str(repo))
-    base = ctx.run if ctx.run.is_dir() else None
+    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root (R8-11)
     with tempfile.TemporaryDirectory(prefix="paas-setup-state-", dir=str(base) if base else None) as tmp:
         wd = Path(tmp) / "state"
         pctl.git(ctx, "init", "--quiet", "-b", branch, str(wd))

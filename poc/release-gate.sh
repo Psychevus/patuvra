@@ -28,6 +28,7 @@ esac; shift; done
 if [[ -d $REPO/.git ]] && [[ -n $(git -C "$REPO" status --porcelain --untracked-files=no) ]]; then
   echo "the tree has uncommitted changes: the evidence would not match any commit" >&2; exit 1
 fi
+python3 -I "$REPO/tools/register.py" check || { echo "the engineering register has problems (tools/register.py check)" >&2; exit 1; }
 VERSION=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "$REPO/pctl/pctl.py" | head -1)
 DIGEST=$(python3 -I "$EVPY" digest "$REPO")
 EV=/var/log/paas-release-gate/$VERSION-${DIGEST:0:12}

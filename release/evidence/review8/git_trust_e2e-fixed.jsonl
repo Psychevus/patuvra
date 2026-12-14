@@ -1,0 +1,5 @@
+{"check": "state-repo", "ok": true, "repo": "/tmp/git-trust-cp43yo55/var-lib-paas-git/repo", "below_broker_tree": false, "planted": [], "ran": [], "error": null}
+{"check": "build-cache", "ok": true, "cache": "/tmp/git-trust-cp43yo55/var-lib-paas-git/src/shop.git", "planted": ["/tmp/git-trust-cp43yo55/var-lib-paas/autodeploy/src/shop.git"], "ran": [], "archive": true, "error": null}
+{"check": "guard", "ok": true, "refused": "refusing to run git as root with a repository in /tmp/git-trust-cp43yo55/var-lib-paas/elsewhere.git: the console broker can write /tmp/git-trust-cp43yo55/var-lib-paas, and git runs programs that a rep", "ran": []}
+{"check": "signature", "ok": true, "verdict": null}
+{"passed": 4, "failed": []}

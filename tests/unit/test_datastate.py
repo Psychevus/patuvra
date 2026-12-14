@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -192,8 +193,32 @@ class RollbackDecisions(unittest.TestCase):
         self.assertEqual(self.deployed, [])
 
     def test_no_database_goes_ahead(self):
-        self.now_is(None)                                    # no PostgreSQL binding
+        hist = self.ctx.env_dir("shop", "production") / "history.jsonl"
+        hist.write_text(pctl.json.dumps({"release": self.old, "result": "active"}) + "\n")
+        self.now_is(None)                                    # no PostgreSQL binding, then or now
         self.assertEqual(pctl.rollback(self.ctx, "shop", "production", reason="watchdog"), "deployed")
+
+    def test_a_database_that_vanished_is_not_no_database(self):
+        """R8-5: 0.20 measured nothing for a binding whose service was gone and called that "no database"."""
+        self.now_is(None)                                    # the release ran on db; nothing can be measured now
+        with self.assertRaises(pctl.RollbackHeld) as e:
+            pctl.rollback(self.ctx, "shop", "production", reason="watchdog")
+        self.assertIn("could not be compared", str(e.exception))
+        self.assertEqual(self.deployed, [])
+        self.now_is({"db": {"service": "pg", "database": "shop_production",
+                            "unknown": "service 'pg' is not on this server"}})
+        with self.assertRaises(pctl.RollbackHeld):
+            pctl.rollback(self.ctx, "shop", "production", reason="watchdog")
+
+    def test_a_missing_service_is_measured_as_unknown(self):
+        import services
+        with mock.patch.object(services, "load", lambda ctx, name: None):
+            got = datastate.measure(pctl, self.ctx, {"meta": {"bindings": {"db": {"service": "pg", "database": "d"}}}})
+        self.assertIn("not on this server", got["db"]["unknown"])
+        with mock.patch.object(services, "load", lambda ctx, name: {"name": "cache", "kind": "valkey"}):
+            got = datastate.measure(pctl, self.ctx, {"meta": {"bindings": {"c": {"service": "cache"}}}})
+        self.assertTrue(got["c"]["schemaless"])
+        self.assertEqual(datastate.compare(None, got)["state"], "none")
 
     def unknown(self, recovery=None):
         hist = self.ctx.env_dir("shop", "production") / "history.jsonl"

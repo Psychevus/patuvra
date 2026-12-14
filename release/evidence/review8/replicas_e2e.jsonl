@@ -1,0 +1,8 @@
+{"check": "scale", "ok": true, "names": ["shop-production-f469fda0118d-web-1", "shop-production-f469fda0118d-web-2", "shop-production-f469fda0118d-web-3", "shop-production-f469fda0118d-worker-1"], "error": "18d-web-3 Waiting \n Container shop-production-f469fda0118d-worker-1 Waiting \n Container shop-production-f469fda0118d-worker-1 Healthy \n Container shop-production-f469fda0118d-web-1 Healthy \n Container shop-production-f469fda0118d-web-2 Healthy \n Container shop-production-f469fda0118d-web-3 Healthy \n"}
+{"check": "address", "ok": true, "upstreams": ["172.18.0.2:3000", "172.18.0.3:3000", "172.18.0.4:3000"]}
+{"check": "spread", "ok": true, "hits": {"265e53140574": 33, "1a97d91702d2": 27, "dcffe9b89e49": 30}, "errors": []}
+{"check": "label", "ok": true, "labels": ["f469fda0118d"]}
+{"check": "failover", "ok": true, "statuses": {"200": 60}, "hits": {"1a97d91702d2": 33, "265e53140574": 27}}
+{"check": "readdress", "ok": true, "moved": true, "hits": {"265e53140574": 27, "1a97d91702d2": 31, "dcffe9b89e49": 32}, "upstreams": ["172.18.0.2:3000", "172.18.0.6:3000", "172.18.0.4:3000"]}
+{"check": "memory", "ok": true, "reserved": 201326592}
+{"summary": "ok"}

@@ -1,0 +1,1 @@
+{"check": "build-tree-links", "tree": "<0.20.0 tree>", "ok": false, "record": "written", "worker_lock": "opened", "outside_now_holds": ["lock", "shop.json"]}
