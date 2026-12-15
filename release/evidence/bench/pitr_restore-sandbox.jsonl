@@ -1,0 +1,7 @@
+{"case": "replay", "mib": 64, "total_mib": 64, "seconds": 2.1, "wal_mib": 80.0, "base_mib": 4.1, "rows": 65536, "rows_ok": true}
+{"case": "base", "mib": 64, "total_mib": 64, "seconds": 3.0, "base_mib": 42.1, "rows": 65536, "rows_ok": true}
+{"case": "replay", "mib": 256, "total_mib": 320, "seconds": 4.2, "wal_mib": 368.0, "base_mib": 42.1, "rows": 327680, "rows_ok": true}
+{"case": "base", "mib": 256, "total_mib": 320, "seconds": 5.7, "base_mib": 194.3, "rows": 327680, "rows_ok": true}
+{"case": "replay", "mib": 1024, "total_mib": 1344, "seconds": 13.5, "wal_mib": 1456.0, "base_mib": 194.3, "rows": 1376256, "rows_ok": true}
+{"case": "base", "mib": 1024, "total_mib": 1344, "seconds": 26.3, "base_mib": 1418.2, "rows": 1376256, "rows_ok": true}
+{"machine": {"cpus": 4, "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz", "kernel": "6.18.44-fc-v1782", "docker": "29.9.3", "postgres": "17-alpine", "engine_memory": "512m"}, "when": "2026-12-15T00:15:18Z"}

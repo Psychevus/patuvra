@@ -1,0 +1,6 @@
+{"check": "refusals", "ok": true, "got": {"exists": "/tmp/paas-export-e2e-6d5emzxw/taken exists: an export goes into a new directory", "relative": "--to needs an absolute path"}}
+{"check": "manifest", "ok": true, "files": 6, "mismatched": [], "loose_modes": {}, "result": {"environments": 1, "databases": 1, "volumes": 1}}
+{"check": "sql", "ok": true, "want": "12502500:5000", "got": "12502500:5000", "errors": null, "roles_rc": 0}
+{"check": "volume", "ok": true, "logo": "<svg/>", "escape": [true, "/etc/passwd", 0]}
+{"check": "state", "ok": true, "rc": 0, "error": null}
+{"check": "readme", "ok": true, "chars": 1929}

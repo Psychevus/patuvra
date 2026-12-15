@@ -217,9 +217,14 @@ if [[ ! -e /etc/paas/release_signers ]] && grep -qvE '^[[:space:]]*(#|$)' "$HERE
 fi
 if git -C "$HERE" rev-parse --git-dir >/dev/null 2>&1; then     # where this installation came from (pctl version)
   commit=$(git -C "$HERE" rev-parse HEAD)
-  python3 -I -c 'import json, sys, datetime
-json.dump({"checkout": sys.argv[1], "commit": sys.argv[2], "release": sys.argv[3], "version": sys.argv[4],
-           "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}, open(sys.argv[5], "w"), indent=1)' \
+  python3 -I -c 'import json, os, sys, tempfile, datetime   # a fresh name, then a rename: never through a link (R9-4)
+d = json.dumps({"checkout": sys.argv[1], "commit": sys.argv[2], "release": sys.argv[3], "version": sys.argv[4],
+                "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}, indent=1)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(sys.argv[5]), prefix=".install.")
+with os.fdopen(fd, "w") as f:
+    f.write(d)
+os.chmod(tmp, 0o644)
+os.replace(tmp, sys.argv[5])' \
     "$HERE" "$commit" "$(git -C "$HERE" describe --tags --exact-match HEAD 2>/dev/null || echo "${commit:0:12}")" \
     "$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "$HERE/pctl/pctl.py" | head -1)" /var/lib/paas/install.json || true
 fi

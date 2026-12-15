@@ -153,8 +153,13 @@ for d in /etc/paas /etc/paas/keys /etc/paas/docker /var/lib/paas/backup /var/lib
   [[ -d $d ]] || { install -d -m 0700 "$d"; bump "dir $d"; }
 done
 for d in /var/lib/paas /var/lib/paas/caddy; do   # traverse-only for the proxy uid (www: see pctl edge up)
+  # the broker can write /var/lib/paas: a link in place of caddy/ is removed, and the mode is set on the directory
+  # opened without following a link (0.21.0 ran chmod through it: any path got mode 0711, R9-4)
+  [[ -L $d ]] && { rm -f "$d"; bump "removed the link $d (made again as a directory)"; }
   [[ -d $d ]] || install -d -m 0711 "$d"
-  chmod 0711 "$d"
+  python3 -I -c 'import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+os.fchmod(fd, 0o711)' "$d"
 done
 if [[ ! -f /etc/paas/keys/host.agekey ]]; then
   umask 077; age-keygen -o /etc/paas/keys/host.agekey 2>/dev/null; chmod 0400 /etc/paas/keys/host.agekey
@@ -236,6 +241,11 @@ if [[ -e /etc/systemd/system/paas-ask.service || -d /var/lib/paas-ask ]]; then
 fi
 ((units_changed)) && systemctl daemon-reload
 systemctl is-enabled -q paas-boot.service 2>/dev/null || { systemctl enable -q paas-boot.service; bump "enable paas-boot"; }
+# the image registry answers root and the intake only (R3-3): loaded before Docker at every boot, and now (again on
+# every run, so a new intake uid or a moved bridge is picked up); a failure is reported, never fatal
+systemctl is-enabled -q paas-registry-fence.service 2>/dev/null || { systemctl enable -q paas-registry-fence.service; bump "enable paas-registry-fence"; }
+systemctl restart paas-registry-fence.service 2>/dev/null \
+  || echo "[bootstrap] the registry fence did not load: pctl registry-fence status; journalctl -u paas-registry-fence" >&2
 # the Docker guard (policy proxy in front of dockerd) and the broker's host-control helper: socket-activated; pctl
 # switches to the guard as soon as its socket exists (docs/docker-guard.md)
 for u in paas-docker-guard.socket paas-hostctl.socket; do
@@ -245,8 +255,11 @@ systemctl is-enabled -q paas-routes.service 2>/dev/null || { systemctl enable -q
 # push-to-deploy: the intake is socket-activated (reached only through the tunnel), autodeploy runs each minute and
 # as soon as an upload lands; with no [autodeploy] table anywhere both stay idle
 # jobs the owner paused (`pctl automation pause JOB --reason ...`) stay paused, autodeploy included (an upgrade runs this)
-paused=$(python3 -I -c 'import json,sys; print(" ".join((json.load(open(sys.argv[1])).get("paused") or {}).keys()))' \
-         /var/lib/paas/automation.json 2>/dev/null || true)
+# (read without following a link or waiting on a FIFO: the broker writes this file, R9-4)
+paused=$(python3 -I -c 'import json, os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK); st = os.fstat(fd)
+d = json.loads(os.read(fd, 1 << 20)) if stat.S_ISREG(st.st_mode) and st.st_size < 1 << 20 else {}
+print(" ".join((d.get("paused") or {}).keys()))' /var/lib/paas/automation.json 2>/dev/null || true)
 for u in paas-intake.socket paas-autodeploy.timer paas-autodeploy.path; do
   [[ $u == paas-autodeploy.* && " $paused " == *" autodeploy "* ]] && { echo "[bootstrap] $u stays paused (pctl automation)"; continue; }
   systemctl is-enabled -q "$u" 2>/dev/null || { systemctl enable -q --now "$u"; bump "enable $u"; }

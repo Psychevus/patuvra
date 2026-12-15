@@ -14,7 +14,8 @@ What it proves, one line of JSON per check and exit 1 on any failure:
   timeout    a run longer than its timeout is stopped and recorded as timeout
   overlap    a second run while the first is going is skipped, not started
   counts     while a job runs, pctl.containers() still counts only the release's services (watchdog, drift)
-  retire     tearing the release down stops a job still running on it
+  retire     tearing the release down stops a job still running on it, and the run is recorded as interrupted
+             (R9-3: 0.21.0 recorded it as failed and raised job.failed)
   tick       the minute tick starts a due job through the launcher and records nothing twice
   release    a release command runs once with the release's secret and read-only root, argv untouched, and a
              non-zero exit comes back as a failure with its output
@@ -186,8 +187,11 @@ def main() -> int:
         pctl.teardown(ctx, app, env, rid, spec["project"])
         bg.join(60)
         left = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=paas.release={rid}"], capture_output=True, text=True).stdout.split()
-        check("retire", not left and (seen.get("retired") or {}).get("result") in ("failed", "ok") and time.monotonic() - t0 < 25,
-              job=(seen.get("retired") or {}).get("result"), leftover=left, seconds=round(time.monotonic() - t0, 1))
+        ev_long = [k for k, kw in events if kw.get("job") == "long"]
+        check("retire", not left and (seen.get("retired") or {}).get("result") == "interrupted" and time.monotonic() - t0 < 25
+              and "job.failed" not in ev_long and "job.interrupted" in ev_long,
+              job=(seen.get("retired") or {}).get("result"), events=ev_long, leftover=left,
+              seconds=round(time.monotonic() - t0, 1))
 
         started = []
         now_min = int(time.time() // 60)

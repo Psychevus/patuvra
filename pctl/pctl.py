@@ -35,7 +35,7 @@ import tomllib
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.21.0"
+VERSION = "0.22.0"
 RENDER_VERSION = 2  # bump when override rendering changes semantics (2: init, stop_grace_period, 12-hex projects)
 CONF_PATH = Path(os.environ.get("PAAS_CONF", "/etc/paas/platform.toml"))
 
@@ -398,6 +398,28 @@ def read_json(path: Path, default=None):
         return default
 
 
+def open_lock(path: Path) -> int:
+    """A lock file's descriptor (O_RDWR | O_CREAT, 0600) for flock. Below a broker tree it is opened as safefs opens
+    files: a link, a FIFO or a hard link there is refused. Up to 0.21.0 root opened its locks by name with
+    open(path, "a") (and autodeploy with "w"): a link made root create, or truncate, any file it can write, a FIFO
+    made it wait for ever (R9-5)."""
+    try:
+        return safefs.open_file(Path(path), os.O_RDWR | os.O_CREAT, 0o600, _UNTRUSTED_TREES)
+    except safefs.LinkRefused as e:
+        raise PctlError(e.strerror) from e
+
+
+@contextlib.contextmanager
+def flocked(path: Path, blocking: bool = True):
+    """flock(LOCK_EX) on open_lock(path) for the duration; BlockingIOError when not blocking and held."""
+    fd = open_lock(path)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | (0 if blocking else fcntl.LOCK_NB))
+        yield fd
+    finally:
+        os.close(fd)
+
+
 def append_jsonl(path: Path, rec: dict) -> None:
     line = (redact(json.dumps(rec, default=str)) + "\n").encode()
     try:
@@ -474,12 +496,14 @@ class Ctx:
     def active(self, app: str, env: str) -> dict | None:
         return read_json(self.env_dir(app, env) / "active.json")
 
-    def history(self, app: str, env: str) -> list[dict]:
+    def history(self, app: str, env: str, strict: bool = False) -> list[dict]:
+        """The environment's release records. strict=True raises safefs.Unreadable when the file is there but cannot
+        be read, instead of returning [] (a decision that needs "never active" must not get it from a bad file)."""
         path = self.env_dir(app, env) / "history.jsonl"
         if not path.exists():
             return []
         out = []
-        for line in read_lines(path):
+        for line in read_lines(path, strict=strict):
             with contextlib.suppress(ValueError, RecursionError):  # a torn line (power loss) is skipped, not fatal
                 if line.strip():
                     out.append(json.loads(line))
@@ -494,6 +518,9 @@ class Ctx:
             if ev.stat().st_size > 5 * 1024 * 1024:
                 os.replace(ev, ev.with_suffix(".jsonl.1"))
         append_jsonl(ev, rec)
+        with contextlib.suppress(Exception):    # the copy a broker cannot rewrite: journald adds the sender (docs/audit.md)
+            import auditlog
+            auditlog.send(json.loads(redact(json.dumps(rec, default=str))))
         log("info" if not kind.endswith("failed") else "error", kind, **kv)
         import notify
         if notify.wanted(kind) and kind != "notify.test":
@@ -1946,9 +1973,7 @@ def live_routing(ctx: Ctx) -> bool:
 def live_lock(ctx: Ctx):
     """Serialises writers of the live route files (switches vs the address refresher)."""
     d = ctx.state / "caddy" / "live"
-    d.mkdir(parents=True, exist_ok=True)
-    with open(d / ".lock", "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with flocked(d / ".lock"):                 # opens (and makes) the directories without following a link (R9-5)
         yield
 
 
@@ -1967,11 +1992,8 @@ def _write_live(ctx: Ctx, routes: dict) -> list[str]:
         names.append(name)
         for ext, value in live_values(routes[key]):
             path = d / f"{name}.{ext}"
-            try:
-                if path.read_text() == value:
-                    continue
-            except FileNotFoundError:
-                pass
+            if read_text(path) == value:          # bounded, non-blocking (R9-5)
+                continue
             write_atomic(path, value, mode=0o644)
     return names
 
@@ -2292,11 +2314,39 @@ def load_release(ctx: Ctx, app: str, env: str, rid: str) -> dict:
     return spec
 
 
-def rotate_history(path: Path, max_bytes: int = 1_000_000, keep_lines: int = 1000) -> None:
-    with contextlib.suppress(OSError):
-        if path.stat().st_size > max_bytes:
-            lines = path.read_text(errors="replace").splitlines()[-keep_lines:]
-            write_atomic(path, "\n".join(lines) + "\n")
+def rotate_history(path: Path, max_bytes: int = 1_000_000, keep_lines: int = 1000, keep=None) -> None:
+    """Cut a jsonl file root appends to back to its newest `keep_lines` lines once it is over `max_bytes`. Up to 0.21.0
+    this read the whole file by name: a link there to a large file made root read all of it into memory, and a
+    record file that grew past the reader's bound read as empty. Now only the file's end is read, through safefs; a
+    link or a FIFO is left alone (the append that follows refuses it). With `keep`, the whole file is read (bounded)
+    and `keep(lines)` says what stays: the release-command ledger keeps the newest entry of every release, because
+    dropping one could make a finished command run again (B-EXHAUST)."""
+    try:
+        st = os.lstat(path)
+    except OSError:
+        return
+    if not stat.S_ISREG(st.st_mode) or st.st_size <= max_bytes:
+        return
+    try:
+        if keep is None:
+            lines = safefs.read_tail(Path(path), max_bytes, _UNTRUSTED_TREES).decode(errors="replace").splitlines()
+            lines = lines[-keep_lines:]
+        else:
+            lines = keep(read_lines(Path(path), strict=True))
+        write_atomic(path, "".join(line + "\n" for line in lines if line.strip()))
+    except (OSError, PctlError) as e:
+        log("warn", "record file not rotated", path=str(path), error=type(e).__name__)
+
+
+def tail_lines(path: Path, limit: int = 1_000_000) -> list[str]:
+    """The whole lines in the last `limit` bytes of a record file; [] when it is missing or not a regular file."""
+    try:
+        return safefs.read_tail(Path(path), limit, _UNTRUSTED_TREES).decode(errors="replace").splitlines()
+    except FileNotFoundError:
+        return []
+    except (OSError, ValueError) as e:
+        log("warn", "unreadable record file ignored", path=str(path), error=type(e).__name__)
+        return []
 
 
 def record(ctx: Ctx, spec: dict, result: str, **kv) -> None:
@@ -2385,8 +2435,8 @@ def with_addresses(ctx: Ctx, routes: dict) -> dict:
             if daemon_down:              # Docker unreachable: keep known-good addresses of the same release
                 with contextlib.suppress(OSError, PctlError):
                     lf = live_dir / live_name(key)
-                    if Path(f"{lf}.rel").read_text() == r.get("release"):
-                        known = upstreams(Path(f"{lf}.up").read_text())
+                    if read_text(Path(f"{lf}.rel")) == r.get("release"):
+                        known = upstreams(read_text(Path(f"{lf}.up")) or "")
             dialed = []
             for i, one in enumerate(upstreams(r["upstream"])):
                 if IPV4_DIAL_RE.match(one):
@@ -2463,6 +2513,8 @@ def teardown(ctx: Ctx, app: str, env: str, rid: str, project: str | None = None)
         labels = (c.get("Config") or {}).get("Labels") or {}
         if labels.get("paas.job") == "release":
             _jobs.settle_before_removal(_SELF, ctx, app, env, rid, c)      # R8-4: the outcome first, then the container
+        elif "paas.job" in labels:
+            _jobs.note_retiring(_SELF, ctx, app, env, c)                    # R9-3: a running job is interrupted, not failed
         grace = 10 if "paas.job" in labels else t
         if (c.get("State") or {}).get("Running"):
             run(["docker", "stop", "--time", str(grace), cid], check=False, timeout=grace + 110)
@@ -2541,9 +2593,16 @@ def gc(ctx: Ctx) -> list[str]:
         keep_rel.add((app, env, st["release"]))
         keep_proj.add(st.get("project", ""))
     removed = []
+    import jobs as _jobs
     for c in containers(["paas.managed=true"], jobs=True):
         lab = c["Config"].get("Labels") or {}
         if (lab.get("paas.app"), lab.get("paas.env"), lab.get("paas.release")) not in keep_rel:
+            app_, env_ = str(lab.get("paas.app") or ""), str(lab.get("paas.env") or "")
+            if NAME_RE.match(app_) and (ENV_RE.match(env_) or PREVIEW_RE.match(env_)):
+                if lab.get("paas.job") == "release":                      # R8-4, R9-3: the outcome before the removal
+                    _jobs.settle_before_removal(_SELF, ctx, app_, env_, str(lab.get("paas.release") or ""), c)
+                elif "paas.job" in lab:
+                    _jobs.note_retiring(_SELF, ctx, app_, env_, c)
             run(["docker", "rm", "-f", c["Id"]], check=False)
             proj = lab.get("com.docker.compose.project")
             if proj:
@@ -3343,7 +3402,12 @@ def host_watch(ctx: Ctx) -> list[dict]:
         with contextlib.suppress(Exception):
             prof = host_profile(ctx, measure=True)
     hist = ctx.state / "host-history.jsonl"
-    rows = [json.loads(l) for l in hist.read_text().splitlines() if l.strip()] if hist.exists() else []
+    rows = []
+    for line in read_lines(hist):                  # bounded, non-blocking; a torn or foreign line is skipped (R9-5)
+        with contextlib.suppress(ValueError, RecursionError):
+            row = json.loads(line) if line.strip() else None
+            if isinstance(row, dict) and isinstance(row.get("ts"), str):
+                rows.append(row)
     if not rows or now() - parse_iso(rows[-1]["ts"]) > 6 * 3600:
         with contextlib.suppress(Exception):
             rows.append(hostprofile.quick(str(ctx.state)))
@@ -3375,7 +3439,7 @@ def request_path(ctx: Ctx) -> dict:
     rows = []
     for key, r in sorted(routes.items()):
         try:
-            have = (d / f"{live_name(key)}.up").read_text() if live else r["upstream"]
+            have = read_text(d / f"{live_name(key)}.up") if live else r["upstream"]
         except (FileNotFoundError, PctlError):
             have = None
         rows.append({"key": key, "hosts": r.get("hosts", []), "release": r.get("release"), "upstream": have,
@@ -3928,13 +3992,17 @@ def read_text(p: Path) -> str | None:
     return None
 
 
-def read_lines(p: Path) -> list[str]:
-    """A JSON-lines file's lines; [] when it is missing or not a file root should read (bounded, non-blocking)."""
+def read_lines(p: Path, strict: bool = False) -> list[str]:
+    """A JSON-lines file's lines; [] when it is missing or not a file root should read (bounded, non-blocking).
+    strict=True raises safefs.Unreadable for a file that is there but cannot be read (too large, a FIFO, a
+    directory), for callers that must not take "unreadable" for "empty" (the release-command ledger, B-EXHAUST)."""
     try:
         return safefs.read_bounded(p).decode(errors="replace").splitlines()
     except FileNotFoundError:
         return []
     except (safefs.Unreadable, IsADirectoryError) as e:
+        if strict:
+            raise safefs.Unreadable(e.errno, f"{p}: {e.strerror or type(e).__name__}") from e
         log("warn", "unreadable state file ignored", path=str(p), error=type(e).__name__)
         return []
 
@@ -4054,7 +4122,7 @@ def desired_state_failed(ctx: Ctx, app: str, env: str, commit: str | None, e: Ex
     mark = ctx.env_dir(app, env) / "desired-state-failed"
     key = hashlib.sha256(f"{commit}|{err}".encode()).hexdigest()
     with contextlib.suppress(OSError):
-        if mark.exists() and mark.read_text().split("\n", 1)[0] == key:
+        if (read_text(mark) or "").split("\n", 1)[0] == key:
             return
         mark.parent.mkdir(parents=True, exist_ok=True)
         write_atomic(mark, f"{key}\n{json.dumps({'ts': iso(), 'commit': commit, 'error': err})}\n")
@@ -4369,6 +4437,13 @@ def audit(ctx: Ctx, emit: bool = True) -> dict:
                          "detail": "this process cannot read the firewall (no CAP_NET_ADMIN); run pctl audit as root"})
     elif not ufw_deny:
         findings.append({"severity": "high", "kind": "firewall_inactive", "detail": "ufw not active"})
+    # R3-3: the registry answers root and the intake only
+    if fw_known:
+        import regfence
+        with contextlib.suppress(OSError, subprocess.SubprocessError):
+            f = regfence.finding(ctx)
+            if f:
+                findings.append(f)
     # R8-11: root runs git only where the broker cannot write
     if ctx.repo_ignored is not None:
         findings.append({"severity": "info", "kind": "repo_dir_ignored",
@@ -4392,8 +4467,8 @@ def audit(ctx: Ctx, emit: bool = True) -> dict:
                     findings.append({"severity": "high", "kind": "secret_pattern_in_repo", "detail": str(f.relative_to(ctx.repo))})
     # credentials persisted with a release: override.json stays on disk as long as the release does
     for f in sorted((ctx.state / "apps").glob("*/*/releases/*/override.json")):
-        with contextlib.suppress(OSError, ValueError):
-            for sname, svc in (json.loads(f.read_text()).get("services") or {}).items():
+        with contextlib.suppress(OSError, ValueError, AttributeError, RecursionError):
+            for sname, svc in (json.loads(safefs.read_bounded(f)).get("services") or {}).items():
                 env_text = json.dumps(svc.get("environment") or {})
                 if redact(env_text) != env_text:
                     findings.append({"severity": "high", "kind": "secret_in_release_override",
@@ -4444,16 +4519,13 @@ def drift(ctx: Ctx) -> dict:
     routes, live = routes_table(ctx), live_routing(ctx)
     rendered = canonical(render_caddy(ctx, routes, live=live))
     on_disk = (ctx.state / "caddy" / "caddy.json")
-    if on_disk.exists() and on_disk.read_text() != rendered:
+    if on_disk.exists() and read_text(on_disk) != rendered:
         issues.append("proxy: on-disk config differs from rendered routes")
     if live:   # the live files are the switch: they must name exactly the active releases
         d = ctx.state / "caddy" / "live"
         for key, r in sorted(routes.items()):
             for ext, want in live_values(r):
-                try:
-                    have = (d / f"{live_name(key)}.{ext}").read_text()
-                except FileNotFoundError:
-                    have = None
+                have = read_text(d / f"{live_name(key)}.{ext}")
                 if have != want:
                     issues.append(f"{key}: live route file .{ext} is {str(have)[:40]}, expected {str(want)[:40]}")
     return {"ts": iso(), "issues": issues, "ok": not issues}
@@ -4920,8 +4992,13 @@ def backup_run(ctx: Ctx) -> dict:
                 ctx.event("backup.failed", stage=f"pitr:{svc['name']}", error=redact(str(e))[:200])
     paths = backup_paths(ctx)
     vol_paths = [p for p in paths if "/volumes/" in p]
+    tags = ["--tag", "paas"]
     try:
-        write_atomic(ctx.state / "backup" / "manifest.json", json.dumps(file_manifest(vol_paths), indent=1))
+        data = json.dumps(file_manifest(vol_paths), indent=1)
+        write_atomic(ctx.state / "backup" / "manifest.json", data)
+        # R9-2: the manifest lies in the state tree (so it rides the snapshot), which the broker can write; the
+        # snapshot carries root's digest of it as a tag, and the restore test trusts only a manifest that matches
+        tags += ["--tag", MANIFEST_TAG + hashlib.sha256(data.encode()).hexdigest()]
     except Exception as e:  # never silently skip a backup: alert and continue without a manifest
         ctx.event("backup.failed", stage="manifest", error=f"{type(e).__name__}: {e}"[:200])
     if run(["restic", "cat", "config"], check=False, env=env).returncode != 0:
@@ -4931,7 +5008,7 @@ def backup_run(ctx: Ctx) -> dict:
     # is gone from this host, or they went 30 minutes without a refresh), never a live one
     run(["restic", "unlock"], check=False, env=env, timeout=120)
     t0 = now()
-    p = run(["restic", "backup", "--json", "--tag", "paas", "--exclude", "/etc/paas/keys",
+    p = run(["restic", "backup", "--json", *tags, "--exclude", "/etc/paas/keys",
              "--exclude", str(ctx.state / "repo"), *paths], env=env, check=False, timeout=7200)
     summary = {}
     for line in p.stdout.splitlines():
@@ -5008,9 +5085,9 @@ def offsite_copy(ctx: Ctx, max_age_h: float = 36) -> dict | None:
     {"state": "delivered", "at": ISO time, "bytes": n, "name": file, "where": label}. None when there is no
     copy, it failed, or it is older than max_age_h: then the backups count as kept on this host only."""
     try:
-        s = json.loads(Path(ctx.p.get("offsite_status") or OFFSITE_STATUS).read_text())
+        s = json.loads(safefs.read_bounded(Path(ctx.p.get("offsite_status") or OFFSITE_STATUS), 1 << 20))
         at = dt.datetime.fromisoformat(str(s.get("at")).replace("Z", "+00:00"))
-    except (OSError, ValueError, TypeError):
+    except (OSError, ValueError, TypeError, AttributeError, RecursionError):
         return None
     age_h = (dt.datetime.now(dt.timezone.utc) - at).total_seconds() / 3600
     if s.get("state") != "delivered" or age_h > max_age_h:
@@ -5126,24 +5203,71 @@ def recovery_kit(ctx: Ctx, to: str | None, passphrase: bool, out: Path | None, d
             "next": f"copy it off this host now, e.g. scp root@<host>:{out} . , then delete it here"}
 
 
+MANIFEST_TAG = "manifest-sha256-"
+
+
 def backup_restore_test(ctx: Ctx) -> dict:
+    """Restore the newest snapshot into a private directory and check every file of the manifest made with it.
+
+    0.21.0 checked the restored files against the manifest in the live state tree, which the broker can write and
+    which changes with every backup: an empty or rewritten manifest made this report a proven restore that checked
+    nothing (R9-2). The manifest is now the one inside the snapshot, and it counts only when its SHA-256 equals the
+    digest root put on the snapshot as a tag when it wrote the manifest; its paths must lie in the snapshot's
+    volume paths. A snapshot without that tag (made before this version) is reported as not verified."""
     env = backup_env(ctx)
-    manifest = read_json(ctx.state / "backup" / "manifest.json", {}) or {}
+    mrel = str(ctx.state / "backup" / "manifest.json")
+    p = run(["restic", "snapshots", "--json", "--tag", "paas", "--latest", "1", "--no-lock"], env=env, timeout=300)
+    snaps = sorted(json.loads(p.stdout or "[]"), key=lambda s: s.get("time", ""))
+    if not snaps:
+        raise PctlError("no snapshot to test: pctl backup run")
+    snap = snaps[-1]
+    want = [t[len(MANIFEST_TAG):] for t in snap.get("tags") or [] if t.startswith(MANIFEST_TAG)]
+    vol_roots = [x for x in snap.get("paths") or [] if "/volumes/" in x]
+    bad, invalid, checked, why = [], [], 0, None
     with tempfile.TemporaryDirectory(prefix="paas-restore-") as tmp:
-        run(["restic", "restore", "latest", "--tag", "paas", "--sparse", "--target", tmp], env=env, timeout=7200)
-        bad = []
-        for path, digest in manifest.items():
-            fp = Path(tmp + path)
-            if safe_digest(None, str(fp)) != digest:
+        run(["restic", "restore", snap["id"], "--sparse", "--target", tmp], env=env, timeout=7200)
+        sp = Path(tmp + mrel)
+        restored_manifest_ok = sp.is_file() and not sp.is_symlink()
+        manifest = None
+        if len(want) != 1:
+            why = "this snapshot carries no manifest digest (made before this version): the next backup run does"
+        elif not restored_manifest_ok:
+            why = "the snapshot holds no manifest"
+        else:
+            try:
+                raw = safefs.read_bounded(sp)
+            except (OSError, safefs.Unreadable) as e:
+                raw, why = None, f"the restored manifest cannot be read: {e}"
+            if raw is not None and hashlib.sha256(raw).hexdigest() != want[0]:
+                why = "the manifest in the snapshot is not the one root wrote for it (changed while the backup ran)"
+            elif raw is not None:
+                try:
+                    manifest = json.loads(raw)
+                except (ValueError, RecursionError):
+                    why = "the restored manifest is not JSON"
+                if manifest is not None and not isinstance(manifest, dict):
+                    manifest, why = None, "the restored manifest is not a map of files"
+        for path, digest in (manifest or {}).items():
+            inside = (isinstance(path, str) and path.startswith("/") and os.path.normpath(path) == path
+                      and any(path.startswith(r.rstrip("/") + "/") for r in vol_roots))
+            if not inside or not isinstance(digest, str):
+                invalid.append(str(path)[:200])
+                continue
+            checked += 1
+            if safe_digest(None, tmp + path) != digest:
                 bad.append(path)
-        sp = Path(tmp + str(ctx.state / "backup" / "manifest.json"))
-        restored_manifest_ok = sp.exists()
-    res = {"checked": len(manifest), "mismatched": len(bad), "manifest_restored": restored_manifest_ok,
-           "ok": not bad and restored_manifest_ok}
+    verified = manifest is not None and not invalid
+    if invalid and why is None:
+        why = f"{len(invalid)} manifest entries lie outside the snapshot's volumes"
+    res = {"snapshot": snap.get("short_id") or snap["id"][:8], "checked": checked, "mismatched": len(bad),
+           "manifest_restored": restored_manifest_ok, "manifest_verified": verified, "ok": verified and not bad}
+    if why:
+        res["why"] = why
     ctx.event("backup.restore_test", **res)
-    backup_note(ctx, "restore_test", ok=res["ok"], checked=res["checked"], mismatched=res["mismatched"])
+    backup_note(ctx, "restore_test", ok=res["ok"], checked=res["checked"], mismatched=res["mismatched"],
+                manifest_verified=verified)
     if not res["ok"]:
-        ctx.event("backup.failed", stage="restore-test", mismatched=bad[:5])
+        ctx.event("backup.failed", stage="restore-test", mismatched=bad[:5], why=why)
     return res
 
 
@@ -5281,6 +5405,19 @@ def fenced_now(ctx: Ctx, renew=None) -> dict | None:
         return None
 
 
+def fence_registry(ctx: Ctx) -> bool:
+    """The image registry answers root and the intake only (regfence.py, R3-3). paas-registry-fence.service loads
+    the fence before Docker starts; boot loads it again, so a host whose unit is missing or failed is fenced by
+    the time apps start. A failure is an event and an audit finding, never a reason to leave apps down."""
+    import regfence
+    try:
+        regfence.apply()
+        return True
+    except (regfence.FenceError, OSError, subprocess.SubprocessError) as e:
+        ctx.event("registry.fence_failed", error=redact(str(e))[:200])
+        return False
+
+
 def boot(ctx: Ctx) -> dict:
     """Host start: bring every active release back (secrets live on tmpfs and are gone)."""
     def renew():
@@ -5291,6 +5428,7 @@ def boot(ctx: Ctx) -> dict:
         ctx.event("boot.fenced", why=fence.get("why"))
         return {"started": [], "failed": [f"fenced: {fence.get('why')} (pctl standby unfence)"], "recovered": [],
                 "fenced": fence}
+    fence_registry(ctx)
     edge_up(ctx)
     import services as _svc
     for svc in _svc.all_services(ctx):
@@ -5382,10 +5520,10 @@ def cached(ctx: Ctx, key: str, ttl: float, fn, stale: float = 0):
     is answered at once while one background thread computes the next, so no request waits for a slow probe."""
     path = ctx.run / "cache" / f"{key}.json"
     age, data = None, None
-    with contextlib.suppress(OSError, ValueError):
+    with contextlib.suppress(OSError, ValueError, RecursionError):
         age = now() - path.stat().st_mtime
         if age < ttl + stale:
-            data = json.loads(path.read_text())
+            data = json.loads(safefs.read_bounded(path))           # the run tree: no FIFO, no device (R9-5)
     if data is not None and age < ttl:
         return data
     if data is not None:
@@ -5429,9 +5567,9 @@ def drift_cached(ctx: Ctx, ttl: float) -> dict:
 
 def cached_only(ctx: Ctx, key: str, max_age: float):
     path = ctx.run / "cache" / f"{key}.json"
-    with contextlib.suppress(OSError, ValueError):
+    with contextlib.suppress(OSError, ValueError, RecursionError):
         if now() - path.stat().st_mtime < max_age:
-            return json.loads(path.read_text())
+            return json.loads(safefs.read_bounded(path))
     return None
 
 
@@ -5609,7 +5747,7 @@ def doctor_findings(ctx: Ctx, st: dict | None = None, cap: dict | None = None, f
     out = intel.doctor(st, aud, dr, cap, hist, events, last_backup_age_h(events), since, st.get("automation"), bk, go)
     for mark in sorted((ctx.state / "apps").glob("*/*/desired-state-failed")):
         with contextlib.suppress(OSError, ValueError, IndexError):
-            info = json.loads(mark.read_text().split("\n", 1)[1])
+            info = json.loads((read_text(mark) or "").split("\n", 1)[1])
             key = f"{mark.parent.parent.name}/{mark.parent.name}"
             # this names the cause precisely; drop drift's generic "cannot render" guess for the same target
             for f in out:
@@ -5709,13 +5847,10 @@ def signals_store(ctx: Ctx, minutes: int) -> dict:
     """Fold new proxy access-log lines into the per-minute histogram store (cursor-based, tmpfs)."""
     import intel
     path = ctx.run / "cache" / "signals.json"
-    path.parent.mkdir(parents=True, exist_ok=True)
     # one folder at a time: a concurrent caller waits, then folds only what arrived meanwhile
-    with open(path.with_suffix(".lock"), "a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX)
-        store: dict = {}
-        with contextlib.suppress(OSError, ValueError):
-            store = json.loads(path.read_text())
+    with flocked(path.with_suffix(".lock")):
+        store: dict = read_json(path, {}) or {}
+        store = store if isinstance(store, dict) else {}
         want = now() - minutes * 60
         if store.get("v") != 2 or not store.get("cursor") or store.get("covered_from", now()) > want + 60:
             store = {"v": 2, "covered_from": want, "m": {}}  # (re)build for a window not yet covered

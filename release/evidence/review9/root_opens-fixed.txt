@@ -1,0 +1,15 @@
+test_a_fifo_in_place_of_the_events_is_refused_not_waited_on (tests.unit.test_root_opens.Appends.test_a_fifo_in_place_of_the_events_is_refused_not_waited_on) ... ok
+test_a_lock_is_still_a_lock (tests.unit.test_root_opens.Locks.test_a_lock_is_still_a_lock) ... ok
+test_autodeploys_lock_never_truncates_what_a_link_names (tests.unit.test_root_opens.Locks.test_autodeploys_lock_never_truncates_what_a_link_names) ... ok
+test_the_job_runners_lock_neither_follows_a_link_nor_waits_on_a_fifo (tests.unit.test_root_opens.Locks.test_the_job_runners_lock_neither_follows_a_link_nor_waits_on_a_fifo) ... ok
+test_the_live_route_lock_does_not_follow_a_link (tests.unit.test_root_opens.Locks.test_the_live_route_lock_does_not_follow_a_link) ... ok
+test_the_signals_cache_lock_does_not_follow_a_link (tests.unit.test_root_opens.Locks.test_the_signals_cache_lock_does_not_follow_a_link) ... ok
+test_the_host_self_test_writes_only_files_it_made (tests.unit.test_root_opens.SelfTest.test_the_host_self_test_writes_only_files_it_made) ... ok
+test_a_fifo_among_the_live_route_files_does_not_stop_a_switch (tests.unit.test_root_opens.SmallReads.test_a_fifo_among_the_live_route_files_does_not_stop_a_switch) ... ok
+test_a_fifo_in_the_cache_is_recomputed_not_waited_on (tests.unit.test_root_opens.SmallReads.test_a_fifo_in_the_cache_is_recomputed_not_waited_on) ... ok
+
+----------------------------------------------------------------------
+Ran 9 tests in 1.219s
+
+OK
+exit 0

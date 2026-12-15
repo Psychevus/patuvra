@@ -1,0 +1,21 @@
+# tests/unit/test_tlsprobe.py on CPython 3.11.3 (OpenSSL 1.1.1s  1 Nov 2022): Python's ssl names only EC curves in set_ecdh_curve, as Debian 12's 3.11.2 does (release gate 0.22.0 r1)
+## 0.22.0 freeze
+  File "/tmp/p2/tests/unit/test_tlsprobe.py", line 107, in serve
+    ctx.set_ecdh_curve(groups)
+ssl.SSLError: [EC: UNKNOWN_GROUP] unknown group (_ssl.c:4372)
+
+----------------------------------------------------------------------
+Ran 8 tests in 0.023s
+
+FAILED (errors=1, skipped=1)
+exit 1
+## fixed
+Ran 8 tests in 0.015s
+
+OK (skipped=1)
+exit 0
+## fixed, Python 3.13.18 (OpenSSL 3.5.9 29 Sep 2026)
+Ran 8 tests in 0.030s
+
+OK
+exit 0

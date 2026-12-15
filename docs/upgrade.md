@@ -16,11 +16,17 @@ What it does, in order:
    when it was installed. A release is never verified against keys it brings along itself, so a tampered
    repository or a hijacked mirror cannot vouch for its own code.
 4. Shows the installed and the new version and asks. It keeps a copy of `/etc/paas` in
-   `/var/lib/paas/upgrades/` (the last five) and remembers the commit it came from.
+   `/var/lib/paas-upgrades/` (the last five; root's only, beside the state tree the console can write) and remembers
+   the commit it came from. Going back extracts that copy only if it still has the digest it had when it was made.
 5. Checks the release out and runs that release's own installer steps (preflight, bootstrap). Your apps keep
    running: only the control plane (`pctl`, the systemd units, the proxy configuration) is replaced. Timers and
-   the console stay as they were; `/etc/paas/platform.toml` is never rewritten.
-6. Waits until the front door answers and every app environment that served before serves again. If that does
+   the console stay as they were; `/etc/paas/platform.toml` is never rewritten. While the modules are replaced the
+   platform's timers are held (stopped, and the runs they had started allowed to finish first) and started again
+   when the upgrade ends, whichever way: a timer that fired in between would run half of one version and half of
+   the other. A scheduled job whose minute falls inside those seconds is recorded as missed (and runs late if it
+   has `catch_up`). A `pctl` command you start yourself during the upgrade is not held: wait for it to end.
+6. Waits until the front door answers, Bridge answers on `127.0.0.1:7070` if it answered before, and every app
+   environment that served before serves again. If that does
    not happen within two minutes, it **goes back by itself**: the previous commit, `/etc/paas` exactly as it
    was before step 5 (what the failed version left there is kept beside the copy as `<time>-<commit>.failed.tgz`),
    its bootstrap, and a note of why (exit code 1, event `upgrade.rolled_back`). Data your apps wrote in the
@@ -81,8 +87,9 @@ sudo ./install.sh --yes                           # re-runs that version's steps
 pctl doctor
 ```
 
-The configuration from just before the upgrade is in `/var/lib/paas/upgrades/<time>-<commit>.etc-paas.tgz`, and
-the one the failed version left in `<time>-<commit>.failed.tgz` next to it.
+The configuration from just before the upgrade is in `/var/lib/paas-upgrades/<time>-<commit>.etc-paas.tgz`, and
+the one the failed version left in `<time>-<commit>.failed.tgz` next to it. Up to 0.21.0 these were kept in
+`/var/lib/paas/upgrades/`; copies made there stay where they are and nothing reads them any more.
 
 ## For maintainers: publishing a release
 

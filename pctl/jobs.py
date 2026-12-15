@@ -267,10 +267,14 @@ def _jdir(ctx, app: str, env: str) -> Path:
 def history(p, ctx, app: str, env: str, job: str, n: int = 20) -> list[dict]:
     f = _jdir(ctx, app, env) / f"{job}.jsonl"
     out = []
+    tail = getattr(p, "tail_lines", None)
     with contextlib.suppress(OSError):
-        for line in f.read_text(errors="replace").splitlines()[-max(1, n):]:
-            with contextlib.suppress(ValueError):
-                out.append(json.loads(line))
+        lines = tail(f) if tail is not None else f.read_text(errors="replace").splitlines()
+        for line in lines[-max(1, n):]:
+            with contextlib.suppress(ValueError, RecursionError):
+                rec = json.loads(line)
+                if isinstance(rec, dict):
+                    out.append(rec)
     return out
 
 
@@ -332,10 +336,8 @@ def tick(p, ctx, now: float | None = None, launch=None) -> dict:
     launch = launch or default_launcher()
     minute = int(now // 60)
     sfile = ctx.state / "jobs" / "tick.json"
-    sfile.parent.mkdir(parents=True, exist_ok=True)
     out = {"minute": minute, "started": [], "missed": [], "errors": []}
-    with open(sfile.with_suffix(".lock"), "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with p.flocked(sfile.with_suffix(".lock")):           # no link, no FIFO (R9-5)
         last = (p.read_json(sfile, {}) or {}).get("minute")
         if isinstance(last, int) and last >= minute:
             out["already"] = True                      # the timer fired twice in a minute: nothing to do
@@ -429,28 +431,60 @@ def ledger_path(ctx, app: str, env: str):
     return ctx.env_dir(app, env) / LEDGER
 
 
+class LedgerUnreadable(JobError):
+    """The ledger (or the release history a first run is told from) is there but cannot be read: too large, a FIFO,
+    a directory. Up to 0.21.0 it read as empty, so a command that had finished could be run again (B-EXHAUST)."""
+
+
 def _lines(p, path: Path) -> list[str]:
-    """The ledger's lines through pctl's bounded reader (a FIFO or a huge file planted there must not hang root)."""
+    """The ledger's lines through pctl's bounded reader (a FIFO or a huge file planted there must not hang root).
+    A ledger that is there but cannot be read raises LedgerUnreadable: it is never taken for an empty one."""
     f = getattr(p, "read_lines", None)
-    if f is not None:
-        return f(path)
-    return path.read_text().splitlines() if path.exists() else []
+    if f is None:
+        return path.read_text().splitlines() if path.exists() else []
+    try:
+        return f(path, strict=True)
+    except OSError as e:
+        raise LedgerUnreadable(f"the release-command ledger {path} cannot be read ({e.strerror or e}): nothing is run, "
+                               "skipped or marked from it until it is a readable file again") from e
 
 
 def step_state(p, ctx, app: str, env: str, rid: str) -> dict | None:
-    """The newest ledger entry of one release ({"phase": started|done|failed|resolved-*, ...}), or None."""
+    """The newest ledger entry of one release ({"phase": started|done|failed|resolved-*, ...}), or None.
+    Raises LedgerUnreadable for a ledger that is there but cannot be read."""
     last = None
-    with contextlib.suppress(OSError):
-        for line in _lines(p, ledger_path(ctx, app, env)):
-            with contextlib.suppress(ValueError):
-                rec = json.loads(line)
-                if isinstance(rec, dict) and rec.get("release") == rid:
-                    last = rec
+    for line in _lines(p, ledger_path(ctx, app, env)):
+        with contextlib.suppress(ValueError, RecursionError):
+            rec = json.loads(line)
+            if isinstance(rec, dict) and rec.get("release") == rid:
+                last = rec
     return last
 
 
+LEDGER_COMPACT_BYTES = 4 * 1024 * 1024
+
+
+def newest_per_release(lines: list[str]) -> list[str]:
+    """The ledger compacted: the newest entry of every release, in the order they were written. step_state reads only
+    the newest entry of a release, so the decisions read from the ledger are the same before and after."""
+    newest: dict[str, int] = {}
+    keep: list[str] = []
+    for line in lines:
+        with contextlib.suppress(ValueError, RecursionError):
+            rec = json.loads(line)
+            if isinstance(rec, dict) and isinstance(rec.get("release"), str):
+                newest[rec["release"]] = len(keep)
+                keep.append(line)
+    wanted = set(newest.values())
+    return [line for i, line in enumerate(keep) if i in wanted]
+
+
 def step_mark(p, ctx, app: str, env: str, rid: str, phase: str, **kv) -> None:
-    p.append_jsonl(ledger_path(ctx, app, env), {"ts": p.iso(), "release": rid, "phase": phase, **kv})
+    path = ledger_path(ctx, app, env)
+    rot = getattr(p, "rotate_history", None)
+    if rot is not None:     # grows with every release; compacted, never cut (a dropped "done" could run again)
+        rot(path, max_bytes=LEDGER_COMPACT_BYTES, keep=newest_per_release)
+    p.append_jsonl(path, {"ts": p.iso(), "release": rid, "phase": phase, **kv})
 
 
 # An execution identity (0.20, Review #7 R7-5). "started" names the run and its container. The command's container is
@@ -498,10 +532,15 @@ def settle_from_container(p, ctx, app: str, env: str, rid: str, st: dict) -> dic
 
 
 def step_decision(p, ctx, app: str, env: str, rid: str, history: list[dict]) -> tuple[str, str]:
-    """('run' | 'skip' | 'hold', why) for the release step of `rid` in this environment. Call with the deploy lock."""
-    st = step_state(p, ctx, app, env, rid)
-    if (st or {}).get("phase") == "started":
-        st = settle_from_container(p, ctx, app, env, rid, st)
+    """('run' | 'skip' | 'hold', why) for the release step of `rid` in this environment. Call with the deploy lock.
+    A ledger, or a release history, that is there but cannot be read holds the step: missing evidence is not taken
+    for "never ran" (B-EXHAUST)."""
+    try:
+        st = step_state(p, ctx, app, env, rid)
+        if (st or {}).get("phase") == "started":
+            st = settle_from_container(p, ctx, app, env, rid, st)
+    except LedgerUnreadable as e:
+        return "hold", str(e)
     phase = (st or {}).get("phase")
     if phase in ("done", "resolved-done"):
         return "skip", f"it finished for this release on {st.get('ts')}; not run again"
@@ -519,6 +558,16 @@ def step_decision(p, ctx, app: str, env: str, rid: str, history: list[dict]) -> 
     if phase == "started":
         return "hold", (f"it started on {st.get('ts')} and never reported back (pctl or the host stopped while it ran): "
                         "it may have done part of its work")
+    if phase is None:
+        strict = getattr(ctx, "history", None)
+        try:
+            if strict is not None:
+                history = strict(app, env, strict=True)
+        except TypeError:
+            pass                                   # a context without strict reads (tests' stand-ins)
+        except OSError as e:
+            return "hold", (f"the release history of {app}/{env} cannot be read ({e.strerror or e}): whether this "
+                            "release was active before (its command ran then) cannot be told, so nothing is run")
     if phase in ("failed", "resolved-rerun") or phase is None and not any(
             r.get("release") == rid and r.get("result") == "active" for r in history):
         return "run", "first run" if phase is None else ("a person asked for it to run again" if phase == "resolved-rerun"
@@ -534,10 +583,11 @@ def resolve_step(p, ctx, app: str, env: str, rid: str | None, action: str, by: s
         raise JobError(f"unknown decision {action!r}")
     with p.locked(ctx):
         rows = []
-        with contextlib.suppress(OSError):
-            for line in _lines(p, ledger_path(ctx, app, env)):
-                with contextlib.suppress(ValueError):
-                    rows.append(json.loads(line))
+        for line in _lines(p, ledger_path(ctx, app, env)):      # LedgerUnreadable (a JobError) reaches the person
+            with contextlib.suppress(ValueError, RecursionError):
+                rec = json.loads(line)
+                if isinstance(rec, dict):
+                    rows.append(rec)
         if not rid:
             cut = [r.get("release", "") for r in reversed(rows)
                    if (step_state(p, ctx, app, env, r.get("release", "")) or {}).get("phase") in CUT_OFF]
@@ -609,6 +659,35 @@ def run_release_step(p, ctx, spec: dict, rdir, runner=None, on_start=None, on_en
     return res
 
 
+RUN_RE = re.compile(r"^[0-9a-f]{8}\Z")
+
+
+def note_retiring(p, ctx, app: str, env: str, c: dict) -> None:
+    """Teardown and GC are about to stop a scheduled job's container that is still running: leave a note its runner
+    reads when the run ends, so the run is recorded as interrupted by the retirement, not as a failure (R9-3). The
+    runner also sees a release that is no longer live; the note covers the rest (recreate strategy, destroy).
+    Never raises."""
+    with contextlib.suppress(Exception):
+        labels = (c.get("Config") or {}).get("Labels") or {}
+        run_id = str(labels.get("paas.job.run") or "")
+        if labels.get("paas.job") in (None, "", "release") or not RUN_RE.match(run_id):
+            return
+        if not (c.get("State") or {}).get("Running"):
+            return
+        jd = _jdir(ctx, app, env)
+        jd.mkdir(parents=True, exist_ok=True)
+        p.write_atomic(jd / f".retiring-{run_id}", p.iso())
+
+
+def _retired_note(ctx, app: str, env: str, run_id: str) -> bool:
+    f = _jdir(ctx, app, env) / f".retiring-{run_id}"
+    try:
+        f.unlink()
+        return True
+    except OSError:
+        return False
+
+
 def settle_before_removal(p, ctx, app: str, env: str, rid: str, c: dict) -> None:
     """Teardown and garbage collection are about to remove a release command's container (R8-4). If the ledger's
     newest entry for that release is a "started" run in this container, its outcome is written first: from the exit
@@ -657,9 +736,8 @@ def execute(p, ctx, app: str, env: str, job: str, *, slot: int | None = None, tr
                        (f" (it has: {', '.join(sorted(jobs))})" if jobs else ""))
     runner = runner or p.run
     jd = _jdir(ctx, app, env)
-    jd.mkdir(parents=True, exist_ok=True)
     slot_iso = p.iso(slot * 60) if slot is not None else None
-    lock = open(jd / f".{job}.lock", "a")
+    lock = os.fdopen(p.open_lock(jd / f".{job}.lock"), "r+b")      # no link, no FIFO (R9-5)
     try:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -699,10 +777,24 @@ def execute(p, ctx, app: str, env: str, job: str, *, slot: int | None = None, tr
                 ov.unlink()
         secs = round(time.monotonic() - t0, 2)
         result = "ok" if code == 0 else ("timeout" if timed_out else "failed")
+        retired = None
+        noted = _retired_note(ctx, app, env, run_id)
+        if result == "failed" and code in INTERRUPTED_EXITS:
+            # stopped from outside (SIGTERM, SIGKILL): a deploy or GC retired the release it ran on while it ran.
+            # 0.21.0 recorded that as an ordinary failure and raised job.failed, which blames the job; the run is
+            # recorded as interrupted instead, and nothing re-runs it: what it had done is not known (R9-3)
+            act = ctx.active(app, env)
+            if noted or not act or act.get("release") != spec["release"]:
+                result, retired = "interrupted", (act or {}).get("release")
         rec = _record(p, ctx, app, env, job, {
             "result": result, "exit": code, "seconds": secs, "slot": slot_iso, "trigger": trigger,
-            "release": spec["release"], "run": run_id, "output": p.tail_text(p.redact(output), OUTPUT_TAIL)})
-        if result != "ok":
+            "release": spec["release"], "run": run_id, "output": p.tail_text(p.redact(output), OUTPUT_TAIL),
+            **({"why": "its release was retired while it ran (a deploy or GC stopped it); not run again",
+                "now_live": retired} if result == "interrupted" else {})})
+        if result == "interrupted":
+            ctx.event("job.interrupted", app=app, env=env, job=job, exit=code, seconds=secs, release=spec["release"],
+                      now_live=retired, trigger=trigger)
+        elif result != "ok":
             ctx.event("job.failed", app=app, env=env, job=job, exit=code, seconds=secs, release=spec["release"],
                       timed_out=timed_out, trigger=trigger, error=p.tail_text(p.redact(output), 300))
         return rec
@@ -722,7 +814,7 @@ def status(p, ctx, app: str | None = None, now: float | None = None) -> list[dic
         spec, jobs = live_jobs(p, ctx, a, env)
         for name, j in sorted(jobs.items()):
             hist = history(p, ctx, a, env, name, 50)
-            runs = [h for h in hist if h.get("result") in ("ok", "failed", "timeout")]
+            runs = [h for h in hist if h.get("result") in ("ok", "failed", "timeout", "interrupted")]
             last = runs[-1] if runs else None
             try:
                 nxt = next_slot(Cron(j["schedule"]), minute, _tz(j.get("timezone")))
@@ -736,6 +828,7 @@ def status(p, ctx, app: str | None = None, now: float | None = None) -> list[dic
                                  if last else None),
                         "recent": {"ok": sum(h["result"] == "ok" for h in runs),
                                    "failed": sum(h["result"] in ("failed", "timeout") for h in runs),
+                                   "interrupted": sum(h["result"] == "interrupted" for h in runs),
                                    "skipped": sum(h.get("result") == "skipped" for h in hist),
                                    "missed": sum(int(h.get("slots") or 0) for h in hist if h.get("result") == "missed")}})
     return out

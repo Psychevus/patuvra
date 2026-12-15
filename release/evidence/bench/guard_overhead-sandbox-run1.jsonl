@@ -1,0 +1,5 @@
+{"measure": "api_ping", "n": 400, "unit": "ms", "direct_median": 0.281, "guard_median": 0.503, "direct_p95": 0.38, "guard_p95": 0.67, "overhead_median": 0.222, "overhead_ratio": 1.789}
+{"measure": "api_inspect", "n": 400, "unit": "ms", "direct_median": 0.362, "guard_median": 0.602, "direct_p95": 0.49, "guard_p95": 0.816, "overhead_median": 0.24, "overhead_ratio": 1.665}
+{"measure": "api_list", "n": 400, "unit": "ms", "direct_median": 8.551, "guard_median": 8.781, "direct_p95": 11.364, "guard_p95": 11.63, "overhead_median": 0.23, "overhead_ratio": 1.027}
+{"measure": "cli_run", "n": 25, "unit": "ms", "direct_median": 262.431, "guard_median": 261.777, "direct_p95": 290.161, "guard_p95": 292.835, "overhead_median": -0.654, "overhead_ratio": 0.998}
+{"machine": {"cpus": 4, "cpu": "Intel(R) Xeon(R) Processor @ 2.10GHz", "kernel": "6.18.44-fc-v1782", "docker": "29.9.3", "python": "3.13.18", "load_1m": 1.46}, "when": "2026-12-14T23:58:08Z"}

@@ -24,8 +24,11 @@ Bridge shows the window on the Data page ("Any second recoverable").
   archive is at most about a minute behind. A segment is synced to disk before it appears under its name; an
   already archived segment with the same bytes counts as archived, a different one is a failure Postgres retries
   and reports, never an overwrite. Failures show in `pctl service pitr NAME`, the service's health and Doctor (high).
-* **Base backups.** `pg_basebackup` (tar, compressed, WAL included) into the same volume: one when PITR is turned
-  on, then nightly before the platform backup. Base backups older than `keep_days` are removed, the newest always
+* **Base backups.** `pg_basebackup` (tar, compressed) into the same volume: one when PITR is turned
+  on, then nightly before the platform backup. The WAL written during the backup is streamed beside it
+  (`pg_wal.tar.gz`, `-X stream`) through a temporary replication slot, so a database that keeps writing cannot
+  remove it before the backup ends (R9-7); the slot holds at most `max_slot_wal_keep_size` (1 GiB), and a backup
+  during which more is written fails and is reported. A restore unpacks both parts. Base backups older than `keep_days` are removed, the newest always
   stays, and archived WAL older than the oldest kept base is removed with them.
 * **Off the host.** The archive volume is labelled for the nightly host backup (restic), so base backups and WAL
   leave the host every night. Within the host the recovery point is about a minute; after losing the host it is the

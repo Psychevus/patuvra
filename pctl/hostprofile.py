@@ -20,6 +20,7 @@ import hashlib
 import mmap
 import os
 import statistics
+import tempfile
 import threading
 import time
 
@@ -45,9 +46,11 @@ def _cpu_times() -> tuple[int, int]:
 def flush_latency(directory: str, seconds: float = 3.0, max_ops: int = 1500) -> dict:
     """8 KiB sequential overwrites of a preallocated file, each followed by fdatasync: exactly what a
     PostgreSQL WAL commit costs (WAL segments are preallocated, so no file-size metadata is flushed)."""
-    path = os.path.join(directory, f".paas-flush-{os.getpid()}")
+    # a fresh name made with O_EXCL | O_NOFOLLOW: the directory is the state tree, which the console broker writes.
+    # Up to 0.21.0 the name was .paas-flush-<pid>, opened with O_TRUNC: a link planted for the next pids made the
+    # hourly audit (root) overwrite whatever it pointed to with 16 MiB, a database file in a volume included (R9-5)
+    fd, path = tempfile.mkstemp(dir=directory, prefix=".paas-flush-")
     lat = []
-    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
     try:
         span = 16 << 20
         os.write(fd, b"\0" * span)
@@ -68,15 +71,15 @@ def flush_latency(directory: str, seconds: float = 3.0, max_ops: int = 1500) -> 
             "max_ms": round(max(lat), 3) if lat else None, "mean_ms": round(statistics.mean(lat), 3) if lat else None}
 
 
-def _direct_file(directory: str, size: int) -> str:
-    path = os.path.join(directory, f".paas-read-{os.getpid()}")
-    with open(path, "wb") as f:
-        chunk = os.urandom(1 << 20)
-        for _ in range(size >> 20):
-            f.write(chunk)
-        f.flush()
-        os.fsync(f.fileno())
-    return path
+def _direct_file(directory: str, size: int) -> tuple[int, str]:
+    """A file of `size` random bytes under a fresh name (O_EXCL | O_NOFOLLOW, R9-5): its descriptor, kept open, and
+    its name. Readers reopen it through /proc/self/fd, never by name: the broker could swap the name for a FIFO."""
+    fd, path = tempfile.mkstemp(dir=directory, prefix=".paas-read-")
+    chunk = os.urandom(1 << 20)
+    for _ in range(size >> 20):
+        os.write(fd, chunk)
+    os.fsync(fd)
+    return fd, path
 
 
 def random_reads(path: str, size: int, seconds: float, threads: int = 1) -> dict:
@@ -191,11 +194,12 @@ def measure(directory: str = "/var/lib/paas", read_mb: int = 256) -> dict:
     c0 = _cpu_times()
     out = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "facts": facts(directory), "directory": directory}
     out["flush"] = flush_latency(directory)
-    path = _direct_file(directory, read_mb << 20)
+    fd, path = _direct_file(directory, read_mb << 20)
     try:
-        out["read_qd1"] = random_reads(path, read_mb << 20, 2.0, 1)
-        out["read_parallel"] = random_reads(path, read_mb << 20, 2.0, 16)
+        out["read_qd1"] = random_reads(f"/proc/self/fd/{fd}", read_mb << 20, 2.0, 1)
+        out["read_parallel"] = random_reads(f"/proc/self/fd/{fd}", read_mb << 20, 2.0, 16)
     finally:
+        os.close(fd)
         os.unlink(path)
     n = os.cpu_count() or 1
     one = cpu_throughput(1)
@@ -210,10 +214,11 @@ def measure(directory: str = "/var/lib/paas", read_mb: int = 256) -> dict:
 def quick(directory: str = "/var/lib/paas") -> dict:
     c0 = _cpu_times()
     f = flush_latency(directory, seconds=2.0)
-    path = _direct_file(directory, 64 << 20)
+    fd, path = _direct_file(directory, 64 << 20)
     try:
-        r = random_reads(path, 64 << 20, 1.0, 1)
+        r = random_reads(f"/proc/self/fd/{fd}", 64 << 20, 1.0, 1)
     finally:
+        os.close(fd)
         os.unlink(path)
     c1 = _cpu_times()
     return {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "flush_p50_ms": f["p50_ms"], "flush_p99_ms": f["p99_ms"],

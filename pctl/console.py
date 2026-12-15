@@ -58,12 +58,11 @@ def token_file(run_dir: Path) -> Path:
 def mint_token(run_dir: Path, role: str, ttl: int = TOKEN_TTL, email: str | None = None,
                device: str | None = None, web: bool = False, user: str | None = None) -> str:
     assert role in ("read", "deploy", "admin")
-    import fcntl
+    import safefs     # root's side only: the front runs as `python3 -I console.py` and imports the stdlib alone (R9-8)
     path = token_file(run_dir)
     path.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(path.parent, 0o700)
-    with open(path.with_suffix(".lock"), "a") as lk:          # one writer at a time (review BR-09)
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with safefs.dir_lock(path.with_suffix(".lock")):           # one writer at a time (review BR-09); no link (R9-5)
         data = {}
         with contextlib.suppress(OSError, ValueError):
             data = {k: v for k, v in json.loads(path.read_text()).items() if v["exp"] > time.time()}
@@ -100,10 +99,9 @@ def list_tokens(run_dir: Path) -> list[dict]:
 
 
 def revoke_tokens(run_dir: Path, tid: str) -> int:
-    import fcntl
+    import safefs     # root's side only (R9-8)
     path = token_file(run_dir)
-    with open(path.with_suffix(".lock"), "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with safefs.dir_lock(path.with_suffix(".lock")):
         with contextlib.suppress(OSError, ValueError):
             data = json.loads(path.read_text())
             keep = {k: v for k, v in data.items() if tid != "all" and v["id"] != tid}
@@ -115,10 +113,9 @@ def revoke_tokens(run_dir: Path, tid: str) -> int:
 
 def revoke_others(run_dir: Path, keep: str) -> int:
     """End every session except `keep` (the one asking)."""
-    import fcntl
+    import safefs     # root's side only (R9-8)
     path = token_file(run_dir)
-    with open(path.with_suffix(".lock"), "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with safefs.dir_lock(path.with_suffix(".lock")):
         with contextlib.suppress(OSError, ValueError):
             data = json.loads(path.read_text())
             kept = {k: v for k, v in data.items() if v["id"] == keep}
@@ -407,7 +404,10 @@ class Api:
                 [x["name"] for x in allsvc])))
         for svc in allsvc:
             h = healths[svc["name"]]
-            man = sv.last_backup_manifest(ctx, svc["name"]) or {}
+            try:
+                man = sv.last_backup_manifest(ctx, svc["name"]) or {}
+            except sv.ServiceError:
+                man = {}
             drills = sv.state_dir(ctx) / svc["name"] / "drills.jsonl"
             last_drill = None
             if drills.exists():

@@ -1,0 +1,7 @@
+{"restic": "restic 0.16.4 compiled with go1.22.2 on linux/amd64", "tree": "0.21.0 or earlier"}
+{"check": "honest", "ok": true, "result": {"checked": 2, "mismatched": 0, "manifest_restored": true, "ok": true}}
+{"check": "emptied_after", "ok": false, "result": {"checked": 0, "mismatched": 0, "manifest_restored": true, "ok": true}}
+{"check": "outside_after", "ok": false, "result": {"checked": 1, "mismatched": 0, "manifest_restored": true, "ok": true}}
+{"check": "swapped_during", "ok": false, "result": {"checked": 1, "mismatched": 0, "manifest_restored": true, "ok": true}}
+{"check": "untagged", "ok": false, "result": {"checked": 2, "mismatched": 0, "manifest_restored": true, "ok": true}}
+{"passed": 1, "of": 5, "failed": ["emptied_after", "outside_after", "swapped_during", "untagged"]}

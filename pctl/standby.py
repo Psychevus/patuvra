@@ -417,10 +417,17 @@ def warm(svcmod, p, ctx, incoming: Path = INCOMING) -> dict:
             os.chown(dmp, 70, 70)
             os.chmod(dmp, 0o700)
             shutil.copyfile(wal_in / pitr.BASE_DIR / b["id"] / "base.tar.gz", os.path.join(amp, f".base-{b['id']}.tar.gz"))
+            # a base made with "-X stream" (R9-7) keeps the WAL written during it in pg_wal.tar.gz, beside the base
+            walk = wal_in / pitr.BASE_DIR / b["id"] / "pg_wal.tar.gz"
+            unwal = ""
+            if walk.is_file() and not walk.is_symlink():
+                shutil.copyfile(walk, os.path.join(amp, f".wal-{b['id']}.tar.gz"))
+                unwal = (f" && tar -xzf /archive/.wal-{b['id']}.tar.gz -C /var/lib/postgresql/data/pg_wal "
+                         f"&& rm -f /archive/.wal-{b['id']}.tar.gz")
             p.run(["docker", "run", "--rm", "--network", "none", "--user", "70:70", "--cap-drop", "ALL",
                    "-v", f"{data}:/var/lib/postgresql/data", "-v", f"{arch}:/archive", "--entrypoint", "sh", rec["image"], "-c",
-                   f"tar -xzf /archive/.base-{b['id']}.tar.gz -C /var/lib/postgresql/data && rm -f /archive/.base-{b['id']}.tar.gz "
-                   "&& touch /var/lib/postgresql/data/standby.signal && rm -f /var/lib/postgresql/data/postmaster.pid"],
+                   f"tar -xzf /archive/.base-{b['id']}.tar.gz -C /var/lib/postgresql/data && rm -f /archive/.base-{b['id']}.tar.gz"
+                   f"{unwal} && touch /var/lib/postgresql/data/standby.signal && rm -f /var/lib/postgresql/data/postmaster.pid"],
                   timeout=6 * 3600)
             created = True
         running = p.run(["docker", "inspect", "-f", "{{.State.Running}}", cname], check=False).stdout.strip()

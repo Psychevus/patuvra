@@ -23,9 +23,12 @@ SIGNERS=$ETC/release_signers
 CONF=$ETC/platform.toml
 VAR=${PAAS_VAR:-/var/lib/paas}
 RECORD=$VAR/install.json
-KEEP=$VAR/upgrades
+# copies of /etc/paas live beside the state tree, not in it: the console broker can write /var/lib/paas, and up to
+# 0.21.0 it could replace the copy a failed upgrade puts back, or plant names the pruning below handed to rm (R9-4)
+KEEP=$(dirname "$VAR")/paas-upgrades
 PCTL=${PAAS_PCTL:-/usr/local/sbin/pctl}
 FRONT=${PAAS_FRONT:-http://127.0.0.1:8080}
+CONSOLE=${PAAS_CONSOLE:-http://127.0.0.1:7070/}
 say()  { printf '%s\n' "$*"; }
 step() { printf '\n==> %s\n' "$*"; }
 die()  { printf 'upgrade: %s\n' "$*" >&2; exit 1; }
@@ -78,12 +81,21 @@ PY
 }
 has_keys() { [[ -f $1 ]] && grep -qvE '^[[:space:]]*(#|$)' "$1"; }
 front_door() { [[ $(curl -s -o /dev/null -m 5 -w '%{http_code}' "$FRONT/__paas/health") == 200 ]]; }
+console_code() {   # what Bridge's front answers on loopback; nothing when its socket is not enabled here
+  systemctl is-enabled -q paas-console.socket 2>/dev/null || return 0
+  curl -s -o /dev/null -m 5 -w '%{http_code}' "$CONSOLE" || true
+}
 record() {       # record COMMIT LABEL: where this installation came from (pctl version shows it)
   install -d -m 0755 "$(dirname "$RECORD")"
-  python3 -I -c 'import json, sys, datetime
-json.dump({"checkout": sys.argv[1], "commit": sys.argv[2], "release": sys.argv[3], "version": sys.argv[4],
-           "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}, open(sys.argv[5], "w"), indent=1)' \
-    "$HERE" "$1" "$2" "$(version_of "$1")" "$RECORD.tmp" && mv "$RECORD.tmp" "$RECORD"
+  # a new file of a random name, then a rename: never through a name the broker may have made a link (R9-4)
+  python3 -I -c 'import json, os, sys, tempfile, datetime
+d = json.dumps({"checkout": sys.argv[1], "commit": sys.argv[2], "release": sys.argv[3], "version": sys.argv[4],
+                "ts": datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")}, indent=1)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(sys.argv[5]), prefix=".install.")
+with os.fdopen(fd, "w") as f:
+    f.write(d)
+os.chmod(tmp, 0o644)
+os.replace(tmp, sys.argv[5])' "$HERE" "$1" "$2" "$(version_of "$1")" "$RECORD"
 }
 
 # ------------------------------------------------------------------------------------------------ plan
@@ -113,7 +125,10 @@ if [[ $PHASE == plan ]]; then
   else
     from=$(git -C "$HERE" rev-parse HEAD)
   fi
-  installed=$(python3 -I -c 'import json,sys; print(json.load(open(sys.argv[1])).get("commit", ""))' "$RECORD" 2>/dev/null || true)
+  installed=$(python3 -I -c 'import json, os, stat, sys     # the broker can write it: no link, no FIFO (R9-4)
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK); st = os.fstat(fd)
+d = json.loads(os.read(fd, 1 << 20)) if stat.S_ISREG(st.st_mode) and st.st_size < 1 << 20 else {}
+print(d.get("commit", ""))' "$RECORD" 2>/dev/null || true)
   now_version=$("$PCTL" --json version 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null || echo "?")
   to_version=$(version_of "$target")
   if [[ $target == "$from" && ( -z $installed || $installed == "$target" ) && $now_version == "$to_version" ]]; then
@@ -158,12 +173,20 @@ HERE=${PAAS_UPGRADE_HERE:?}; FROM=${PAAS_UPGRADE_FROM:?}; TARGET=${PAAS_UPGRADE_
 trap 'rm -f "$0"' EXIT              # this file is the temporary copy
 
 step "Saving the current state"
-install -d -m 0700 "$KEEP"
+[[ -L $KEEP ]] && die "$KEEP is a symbolic link: refusing to keep the configuration there"
+install -d -m 0700 "$KEEP" && chmod 0700 "$KEEP"
 snap="$KEEP/$(date -u +%Y%m%dT%H%M%SZ)-${FROM:0:12}"
 tar -C "$(dirname "$ETC")" -czf "$snap.etc-paas.tgz" "$(basename "$ETC")" && chmod 0600 "$snap.etc-paas.tgz"
-ls -1t "$KEEP"/*.etc-paas.tgz 2>/dev/null | tail -n +6 | xargs -r rm -f       # the last five
+snap_sha=$(sha256sum "$snap.etc-paas.tgz" | cut -d' ' -f1)      # going back extracts only these bytes
+# the last five, by modification time; names separated by NUL, never split on spaces
+find "$KEEP" -maxdepth 1 -type f -name '*.etc-paas.tgz' -printf '%T@\t%p\0' | sort -zrn | tail -zn +6 | cut -zf2- \
+  | xargs -0r rm -f --
 before=$(serving | sort)
 say "  kept  $snap.etc-paas.tgz; $(grep -c . <<<"$before" || true) app environment(s) serving"
+# Bridge answered before, so it must answer after: 0.22.0's freeze could not start the console front at all, and
+# the upgrade, which looked only at the front door, called that a success (release gate 0.22.0 r1, R9-8)
+console_before=$(console_code)
+[[ $console_before =~ ^(200|302|401)$ ]] || console_before=""
 
 timers=0; systemctl is-enabled -q paas-reconcile.timer 2>/dev/null && timers=1
 run_bootstrap() {     # run_bootstrap [back]: going back skips the preflight, which ran for that version before
@@ -178,9 +201,30 @@ healthy() {     # the front door answers and everything that served before serve
   local missing
   [[ ${PAAS_UPGRADE_FAULT:-} != health ]] || { echo "simulated failure (PAAS_UPGRADE_FAULT=health)"; return 1; }
   front_door || { echo "the front door does not answer"; return 1; }
+  [[ -z $console_before || $(console_code) =~ ^(200|302|401)$ ]] || { echo "Bridge (the console on $CONSOLE) does not answer"; return 1; }
   missing=$(comm -23 <(printf '%s\n' "$before" | sed '/^$/d') <(serving | sort))
   [[ -z $missing ]] || { echo "not serving: $(tr '\n' ' ' <<<"$missing")"; return 1; }
 }
+
+# The installer steps replace pctl's modules one file at a time. A timer that fired meanwhile ran half of one version
+# and half of the other (release gate 0.22.0 r1: the minutely paas-jobs run during the upgrade failed). The
+# platform's timers are held from here until this script ends, whichever way it ends, and the runs they had started
+# finish first (R9-9). What a timer would have started in between runs at its next time; scheduled jobs whose minute
+# fell inside are recorded as missed (docs/upgrade.md).
+held=""
+release_timers() { [[ -z $held ]] || systemctl start $held 2>/dev/null || true; held=""; }
+trap 'release_timers; rm -f "$0"' EXIT
+held=$(systemctl list-units --type=timer --state=active --plain --no-legend 'paas-*.timer' 2>/dev/null | awk '{print $1}' | xargs || true)
+if [[ -n $held ]]; then
+  systemctl stop $held 2>/dev/null || true
+  runs=$(for t in $held; do systemctl show -p Triggers --value "$t" 2>/dev/null || true; done | xargs || true)
+  for _ in $(seq 1 "${PAAS_UPGRADE_DRAIN:-120}"); do
+    states=$([[ -z $runs ]] || systemctl show -p ActiveState --value $runs 2>/dev/null || true)
+    grep -qx 'activating' <<<"$states" || break
+    sleep 1
+  done
+  say "  held  $(wc -w <<<"$held") timer(s) while the control plane is replaced"
+fi
 
 step "Installing $LABEL"
 git -C "$HERE" -c advice.detachedHead=false checkout -q --detach "$TARGET"
@@ -205,6 +249,10 @@ fi
 restore_etc() {   # the configuration exactly as it was before: the newer version may have rewritten or added files
   local base stage; base=$(basename "$ETC")
   tar -C "$(dirname "$ETC")" -czf "$snap.failed.tgz" "$base" && chmod 0600 "$snap.failed.tgz" || true   # for the post-mortem
+  if [[ $(sha256sum "$snap.etc-paas.tgz" 2>/dev/null | cut -d' ' -f1) != "$snap_sha" ]]; then
+    say "  warn  $snap.etc-paas.tgz is not the copy made before the upgrade (changed or gone): not extracted" >&2
+    return 1
+  fi
   stage=$(mktemp -d "$(dirname "$ETC")/.$base.restore.XXXXXX") || return 1
   if ! tar -C "$stage" -xpzf "$snap.etc-paas.tgz" || [[ ! -d $stage/$base ]]; then rm -rf "$stage"; return 1; fi
   rm -rf "$ETC.upgrade-failed"; mv "$ETC" "$ETC.upgrade-failed" && mv "$stage/$base" "$ETC" || return 1

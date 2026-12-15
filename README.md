@@ -112,19 +112,20 @@ privately as described there.
 | Launch an app, push-to-deploy | [onboarding](docs/onboarding.md), [autodeploy](docs/autodeploy.md), [builds without a Dockerfile](docs/recipes.md), [repositories on any Git host](docs/repositories.md) |
 | Ready-made apps, Compose import | [catalog](docs/catalog.md), [compose import](docs/compose-import.md) |
 | Domains, tunnel, direct HTTPS | [domains](docs/domains.md), [network](docs/network.md) |
-| Signing in to Bridge, team accounts | [access](docs/access.md), [team accounts and single sign-on](docs/team.md) |
+| Signing in to Bridge, team accounts, audit trail | [access](docs/access.md), [team accounts and single sign-on](docs/team.md), [audit](docs/audit.md) |
 | Databases and caches, rollbacks and your data | [services](docs/services.md), [rollbacks](docs/rollback.md) |
-| Backups and restore | [backup and restore](docs/runbooks/backup-restore.md), [vault](docs/vault.md) |
+| Backups and restore, taking your data with you | [backup and restore](docs/runbooks/backup-restore.md), [vault](docs/vault.md), [export](docs/export.md) |
 | Alerts on your phone | [notifications](docs/notifications.md) |
 | When something breaks | [troubleshooting](docs/runbooks/troubleshooting.md), [incidents](docs/runbooks/incident.md), [situation](docs/situation.md) |
 | Ask Bridge, MCP, coding agents | [Ask Bridge](docs/ask-bridge.md), [MCP](docs/mcp.md), [agents](docs/agents.md) |
 | Commands, files and their stability | [interfaces](docs/interfaces.md), [HTTP API](docs/api.md) |
 | Why it is built this way | [architecture](docs/architecture.md), [decisions](docs/adr/) |
+| What the platform itself costs | [footprint](docs/footprint.md), [benchmarks](docs/benchmarks.md) |
 
 ## Limits today
 
 - One active server, Ubuntu 24.04 or Debian 12 on x86_64; a warm standby can take over ([docs/standby.md](docs/standby.md)).
-- Pre-release (0.20.0): the interfaces in [docs/interfaces.md](docs/interfaces.md) are kept stable, everything
+- Pre-release (0.x, before 1.0): the interfaces in [docs/interfaces.md](docs/interfaces.md) are kept stable, everything
   else may change before 1.0.
 - With direct HTTPS alone, wildcard routes are not served ([docs/network.md](docs/network.md)).
 

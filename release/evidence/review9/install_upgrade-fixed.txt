@@ -1,0 +1,26 @@
+test_a_copy_changed_during_the_upgrade_is_not_put_back (tests.unit.test_upgrade.Upgrade.test_a_copy_changed_during_the_upgrade_is_not_put_back) ... ok
+test_a_tag_by_another_key_is_refused_before_anything_changes (tests.unit.test_upgrade.Upgrade.test_a_tag_by_another_key_is_refused_before_anything_changes) ... ok
+test_from_names_the_commit_to_go_back_to (tests.unit.test_upgrade.Upgrade.test_from_names_the_commit_to_go_back_to) ... ok
+test_going_back_does_not_ask_the_older_preflight (tests.unit.test_upgrade.Upgrade.test_going_back_does_not_ask_the_older_preflight) ... ok
+test_going_back_puts_the_configuration_back_as_it_was (tests.unit.test_upgrade.Upgrade.test_going_back_puts_the_configuration_back_as_it_was) ... ok
+test_it_goes_back_when_the_platform_does_not_serve_afterwards (tests.unit.test_upgrade.Upgrade.test_it_goes_back_when_the_platform_does_not_serve_afterwards) ... ok
+test_newest_trusted_release_with_a_record_a_snapshot_and_the_rotated_keys (tests.unit.test_upgrade.Upgrade.test_newest_trusted_release_with_a_record_a_snapshot_and_the_rotated_keys) ... ok
+test_nothing_is_installed_without_a_trusted_key (tests.unit.test_upgrade.Upgrade.test_nothing_is_installed_without_a_trusted_key) ... ok
+test_only_tags_unless_unsigned_and_only_a_clean_checkout (tests.unit.test_upgrade.Upgrade.test_only_tags_unless_unsigned_and_only_a_clean_checkout) ... ok
+test_pruning_never_splits_a_name (tests.unit.test_upgrade.Upgrade.test_pruning_never_splits_a_name) ... ok
+test_the_copies_live_where_only_root_writes (tests.unit.test_upgrade.Upgrade.test_the_copies_live_where_only_root_writes) ... ok
+test_the_record_is_written_without_following_a_link (tests.unit.test_upgrade.Upgrade.test_the_record_is_written_without_following_a_link) ... ok
+test_traverse_only_mode_is_set_on_the_directories_themselves (tests.unit.test_host_writes.BootstrapModes.test_traverse_only_mode_is_set_on_the_directories_themselves) ... ok
+test_a_link_at_the_record_is_replaced_not_followed (tests.unit.test_host_writes.InstallRecord.test_a_link_at_the_record_is_replaced_not_followed) ... ok
+test_a_link_at_the_temporary_name_is_not_written_through (tests.unit.test_host_writes.MaintenanceRecord.test_a_link_at_the_temporary_name_is_not_written_through) ... ok
+test_a_link_or_a_fifo_in_place_of_the_record_is_not_read (tests.unit.test_host_writes.MaintenanceRecord.test_a_link_or_a_fifo_in_place_of_the_record_is_not_read) ... ok
+test_it_keeps_the_other_results (tests.unit.test_host_writes.MaintenanceRecord.test_it_keeps_the_other_results) ... ok
+test_the_rollback_copy_lives_where_only_root_writes (tests.unit.test_host_writes.NetChanges.test_the_rollback_copy_lives_where_only_root_writes) ... ok
+test_a_fifo_or_a_link_is_not_read (tests.unit.test_host_writes.StateReads.test_a_fifo_or_a_link_is_not_read) ... ok
+test_a_regular_file_is_read (tests.unit.test_host_writes.StateReads.test_a_regular_file_is_read) ... ok
+
+----------------------------------------------------------------------
+Ran 20 tests in 30.437s
+
+OK
+exit 0

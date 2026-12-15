@@ -1,0 +1,270 @@
+test_a_copy_changed_during_the_upgrade_is_not_put_back (tests.unit.test_upgrade.Upgrade.test_a_copy_changed_during_the_upgrade_is_not_put_back) ... FAIL
+test_a_tag_by_another_key_is_refused_before_anything_changes (tests.unit.test_upgrade.Upgrade.test_a_tag_by_another_key_is_refused_before_anything_changes) ... ok
+test_from_names_the_commit_to_go_back_to (tests.unit.test_upgrade.Upgrade.test_from_names_the_commit_to_go_back_to) ... ok
+test_going_back_does_not_ask_the_older_preflight (tests.unit.test_upgrade.Upgrade.test_going_back_does_not_ask_the_older_preflight) ... ok
+test_going_back_puts_the_configuration_back_as_it_was (tests.unit.test_upgrade.Upgrade.test_going_back_puts_the_configuration_back_as_it_was) ... FAIL
+test_it_goes_back_when_the_platform_does_not_serve_afterwards (tests.unit.test_upgrade.Upgrade.test_it_goes_back_when_the_platform_does_not_serve_afterwards) ... ok
+test_newest_trusted_release_with_a_record_a_snapshot_and_the_rotated_keys (tests.unit.test_upgrade.Upgrade.test_newest_trusted_release_with_a_record_a_snapshot_and_the_rotated_keys) ... FAIL
+test_nothing_is_installed_without_a_trusted_key (tests.unit.test_upgrade.Upgrade.test_nothing_is_installed_without_a_trusted_key) ... ok
+test_only_tags_unless_unsigned_and_only_a_clean_checkout (tests.unit.test_upgrade.Upgrade.test_only_tags_unless_unsigned_and_only_a_clean_checkout) ... ok
+test_pruning_never_splits_a_name (tests.unit.test_upgrade.Upgrade.test_pruning_never_splits_a_name) ... FAIL
+test_the_copies_live_where_only_root_writes (tests.unit.test_upgrade.Upgrade.test_the_copies_live_where_only_root_writes) ... ERROR
+test_the_record_is_written_without_following_a_link (tests.unit.test_upgrade.Upgrade.test_the_record_is_written_without_following_a_link) ... FAIL
+test_traverse_only_mode_is_set_on_the_directories_themselves (tests.unit.test_host_writes.BootstrapModes.test_traverse_only_mode_is_set_on_the_directories_themselves) ... FAIL
+test_a_link_at_the_record_is_replaced_not_followed (tests.unit.test_host_writes.InstallRecord.test_a_link_at_the_record_is_replaced_not_followed) ... FAIL
+test_a_link_at_the_temporary_name_is_not_written_through (tests.unit.test_host_writes.MaintenanceRecord.test_a_link_at_the_temporary_name_is_not_written_through) ... FAIL
+test_a_link_or_a_fifo_in_place_of_the_record_is_not_read (tests.unit.test_host_writes.MaintenanceRecord.test_a_link_or_a_fifo_in_place_of_the_record_is_not_read) ... FAIL
+test_it_keeps_the_other_results (tests.unit.test_host_writes.MaintenanceRecord.test_it_keeps_the_other_results) ... ok
+test_the_rollback_copy_lives_where_only_root_writes (tests.unit.test_host_writes.NetChanges.test_the_rollback_copy_lives_where_only_root_writes) ... ERROR
+test_a_fifo_or_a_link_is_not_read (tests.unit.test_host_writes.StateReads.test_a_fifo_or_a_link_is_not_read) ... 
+  test_a_fifo_or_a_link_is_not_read (tests.unit.test_host_writes.StateReads.test_a_fifo_or_a_link_is_not_read) [host/bootstrap.sh] ... FAIL
+  test_a_fifo_or_a_link_is_not_read (tests.unit.test_host_writes.StateReads.test_a_fifo_or_a_link_is_not_read) [host/maintenance.sh] ... FAIL
+  test_a_fifo_or_a_link_is_not_read (tests.unit.test_host_writes.StateReads.test_a_fifo_or_a_link_is_not_read) [host/upgrade.sh] ... FAIL
+test_a_regular_file_is_read (tests.unit.test_host_writes.StateReads.test_a_regular_file_is_read) ... ok
+
+======================================================================
+ERROR: test_the_copies_live_where_only_root_writes (tests.unit.test_upgrade.Upgrade.test_the_copies_live_where_only_root_writes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_upgrade.py", line 225, in test_the_copies_live_where_only_root_writes
+    self.assertEqual(self.keep.stat().st_mode & 0o777, 0o700)
+                     ~~~~~~~~~~~~~~^^
+  File "/usr/local/lib/python3.13/pathlib/_local.py", line 515, in stat
+    return os.stat(self, follow_symlinks=follow_symlinks)
+           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/tmp/tmpocqfua6r/paas-upgrades'
+
+======================================================================
+ERROR: test_the_rollback_copy_lives_where_only_root_writes (tests.unit.test_host_writes.NetChanges.test_the_rollback_copy_lives_where_only_root_writes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_host_writes.py", line 160, in test_the_rollback_copy_lives_where_only_root_writes
+    self.assertEqual(keep.stat().st_mode & 0o777, 0o700)        # 0.21.0 used /var/lib/paas/net-changes
+                     ~~~~~~~~~^^
+  File "/usr/local/lib/python3.13/pathlib/_local.py", line 515, in stat
+    return os.stat(self, follow_symlinks=follow_symlinks)
+           ~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+FileNotFoundError: [Errno 2] No such file or directory: '/tmp/tmpt1kxqg03/paas-net-changes'
+
+======================================================================
+FAIL: test_a_copy_changed_during_the_upgrade_is_not_put_back (tests.unit.test_upgrade.Upgrade.test_a_copy_changed_during_the_upgrade_is_not_put_back)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_upgrade.py", line 244, in test_a_copy_changed_during_the_upgrade_is_not_put_back
+    self.assertEqual((self.etc / "platform.toml").read_text(), "[platform]\n")    # 0.21.0: "evil"
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'evil\n' != '[platform]\n'
+- evil
++ [platform]
+
+
+======================================================================
+FAIL: test_going_back_puts_the_configuration_back_as_it_was (tests.unit.test_upgrade.Upgrade.test_going_back_puts_the_configuration_back_as_it_was)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_upgrade.py", line 176, in test_going_back_puts_the_configuration_back_as_it_was
+    self.assertEqual(len(failed), 1)                               # what the failed version left, for a post-mortem
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_newest_trusted_release_with_a_record_a_snapshot_and_the_rotated_keys (tests.unit.test_upgrade.Upgrade.test_newest_trusted_release_with_a_record_a_snapshot_and_the_rotated_keys)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_upgrade.py", line 144, in test_newest_trusted_release_with_a_record_a_snapshot_and_the_rotated_keys
+    self.assertEqual(len(list(self.keep.glob("*.etc-paas.tgz"))), 1)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 0 != 1
+
+======================================================================
+FAIL: test_pruning_never_splits_a_name (tests.unit.test_upgrade.Upgrade.test_pruning_never_splits_a_name)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_upgrade.py", line 263, in test_pruning_never_splits_a_name
+    self.assertEqual(sorted(p.name for p in cwd.iterdir()), ["victim", "victimdir"])    # 0.21.0: both gone
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: [] != ['victim', 'victimdir']
+
+Second list contains 2 additional elements.
+First extra element 0:
+'victim'
+
+- []
++ ['victim', 'victimdir']
+
+======================================================================
+FAIL: test_the_record_is_written_without_following_a_link (tests.unit.test_upgrade.Upgrade.test_the_record_is_written_without_following_a_link)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_upgrade.py", line 277, in test_the_record_is_written_without_following_a_link
+    self.assertEqual(victim.read_text(), "untouched")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '{\n "checkout": "/tmp/tmpg_dyl74y/repo",\[130 chars]"\n}' != 'untouched'
++ untouched
+- {
+-  "checkout": "/tmp/tmpg_dyl74y/repo",
+-  "commit": "128e7eaf72fe43847e182b8bd750a37b5deafcea",
+-  "release": "v0.2.0",
+-  "version": "0.2.0",
+-  "ts": "2026-12-14T22:50:02Z"
+- }
+
+
+======================================================================
+FAIL: test_traverse_only_mode_is_set_on_the_directories_themselves (tests.unit.test_host_writes.BootstrapModes.test_traverse_only_mode_is_set_on_the_directories_themselves)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_host_writes.py", line 107, in test_traverse_only_mode_is_set_on_the_directories_themselves
+    self.assertEqual(victim.stat().st_mode & 0o777, 0o700)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 457 != 448
+
+======================================================================
+FAIL: test_a_link_at_the_record_is_replaced_not_followed (tests.unit.test_host_writes.InstallRecord.test_a_link_at_the_record_is_replaced_not_followed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_host_writes.py", line 87, in test_a_link_at_the_record_is_replaced_not_followed
+    self.assertEqual(victim.read_text(), "untouched")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '{\n "checkout": "/root/patuvra",\n "commi[88 chars]"\n}' != 'untouched'
++ untouched
+- {
+-  "checkout": "/root/patuvra",
+-  "commit": "c0ffee",
+-  "release": "v9.9.9",
+-  "version": "9.9.9",
+-  "ts": "2026-12-14T22:50:02Z"
+- }
+
+
+======================================================================
+FAIL: test_a_link_at_the_temporary_name_is_not_written_through (tests.unit.test_host_writes.MaintenanceRecord.test_a_link_at_the_temporary_name_is_not_written_through)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_host_writes.py", line 64, in test_a_link_at_the_temporary_name_is_not_written_through
+    self.assertEqual(victim.read_text(), "untouched")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '{\n "docker": {\n  "ts": "2026-12-14T22:5[43 chars]}\n}' != 'untouched'
++ untouched
+- {
+-  "docker": {
+-   "ts": "2026-12-14T22:50:03Z",
+-   "ok": false,
+-   "detail": "x"
+-  }
+- }
+
+
+======================================================================
+FAIL: test_a_link_or_a_fifo_in_place_of_the_record_is_not_read (tests.unit.test_host_writes.MaintenanceRecord.test_a_link_or_a_fifo_in_place_of_the_record_is_not_read)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_host_writes.py", line 71, in test_a_link_or_a_fifo_in_place_of_the_record_is_not_read
+    self.assertNotIn("leaked", json.loads(self.out.read_text()))   # not copied into a file anyone can read
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'leaked' unexpectedly found in {'leaked': 's3cret', 'docker': {'ts': '2026-12-14T22:50:03Z', 'ok': True, 'detail': 'x'}}
+
+======================================================================
+FAIL: test_a_fifo_or_a_link_is_not_read (tests.unit.test_host_writes.StateReads.test_a_fifo_or_a_link_is_not_read) [host/bootstrap.sh]
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_host_writes.py", line 140, in test_a_fifo_or_a_link_is_not_read
+    self.read(script, var, fixed, f)
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/v021/tests/unit/test_host_writes.py", line 127, in read
+    return subprocess.run(["python3", "-I", "-c", code, str(path)], capture_output=True, text=True, timeout=5)
+           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/subprocess.py", line 557, in run
+    stdout, stderr = process.communicate(input, timeout=timeout)
+                     ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/subprocess.py", line 1223, in communicate
+    stdout, stderr = self._communicate(input, endtime, timeout)
+                     ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/subprocess.py", line 2156, in _communicate
+    self._check_timeout(endtime, orig_timeout, stdout, stderr)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/subprocess.py", line 1270, in _check_timeout
+    raise TimeoutExpired(
+    ...<2 lines>...
+            stderr=b''.join(stderr_seq) if stderr_seq else None)
+subprocess.TimeoutExpired: Command '['python3', '-I', '-c', 'import json,sys; print(" ".join((json.load(open(sys.argv[1])).get("paused") or {}).keys()))', '/tmp/tmp84yg86hc/state.json']' timed out after 5 seconds
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_host_writes.py", line 142, in test_a_fifo_or_a_link_is_not_read
+    self.fail(f"{script}: still waiting on a FIFO after 5 s")
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: host/bootstrap.sh: still waiting on a FIFO after 5 s
+
+======================================================================
+FAIL: test_a_fifo_or_a_link_is_not_read (tests.unit.test_host_writes.StateReads.test_a_fifo_or_a_link_is_not_read) [host/maintenance.sh]
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_host_writes.py", line 140, in test_a_fifo_or_a_link_is_not_read
+    self.read(script, var, fixed, f)
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/v021/tests/unit/test_host_writes.py", line 127, in read
+    return subprocess.run(["python3", "-I", "-c", code, str(path)], capture_output=True, text=True, timeout=5)
+           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/subprocess.py", line 557, in run
+    stdout, stderr = process.communicate(input, timeout=timeout)
+                     ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/subprocess.py", line 1223, in communicate
+    stdout, stderr = self._communicate(input, endtime, timeout)
+                     ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/subprocess.py", line 2156, in _communicate
+    self._check_timeout(endtime, orig_timeout, stdout, stderr)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/subprocess.py", line 1270, in _check_timeout
+    raise TimeoutExpired(
+    ...<2 lines>...
+            stderr=b''.join(stderr_seq) if stderr_seq else None)
+subprocess.TimeoutExpired: Command '['python3', '-I', '-c', 'import json; r=json.load(open("/tmp/tmpk0_1pyzn/state.json")); print(" ".join(v["hosts"][0] for v in r.values() if v.get("hosts")))', '/tmp/tmpk0_1pyzn/state.json']' timed out after 5 seconds
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_host_writes.py", line 142, in test_a_fifo_or_a_link_is_not_read
+    self.fail(f"{script}: still waiting on a FIFO after 5 s")
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: host/maintenance.sh: still waiting on a FIFO after 5 s
+
+======================================================================
+FAIL: test_a_fifo_or_a_link_is_not_read (tests.unit.test_host_writes.StateReads.test_a_fifo_or_a_link_is_not_read) [host/upgrade.sh]
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_host_writes.py", line 140, in test_a_fifo_or_a_link_is_not_read
+    self.read(script, var, fixed, f)
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/v021/tests/unit/test_host_writes.py", line 127, in read
+    return subprocess.run(["python3", "-I", "-c", code, str(path)], capture_output=True, text=True, timeout=5)
+           ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/subprocess.py", line 557, in run
+    stdout, stderr = process.communicate(input, timeout=timeout)
+                     ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/subprocess.py", line 1223, in communicate
+    stdout, stderr = self._communicate(input, endtime, timeout)
+                     ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/subprocess.py", line 2156, in _communicate
+    self._check_timeout(endtime, orig_timeout, stdout, stderr)
+    ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/subprocess.py", line 1270, in _check_timeout
+    raise TimeoutExpired(
+    ...<2 lines>...
+            stderr=b''.join(stderr_seq) if stderr_seq else None)
+subprocess.TimeoutExpired: Command '['python3', '-I', '-c', 'import json,sys; print(json.load(open(sys.argv[1])).get("commit", ""))', '/tmp/tmpl9l14pwp/state.json']' timed out after 5 seconds
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_host_writes.py", line 142, in test_a_fifo_or_a_link_is_not_read
+    self.fail(f"{script}: still waiting on a FIFO after 5 s")
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: host/upgrade.sh: still waiting on a FIFO after 5 s
+
+----------------------------------------------------------------------
+Ran 20 tests in 45.220s
+
+FAILED (failures=12, errors=2)
+exit 1

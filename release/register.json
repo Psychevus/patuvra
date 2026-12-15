@@ -1,7 +1,7 @@
 {
  "schema": 1,
- "updated": "2026-12-14",
- "product_version": "0.21.0",
+ "updated": "2026-12-15",
+ "product_version": "0.22.0",
  "statuses": {
   "verified": "implemented and verified by the evidence listed (tests in this repository, measured runs)",
   "implemented": "implemented; its verification is still to run",
@@ -218,6 +218,154 @@
    "residual": "read_json, read_text, history, events and the release ledger are bounded; other direct reads in modules are not all converted"
   },
   {
+   "id": "R9-1",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "The image registry answered every account on the host (agent account, cloudflared, ingress) and, with Docker's defaults, the default bridge's containers",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_regfence.py",
+    "tests/realistic/registry_fence_e2e.py",
+    "release/evidence/review9/registry_fence_e2e-0.21.0.jsonl",
+    "release/evidence/review9/registry_fence_e2e-fixed.jsonl"
+   ],
+   "severity": "medium",
+   "residual": "the intake keeps read and push access to every app's repositories; the unit's order before docker.service is not yet shown on a real boot",
+   "ref": "docs/threat-model.md#review-9"
+  },
+  {
+   "id": "R9-2",
+   "area": "P0 data integrity",
+   "priority": "P0",
+   "title": "The restore test trusted the broker-writable live manifest: an emptied, redirected or swapped manifest made a restore count as proven",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_backup_manifest.py",
+    "tests/realistic/backup_manifest_e2e.py",
+    "release/evidence/review9/backup_manifest_e2e-0.21.0.jsonl",
+    "release/evidence/review9/backup_manifest_e2e-fixed.jsonl"
+   ],
+   "severity": "medium",
+   "residual": "backup/status.json (last run, drill, restore test) still lives in the state tree, so the broker can forge what Bridge and readiness show; the restic credentials are readable by the broker, which runs backups from Bridge",
+   "ref": "docs/threat-model.md#review-9"
+  },
+  {
+   "id": "R9-3",
+   "area": "P0 release correctness",
+   "priority": "P0",
+   "title": "A job stopped by its release's retirement (deploy, teardown, GC) was recorded as a failure; GC removed release-command containers without settling them",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_job_retire.py",
+    "tests/realistic/jobs_e2e.py",
+    "release/evidence/review9/jobs_e2e-0.21.0.jsonl",
+    "release/evidence/review9/jobs_e2e-fixed.jsonl"
+   ],
+   "severity": "low",
+   "residual": "a retired release's job is stopped, not drained: what it had done is unknown and it is not re-run (no exactly-once claim)",
+   "ref": "docs/threat-model.md#review-9"
+  },
+  {
+   "id": "R9-4",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Root's install, upgrade, maintenance and network scripts used the broker-writable state tree as their own: a swapped /etc/paas copy put back by a failed upgrade, space-split pruning deleting directories, records written through links, FIFOs hanging bootstrap",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_upgrade.py",
+    "tests/unit/test_host_writes.py",
+    "release/evidence/review9/install_upgrade-0.21.0.txt",
+    "release/evidence/review9/install_upgrade-fixed.txt",
+    "release/evidence/review9/maintenance_fifo.txt"
+   ],
+   "severity": "high",
+   "residual": "checked by unit tests that run the scripts' own code on scratch trees; the real upgrade and its way back run in the VM gate's upgrade suite",
+   "ref": "docs/threat-model.md#review-9"
+  },
+  {
+   "id": "R9-5",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "title": "Root's locks, appends and scratch files below the broker's trees followed links (autodeploy's lock truncated any file, the host self-test overwrote one with 64 MiB) and blocked on FIFOs",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_root_opens.py",
+    "release/evidence/review9/root_opens-0.21.0.txt",
+    "release/evidence/review9/root_opens-fixed.txt"
+   ],
+   "severity": "high",
+   "residual": "tests/unit/test_no_raw_opens.py refuses new unlisted opens for writing in pctl/, but it sees only direct call forms and its list of reviewed opens was judged by reading, not proven; services' edge-function bundles are written into a volume mounted read-only in its container (hardened, not reachable by the broker)",
+   "ref": "docs/threat-model.md#review-9"
+  },
+  {
+   "id": "R9-6",
+   "area": "P0 release correctness",
+   "priority": "P0",
+   "title": "An unreadable release-command ledger or release history read as empty: a finished release command could run again; record files grew for ever and rotation read through links",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_record_growth.py",
+    "release/evidence/review9/record_growth-0.21.0.txt",
+    "release/evidence/review9/record_growth-fixed.txt"
+   ],
+   "severity": "medium",
+   "residual": "the ledger stays in the broker's tree: a broker can delete it, and a deleted ledger with a deleted history reads as a first run (needs the deploy out of the broker: A-CONSOLIDATE)",
+   "ref": "docs/threat-model.md#review-9"
+  },
+  {
+   "id": "R9-7",
+   "area": "P0 database integrity",
+   "priority": "P0",
+   "title": "PITR base backups (pg_basebackup -X fetch) failed on a database that keeps writing: the WAL they needed was removed before the end",
+   "status": "verified",
+   "evidence": [
+    "tests/realistic/pitr_base_busy_e2e.py",
+    "release/evidence/review9/pitr_base_busy_e2e-0.21.0.jsonl",
+    "release/evidence/review9/pitr_base_busy_e2e-fixed.jsonl",
+    "release/evidence/review9/pitr_base_busy_e2e-control.jsonl",
+    "release/evidence/review9/standby_e2e-fixed.jsonl",
+    "release/evidence/bench/pitr_restore-sandbox-0.21.0.txt"
+   ],
+   "severity": "medium",
+   "residual": "the temporary slot holds one backup's WAL up to max_slot_wal_keep_size (1 GiB): a backup during which more is written still fails, loudly; measured in a sandbox at up to 1.3 GiB, not on a production-sized database",
+   "ref": "docs/threat-model.md#review-9"
+  },
+  {
+   "id": "R9-8",
+   "area": "Release integrity",
+   "priority": "P0",
+   "title": "Bridge's front could not start on the 0.22.0 freeze (python3 -I and a sibling import at the top of console.py); no install step asked it, and the upgrade called it a success",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_entry_points.py",
+    "tests/unit/test_upgrade.py",
+    "poc/install-test-guest.sh",
+    "poc/upgrade-test-guest.sh",
+    "release/evidence/review9/entry_points-0.22.0.txt",
+    "release/evidence/review9/upgrade_hold-0.22.0.txt",
+    "release/evidence/review9/gate-0.22.0-r1.txt"
+   ],
+   "severity": "high",
+   "residual": "found by the release gate, never released; the install test's new Bridge step and the upgrade's new check run on real machines only in the gate's next round",
+   "ref": "docs/threat-model.md#review-9"
+  },
+  {
+   "id": "R9-9",
+   "area": "P0 release correctness",
+   "priority": "P0",
+   "title": "An upgrade replaced the modules one by one while the timers fired: a run in between mixed two versions (a paas-jobs run failed in gate round 1)",
+   "status": "verified",
+   "evidence": [
+    "tests/unit/test_upgrade.py",
+    "release/evidence/review9/upgrade_hold-0.22.0.txt",
+    "release/evidence/review9/gate-0.22.0-r1.txt",
+    "poc/upgrade-test-guest.sh"
+   ],
+   "severity": "low",
+   "residual": "only timers are held: a person's pctl command, a Bridge action, an autodeploy upload or a job run that began before can still mix versions; the modules are still replaced one by one; the cause of round 1's failed run is inferred from code and timing (its error was not kept)",
+   "ref": "docs/threat-model.md#review-9"
+  },
+  {
    "id": "B-WATCHDOG-BOOT",
    "area": "P0 privilege boundary",
    "priority": "P0",
@@ -266,8 +414,12 @@
    "area": "P0 privilege boundary",
    "priority": "P0",
    "title": "Registry credential isolation between apps (R3-3)",
-   "status": "open",
-   "evidence": []
+   "status": "partial",
+   "evidence": [
+    "tests/unit/test_regfence.py",
+    "release/evidence/review9/registry_fence_e2e-fixed.jsonl"
+   ],
+   "residual": "R9-1: other accounts and containers are fenced off; the intake still reads every app's repositories (no per-repository accounts without a token server)"
   },
   {
    "id": "B-EXHAUST",
@@ -276,33 +428,49 @@
    "title": "Resource exhaustion of root's parsers on broker-written state (size, depth)",
    "status": "partial",
    "evidence": [
-    "tests/unit/test_bounded_reads.py"
+    "tests/unit/test_bounded_reads.py",
+    "tests/unit/test_root_opens.py",
+    "tests/unit/test_host_writes.py",
+    "tests/unit/test_record_growth.py"
    ],
-   "residual": "see R8-15: the shared readers are bounded; per-module reads and jsonl writers' growth are not"
+   "residual": "R8-15, R9-5 and R9-6: the shared readers, root's locks and appends, pctl.py's small reads and the record files' growth are bounded and never block on a FIFO; open: other modules' reads were reviewed by search only (the static check covers writes, not reads)"
   },
   {
    "id": "B-INSTALL",
    "area": "P0 privilege boundary",
    "priority": "P0",
    "title": "install.sh and upgrade as an adversary sees them",
-   "status": "open",
-   "evidence": []
+   "status": "partial",
+   "evidence": [
+    "tests/unit/test_upgrade.py",
+    "tests/unit/test_host_writes.py",
+    "release/evidence/review9/install_upgrade-fixed.txt"
+   ],
+   "residual": "R9-4 fixed for the broker as adversary (every host/*.sh path into /var/lib/paas and /run/paas reviewed); open: get.sh is trusted as fetched over HTTPS (the release keys written in it are the root of trust for a first install), and copies 0.21.0 left in /var/lib/paas/upgrades stay until the operator deletes them"
   },
   {
    "id": "B-BACKUP",
    "area": "P0 privilege boundary",
    "priority": "P0",
    "title": "Backup and restore paths re-reviewed with the broker assumed taken over",
-   "status": "open",
-   "evidence": []
+   "status": "partial",
+   "evidence": [
+    "tests/unit/test_backup_manifest.py",
+    "release/evidence/review9/backup_manifest_e2e-fixed.jsonl"
+   ],
+   "residual": "R9-2 fixed; open: the broker reads the restic credentials (it runs Back up now and the check from Bridge), so a broker compromise can delete or corrupt backups without object lock; status records are broker-writable"
   },
   {
    "id": "B-GC",
    "area": "P0 release correctness",
    "priority": "P0",
    "title": "GC against the release ledger, recovery and teardown (no removal of evidence still needed)",
-   "status": "open",
-   "evidence": []
+   "status": "partial",
+   "evidence": [
+    "tests/unit/test_job_retire.py",
+    "release/evidence/review9/jobs_e2e-fixed.jsonl"
+   ],
+   "residual": "R9-3 fixed (jobs and release commands settled before removal); open: registry blobs and old release directories are never collected (disk), images of rollback targets are kept by nothing but the absence of a pruner"
   },
   {
    "id": "B-HOSTCTL",
@@ -333,11 +501,22 @@
    "id": "V-VMGATE-0.21",
    "area": "Release integrity",
    "priority": "P0",
-   "title": "VM release gate (Ubuntu, Debian, upgrade from 0.20.0) on this tree",
-   "status": "blocked-external",
+   "title": "VM release gate (Ubuntu, Debian, upgrade from 0.20.0) on the 0.21.0 tree",
+   "status": "verified",
+   "evidence": [
+    "release/evidence/0.21.0.json"
+   ],
+   "residual": "sealed for the 0.21.0 tree only (digest c03be341); everything after it (Review #9, R9-1 to R9-7, C-PQ, the benchmarks) is not covered"
+  },
+  {
+   "id": "V-VMGATE-NEXT",
+   "area": "Release integrity",
+   "priority": "P0",
+   "title": "VM release gate on the next release's tree (Review #9 fixes: registry fence, upgrade copies, streamed base backups)",
+   "status": "open",
    "evidence": [],
-   "blocking": "0.21.0",
-   "needs": "his typed approval to run the gate on the VPS"
+   "disposition": "round 1 (2026-12-15, tree e0a03a0f): 5 of 7 suites; Debian's unit tests (a test fixture) and the upgrade (R9-8) failed, fixed with R9-9 (release/evidence/review9/gate-0.22.0-r1.txt). Next: round 2 on the fixed tree, on the VPS as before",
+   "blocking": "0.22.0"
   },
   {
    "id": "REL-PROTECTED",
@@ -377,7 +556,8 @@
    "priority": "P1",
    "title": "Split pctl.py (about 6000 lines) along the trust boundaries",
    "status": "open",
-   "evidence": []
+   "evidence": [],
+   "disposition": "next: split along the trust boundaries (root's code, the broker's, shared parsers); it is also what moves the release-command ledger out of the broker's reach (R9-6)"
   },
   {
    "id": "C-AUTH",
@@ -395,9 +575,15 @@
    "area": "P1 auth and crypto",
    "priority": "P1",
    "title": "Post-quantum migration plan (hybrid TLS at the edge, signatures)",
-   "status": "open",
-   "evidence": [],
-   "residual": "no quantum-resistance claim is made anywhere"
+   "status": "partial",
+   "evidence": [
+    "docs/crypto.md",
+    "pctl/tlsprobe.py",
+    "tests/unit/test_tlsprobe.py",
+    "tests/realistic/pq_tls_e2e.py",
+    "release/evidence/review9/pq_tls_e2e.jsonl"
+   ],
+   "residual": "plan per channel written and TLS measured from the server side (Bridge: X25519 on Ubuntu 24.04, X25519MLKEM768 on 26.04 with the same code; pinned Caddy: X25519MLKEM768); still classical: Bridge on Ubuntu 24.04 and Debian 12 until the host's OpenSSL is 3.5, every signature until OpenSSH and the authenticators ship post-quantum ones (external); the tunnel's key exchange is not measured; no quantum-resistance claim is made anywhere"
   },
   {
    "id": "D-CANARY",
@@ -416,8 +602,17 @@
    "area": "P1 progressive delivery",
    "priority": "P1",
    "title": "Weighted traffic steps, automatic promotion by SLO, feature flags",
-   "status": "open",
-   "evidence": []
+   "status": "partial",
+   "evidence": [
+    "docs/canary.md",
+    "tests/unit/test_canary.py",
+    "tests/realistic/canary_e2e.py",
+    "release/evidence/review9/canary_e2e-objective.jsonl",
+    "tools/bench/canary_sim.py",
+    "release/evidence/bench/canary_objective_sim.txt"
+   ],
+   "disposition": "later, on demand: per-step objectives and segment canaries (a header or cookie picks who gets the canary)",
+   "residual": "weighted sticky steps (up to 5) and automatic promotion on evidence exist since 0.18; an absolute objective (5xx rate, p95) per release now gates every step; one objective for all steps, latency counted in the edge's buckets; no traffic mirroring or header-based segments; feature flags are not planned (an application concern)"
   },
   {
    "id": "L-ENVCLONE",
@@ -435,8 +630,16 @@
    "area": "P1 environment lifecycle",
    "priority": "P1",
    "title": "Data export, residency statement, deletion proofs",
-   "status": "open",
-   "evidence": []
+   "status": "partial",
+   "evidence": [
+    "docs/export.md",
+    "pctl/export.py",
+    "tests/unit/test_export.py",
+    "tests/realistic/export_e2e.py",
+    "release/evidence/sovereignty/export_e2e.jsonl"
+   ],
+   "disposition": "later: Supabase stacks in the export; deletion stays stated as unprovable",
+   "residual": "pctl export writes configuration, PostgreSQL (plain SQL), Valkey (RDB) and volumes (tar) with a manifest and a residency statement from the server's own configuration; Supabase stacks are listed, not exported; volumes are not a snapshot; no deletion proof is offered (a filesystem cannot give one)"
   },
   {
    "id": "W-A-REMOTE-BUILD",
@@ -444,7 +647,8 @@
    "priority": "P1",
    "title": "Remote builders (build on another machine)",
    "status": "open",
-   "evidence": []
+   "evidence": [],
+   "disposition": "later: builds already run in a throw-away VM on the host; a remote builder would reuse the standby's pinned SSH link"
   },
   {
    "id": "W-B-ARM64",
@@ -453,6 +657,7 @@
    "title": "ARM64 hosts",
    "status": "open",
    "evidence": [],
+   "disposition": "next: multi-architecture pins (install, build VM, recipes) and a VM release gate on an ARM64 host before any claim",
    "residual": "no ARM64 support is claimed without execution evidence"
   },
   {
@@ -461,7 +666,8 @@
    "priority": "P1",
    "title": "Fleet: many servers from one Bridge",
    "status": "open",
-   "evidence": []
+   "evidence": [],
+   "disposition": "later, on demand: one active host with a warm standby is the product; a fleet waits for operators who ask for it"
   },
   {
    "id": "W-D-SCALE",
@@ -473,6 +679,7 @@
     "tests/realistic/replicas_e2e.py",
     "release/evidence/review8/replicas_e2e.jsonl"
    ],
+   "disposition": "not planned beyond one host: autoscaling across hosts needs a scheduler, which the design leaves to Kubernetes",
    "residual": "no multi-host scaling or autoscaling"
   },
   {
@@ -484,6 +691,7 @@
    "evidence": [
     "docs/api.md"
    ],
+   "disposition": "later: a Terraform provider once the API has a versioned compatibility promise",
    "residual": "no Terraform provider"
   },
   {
@@ -494,9 +702,11 @@
    "status": "partial",
    "evidence": [
     "tools/release/sbom.py",
-    "tools/release/attest.py"
+    "tools/release/attest.py",
+    "tools/release/verify.sh"
    ],
-   "residual": "no Sigstore or in-toto attestation, no SLSA level claimed"
+   "disposition": "later: a DSSE envelope signed with the release key; a hosted builder or keyless Sigstore would put an outside service in the release path, which is the owner's call",
+   "residual": "the provenance is already an in-toto Statement v1 with an SLSA provenance v1 predicate, covered by the signed SHA256SUMS and rebuilt byte for byte from the tag; it is not in a DSSE envelope of its own, the release is built on the maintainer's machine rather than a hosted build platform, so no SLSA build level is claimed; no Sigstore"
   },
   {
    "id": "W-G-OBSERVE",
@@ -507,6 +717,7 @@
    "evidence": [
     "tests/unit/test_openmetrics.py"
    ],
+   "disposition": "later: OTLP export of release events and traces; log search stays journald and Bridge's logs",
    "residual": "no traces, no log search"
   },
   {
@@ -515,7 +726,8 @@
    "priority": "P1",
    "title": "Networking: TCP/UDP ingress, per-app egress allow-list",
    "status": "open",
-   "evidence": []
+   "evidence": [],
+   "disposition": "next: TCP ingress for a service port through the edge; per-app egress allow-lists after it"
   },
   {
    "id": "W-I-DATA",
@@ -523,7 +735,8 @@
    "priority": "P1",
    "title": "Data services beyond PostgreSQL (Redis, MySQL, object storage) with PITR-grade recovery",
    "status": "open",
-   "evidence": []
+   "evidence": [],
+   "disposition": "later: Valkey is in the catalog with backups and drills but no point-in-time recovery; MySQL and object storage after demand"
   },
   {
    "id": "W-J-DX",
@@ -534,6 +747,7 @@
    "evidence": [
     "docs/autodeploy.md"
    ],
+   "disposition": "later: a laptop CLI login through the remote MCP's OAuth, then log streaming over it",
    "residual": "previews and push-to-deploy exist; no laptop CLI login, no log streaming to a laptop"
   },
   {
@@ -544,9 +758,15 @@
    "status": "partial",
    "evidence": [
     "docs/team.md",
-    "docs/access.md"
+    "docs/access.md",
+    "docs/audit.md",
+    "pctl/auditlog.py",
+    "tests/unit/test_auditlog.py",
+    "tests/realistic/audit_journal_e2e.py",
+    "release/evidence/sovereignty/audit_journal_e2e.jsonl"
    ],
-   "residual": "users, passkeys, SSO and per-app access exist; no organizations, audit export or billing hooks"
+   "disposition": "later: organizations and billing hooks, when a second team asks; Forward Secure Sealing stays the operator's choice (its key must live off the server)",
+   "residual": "users, passkeys, SSO and per-app access exist; every event also goes to journald with the sender's trusted fields and `pctl events export` reports file-only and journal-only events (real journald 4 of 4; _SYSTEMD_UNIT needs the VM gate); the journal's own durability and sealing are the operator's journald settings; no organizations or billing hooks"
   },
   {
    "id": "W-L-PORTABLE",
@@ -557,6 +777,7 @@
    "evidence": [
     "docs/migrate.md"
    ],
+   "disposition": "later: moving to another provider is a standby promotion onto a server there, measured first by X-STANDBY-2HOST",
    "residual": "importers from other platforms exist; moving a running platform to another provider is not tooled"
   },
   {
@@ -564,8 +785,12 @@
    "area": "P1 competitive",
    "priority": "P1",
    "title": "Competitive matrix with a disposition for every gap, refreshed with current sources",
-   "status": "open",
-   "evidence": []
+   "status": "partial",
+   "evidence": [
+    "release/evidence/review9/competitors-2026-12-15.md"
+   ],
+   "disposition": "this register: every open competitive gap carries a disposition; recheck from tags before each release",
+   "residual": "competitor versions and dates rechecked from their own git tags on 2026-12-15 (the 12 Dec matrix line was stale); rows are read from changelogs and docs, never tested hands-on"
   },
   {
    "id": "AI-SAFETY",
@@ -584,9 +809,15 @@
    "title": "Benchmarks: deploy latency, footprint, guard overhead, PITR restore time",
    "status": "partial",
    "evidence": [
-    "docs/footprint.md"
+    "docs/footprint.md",
+    "docs/benchmarks.md",
+    "tools/bench/guard_overhead.py",
+    "tools/bench/pitr_restore.py",
+    "release/evidence/bench/guard_overhead-sandbox-run2.jsonl",
+    "release/evidence/bench/pitr_restore-sandbox.jsonl"
    ],
-   "residual": "only footprint is measured (0.17); the rest are open"
+   "disposition": "next: deploy latency with a fixed reference app, and guard and restore figures on the VM gate's machine",
+   "residual": "footprint is measured in every VM gate; guard overhead (~0.23 ms per request) and PITR restore time (to 1.3 GiB) are measured in a sandbox only; deploy latency is not measured"
   },
   {
    "id": "X-BETA",
@@ -624,6 +855,7 @@
    "title": "1.0 criteria met (acceptance matrix, beta, protected release, residual register)",
    "status": "open",
    "evidence": [],
+   "disposition": "waits on X-BETA and X-AUDIT (independent people); nothing here can be done by the platform's own work",
    "residual": "1.0 cannot be claimed: zero beta users, items above open",
    "blocking": "1.0"
   }

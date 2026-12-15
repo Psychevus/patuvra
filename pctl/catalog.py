@@ -25,6 +25,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 from words import size_text
+import safefs
 
 def catalog_file() -> Path:
     """The catalog: in a checkout <repo>/templates/catalog/apps.toml next to <repo>/pctl; on an installed host the
@@ -145,10 +146,7 @@ def record(ctx, eid: str) -> dict:
 
 
 def _save(ctx, eid: str, rec: dict) -> None:
-    p = state_dir(ctx) / f"{eid}.json"
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(rec))
-    os.replace(tmp, p)
+    safefs.replace_in_dir(state_dir(ctx) / f"{eid}.json", json.dumps(rec), 0o644)   # the state tree (R9-5)
 
 
 def status(ctx, registry=None, path: Path | None = None) -> dict:

@@ -123,21 +123,34 @@ def wg_item(wgaccess) -> dict:
 
 
 def bridge_tls_item(wgaccess) -> dict:
+    """Bridge's TLS as a browser meets it. Up to 0.21.0 this ran the host's own `openssl s_client`, which described
+    that client (Ubuntu 24.04's OpenSSL 3.0 never offers a post-quantum group), not the server. tlsprobe sends the
+    ClientHello a current browser sends and reads the group the server picks (docs/crypto.md, C-PQ)."""
+    import ssl
+    import tlsprobe
     st = wgaccess.load()
     ip = st.get("host_ip")
     if not ip:
         return item("bridge-tls", "Bridge HTTPS", "Bridge pages and API calls", "listener not enabled", "inactive", "pctl access status")
-    t = _run(["openssl", "s_client", "-connect", f"{ip}:443", "-servername", st.get("bridge_host") or ip], timeout=8)
-    proto = re.search(r"New, (TLSv[\d.]+), Cipher is (\S+)", t)
-    group = re.search(r"Server Temp Key: ([^\n,]+)", t)
-    osl = _run(["openssl", "version"]).split()[1:2]
-    g = group.group(1).strip() if group else "?"
-    pq = "MLKEM" in g.upper()
-    return item("bridge-tls", "Bridge HTTPS (inside WireGuard)", "Bridge pages and API calls",
-                f"{proto.group(1) if proto else '?'}, {proto.group(2) if proto else '?'}, key exchange {g}",
-                "pq-hybrid" if pq else "harvest-risk", f"handshake with {ip}:443 on this host; OpenSSL {osl[0] if osl else '?'}",
-                "" if pq else "carried inside WireGuard, which is also classical without preshared keys; "
-                "X25519MLKEM768 needs OpenSSL 3.5 or newer")
+    v = tlsprobe.browser_view(ip, 443, st.get("bridge_host") or None)
+    b = v["browser"]
+    lib = ssl.OPENSSL_VERSION.replace("OpenSSL ", "").split()[0]
+    if not b.get("ok"):
+        return item("bridge-tls", "Bridge HTTPS (inside WireGuard)", "Bridge pages and API calls",
+                    f"no answer to a browser's ClientHello ({b.get('alert') or b.get('error')})", "harvest-risk",
+                    f"ClientHello to {ip}:443 on this host", "not measured: the listener did not answer")
+    mech = f"TLS {b.get('version')}, key exchange {b.get('group')} with a browser that offers X25519MLKEM768 and X25519"
+    if v["pq_preferred"]:
+        return item("bridge-tls", "Bridge HTTPS (inside WireGuard)", "Bridge pages and API calls", mech, "pq-hybrid",
+                    f"ClientHello to {ip}:443 on this host (tlsprobe); Python's TLS on OpenSSL {lib}",
+                    "only with browsers that offer it (current Chrome, Edge and Firefox do by default); an older client "
+                    "gets X25519. The certificate's signature stays classical")
+    return item("bridge-tls", "Bridge HTTPS (inside WireGuard)", "Bridge pages and API calls", mech, "harvest-risk",
+                f"ClientHello to {ip}:443 on this host (tlsprobe; X25519MLKEM768 alone: "
+                f"{v['pq_only'].get('group') or v['pq_only'].get('alert') or v['pq_only'].get('error')}); OpenSSL {lib}",
+                "carried inside WireGuard, which is also classical without preshared keys; Bridge's TLS is Python's on the "
+                "host's OpenSSL, which offers X25519MLKEM768 from 3.5 (Ubuntu 26.04 LTS: measured, "
+                "release/evidence/review9/pq_tls_e2e.jsonl)")
 
 
 def gitops_item(ctx) -> dict:

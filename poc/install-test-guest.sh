@@ -103,6 +103,12 @@ finish() {
   [[ $(systemctl is-enabled paas-reconcile.timer) == enabled ]]
 }
 guide_after_setup() { local g; g=$(pctl guide); echo "$g"; has "$g" "Next: Visitors can reach your apps over HTTPS"; }
+bridge_answers() {   # the console front starts as its unit starts it (python3 -I, user paas-console): 0.22.0's freeze
+  local code                # could not, and no step here asked it anything (release gate 0.22.0 r1, R9-8)
+  code=$(curl -s -o /dev/null -m 10 -w '%{http_code}' http://127.0.0.1:7070/ || true); echo "GET / -> $code"
+  [[ $code =~ ^(200|302|401)$ ]] || { journalctl -u paas-console.service -n 20 --no-pager || true; return 1; }
+  [[ $(ps -o user= -p "$(systemctl show -p MainPID --value paas-console.service)") == paas-console ]]
+}
 
 # ---------------------------------------------------------------- a first app, from a signed commit
 first_app() {
@@ -451,7 +457,8 @@ upgrade_signed() {
   [[ $(installed) == "0.12.1 v0.12.1" ]] || { installed; return 1; }
   curl -fsS -H "Host: $APP_HOST" http://127.0.0.1:8080/ >/dev/null
   grep -q '"upgrade.succeeded"' /var/lib/paas/events.jsonl
-  ls /var/lib/paas/upgrades/*.etc-paas.tgz
+  ls /var/lib/paas-upgrades/*.etc-paas.tgz
+  [[ $(stat -c '%a %U' /var/lib/paas-upgrades) == '700 root' ]]   # beside the state tree, root's only (R9-4)
 }
 upgrade_rolls_back() {
   cd "$REL"; local rc=0
@@ -566,6 +573,7 @@ step "setup shows the plan first"                   setup_plan
 step "setup --apply: repository, signing key, registry" setup_apply
 step "installer --finish switches automation on"    finish
 step "guide after setup"                            guide_after_setup
+step "Bridge answers on loopback (front as paas-console)" bridge_answers
 step "first app from a signed commit"               first_app
 step "footprint with one app (measured, not judged)" footprint
 step "ingress plan"                                 ingress_plan

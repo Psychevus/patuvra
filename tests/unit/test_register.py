@@ -39,6 +39,12 @@ class Register(unittest.TestCase):
         it.pop("residual")
         self.assertTrue(any("needs a residual" in p for p in register.problems(now)))
 
+    def test_an_open_item_has_a_disposition(self):
+        now = copy.deepcopy(self.reg)
+        it = next(i for i in now["items"] if i["status"] == "open")
+        it.pop("disposition", None)
+        self.assertTrue(any("needs a disposition" in p for p in register.problems(now)))
+
     def test_every_review_8_finding_is_listed(self):
         ids = {i["id"] for i in self.reg["items"]}
         self.assertTrue({f"R8-{n}" for n in range(1, 16)} <= ids)

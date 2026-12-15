@@ -312,7 +312,7 @@ HELP = {
     "releases": "release history of one app environment",
     "diff": "compare two releases (default: previous -> live)",
     "logs": "recent logs of one service (secrets redacted)",
-    "events": "unified audit trail of deploys, rollbacks, failures, backups",
+    "events": "unified audit trail of deploys, rollbacks, failures, backups; export --since T [--until T] [--out FILE]: from the journal, with who sent each event, compared with the events file (admin)",
     "doctor": "diagnose the platform: observations, likely causes, next steps",
     "situation": "what changed, why, what is affected, what could fail next, what to do, can I recover",
     "explain": "explain the last failed deploy of an app environment and how to recover",
@@ -352,6 +352,7 @@ HELP = {
     "canary": "evidence-gated canaries (strategy = \"canary\"): status [APP] | promote APP ENV | abort APP ENV [--reason]",
     "release-step": "a release command that was cut off half way: status | rerun (run it again) | done (it completed)",
     "docker-guard": "the policy proxy in front of the Docker socket: status (refusals) | check (existing containers it would refuse) | serve",
+    "registry-fence": "the image registry answers root and the intake only: status | apply (admin, also at boot) | remove (admin)",
     "hostctl": "the broker's only way to systemd: serve (paas-hostctl.socket; checks every systemctl/systemd-run)",
     "jobs": "scheduled jobs of live releases ([jobs.NAME] in paas.toml): list [APP] | history APP ENV JOB [-n N] | run APP ENV JOB"
             " (deploy) | tick (the timer, admin)",
@@ -366,6 +367,7 @@ HELP = {
     "setup": "standalone setup on this server: state repository, signing key and image registry; shows the plan, --apply does it (admin)",
     "integrations": "integration center: list | check P | connect P (JSON on stdin) | disconnect P | verify-lock (admin)",
     "recovery-kit": "encrypt the keys a restore needs (not in any backup) for the owner's offline storage",
+    "export": "every app's configuration, databases and volumes in open formats, with where the data lives: --to NEW_DIR [--no-volumes] (admin)",
     "automation": "background jobs: status | pause JOB --reason TEXT | resume JOB (pause/resume: admin)",
     "autodeploy": "push-to-deploy from GitHub: status | run [APP] [--dry-run] [--retry]  (run: deploy role; the timer runs it every minute)",
     "build": "builds on this server (build = \"server\"): status | log APP [SHA] | run APP [--ref BRANCH] [--dockerfile PATH] | recipe APP [--ref BRANCH] [--eject DIR] | setup [--refresh] (admin) | stop | reset-cache APP",
@@ -539,7 +541,9 @@ def build_parser() -> argparse.ArgumentParser:
     p = target(cmd("diff")); p.add_argument("frm", nargs="?", metavar="FROM"); p.add_argument("to", nargs="?", metavar="TO")
     p = target(cmd("logs")); p.add_argument("--service", default="web"); p.add_argument("-n", type=int, default=100)
     p = target(cmd("signals")); p.add_argument("--minutes", type=int, default=60)
-    p = cmd("events"); p.add_argument("-n", type=int, default=50)
+    p = cmd("events"); p.add_argument("action", nargs="?", default="list", choices=["list", "export"])
+    p.add_argument("-n", type=int, default=50); p.add_argument("--since", help="export: from (journalctl time)")
+    p.add_argument("--until", help="export: until"); p.add_argument("--out", help="export: a new file (0600)")
     cmd("actions")
     p = cmd("confirm"); p.add_argument("id", help="action id printed by an agent's request")
     p = target(cmd("destroy")); p.add_argument("--purge-volumes", action="store_true"); p.add_argument("--yes", action="store_true")
@@ -554,6 +558,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--release", default=None, help="the release (default: the one whose command was cut off)")
     p = cmd("docker-guard"); p.add_argument("action", nargs="?", default="status", choices=["status", "check", "serve"])
     p.add_argument("--idle", type=int, default=0, help=argparse.SUPPRESS)
+    p = cmd("registry-fence"); p.add_argument("action", nargs="?", default="status", choices=["status", "apply", "remove"])
     p = cmd("hostctl"); p.add_argument("action", choices=["serve"]); p.add_argument("--idle", type=int, default=600)
     p = cmd("jobs"); p.add_argument("action", nargs="?", default="list", choices=["list", "history", "run", "tick", "exec"])
     p.add_argument("words", nargs="*", metavar="APP [ENV JOB]")
@@ -607,6 +612,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--ca", help='ACME directory URL, or "internal" for the proxy\'s own CA (with --apply; default Let\'s Encrypt)')
     p = cmd("backup"); p.add_argument("action", choices=["status", "run", "verify", "restore-test", "lock-rules", "recovery"])
     p.add_argument("--months", type=int, default=24); p.add_argument("--lock-days", type=int, default=45)
+    p = cmd("export"); p.add_argument("--to", required=True, help="a new directory (absolute path)")
+    p.add_argument("--no-volumes", action="store_true", help="leave the volumes out")
     p = cmd("recovery-kit"); p.add_argument("--to", help="ssh-ed25519/age public key, or a .pub file")
     p.add_argument("--passphrase", action="store_true", help="ask for a passphrase on this terminal instead")
     p.add_argument("--out", type=Path); p.add_argument("--drill", action="store_true", help=argparse.SUPPRESS)
@@ -936,8 +943,17 @@ def main(argv: list[str] | None = None) -> int:
             d = pctl.signals_data(ctx, args.app, args.env, args.minutes)
             emit(d, _human("signals", d))
         elif c == "events":
-            d = pctl.read_events(ctx, args.n)
-            emit(d, _human("events", d))
+            if args.action == "export":
+                import auditlog
+                if not args.since:
+                    raise pctl.PctlError("events export needs --since (e.g. 2026-12-01 or '30 days ago')")
+                try:
+                    emit(auditlog.export(ctx, args.since, args.until, args.out))
+                except (RuntimeError, FileExistsError) as e:
+                    raise pctl.PctlError(str(e)) from e
+            else:
+                d = pctl.read_events(ctx, args.n)
+                emit(d, _human("events", d))
         elif c == "situation":
             d = pctl.situation_brief(ctx)
             emit(d, _human("situation", d))
@@ -1090,6 +1106,8 @@ def main(argv: list[str] | None = None) -> int:
                         except _sb.SupabaseError as e:
                             raise pctl.PctlError(str(e))
                     if not args.dry_run:
+                        pctl.rotate_history(_svc.state_dir(ctx) / rest[0] / "imports.jsonl", max_bytes=4 * 1024 * 1024,
+                                            keep_lines=200)
                         pctl.append_jsonl(_svc.state_dir(ctx) / rest[0] / "imports.jsonl", res)
                         ctx.event("service.import", service=rest[0], ok=res.get("ok"), source=res.get("source_host"),
                                   rows=(res.get("proof") or {}).get("rows"), by=ctx.actor or "cli")
@@ -1263,10 +1281,15 @@ def main(argv: list[str] | None = None) -> int:
             import jobs
             pctl.validate_target(args.app, args.env)
             rows = []
-            with contextlib.suppress(OSError):
-                for line in jobs.ledger_path(ctx, args.app, args.env).read_text().splitlines():
-                    with contextlib.suppress(ValueError):
-                        rows.append(json.loads(line))
+            try:
+                lines = jobs._lines(pctl, jobs.ledger_path(ctx, args.app, args.env))
+            except jobs.JobError as e:
+                raise pctl.PctlError(str(e)) from None
+            for line in lines:
+                with contextlib.suppress(ValueError, RecursionError):
+                    rec = json.loads(line)
+                    if isinstance(rec, dict):
+                        rows.append(rec)
             if args.action == "status":
                 last = {}
                 for r in rows:
@@ -1302,6 +1325,27 @@ def main(argv: list[str] | None = None) -> int:
                      f"refused so far: {st.get('refused_total', 0)}\n" +
                      "\n".join(f"  {pctl.iso(r['t']) if hasattr(pctl, 'iso') else r['t']}  {r['method']} {r['path']}: {r['reason']}"
                                for r in st.get("recent", [])[-10:]))
+        elif c == "registry-fence":
+            import regfence
+            try:
+                if args.action == "apply":
+                    res = regfence.apply()
+                    ctx.event("registry.fenced", uids=res["uids"], bridge=res["bridge"])
+                    emit(res, f"registry fence loaded: port {regfence.PORT} answers uid {', '.join(map(str, res['uids']))} "
+                              f"only (bridge {res['bridge']})")
+                    return 0
+                if args.action == "remove":
+                    gone = regfence.remove()
+                    if gone:
+                        ctx.event("registry.unfenced")
+                    emit({"removed": gone}, "removed: " + (", ".join(gone) or "nothing (not loaded)"))
+                    return 0
+            except regfence.FenceError as e:
+                raise pctl.PctlError(str(e)) from None
+            st = regfence.status()
+            emit(st, ("registry fence: loaded and current" if st["current"] else f"registry fence: {st.get('why')}") +
+                 f" (uids {', '.join(map(str, st['uids']))}, bridge {st['bridge']})")
+            return 0 if st["current"] else 1
         elif c == "hostctl":
             import hostctl
             return hostctl.serve(idle=args.idle)
@@ -1699,6 +1743,12 @@ def main(argv: list[str] | None = None) -> int:
                 if sys.stdin.isatty():
                     raise pctl.PctlError("pipe the fields as JSON on stdin, or connect from Bridge > Integrations")
                 emit(ig.connect(pctl, ctx, args.provider, json.loads(sys.stdin.read(65536) or "{}"), pctl.caller()[1]))
+        elif c == "export":
+            import export as _export
+            try:
+                emit(_export.export(pctl, ctx, args.to, volumes=not args.no_volumes))
+            except _export.ExportError as e:
+                raise pctl.PctlError(str(e)) from e
         elif c == "recovery-kit":
             emit(pctl.recovery_kit(ctx, args.to, args.passphrase, args.out, args.drill))
         elif c == "automation":

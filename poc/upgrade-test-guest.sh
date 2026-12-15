@@ -117,8 +117,9 @@ under_load() {   # under_load OUTFILE command...: run the command while both app
   sleep 2; local rc=0; "$@" || rc=$?; sleep 3; touch /root/load.stop; wait "$lp"
   cat "$out"; echo; return $rc
 }
+failed_units() { systemctl list-units --failed --plain --no-legend 'paas-*' 2>/dev/null | awk '{print $1}' | sort; }
 upgrade_under_load() {
-  write_load; etc_digest > "$OUT/etc.before"
+  write_load; etc_digest > "$OUT/etc.before"; failed_units > "$OUT/failed.before"; date -u +%s > "$OUT/upgrade.started"
   cd "$REL"; under_load "$OUT/load-upgrade.json" ./install.sh --upgrade --to "v$CUR" --yes
   [[ $(installed) == "$CUR v$CUR" ]] || { installed; return 1; }
   python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); bad={h:v for h,v in r.items() if v["errors"] or not v["requests"]}; print(bad or "no failed request"); sys.exit(1 if bad else 0)' "$OUT/load-upgrade.json"
@@ -131,10 +132,19 @@ nothing_lost() {
   pctl service list | grep -q upg
   grep -q '"upgrade.succeeded"' /var/lib/paas/events.jsonl
 }
-doctor_after() {   # nothing high or critical (a new single host has medium items: no backup yet), console answers
-  local d; d=$(pctl doctor || true); echo "$d"
+timers_back() {   # the timers held while the control plane was replaced run again; no platform unit failed meanwhile
+  local t new                                                                                         # (R9-9)
+  for t in reconcile watchdog jobs; do systemctl is-active -q "paas-$t.timer" || { echo "paas-$t.timer is not active"; return 1; }; done
+  new=$(comm -13 "$OUT/failed.before" <(failed_units))
+  [[ -z $new ]] || { echo "failed during the upgrade: $new"; systemctl status $new --no-pager -n 30 || true; return 1; }
+  echo "timers active; no platform unit failed (before: $(wc -l < "$OUT/failed.before"))"
+}
+doctor_after() {   # nothing high or critical (a new single host has medium items: no backup yet), Bridge answers
+  local d code; d=$(pctl doctor || true); echo "$d"
   if grep -qE '^\[(high|critical)\]' <<<"$d"; then echo "doctor reports a high or critical finding"; return 1; fi
-  [[ $(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:7070/) =~ ^(200|302|401)$ ]] || ! systemctl is-enabled -q paas-console.socket
+  systemctl is-enabled -q paas-console.socket || { echo "paas-console.socket not enabled: Bridge not asked"; return 0; }
+  code=$(curl -s -o /dev/null -m 10 -w '%{http_code}' http://127.0.0.1:7070/ || true); echo "Bridge: GET / -> $code"
+  [[ $code =~ ^(200|302|401)$ ]] || { journalctl -u paas-console.service -n 30 --no-pager || true; return 1; }
 }
 deploy_after() {   # the new version deploys, and records the database for a later rollback
   cd /root/state; git pull -q
@@ -153,7 +163,7 @@ failed_upgrade_goes_back() {
   [[ $rc == 1 ]] || { echo "exit $rc, expected 1 (went back)"; return 1; }
   [[ $(installed) == "$CUR v$CUR" ]] || { installed; return 1; }
   [[ $(etc_digest) == "$before" ]] || { echo "/etc/paas differs after going back"; return 1; }
-  ls /var/lib/paas/upgrades/*.failed.tgz
+  ls /var/lib/paas-upgrades/*.failed.tgz
   grep -q '"upgrade.rolled_back"' /var/lib/paas/events.jsonl
   python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); bad={h:v for h,v in r.items() if v["errors"] or not v["requests"]}; print(bad or "no failed request"); sys.exit(1 if bad else 0)' "$OUT/load-failed.json"
   [[ $(rows) == "$(cat "$OUT/rows.before")" ]]
@@ -164,10 +174,14 @@ step "the previous release, installed and set up"                         instal
 step "apps in use: a web app and one with a database of 20,000 rows"     apps_in_use
 step "upgrade to this tree while visitors keep arriving: no failed request" upgrade_under_load
 step "nothing lost: data, apps, releases, services"                       nothing_lost
+step "timers run again; no platform unit failed during the upgrade"        timers_back
 step "doctor after the upgrade: nothing high or critical"                 doctor_after
 step "a deploy after the upgrade records the database"                    deploy_after
 step "a failed upgrade goes back: version, /etc/paas, apps, data"          failed_upgrade_goes_back
 
+# the platform's journal since the upgrade began, for whoever reads a failed step (gate r1 had none to read)
+journalctl --no-pager -o short-iso -u 'paas-*' --since "@$(cat "$OUT/upgrade.started" 2>/dev/null || echo 0)" 2>/dev/null \
+  | tail -n 5000 > "$OUT/journal-paas.txt" || true
 python3 -I - "$OUT/result.json" "$PREV" "$CUR" "${STEPS[@]}" <<'PY'
 import json, sys
 out, prev, cur, *steps = sys.argv[1:]

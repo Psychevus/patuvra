@@ -1,0 +1,34 @@
+# Release gate 0.22.0, round 1, on the VPS (unit paas-release-gate-0220-r1), 2026-12-15 08:33 to 09:45 UTC.
+# Tree 7b8d70a, digest e0a03a0fee5a8578a067f6f0cfb876f28df5721a96c43316af960780b0cf1411; previous = signed v0.21.0.
+# Copied by hand from the gate's logs on the VPS (/var/log/paas-release-gate/0.22.0-e0a03a0fee5a/,
+# /root/release-gate-0.22.0-r1.log). Not sealed: the evidence file it wrote (sha256 3c012da7e9ae6af7...) records
+# install-debian and upgrade as ok=false and is not committed.
+
+install-ubuntu      ok      55 of 55
+acceptance-ubuntu   ok      38 of 38
+faults-ubuntu       ok      12 of 12
+reboot-ubuntu       ok       1 of 1
+install-debian      FAILED  54 of 55   step 53 "unit tests on the installed host"
+acceptance-debian   ok      38 of 38
+upgrade             FAILED   7 of 8    step 6 "doctor after the upgrade: nothing high or critical"
+
+## install-debian, step 53 (Ran 1253 tests, FAILED (errors=1, skipped=11))
+ERROR: test_a_classical_server_is_reported_as_classical (test_tlsprobe.Servers)
+  File "/opt/platform/tests/unit/test_tlsprobe.py", line 107, in serve
+    ctx.set_ecdh_curve(groups)
+ssl.SSLError: [EC: UNKNOWN_GROUP] unknown group (_ssl.c:4349)
+-> the test's server fixture; Debian 12's Python 3.11.2 takes only EC curve names there (reproduced on CPython
+   3.11.3: tlsprobe-py3.11.3.txt). Fixed in the test.
+
+## upgrade 0.21.0 -> 0.22.0, step 6
+doctor: no high or critical item. Medium: no backup yet; "Background job 'jobs' failed: paas-jobs.service
+result=exit-code, last run 2026-12-15T09:45:00Z"; postgres/upg never backed up; IPv6 path MTU. Info: standalone.
+The step's second condition, Bridge answering on 127.0.0.1:7070 (200, 302 or 401), is the one that failed: the
+log did not print the code, the VM is gone and its journal was not kept.
+-> R9-8, reproduced here: the console front runs as `python3 -I /usr/local/sbin/paas-console-front`, which leaves
+   its directory off sys.path, and 0.22.0's freeze imported safefs at its top: ModuleNotFoundError at every start,
+   on every installation (entry_points-0.22.0.txt). No install or acceptance step asked the front anything.
+-> R9-9: the minutely paas-jobs run at 09:45:00 fell, by the step times, inside the upgrade's installer steps (the
+   upgrade step took 10 s; steps 4 to 8 took about 30 s and the group's logs were collected at 09:45:25). 0.22.0's jobs.py calls pctl.flocked, which 0.21.0's pctl.py does not have, and bootstrap installs the
+   modules one by one in name order (jobs.py before pctl.py). That this run failed for that reason is inferred
+   from the code and the timing; the run's own error was not kept (journal-paas.txt is kept from round 2 on).

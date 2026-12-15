@@ -42,8 +42,11 @@ exchange.
     even if Curve25519 falls, as long as the preshared key never travelled over a classical channel.
     It is delivered through a root-only file read over SSH (whose key exchange is post-quantum
     hybrid), never through chat or Bridge.
-  - TLS `X25519MLKEM768` needs OpenSSL 3.5 or newer, which Ubuntu 24.04 does not ship. It is not
-    worth a custom OpenSSL build on the production host. Revisit with the next Ubuntu LTS.
+  - Bridge's TLS is Python's `ssl` on the host's OpenSSL. Measured with Bridge's own TLS context
+    (`tests/realistic/pq_tls_e2e.py`, `release/evidence/review9/pq_tls_e2e.jsonl`): on Ubuntu 24.04
+    (OpenSSL 3.0.13) a browser gets X25519 and an offer of X25519MLKEM768 alone is refused; on Ubuntu
+    26.04 (OpenSSL 3.5.5) the same code agrees on X25519MLKEM768 with a browser, with no change. A
+    custom OpenSSL build on the production host is not worth it; see the migration plan below.
 - **Outbound API calls:** a recorded token is useful only while it is valid. Rotating tokens bounds
   the risk. The vault content is already post-quantum encrypted before it reaches Telegram's API.
 - **restic transport:** the repository is local today. restic 0.20.0 is built with Go 1.27, whose TLS
@@ -93,7 +96,43 @@ reference on every vector, and a dependency would add compiled code (and its upd
 
 - No custom encryption or key exchange: age, OpenSSH, WireGuard, OpenSSL and restic do all of it. The one exception
   in signature checking is above.
-- No post-quantum TLS on Bridge (needs OpenSSL 3.5+).
+- No post-quantum TLS on Bridge on Ubuntu 24.04 or Debian 12 (their OpenSSL 3.0 has no ML-KEM).
 - No post-quantum signatures anywhere (the tools do not ship them yet).
 - The Cloudflare Tunnel's post-quantum status is not measured, because no tunnel runs. When one runs,
   `pctl crypto` lists it as "classical key exchange" with "not verified" until it is measured.
+
+## How TLS is measured
+
+`pctl crypto` asks each TLS listener the way a browser asks: `pctl/tlsprobe.py` sends one TLS 1.3 ClientHello that
+offers X25519MLKEM768 and X25519 with a key share for each (what current Chrome, Edge and Firefox send), then a
+second that offers X25519MLKEM768 alone, and reads the group in the server's ServerHello. Up to 0.21.0 it ran the
+host's own `openssl s_client`, which described that client rather than the server. The probe implements no
+cryptography and never completes a handshake: its ML-KEM-768 share is an encapsulation key whose vector is zero (a
+valid encoding under FIPS 203's input check) and its X25519 share is random bytes; the connection is closed after the
+ServerHello. `tests/unit/test_tlsprobe.py` checks it against Python's own TLS server (classical, and with OpenSSL 3.5
+defaults where the test's OpenSSL has them).
+
+## Post-quantum migration plan
+
+Nothing here is a claim that the platform is quantum-resistant. Each line says what protects the channel today
+(measured where it says so), what would change it, and what Patuvra does about it. Encrypted traffic recorded today
+is the urgent case ("harvest now, decrypt later"); a signature only has to be replaced before a quantum computer
+that can forge it exists.
+
+| Channel | Today | What changes it | Patuvra's step |
+|---|---|---|---|
+| Vault (age) | post-quantum hybrid with `age1pq1` recipients | done | keep pinning age; 1.4.0 defaults to post-quantum keys |
+| SSH key exchange | post-quantum hybrid (`sntrup761x25519-sha512` first on Ubuntu 24.04's OpenSSH; OpenSSH 10.0 and newer default to `mlkem768x25519-sha256`) with clients that offer it | done on the server | `pctl crypto` reads `sshd -T`; nothing to do |
+| Bridge TLS | X25519 on Ubuntu 24.04 (measured) | the host's OpenSSL reaching 3.5: Ubuntu 26.04 LTS agrees on X25519MLKEM768 with Bridge's unchanged code (measured) | measured on every `pctl crypto` run; Ubuntu 26.04 is not a supported host until the VM release gate runs on it |
+| Bridge transport | WireGuard: classical, or symmetric with a preshared key per device | available now | `pctl access psk DEVICE` (see access.md) |
+| Public sites | TLS ends at Cloudflare's edge, which offers X25519MLKEM768 to visitors (Cloudflare's documentation, not measured here) | Cloudflare | the tunnel's own key exchange stays "not verified" in `pctl crypto` until it is measured on the host |
+| Edge proxy and Supabase engine TLS | the pinned Caddy 2.11.9 agrees on X25519MLKEM768 with a browser (measured); the edge itself serves plain HTTP behind the tunnel | done | keep Caddy on Go's default key exchange (no `curves` setting) |
+| Outbound API calls | Python's `ssl` on OpenSSL 3.0: classical | OpenSSL 3.5 (expected to offer X25519MLKEM768 as a client; not measured) | rotate tokens; vault content is already post-quantum encrypted |
+| restic to a remote target | depends on the provider | the provider | reported as "depends on the provider" |
+| Signatures (GitOps commits, release tags, state manifests: Ed25519; host keys; TLS certificates; passkeys and ID tokens) | classical | OpenSSH shipping post-quantum signatures (not yet: openssh.org/pq.html); certificate authorities and passkey authenticators shipping them | re-key the release signer, GitOps signers and host keys once OpenSSH signs with a post-quantum algorithm; a passkey or ID-token algorithm is added only from a vetted implementation with published test vectors, not written here |
+
+What is deliberately not done: a TLS terminator in front of Bridge only to get ML-KEM on Ubuntu 24.04 (the pinned
+Caddy would give it, measured above). Bridge maps the WireGuard peer address of each connection to a registered
+device and binds sessions to it; a proxy in front would hide that address unless it passed it on (the PROXY
+protocol), one more moving part on the most sensitive listener, for traffic that already runs inside WireGuard,
+where a preshared key protects it today.

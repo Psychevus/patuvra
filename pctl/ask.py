@@ -17,6 +17,7 @@ import os
 import secrets
 import threading
 import time
+import safefs
 import urllib.error
 import urllib.request
 
@@ -65,11 +66,7 @@ def settings(ctx) -> dict:
 
 
 def save_settings(ctx, s: dict) -> None:
-    p = ctx.state / "ask.json"
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(s))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, p)
+    safefs.replace_in_dir(ctx.state / "ask.json", json.dumps(s))                     # the state tree (R9-5)
 
 
 def set_engine(ctx, engine: str, who: str = "") -> dict:

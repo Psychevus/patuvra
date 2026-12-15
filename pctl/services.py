@@ -28,6 +28,7 @@ import re
 import secrets
 import shlex
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -757,12 +758,14 @@ def functions_deploy(p, ctx, name: str, manifest: Path, bundles: Path, who: str 
             values.setdefault(fn, {})[k] = got[0]
     root = Path(json.loads(p.run(["docker", "volume", "inspect", _sb.volumes(svc)["functions"]]).stdout)[0]["Mountpoint"])
     for fn, data in blobs.items():
-        tmp = root / f".{fn}.eszip.tmp"
-        with open(tmp, "wb") as fh:
+        # a fresh name (O_EXCL | O_NOFOLLOW), not a fixed one opened by name: the volume is mounted read-only in the
+        # functions container today, and a link left in it must still not be written through (R9-5)
+        fd, tmp = tempfile.mkstemp(dir=root, prefix=f".{fn}.eszip.")
+        with os.fdopen(fd, "wb") as fh:
             fh.write(data)
             fh.flush()
             os.fsync(fh.fileno())
-        os.chmod(tmp, 0o644)
+            os.fchmod(fh.fileno(), 0o644)
         os.replace(tmp, root / f"{fn}.eszip")
     for old in root.glob("*.eszip"):
         if old.stem not in blobs:
@@ -1664,6 +1667,7 @@ def backup(p, ctx, name: str) -> dict:
     svc["last_backup"] = {k: res[k] for k in ("ts", "ok", "seconds")} | {"databases": len(items),
                                                                           "bytes": sum(i["bytes"] for i in items)}
     save(p, ctx, svc)
+    p.rotate_history(state_dir(ctx) / name / "backups.jsonl", max_bytes=4 * 1024 * 1024, keep_lines=500)
     p.append_jsonl(state_dir(ctx) / name / "backups.jsonl", res)
     ctx.event("service.backup", service=name, databases=len(items), bytes=svc["last_backup"]["bytes"], seconds=res["seconds"])
     return res
@@ -1717,10 +1721,20 @@ def _backup_pg_db(p, ctx, svc: dict, name: str, db: str, env: dict) -> dict:
 
 def last_backup_manifest(ctx, name: str) -> dict | None:
     f = state_dir(ctx) / name / "backups.jsonl"
-    if not f.exists():
+    # only its end is read, through safefs (no link, no FIFO); a torn or foreign line is skipped (B-EXHAUST)
+    import safefs
+    try:
+        lines = safefs.read_tail(f, 4 * 1024 * 1024, {state_dir(ctx)}).decode(errors="replace").splitlines()
+    except FileNotFoundError:
         return None
-    rows = [json.loads(l) for l in f.read_text().splitlines() if l.strip()]
-    return rows[-1] if rows else None
+    except OSError as e:
+        raise ServiceError(f"{name}: its backup records cannot be read ({e.strerror or e})") from e
+    for line in reversed(lines):
+        with contextlib.suppress(ValueError, RecursionError):
+            rec = json.loads(line)
+            if isinstance(rec, dict):
+                return rec
+    return None
 
 
 def drill(p, ctx, name: str, who: str = "cli") -> dict:
@@ -1850,6 +1864,7 @@ def drill(p, ctx, name: str, who: str = "cli") -> dict:
     svc = load(ctx, name)
     svc["last_drill"] = {k: res[k] for k in ("ts", "ok", "seconds", "backup", "proved")}
     save(p, ctx, svc)
+    p.rotate_history(state_dir(ctx) / name / "drills.jsonl", max_bytes=4 * 1024 * 1024, keep_lines=500)
     p.append_jsonl(state_dir(ctx) / name / "drills.jsonl", res)
     ctx.event("service.drill", service=name, ok=res["ok"], seconds=res["seconds"], backup=man["ts"], proved=res["proved"],
               databases=len([c for c in checks if c.get("database")]), by=who)

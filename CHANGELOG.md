@@ -1,5 +1,102 @@
 # Changelog
 
+## 0.22.0
+
+A fourth review of the trusted core with the console broker assumed taken over (docs/threat-model.md, Review #9):
+seven findings, each reproduced on 0.21.0 and covered by a test that fails there, two of them high (root's scripts
+and root's locks below the broker's trees). Alongside: canary objectives, `pctl export`, a journald copy of the audit
+events, TLS measured from the server's side, and the first benchmarks (docs/benchmarks.md).
+Upgrading: nothing to run first. After the upgrade, only root and the intake reach the image registry on
+127.0.0.1:5000 (anything else that pulled from it directly now gets a refused connection); the first restore test
+reports "not verified" until the next backup; copies of `/etc/paas` and network-change records made by earlier
+upgrades stay in `/var/lib/paas/upgrades/` and `/var/lib/paas/net-changes/`, are no longer read, and hold old secrets:
+delete them once you no longer need them; the journal copy of events starts with the first event after the upgrade.
+The upgrade's second half is the new version's own, so this upgrade already holds the platform's timers while it
+replaces the control plane (a scheduled job due in those seconds is recorded as missed) and goes back if Bridge
+answered before and does not after.
+
+* **Security (R9-1, closes R3-3 for every account but the intake): the image registry answers root and the intake
+  only.** The registry on 127.0.0.1:5000 has no accounts, and on 0.21.0 every account on the host reached it: the
+  read-only agent account, cloudflared and the ingress proxy could list every app's repositories, pull every image
+  and start blob uploads (reproduced with real Docker; with Docker's defaults, containers on the default bridge
+  too). An nftables table now refuses new connections to that port on loopback and into the default bridge for
+  every uid but root and `paas-intake`. It loads before Docker starts (`paas-registry-fence.service`), again at boot
+  and before `pctl setup` starts the registry; `pctl registry-fence status` shows it and `pctl audit` reports a
+  registry running unfenced. The intake keeps access to every app's repositories (docs/threat-model.md, Review #9).
+* **Backups (R9-2): the restore test checks the manifest made with the snapshot, not the live one.** 0.21.0 compared
+  the restored files with the manifest in the state tree, which the console broker can write: emptied, it made the
+  test report a proven restore that checked nothing; pointed at a path with `..`, it read a file outside the
+  restore. Each snapshot now carries root's SHA-256 of its manifest as a tag; the test restores that snapshot, uses
+  its manifest only when the digest matches and only for files inside its volumes. Upgrading: the first restore
+  test after the upgrade reports "not verified" until the next `pctl backup run` (the nightly one at the latest).
+* **Jobs (R9-3): a run stopped because its release was retired is `interrupted`, not `failed`.** A deploy, teardown
+  or GC that retires a release stops the scheduled jobs still running on it; 0.21.0 recorded those runs as failures
+  and raised `job.failed`. They are now recorded as interrupted with the reason, raise `job.interrupted`, and are
+  not run again. GC now also settles a release command's outcome before it removes the container (R8-4 did this for
+  teardown only).
+* **Security (R9-4): the upgrade, the installer and the maintenance window no longer trust the state tree.** The
+  console broker can write `/var/lib/paas`, and 0.21.0's scripts used it as root's own: a failed upgrade put back
+  whatever copy of `/etc/paas` it found there (a replaced one chose the trusted release keys), the pruning of old
+  copies split names on spaces (a planted name deleted a directory in the folder the upgrade was started from), and
+  `install.json`, `maintenance.json` and bootstrap's `chmod` followed planted links, `net-safe-apply.sh` kept the
+  netplan file its rollback installs there, and a FIFO in place of `automation.json` made every upgrade's bootstrap
+  wait for ever. Copies of `/etc/paas` now live in `/var/lib/paas-upgrades` (root's only) and are put back only with
+  the digest they had when made; network-change records live in `/var/lib/paas-net-changes`; every record is written
+  to a fresh name and renamed, and state JSON is read without following links or waiting on FIFOs. Upgrading: copies
+  made by earlier upgrades stay in `/var/lib/paas/upgrades/` (and `/var/lib/paas/net-changes/`) and are no longer
+  read or pruned; they hold old secrets, so delete them once you no longer need them
+  (`sudo rm -r /var/lib/paas/upgrades /var/lib/paas/net-changes`).
+
+* **Security (R9-5): root's locks, appends and scratch files below the broker's trees.** The minutely autodeploy
+  opened its lock in the run tree with `"w"` by name: a link there made it truncate any file root may write,
+  database files in Docker's volumes included. The hourly host self-test wrote 16 and 64 MiB through fixed names in
+  the state tree, opened with `O_TRUNC`. The job runner, the route switch and the signals cache followed links to
+  create their locks, and a FIFO where root appends events or takes a lock made the watchdog, reconcile and every
+  deploy wait for ever. Locks and appends now go through safefs (no links, regular files only, never blocking on
+  a FIFO), the self-test makes fresh files, and the remaining small state reads are bounded. A unit test now parses
+  every module and fails on a new open for writing that is not listed with a reason. Nothing to run on upgrade.
+* **Safety (R9-6): an unreadable release-command ledger is no longer read as empty.** A ledger past the reader's
+  bound, or a FIFO or directory in its place, read as "never ran", so a finished release command (a migration) could
+  run again on a re-deploy or rollback; an unreadable release history did the same. Both now hold the step for a
+  person. The ledger is compacted (newest entry per release, decisions unchanged) instead of growing for ever;
+  record rotation reads only the end of a file and never through a link; the backup manifest and job histories are
+  read the same way; backup, drill and import records are cut at 4 MiB. Nothing to run on upgrade.
+* **Recovery (R9-7): point-in-time base backups finish on a database that keeps writing.** 0.21.0 took them with
+  `pg_basebackup -X fetch`, which collects the WAL of the backup at its end; a checkpoint meanwhile could remove it,
+  and the backup failed (measured from 192 MiB with steady writes, and at 1.3 GiB in the restore benchmark). Nothing
+  was lost, but the nightly base stopped renewing. Base backups now stream their WAL through a temporary slot
+  (`-X stream`); restore and the standby unpack it with the base, which stays usable without the archive. Nothing to
+  run on upgrade; bases made by 0.21.0 and older still restore.
+* **Canary: an objective of the release's own.** `canary_slo_error_rate` and `canary_slo_p95_ms` set an absolute
+  5xx rate and p95 latency that a canary must keep, even when the previous release was just as bad. A breach needs
+  evidence (an exact binomial test, held to p < 0.001 per look so that a canary exactly at its objective is stopped in
+  under 1 % of runs, measured by `tools/bench/canary_sim.py --objective`) and retreats as a regression does. Without
+  these settings nothing changes (docs/canary.md).
+* **Export: `pctl export --to DIR`.** One directory with every app's configuration (the state repository as a git
+  bundle, each environment's applied release), every PostgreSQL database as plain SQL with its roles, Valkey as RDB
+  and every backed-up volume as tar, a manifest with SHA-256 for every file, and a statement of where this server's
+  data lives and where copies go. Secrets stay encrypted; the keys are only in the recovery kit (docs/export.md).
+* **Audit: every event also goes to the systemd journal, and `pctl events export` reads it back with its sender.**
+  events.jsonl is in the tree the console broker can write; journald adds the sending process, user and unit, which
+  a sender cannot set. The export (admin) lists each event with its source and reports events only the file has
+  (added afterwards) and events only the journal has (removed from the file) (docs/audit.md). Nothing to run on
+  upgrade; the journal copy starts with the first event after it.
+* **Benchmarks: the Docker guard's cost and point-in-time restore times.** `tools/bench/guard_overhead.py` and
+  `tools/bench/pitr_restore.py`, with their method and first numbers in docs/benchmarks.md (taken in a sandbox, not
+  on a production server).
+* **Crypto posture: TLS is measured from the server's side.** `pctl crypto` used the host's own `openssl s_client`,
+  which describes that client (Ubuntu 24.04's OpenSSL 3.0 never offers a post-quantum group). It now sends the
+  ClientHello a current browser sends and reads the group Bridge picks (`pctl/tlsprobe.py`, no cryptography of its
+  own). Measured: Bridge's unchanged TLS code agrees on X25519 on Ubuntu 24.04 and on X25519MLKEM768 on Ubuntu
+  26.04; the pinned Caddy agrees on X25519MLKEM768. docs/crypto.md has a post-quantum migration plan per channel.
+* **Found by the release gate (round 1), fixed before release (R9-8, R9-9).** The freeze imported `safefs` at the
+  top of `console.py`, and Bridge's front, which its unit runs as `python3 -I` from a link, could not start on any
+  installation; a test now runs every such entry point the way its unit does, the install test asks Bridge for its
+  page, and an upgrade goes back if Bridge stops answering. The upgrade replaced pctl's modules one by one while the
+  minutely timers kept firing, so a run in between mixed two versions (a `paas-jobs` run failed); the upgrade now
+  holds the timers until it ends. A unit test of the TLS probe used a server setting that Debian 12's Python 3.11
+  does not have; it now uses that Python's defaults, which are the same classical server.
+
 ## 0.21.0
 
 A third adversarial review of the trusted core with the broker assumed taken over (docs/threat-model.md, Review #8),

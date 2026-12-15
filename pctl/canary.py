@@ -30,7 +30,7 @@ import time
 
 STATE = "canary.json"
 DEFAULTS = {"canary_steps": [10, 50], "canary_step_seconds": 300, "canary_min_requests": 50,
-            "canary_require_traffic": False}
+            "canary_require_traffic": False, "canary_slo_error_rate": None, "canary_slo_p95_ms": None}
 FORCE_COOKIE = "paas_canary"
 STICKY_COOKIE = "paas_rel"
 MAX_WAIT_STEPS = 3
@@ -67,11 +67,24 @@ def violations(envc: dict) -> list[str]:
         out.append("canary_min_requests must be between 10 and 1000000")
     if not isinstance(s["canary_require_traffic"], bool):
         out.append("canary_require_traffic must be true or false")
+    r = s["canary_slo_error_rate"]
+    if r is not None and (isinstance(r, bool) or not isinstance(r, (int, float)) or not 0 < r < 0.5):
+        out.append("canary_slo_error_rate is a share of requests, more than 0 and under 0.5 (0.01 = 1 %)")
+    ms = s["canary_slo_p95_ms"]
+    if ms is not None and (isinstance(ms, bool) or not isinstance(ms, int) or not 10 <= ms <= 120000):
+        out.append("canary_slo_p95_ms must be a whole number of milliseconds between 10 and 120000")
     if not envc.get("hosts"):
         out.append("a canary needs a public host: it splits that host's traffic")
     if envc.get("private") is True or envc.get("preview"):
         out.append("a canary splits public traffic: not for private environments or previews")
     return out
+
+
+def slo_of(s: dict) -> dict | None:
+    """The release's own objective from its settings, or None when it has none."""
+    slo = {k: v for k, v in (("error_rate", s.get("canary_slo_error_rate")), ("p95_ms", s.get("canary_slo_p95_ms")))
+           if v is not None}
+    return slo or None
 
 
 # --------------------------------------------------------------------------- state
@@ -153,7 +166,7 @@ def start(p, ctx, spec: dict, active: dict, *, source: str, reason: str, risk: s
     st = {"release": rid, "project": spec["project"], "upstream": p.upstream_for(spec),
           "previous": active["release"], "steps": s["canary_steps"], "step": 0, "weight": s["canary_steps"][0],
           "step_seconds": s["canary_step_seconds"], "min_requests": s["canary_min_requests"],
-          "require_traffic": s["canary_require_traffic"], "secret": secrets.token_hex(16),
+          "require_traffic": s["canary_require_traffic"], "slo": slo_of(s), "secret": secrets.token_hex(16),
           "started": p.now(), "step_started": p.now(), "source": source, "reason": reason, "risk": risk,
           "t0": t0, "secrets": secrets_n, "evidence": []}
     save(p, ctx, app, env, st)
@@ -185,10 +198,20 @@ def evidence(p, ctx, app: str, env: str, st: dict) -> dict:
     import intel
     hosts = set(p.routes_table(ctx).get(f"{app}/{env}", {}).get("hosts", []))
     rel = intel.window_signals(p.signals_store(ctx, max(1, int((p.now() - st["step_started"]) // 60) + 1)),
-                               hosts, st["step_started"])
+                               hosts, st["step_started"], hist=True)
     new, old = rel.get(st["release"], {"requests": 0}), rel.get(st["previous"], {"requests": 0})
     v = intel.regression_verdict(new, old, int(st["min_requests"]))
-    return {"canary": new, "stable": old, **v}
+    slo = st.get("slo")
+    if slo:                 # the release's own objective: a breach retreats as a regression does (docs/canary.md)
+        o = intel.slo_verdict(new, slo, int(st["min_requests"]))
+        if o["verdict"] == "regression":
+            v = {"verdict": "regression",
+                 "reason": o["reason"] if v["verdict"] != "regression" else f"{v['reason']}; {o['reason']}"}
+        elif o["verdict"] == "insufficient-data" and v["verdict"] == "ok":
+            v = o
+        v = {**v, "objective": {**slo, "verdict": o["verdict"], "reason": o["reason"]}}
+    strip = lambda d: {k: x for k, x in d.items() if k != "hist"}  # noqa: E731 - the buckets stay out of the record
+    return {"canary": strip(new), "stable": strip(old), **v}
 
 
 def tick(p, ctx) -> list[str]:
@@ -228,7 +251,8 @@ def judge(p, ctx, app: str, env: str, st: dict) -> str | None:
 def advance(p, ctx, app, env, st, ev, *, by: str, thin: bool = False, forced: bool = False) -> str:
     st["evidence"].append({"weight": st["weight"], "seconds": round(p.now() - st["step_started"]),
                            "verdict": "promoted by hand" if forced else ev["verdict"], "reason": ev.get("reason"),
-                           "canary": ev.get("canary"), "stable": ev.get("stable"), "thin": thin, "by": by})
+                           "canary": ev.get("canary"), "stable": ev.get("stable"), "thin": thin, "by": by,
+                           **({"objective": ev["objective"]} if ev.get("objective") else {})})
     if st["step"] + 1 < len(st["steps"]) and not forced:
         st["step"] += 1
         st["weight"] = st["steps"][st["step"]]

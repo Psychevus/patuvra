@@ -21,6 +21,7 @@ import secrets as _secrets
 import tempfile
 from pathlib import Path
 from words import plural, size_text
+import safefs
 
 LIMIT = 64 * 1024
 MARK = "__paasvar_{}__"
@@ -683,15 +684,13 @@ def _status(ctx, name: str, **rec) -> dict:
     import time
     f = jobs_dir(ctx) / f"{name}.status.json"
     cur = {}
-    try:
-        cur = json.loads(f.read_text())
-    except (OSError, ValueError):
+    try:                                   # the state tree: bounded, no FIFO, no link followed on write (R9-5)
+        cur = json.loads(safefs.read_bounded(f, 1 << 20))
+        cur = cur if isinstance(cur, dict) else {}
+    except (OSError, ValueError, RecursionError):
         pass
     cur.update(rec, app=name, t=time.time())
-    tmp = f.with_suffix(".tmp")
-    tmp.write_text(json.dumps(cur))
-    tmp.chmod(0o600)
-    tmp.replace(f)
+    safefs.replace_in_dir(f, json.dumps(cur))
     return cur
 
 
@@ -730,9 +729,7 @@ def apply(pctl, ctx, text: str, opts: dict, who: str, start=True) -> dict:
            "config_values": {k: v for k, v in (opts.get("values") or {}).items()
                              if any(r["name"] == k and r["kind"] == "config" for r in pl["variables"])},
            "sealed": sealed, "who": who, "generated": sorted({v for s_ in pl["secrets"] for v in s_["unset"]})}
-    jf = jobs_dir(ctx) / f"{pl['name']}.job.json"
-    jf.write_text(json.dumps(job))
-    jf.chmod(0o600)
+    safefs.replace_in_dir(jobs_dir(ctx) / f"{pl['name']}.job.json", json.dumps(job))     # no link followed (R9-5)
     unit = f"paas-import-{pl['name']}-{_s.token_hex(3)}"
     rec = _status(ctx, pl["name"], state="fetching", unit=unit, since=pctl.iso(), env=pl["environments"][0], commit=None,
                   error=None, images=[{"service": x["service"], "image": x["image"], "state": "waiting"} for x in pl["services"]])

@@ -1,0 +1,36 @@
+# tests/unit/test_entry_points.py on the 0.22.0 freeze (7b8d70a's pctl/console.py), Python 3.13.18, 2026-12-15T10:08:12Z
+F.F
+======================================================================
+FAIL: test_each_runs_under_python_isolated_from_a_link (test_entry_points.EntryPoints.test_each_runs_under_python_isolated_from_a_link) (link='paas-console-front')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/p2/tests/unit/test_entry_points.py", line 65, in test_each_runs_under_python_isolated_from_a_link
+    self.assertEqual(r.returncode, 0, f"{link}: {r.stderr.strip().splitlines()[-1:]}")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0 : paas-console-front: ["ModuleNotFoundError: No module named 'safefs'"]
+
+======================================================================
+FAIL: test_top_level_imports_are_the_standard_library (test_entry_points.EntryPoints.test_top_level_imports_are_the_standard_library) (link='paas-console-front')
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/p2/tests/unit/test_entry_points.py", line 51, in test_top_level_imports_are_the_standard_library
+    self.assertEqual(extra, set(), f"{mod} imports {sorted(extra)} at its top: under python3 -I its "
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                     "directory is not on sys.path; import them where root's side needs them")
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Items in the first set but not the second:
+'safefs' : console.py imports ['safefs'] at its top: under python3 -I its directory is not on sys.path; import them where root's side needs them
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.364s
+
+FAILED (failures=2)
+exit 1
+
+# the same test with the fix
+...
+----------------------------------------------------------------------
+Ran 3 tests in 0.342s
+
+OK
+exit 0

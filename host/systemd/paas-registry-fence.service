@@ -1,0 +1,28 @@
+[Unit]
+Description=PaaS: the image registry answers root and the intake only (nftables, loaded before Docker)
+Documentation=file:///opt/platform/docs/threat-model.md
+# Before Docker starts the registry container (restart policy), so its port is never open to other accounts.
+# Wanted by docker.service as well as multi-user.target: Before= orders the two whenever Docker starts.
+# Not Required: a failed fence leaves Docker and the apps running, and `pctl audit` reports registry_open.
+DefaultDependencies=no
+After=local-fs.target
+Before=docker.service network-pre.target shutdown.target
+Conflicts=shutdown.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# No ExecStop: stopping the unit leaves the table loaded (stopping it must not open the registry)
+ExecStart=/usr/local/sbin/pctl registry-fence apply
+TimeoutStartSec=60
+UMask=0077
+NoNewPrivileges=yes
+ProtectSystem=full
+ProtectHome=yes
+PrivateTmp=yes
+RestrictSUIDSGID=yes
+Environment=DOCKER_CONFIG=/etc/paas/docker
+Environment=HOME=/var/lib/paas
+
+[Install]
+WantedBy=multi-user.target docker.service

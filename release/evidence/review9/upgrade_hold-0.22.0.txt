@@ -1,0 +1,22 @@
+# tests/unit/test_upgrade.py, the R9-8 and R9-9 tests, against the 0.22.0 freeze's host/upgrade.sh (7b8d70a), 2026-12-15T10:10:30Z
+test_timers_are_held_while_the_modules_are_replaced_and_their_runs_finish_first (test_upgrade.Upgrade.test_timers_are_held_while_the_modules_are_replaced_and_their_runs_finish_first) ... FAIL
+test_held_timers_run_again_when_the_upgrade_goes_back (test_upgrade.Upgrade.test_held_timers_run_again_when_the_upgrade_goes_back) ... FAIL
+test_it_goes_back_when_bridge_answered_before_and_not_after (test_upgrade.Upgrade.test_it_goes_back_when_bridge_answered_before_and_not_after) ... FAIL
+test_no_timer_is_started_that_was_not_running (test_upgrade.Upgrade.test_no_timer_is_started_that_was_not_running) ... ok
+test_bridge_is_not_asked_where_its_socket_is_off (test_upgrade.Upgrade.test_bridge_is_not_asked_where_its_socket_is_off) ... ok
+AssertionError: Lists differ: ['bootstrap'] != ['systemctl stop paas-jobs.timer paas-watch[74 chars]mer']
+AssertionError: Lists differ: ['bootstrap', 'bootstrap'] != ['systemctl stop paas-jobs.timer paas-watch[87 chars]mer']
+AssertionError: 0 != 1 : 
+Ran 5 tests in 8.741s
+FAILED (failures=3)
+exit 1
+
+# the same with the fix
+test_timers_are_held_while_the_modules_are_replaced_and_their_runs_finish_first (test_upgrade.Upgrade.test_timers_are_held_while_the_modules_are_replaced_and_their_runs_finish_first) ... ok
+test_held_timers_run_again_when_the_upgrade_goes_back (test_upgrade.Upgrade.test_held_timers_run_again_when_the_upgrade_goes_back) ... ok
+test_it_goes_back_when_bridge_answered_before_and_not_after (test_upgrade.Upgrade.test_it_goes_back_when_bridge_answered_before_and_not_after) ... ok
+test_no_timer_is_started_that_was_not_running (test_upgrade.Upgrade.test_no_timer_is_started_that_was_not_running) ... ok
+test_bridge_is_not_asked_where_its_socket_is_off (test_upgrade.Upgrade.test_bridge_is_not_asked_where_its_socket_is_off) ... ok
+Ran 5 tests in 21.213s
+OK
+exit 0

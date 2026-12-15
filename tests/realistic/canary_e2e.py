@@ -140,16 +140,21 @@ def main() -> int:
             time.sleep(1.5)
             store = {"m": {}}
             store["cursor"] = intel.fold_files(store, str(logdir / "access.log"), store.get("cursor"), time.time() - 600)
-            rel = intel.window_signals(store, {HOST}, time.time() - 600)
+            rel = intel.window_signals(store, {HOST}, time.time() - 600, hist=True)
             return intel.regression_verdict(rel.get(NEW, {}), rel.get(OLD, {})), rel
+        goal = {"error_rate": 0.01, "p95_ms": 1000}
         v, rel = verdict()
         report("healthy", v["verdict"] == "ok", verdict=v, requests={k[-1]: x.get("requests") for k, x in rel.items()})
+        o = intel.slo_verdict(rel.get(NEW, {}), goal)
+        report("objective_met", o["verdict"] == "ok", verdict=o, objective=goal)
         (tmp / "new" / "mode").write_text("fail")
         for f in logdir.iterdir():
             f.write_text("")
         share(300)
         v, rel = verdict()
         report("regress", v["verdict"] == "regression", verdict=v)
+        o = intel.slo_verdict(rel.get(NEW, {}), goal)
+        report("objective_broken", o["verdict"] == "regression", verdict=o, objective=goal)
     finally:
         for n in ("edge", "old", "new"):
             sh("docker", "rm", "-f", f"canary-e2e-{n}", check=False)

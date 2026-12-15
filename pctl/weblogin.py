@@ -31,6 +31,7 @@ import struct
 import time
 from pathlib import Path
 from urllib.parse import quote
+import safefs
 
 STATE = Path(os.environ.get("PAAS_WEBLOGIN_STATE", "/etc/paas/keys/weblogin.json"))
 RUNTIME = "weblogin-limits.json"         # under <run>/console: failures, blocks, last accepted step (tmpfs)
@@ -191,8 +192,8 @@ def _locked(run_dir: Path):
     p = _rt_path(run_dir)
     p.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(p.parent, 0o700)
-    lk = open(p.with_suffix(".lock"), "a")
-    fcntl.flock(lk, fcntl.LOCK_EX)
+    lk = os.fdopen(safefs.open_file(p.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600, {p.parent}), "r+b")
+    fcntl.flock(lk, fcntl.LOCK_EX)                 # no link, no FIFO (R9-5)
     return lk
 
 

@@ -12,8 +12,14 @@ paas.toml). Databases on Neon/Supabase: nightly `pg_dump` job per app (roadmap, 
 ```bash
 pctl backup run            # snapshot (daily via paas-backup.timer, then verify)
 pctl backup verify         # restic check --read-data-subset=10%
-pctl backup restore-test   # restore latest to a temp dir, compare SHA256 manifest
+pctl backup restore-test   # restore the newest snapshot to a temp dir, compare its SHA256 manifest
 ```
+The restore test compares the restored volumes with the manifest **inside that snapshot**, and only when the
+manifest's SHA-256 equals the `manifest-sha256-…` tag root put on the snapshot when it wrote the manifest; its
+entries must lie in the snapshot's volume paths. A snapshot made before this version has no such tag and is
+reported as not verified (`"why"` says so) until the next `pctl backup run`. Before, the test read the manifest in
+the live state tree, which the console broker can write: an emptied or rewritten manifest made it report a proven
+restore that checked nothing (R9-2, docs/threat-model.md).
 Restore one volume after data loss (verified in T16):
 ```bash
 mp=$(docker volume inspect paas-<app>-<env>-<vol> -f '{{.Mountpoint}}')

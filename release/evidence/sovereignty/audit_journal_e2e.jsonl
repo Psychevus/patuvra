@@ -1,0 +1,4 @@
+{"check": "sent", "ok": true, "events": [["deploy.started", "32641", "python3"], ["deploy.succeeded", "32641", "python3"], ["rollback.started", "32641", "python3"]], "me": 32641}
+{"check": "forged_add", "ok": true, "only_in_file": [["deploy.succeeded", "forged"]]}
+{"check": "removed", "ok": true, "only_in_journal": [["rollback.started", "audit-3f612fc4"], ["spoof", "audit-3f612fc4"]]}
+{"check": "trusted", "ok": true, "source": {"uid": "0", "pid": "32641", "comm": "python3", "boot_id": "5eee3dea881a49ef8379bd8dd83b980d", "hostname": "vm"}}

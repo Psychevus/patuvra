@@ -1,0 +1,10 @@
+2000 canaries per case, seed 1
+at 1% objective, 2 rps       0.55%
+at 1% objective, 10 rps      0.50%
+at 1% objective, 50 rps      0.70%
+0.5% under 1% objective, 10 rps   0.00%
+2% over 1% objective, 10 rps  67.20%
+3% over 1% objective, 2 rps  45.40%
+5% over 1% objective, 2 rps  93.95%
+p95: 5% slower, at objective, 10 rps   0.65%
+p95: 10% slower, over objective, 10 rps 100.00%

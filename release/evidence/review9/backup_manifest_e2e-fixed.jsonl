@@ -1,0 +1,7 @@
+{"restic": "restic 0.16.4 compiled with go1.22.2 on linux/amd64", "tree": "with MANIFEST_TAG"}
+{"check": "honest", "ok": true, "result": {"snapshot": "55d11896", "checked": 2, "mismatched": 0, "manifest_restored": true, "manifest_verified": true, "ok": true}}
+{"check": "emptied_after", "ok": true, "result": {"snapshot": "0a071591", "checked": 2, "mismatched": 0, "manifest_restored": true, "manifest_verified": true, "ok": true}}
+{"check": "outside_after", "ok": true, "result": {"snapshot": "2c6b0246", "checked": 2, "mismatched": 0, "manifest_restored": true, "manifest_verified": true, "ok": true}}
+{"check": "swapped_during", "ok": true, "result": {"snapshot": "776a7c03", "checked": 0, "mismatched": 0, "manifest_restored": true, "manifest_verified": false, "ok": false, "why": "the manifest in the snapshot is not the one root wrote for it (changed while the backup ran)"}}
+{"check": "untagged", "ok": true, "result": {"snapshot": "b38d961f", "checked": 0, "mismatched": 0, "manifest_restored": true, "manifest_verified": false, "ok": false, "why": "this snapshot carries no manifest digest (made before this version): the next backup run does"}}
+{"passed": 5, "of": 5, "failed": []}

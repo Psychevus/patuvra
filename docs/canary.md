@@ -11,6 +11,8 @@ canary_steps = [10, 50]        # percent of traffic at each step; promotion foll
 canary_step_seconds = 300      # how long each step is watched (60 .. 86400)
 canary_min_requests = 50       # requests per release and step before a step can pass
 canary_require_traffic = false # true: never pass a step on thin evidence
+canary_slo_error_rate = 0.01   # optional objective: at most 1 % of answers may be 5xx
+canary_slo_p95_ms = 800        # optional objective: p95 latency at most 800 ms
 ```
 
 ## What happens
@@ -27,6 +29,8 @@ canary_require_traffic = false # true: never pass a step on thin evidence
      a point above it; "significantly" is an exact one-sided binomial test at p < 0.01. It holds at any traffic
      size: 10 failures in 10 requests is a regression, 1 in 10 against a clean baseline is not yet. The canary
      retreats at once.
+   * **objective broken** (only when `canary_slo_*` is set): the canary's own numbers are significantly worse than
+     the objective, whatever the previous release does (see [Objectives](#objectives)). The canary retreats at once.
    * **unhealthy containers**: the canary also retreats at once.
    * **ok**: when the step's time is up, the next step starts.
    * **too few requests**: no finding could be made either way (no significant error rate, too few requests for a
@@ -39,6 +43,25 @@ A retreat sends all traffic back to the previous release, removes the canary and
 does not start it again. It also sends `deploy.canary_aborted`, and `deploy.schema_changed` when the canary's
 release command changed the database the previous release now serves from. A new commit pushed while a canary runs replaces
 the canary. A rollback while a canary runs is a retreat.
+
+## Objectives
+
+The comparison above asks "is the new release worse than the old one?". An objective asks "is the new release good
+enough?", and it holds even when the previous release was just as bad. Set either or both:
+
+* `canary_slo_error_rate`: the share of answers that may be 5xx, more than 0 and under 0.5 (`0.01` is 1 %).
+* `canary_slo_p95_ms`: the p95 latency in milliseconds, from 10 to 120000.
+
+A breach needs evidence, as a regression does. For errors, the test is an exact one-sided binomial test that the
+objective's rate could explain what was seen. For latency, it is the same test on the share of requests slower than
+the objective: if the true p95 is within it, at most 5 % of requests are slower. The edge counts latency in buckets
+(0, 1, 2, 3, 5, 7, 10, 15, 20, 30, 50, 75, 100, 150, 200, 300, 500, 750 ms, 1, 1.5, 2, 3, 5, 10, 30 and 120 s). Only
+requests certainly slower than the objective are counted, so the count is exact when the objective is one of those
+values and can only be too low otherwise. A canary has no margin above its objective, since a release exactly at its
+objective meets it. To keep false alarms under 1 % even so, each look is held to p < 0.001 instead of 0.01 (below).
+
+Each step's evidence in the release's history carries the objective and its verdict. A step with too few canary
+requests to judge the objective waits, as thin evidence does.
 
 ## Trying it before your share comes
 
@@ -86,8 +109,27 @@ sequential test with alpha spending was tried and rejected: no false alarms, but
 1 % -> 5 % cases. Simulated traffic is independent requests at a constant rate; bursts and correlated failures are
 not modelled.
 
+For an objective, `python3 tools/bench/canary_sim.py 2000 --objective` runs the same loop on the absolute test
+(seed 1, `release/evidence/bench/canary_objective_sim.txt`). A canary whose true rate equals its objective meets it, so
+a stop there is a false alarm:
+
+| Case (objective 1 % 5xx, or p95 300 ms) | Stopped |
+|---|---|
+| exactly at the 1 % objective, 2 / 10 / 50 requests/s | 0.55 % / 0.50 % / 0.70 % (false alarm) |
+| 0.5 %, under the objective, 10 requests/s | 0.00 % |
+| 2 %, 10 requests/s | 67 % caught |
+| 3 %, 2 requests/s | 45 % caught |
+| 5 %, 2 requests/s | 94 % caught |
+| p95: 5 % of requests slower, exactly at the objective, 10 requests/s | 0.65 % (false alarm) |
+| p95: 10 % of requests slower, 10 requests/s | 100 % caught |
+
+At p < 0.01 per look, the false alarms exactly at the objective were 3 % to 6 %. That is why the objective uses
+p < 0.001.
+
 Proof:
 * `tests/unit/test_canary.py` covers the settings, the routes, and the life of a canary on real signal math.
 * `tests/realistic/canary_e2e.py` runs the platform's own rendered config on the pinned Caddy image with real
   upstreams. On Docker 29.9.3 it measured a 10.0 % share at 10 %, sticky browsers, correct labels and the opt-in
   cookie. At 50 % it measured 50.0 %. A healthy canary gave verdict `ok` and a 5xx canary gave `regression`.
+  With an objective (1 % 5xx, p95 1000 ms), the healthy canary met it and the 5xx canary broke it, judged on the
+  edge's real access log and latency buckets (`release/evidence/review9/canary_e2e-objective.jsonl`, 9 of 9).

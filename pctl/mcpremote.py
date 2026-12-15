@@ -97,8 +97,7 @@ def issuer(c: dict) -> str:
 def _store(pctl, ctx):
     """The OAuth store, read and written under one lock: clients, pending approvals, codes, grants, token hashes."""
     d = _dir(ctx)
-    with open(d / "oauth.lock", "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
+    with pctl.flocked(d / "oauth.lock"):         # root runs `pctl mcp remote` too: no link, no FIFO (R9-5)
         st = pctl.read_json(d / "oauth.json", {}) or {}
         for k in ("clients", "pending", "codes", "grants", "tokens", "spent"):
             st.setdefault(k, {})

@@ -280,6 +280,11 @@ def _make_repo(pctl, ctx, repo: Path, key: Path) -> None:
 
 
 def _start_registry(pctl) -> None:
+    import regfence                    # before the port opens: the registry answers root and the intake only (R3-3)
+    try:
+        regfence.apply()
+    except regfence.FenceError as e:
+        raise pctl.PctlError(f"the registry stays off: {e}") from None
     if pctl.run(["docker", "inspect", REGISTRY_NAME], check=False).returncode == 0:
         pctl.run(["docker", "start", REGISTRY_NAME])
         return

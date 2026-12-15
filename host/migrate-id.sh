@@ -103,13 +103,19 @@ if [[ -z $R ]]; then
   fi
   systemctl is-active --quiet paas-build.service 2>/dev/null && die "a build is running: wait until it ends"
 fi
-install -d -m 0700 "$VAR/upgrades"
-keep=$VAR/upgrades/$(date -u +%Y%m%dT%H%M%SZ)-migrate-id-$OLD-$NEW.tgz
+# the copy goes beside the state tree, in a directory only root writes: /var/lib/paas is the console broker's to
+# write, and up to 0.21.0 a link planted at upgrades/ or at the predictable file name made this tar overwrite any
+# file as root (R9-4)
+KEEP=$(dirname "$VAR")/paas-upgrades
+[[ -L $KEEP ]] && die "$KEEP is a symbolic link: refusing to keep the copy there"
+install -d -m 0700 "$KEEP" && chmod 0700 "$KEEP"
+keep=$KEEP/$(date -u +%Y%m%dT%H%M%SZ)-migrate-id-$OLD-$NEW.tgz
+[[ -e $keep || -L $keep ]] && die "$keep exists already: run it again in a second"
 saved=()
 for f in "$UNITS"/paas-* "$R/etc/ssh/$OLD" "$SSHD/01-$OLD-auth.conf" "$SSHD/10-$OLD-agent.conf" "$SUDOERS/$OLD" "$AUDIT/50-$OLD.rules" "${links[@]}"; do
   [[ -e $f || -L $f ]] && saved+=("${f#"$R"/}")
 done
-((${#saved[@]})) || saved=("${VAR#"$R"/}/upgrades")      # tar keeps nothing empty
+((${#saved[@]})) || saved=("${KEEP#"$R"/}")      # tar keeps nothing empty
 (umask 077; tar -C "${R:-/}" -czf "$keep" "${saved[@]}")
 say "  kept  $keep"
 

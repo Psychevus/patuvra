@@ -1,0 +1,10 @@
+{"docker": "29.9.3", "fence": false, "tree": "without pctl/regfence.py"}
+{"check": "other_loopback", "ok": false, "answer": {"status": 200, "body": "{\"repositories\":[\"appa/web\",\"appb/web\"]}\n"}}
+{"check": "other_bridge", "ok": false, "answer": {"status": 200, "body": "{\"repositories\":[\"appa/web\",\"appb/web\"]}\n"}}
+{"check": "other_push", "ok": false, "answer": {"status": 202, "body": ""}}
+{"check": "container_default", "ok": true, "rc": 1, "out": "wget: download timed out"}
+{"check": "container_app", "ok": true, "rc": 1, "out": "wget: download timed out"}
+{"check": "root_pull", "ok": true, "out": ["127.0.0.1:5000/appa/web:1"]}
+{"check": "root_catalog", "ok": true, "answer": {"status": 200, "body": "{\"repositories\":[\"appa/web\",\"appb/web\"]}\n"}}
+{"check": "intake_push", "ok": true, "answer": {"status": 202}}
+{"passed": 5, "of": 8, "failed": ["other_loopback", "other_bridge", "other_push"]}

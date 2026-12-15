@@ -1,0 +1,20 @@
+test_a_ledger_that_is_not_a_file_holds_the_command (tests.unit.test_record_growth.Ledger.test_a_ledger_that_is_not_a_file_holds_the_command) ... ok
+test_a_ledger_too_large_to_read_holds_a_finished_command_instead_of_running_it (tests.unit.test_record_growth.Ledger.test_a_ledger_too_large_to_read_holds_a_finished_command_instead_of_running_it) ... ok
+test_a_person_cannot_resolve_against_an_unreadable_ledger (tests.unit.test_record_growth.Ledger.test_a_person_cannot_resolve_against_an_unreadable_ledger) ... ok
+test_an_unreadable_history_holds_a_command_it_would_have_skipped (tests.unit.test_record_growth.Ledger.test_an_unreadable_history_holds_a_command_it_would_have_skipped) ... {"ts": "2026-12-14T23:35:09Z", "level": "warn", "msg": "unreadable state file ignored", "path": "/tmp/tmpnkj7mt9d/state/apps/shop/production/history.jsonl", "error": "Unreadable"}
+ok
+test_the_ledger_is_compacted_without_changing_any_decision (tests.unit.test_record_growth.Ledger.test_the_ledger_is_compacted_without_changing_any_decision) ... ok
+test_a_fifo_in_place_of_a_jobs_history_is_not_waited_on (tests.unit.test_record_growth.Readers.test_a_fifo_in_place_of_a_jobs_history_is_not_waited_on) ... {"ts": "2026-12-14T23:35:10Z", "level": "warn", "msg": "unreadable record file ignored", "path": "/tmp/tmpf840835x/state/apps/shop/production/jobs/nightly.jsonl", "error": "LinkRefused"}
+ok
+test_a_fifo_in_place_of_the_backup_records_is_refused_not_waited_on (tests.unit.test_record_growth.Readers.test_a_fifo_in_place_of_the_backup_records_is_refused_not_waited_on) ... ok
+test_the_backup_manifest_is_not_read_through_a_link (tests.unit.test_record_growth.Readers.test_the_backup_manifest_is_not_read_through_a_link) ... ok
+test_the_newest_backup_manifest_survives_a_torn_last_line (tests.unit.test_record_growth.Readers.test_the_newest_backup_manifest_survives_a_torn_last_line) ... ok
+test_backup_drill_and_import_records_are_cut (tests.unit.test_record_growth.Rotation.test_backup_drill_and_import_records_are_cut) ... ok
+test_rotation_does_not_read_through_a_link (tests.unit.test_record_growth.Rotation.test_rotation_does_not_read_through_a_link) ... ok
+test_rotation_keeps_the_newest_whole_lines_and_reads_only_the_end (tests.unit.test_record_growth.Rotation.test_rotation_keeps_the_newest_whole_lines_and_reads_only_the_end) ... ok
+
+----------------------------------------------------------------------
+Ran 12 tests in 0.243s
+
+OK
+exit 0

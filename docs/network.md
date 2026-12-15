@@ -29,7 +29,7 @@ correct netplan form is the /128, a link-scope host route to the gateway, and an
 Apply it with `host/net-safe-apply.sh NEW.yaml --target /etc/netplan/FILE.yaml` (first with `--check`):
 1. `netplan generate` into a scratch root; the interface is read from the generated units, never
    assumed;
-2. a checkpoint and copies of the old and new files (/var/lib/paas/net-changes/STAMP);
+2. a checkpoint and copies of the old and new files (/var/lib/paas-net-changes/STAMP, root's only; /var/lib/paas/net-changes up to 0.21.0);
 3. an independent rollback: a transient systemd timer owned by PID 1 (default 300 s) restores the old
    file and re-applies it unless disarmed, so a dropped SSH session cannot strand the machine;
 4. `netplan apply` in a transient unit;
@@ -37,7 +37,7 @@ Apply it with `host/net-safe-apply.sh NEW.yaml --target /etc/netplan/FILE.yaml` 
    outbound HTTPS), DNS and sshd; any failure rolls back at once; success disarms the timer.
 
 Manual rollback (from the provider's console if SSH is gone):
-`install -m 600 /var/lib/paas/net-changes/STAMP/before.yaml /etc/netplan/FILE.yaml && netplan apply`
+`install -m 600 /var/lib/paas-net-changes/STAMP/before.yaml /etc/netplan/FILE.yaml && netplan apply`
 
 ## Assessing exposure per family
 `pctl net` derives exposure from facts: every listening socket x the global addresses of its family x

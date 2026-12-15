@@ -1,0 +1,110 @@
+test_a_fifo_in_place_of_the_events_is_refused_not_waited_on (tests.unit.test_root_opens.Appends.test_a_fifo_in_place_of_the_events_is_refused_not_waited_on) ... FAIL
+test_a_lock_is_still_a_lock (tests.unit.test_root_opens.Locks.test_a_lock_is_still_a_lock) ... ERROR
+test_autodeploys_lock_never_truncates_what_a_link_names (tests.unit.test_root_opens.Locks.test_autodeploys_lock_never_truncates_what_a_link_names) ... FAIL
+test_the_job_runners_lock_neither_follows_a_link_nor_waits_on_a_fifo (tests.unit.test_root_opens.Locks.test_the_job_runners_lock_neither_follows_a_link_nor_waits_on_a_fifo) ... FAIL
+test_the_live_route_lock_does_not_follow_a_link (tests.unit.test_root_opens.Locks.test_the_live_route_lock_does_not_follow_a_link) ... FAIL
+test_the_signals_cache_lock_does_not_follow_a_link (tests.unit.test_root_opens.Locks.test_the_signals_cache_lock_does_not_follow_a_link) ... FAIL
+test_the_host_self_test_writes_only_files_it_made (tests.unit.test_root_opens.SelfTest.test_the_host_self_test_writes_only_files_it_made) ... FAIL
+test_a_fifo_among_the_live_route_files_does_not_stop_a_switch (tests.unit.test_root_opens.SmallReads.test_a_fifo_among_the_live_route_files_does_not_stop_a_switch) ... FAIL
+test_a_fifo_in_the_cache_is_recomputed_not_waited_on (tests.unit.test_root_opens.SmallReads.test_a_fifo_in_the_cache_is_recomputed_not_waited_on) ... FAIL
+
+======================================================================
+ERROR: test_a_lock_is_still_a_lock (tests.unit.test_root_opens.Locks.test_a_lock_is_still_a_lock)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 117, in test_a_lock_is_still_a_lock
+    with pctl.flocked(f):
+         ^^^^^^^^^^^^
+  File "/tmp/v021/pctl/pctl.py", line 6226, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'flocked'. Did you mean: 'locked'?
+
+======================================================================
+FAIL: test_a_fifo_in_place_of_the_events_is_refused_not_waited_on (tests.unit.test_root_opens.Appends.test_a_fifo_in_place_of_the_events_is_refused_not_waited_on)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 72, in test_a_fifo_in_place_of_the_events_is_refused_not_waited_on
+    out = within(3, pctl.append_jsonl, f, {"event": "x"})       # 0.21.0: open(O_WRONLY) waits for a reader
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 42, in within
+    raise AssertionError(f"{getattr(fn, '__name__', fn)} still blocked after {seconds} s")
+AssertionError: append_jsonl still blocked after 3 s
+
+======================================================================
+FAIL: test_autodeploys_lock_never_truncates_what_a_link_names (tests.unit.test_root_opens.Locks.test_autodeploys_lock_never_truncates_what_a_link_names)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 86, in test_autodeploys_lock_never_truncates_what_a_link_names
+    self.intact()                                                 # 0.21.0: open(..., "w") emptied it
+    ~~~~~~~~~~~^^
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 64, in intact
+    self.assertEqual(self.victim.read_bytes(), b"precious data")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: b'' != b'precious data'
+
+======================================================================
+FAIL: test_the_job_runners_lock_neither_follows_a_link_nor_waits_on_a_fifo (tests.unit.test_root_opens.Locks.test_the_job_runners_lock_neither_follows_a_link_nor_waits_on_a_fifo)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 94, in test_the_job_runners_lock_neither_follows_a_link_nor_waits_on_a_fifo
+    self.intact()                                             # 0.21.0: open(..., "a") created it
+    ~~~~~~~~~~~^^
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 65, in intact
+    self.assertFalse(self.absent.exists())
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false
+
+======================================================================
+FAIL: test_the_live_route_lock_does_not_follow_a_link (tests.unit.test_root_opens.Locks.test_the_live_route_lock_does_not_follow_a_link)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 106, in test_the_live_route_lock_does_not_follow_a_link
+    self.assertIsInstance(within(3, take).get("error"), pctl.PctlError)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: None is not an instance of <class 'pctl.PctlError'>
+
+======================================================================
+FAIL: test_the_signals_cache_lock_does_not_follow_a_link (tests.unit.test_root_opens.Locks.test_the_signals_cache_lock_does_not_follow_a_link)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 112, in test_the_signals_cache_lock_does_not_follow_a_link
+    self.assertIsInstance(within(5, pctl.signals_store, ctx, 5).get("error"), pctl.PctlError)
+    ~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: None is not an instance of <class 'pctl.PctlError'>
+
+======================================================================
+FAIL: test_the_host_self_test_writes_only_files_it_made (tests.unit.test_root_opens.SelfTest.test_the_host_self_test_writes_only_files_it_made)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 132, in test_the_host_self_test_writes_only_files_it_made
+    self.intact()                                                 # 0.21.0: 16 MiB of zeros and noise
+    ~~~~~~~~~~~^^
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 64, in intact
+    self.assertEqual(self.victim.read_bytes(), b"precious data")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: b'\xb3*\xe2\x81E\x9a\xb8GB\xb2u`\x0e\xa2\xa[67081624 chars]\x00' != b'precious data'
+
+======================================================================
+FAIL: test_a_fifo_among_the_live_route_files_does_not_stop_a_switch (tests.unit.test_root_opens.SmallReads.test_a_fifo_among_the_live_route_files_does_not_stop_a_switch)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 145, in test_a_fifo_among_the_live_route_files_does_not_stop_a_switch
+    out = within(3, pctl._write_live, ctx, {"shop/production": {"release": "r2", "upstream": "10.0.0.2:80"}})
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 42, in within
+    raise AssertionError(f"{getattr(fn, '__name__', fn)} still blocked after {seconds} s")
+AssertionError: _write_live still blocked after 3 s
+
+======================================================================
+FAIL: test_a_fifo_in_the_cache_is_recomputed_not_waited_on (tests.unit.test_root_opens.SmallReads.test_a_fifo_in_the_cache_is_recomputed_not_waited_on)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 153, in test_a_fifo_in_the_cache_is_recomputed_not_waited_on
+    out = within(3, pctl.cached, ctx, "k", 60, lambda: {"fresh": True})
+  File "/tmp/v021/tests/unit/test_root_opens.py", line 42, in within
+    raise AssertionError(f"{getattr(fn, '__name__', fn)} still blocked after {seconds} s")
+AssertionError: cached still blocked after 3 s
+
+----------------------------------------------------------------------
+Ran 9 tests in 9.198s
+
+FAILED (failures=8, errors=1)
+exit 1

@@ -44,6 +44,7 @@ import secrets
 import subprocess
 import time
 from pathlib import Path
+import safefs
 import urllib.error
 import urllib.parse
 import urllib.request
@@ -311,11 +312,7 @@ def load_state(ctx) -> dict:
 
 
 def save_state(ctx, st: dict) -> None:
-    p = state_path(ctx)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(st, separators=(",", ":")))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, p)
+    safefs.replace_in_dir(state_path(ctx), json.dumps(st, separators=(",", ":")))   # the state tree (R9-5)
 
 
 def new_generation(n: int, ident: str, rdigest: str, ts: float) -> dict:

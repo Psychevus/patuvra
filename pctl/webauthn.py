@@ -26,6 +26,7 @@ import time
 from pathlib import Path
 
 from signatures import SignatureError, b64u, es256_verify, ed25519_verify, rs256_verify, unb64u
+import safefs
 
 CHALLENGE_TTL = 300
 ALGS = {-7: "ES256", -8: "EdDSA", -257: "RS256"}
@@ -130,8 +131,8 @@ def _locked(run_dir: Path):
     p = _store(run_dir)
     p.parent.mkdir(parents=True, exist_ok=True)
     os.chmod(p.parent, 0o700)
-    lk = open(p.with_suffix(".lock"), "a")
-    fcntl.flock(lk, fcntl.LOCK_EX)
+    lk = os.fdopen(safefs.open_file(p.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600, {p.parent}), "r+b")
+    fcntl.flock(lk, fcntl.LOCK_EX)                 # no link, no FIFO (R9-5)
     return lk
 
 

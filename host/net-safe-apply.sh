@@ -21,7 +21,14 @@ while [[ $# -gt 0 ]]; do case $1 in --target) TARGET=$2; shift 2 ;; --rollback-a
 [[ -n $TARGET ]] || TARGET=/etc/netplan/$(basename "$NEW" | sed 's/\.new$//')
 [[ $TARGET == /etc/netplan/*.yaml ]] || { echo "target must be /etc/netplan/*.yaml (got $TARGET)" >&2; exit 2; }
 REPO=$(cd "$(dirname "$0")/.." && pwd)
-STAMP=$(date -u +%Y%m%dT%H%M%SZ); KEEP=/var/lib/paas/net-changes/$STAMP; install -d -m 700 "$KEEP"
+# the copy the rollback timer puts back, and the log, live where only root writes: up to 0.21.0 they were in
+# /var/lib/paas/net-changes, so the console broker could replace before.yaml in the 300 s before root installed it
+# into /etc/netplan, or plant links at the predictable names root then wrote through (R9-4)
+NET_KEEP=${PAAS_NET_KEEP:-/var/lib/paas-net-changes}
+[[ -L $NET_KEEP ]] && { echo "$NET_KEEP is a symbolic link: refusing it" >&2; exit 1; }
+install -d -m 700 "$NET_KEEP" && chmod 700 "$NET_KEEP"
+STAMP=$(date -u +%Y%m%dT%H%M%SZ); KEEP=$NET_KEEP/$STAMP
+mkdir -m 700 "$KEEP" || { echo "$KEEP exists already: run it again in a second" >&2; exit 1; }
 log() { printf '%s %s\n' "$(date -u +%T)" "$*" | tee -a "$KEEP/log"; }
 
 # --- 1. validate

@@ -196,7 +196,8 @@ def hist_summary(v: list) -> dict:
             "p95_ms": pct(0.95), "p99_ms": pct(0.99), "mean_ms": round(total / n, 1), "approx": True}
 
 
-def window_signals(store: dict, hosts: set[str], since_ts: float) -> dict[str, dict]:
+def window_signals(store: dict, hosts: set[str], since_ts: float, hist: bool = False) -> dict[str, dict]:
+    """Each release's summary since since_ts on these hosts; with hist, also its latency buckets (LAT_EDGES)."""
     acc: dict[str, list] = {}
     first = int(since_ts // 60)
     for minute, row in store.get("m", {}).items():
@@ -208,7 +209,13 @@ def window_signals(store: dict, hosts: set[str], since_ts: float) -> dict[str, d
                 a = acc.setdefault(rel, [0] * len(v))
                 for i, x in enumerate(v):
                     a[i] += x
-    return {rel: hist_summary(v) for rel, v in acc.items()}
+    return {rel: {**hist_summary(v), **({"hist": list(v[3:])} if hist else {})} for rel, v in acc.items()}
+
+
+def slow_count(buckets: list, ms: float) -> int:
+    """Requests certainly slower than ms in a latency histogram (exact when ms is one of LAT_EDGES; otherwise the
+    bucket that holds ms is not counted, so the count can only be too low)."""
+    return sum(c for i, c in enumerate(buckets) if i and LAT_EDGES[i - 1] >= ms)
 
 
 def traffic(store: dict, routes: dict[str, set[str]], now_ts: float, minutes: int = 30) -> dict:
@@ -365,6 +372,41 @@ def regression_verdict(new: dict, old: dict, min_requests: int = 50) -> dict:
     if findings:
         return {"verdict": "regression", "reason": "; ".join(findings)}
     return {"verdict": "ok", "reason": "error rate and p95 within thresholds"}
+
+
+# A release's own objective (docs/canary.md, D-PROGRESSIVE): an absolute 5xx rate and a p95 latency the canary must
+# keep, whatever the previous release did. A breach needs evidence, as a regression does: an exact one-sided
+# binomial test that the objective explains what was seen. For latency the test is on the share of
+# requests slower than the objective: if the true p95 is within it, at most 5 % of requests are slower. The objective
+# has no margin above it (a release exactly at its objective meets it), so each look is held to p < 0.001: re-tested
+# every 30 s over two 5-minute steps, a canary exactly at its objective is stopped in under 1 % of runs
+# (tools/bench/canary_sim.py --objective, docs/canary.md); at p < 0.01 per look that was 3 to 6 %.
+SLO_TAIL = 0.05
+SLO_CONFIDENCE = 0.001
+
+
+def slo_verdict(new: dict, slo: dict, min_requests: int = 50) -> dict:
+    n = int(new.get("requests", 0) or 0)
+    findings = []
+    rate = slo.get("error_rate")
+    if rate is not None and n:
+        k = int(new.get("errors_5xx") if new.get("errors_5xx") is not None else round(float(new.get("error_rate", 0)) * n))
+        pv = binomial_tail(k, n, float(rate))
+        if k / n > rate and pv < SLO_CONFIDENCE:
+            findings.append(f"5xx rate {k / n:.1%} ({k} of {n}) above the objective {rate:.2%}: p = {pv:.2g}")
+    ms = slo.get("p95_ms")
+    if ms is not None and n and new.get("hist"):
+        slow = slow_count(new["hist"], ms)
+        pv = binomial_tail(slow, n, SLO_TAIL)
+        if slow / n > SLO_TAIL and pv < SLO_CONFIDENCE:
+            findings.append(f"{slow} of {n} requests ({slow / n:.1%}) slower than the objective's p95 of {ms} ms: "
+                            f"p = {pv:.2g}")
+    if findings:
+        return {"verdict": "regression", "reason": "objective broken: " + "; ".join(findings)}
+    if n < min_requests:
+        return {"verdict": "insufficient-data",
+                "reason": f"need >= {min_requests} requests on the canary to judge its objective (have {n})"}
+    return {"verdict": "ok", "reason": "within its objective"}
 
 
 def journal_lines(tag: str, since: str, limit: int = 200000) -> list[str]:

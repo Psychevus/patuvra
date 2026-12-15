@@ -41,6 +41,7 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+import safefs
 
 ENGINE = {"image": "docker.io/supabase/postgres:17.6.1.136@sha256:f371b5f3f2ac0a05703f33d6e6134515fb2498cab708fb948a0aeb7481467c00",
           "version": "17.6.1.136", "major": 17, "uid": 100, "gid": 101, "port": 5432, "data": "/var/lib/postgresql/data",
@@ -758,17 +759,19 @@ def write_engine_certs(ctx, svc: dict) -> str | None:
     if ctx is None or not public_host(svc):
         return None
     d = runtime_dir(ctx, svc) / "engine-certs"
-    d.mkdir(parents=True, exist_ok=True)
-    if d.is_symlink() or os.lstat(d).st_uid != 0:
-        raise SupabaseError(f"{d} has unexpected ownership; refusing")
-    os.chmod(runtime_dir(ctx, svc), 0o711)
-    os.chmod(d, 0o755)
+    # /run/paas is the broker's to write, and the broker is uid 0 too: an owner check proves nothing there. Every
+    # step is opened without following a link, the modes are set on the opened directories and the list is
+    # replaced inside the one opened (0.21.0 ran chmod and wrote ".ca-certificates.crt.tmp" by name, R9-5)
+    trees = {Path(ctx.run)}
+    for path, mode in ((runtime_dir(ctx, svc), 0o711), (d, 0o755)):
+        fd = safefs.open_dir(path, trees)
+        try:
+            os.fchmod(fd, mode)
+        finally:
+            os.close(fd)
     ca = Path(ctx.state / "services" / svc["name"] / "ca.crt")
-    body = Path(HOST_CA_BUNDLE).read_text() + ("\n" + ca.read_text() if ca.exists() else "")
-    tmp = d / ".ca-certificates.crt.tmp"
-    tmp.write_text(body)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, d / "ca-certificates.crt")
+    body = Path(HOST_CA_BUNDLE).read_text() + ("\n" + safefs.read_bounded(ca, 1 << 20).decode() if ca.exists() else "")
+    safefs.write_atomic(d / "ca-certificates.crt", body, trees, mode=0o644)
     return str(d)
 
 

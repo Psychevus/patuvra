@@ -238,9 +238,10 @@ def load_record(ctx, app: str) -> dict:
 def save_record(pctl, ctx, app: str, rec: dict) -> dict:
     rec = {**rec, "app": app, "updated": pctl.iso()}
     pctl.write_atomic(_dir(ctx) / f"{app}.json", json.dumps(rec, indent=1))
-    with (_dir(ctx) / "history.jsonl").open("a") as f:
-        f.write(json.dumps({k: rec.get(k) for k in ("updated", "app", "state", "commit", "tree", "digest", "detail")}
-                           | {"envs": {e: v.get("state") for e, v in (rec.get("envs") or {}).items()}}) + "\n")
+    # appended as root's other records are: no link, no FIFO (R9-5)
+    pctl.append_jsonl(_dir(ctx) / "history.jsonl",
+                      {k: rec.get(k) for k in ("updated", "app", "state", "commit", "tree", "digest", "detail")}
+                      | {"envs": {e: v.get("state") for e, v in (rec.get("envs") or {}).items()}})
     return rec
 
 
@@ -1126,8 +1127,10 @@ def take_retries(ctx) -> set[str]:
 
 
 def run(pctl, ctx, *, only: str | None = None, dry_run: bool = False, retry: bool = False) -> dict:
-    ctx.run.mkdir(parents=True, exist_ok=True)
-    with open(ctx.run / "autodeploy.lock", "w") as lk:
+    # the run tree is the broker's to write: "w" through a link it left here truncated any file root can write,
+    # Docker's volumes included, every minute (R9-5)
+    lk = pctl.open_lock(ctx.run / "autodeploy.lock")
+    with os.fdopen(lk, "r+b"):
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:

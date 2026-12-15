@@ -1,0 +1,48 @@
+# Audit trail: what happened, and who said so
+
+Every deploy, rollback, backup, sign-in change and failure is an event. `pctl events` lists the newest ones from
+`events.jsonl` in the state tree, which is what Bridge shows too.
+
+That file is in a tree the console broker can write. A broker taken over could add a line to it, change one, or remove
+one. So each event is also sent to the systemd journal over journald's native socket, as `SYSLOG_IDENTIFIER=paas-event`.
+journald adds fields that the sender cannot set: the process (`_PID`, `_COMM`), the user (`_UID`), the systemd unit
+it runs in (`_SYSTEMD_UNIT`) and the boot. An event that the broker wrote says it came from the broker's unit, whatever
+its text claims. The journal's files are outside every tree the broker may write.
+
+## Export
+
+```bash
+sudo pctl events export --since 2026-12-01 [--until 2026-12-31] [--out /root/audit-december.jsonl]
+```
+
+The export writes one JSON line per event, taken from the journal, with a `source` object holding `systemd_unit`, `uid`,
+`pid`, `comm`, `boot_id` and `hostname`. A last line holds a summary:
+
+* `by_source`: how many events each unit sent;
+* `only_in_file`: events in `events.jsonl` that the journal never received. These were added to the file afterwards,
+  or written while the journal was unreachable;
+* `only_in_journal`: events the journal received that the file no longer has. These were removed from the file, or
+  were rotated out of it (the file keeps its newest 5 MB and one older generation).
+
+Both lists are reported and never reconciled. With `--out`, the file is created new, for root only (0600).
+
+The export needs admin (`sudo`). `pctl events` (the list) still needs read.
+
+## What it proves, and what it does not
+
+* journald drops any field whose name a client starts with an underscore, so a sender cannot claim another process
+  or unit. This was measured against a real journald: a datagram claiming `_PID=1` and
+  `_SYSTEMD_UNIT=paas-reconcile.service` was stored with the sender's real pid and no such unit.
+* The text of an event is still what its sender wrote. The journal shows who sent it, not that it is true.
+* The journal is as durable as journald's configuration: volatile (`/run/log/journal`) unless `/var/log/journal`
+  exists, and rotated by size and age (`journalctl --disk-usage`). For a trail that must outlive the server, ship the
+  journal off it (for example with `systemd-journal-upload`) or export it regularly.
+* Root can rewrite the journal. To detect that, turn on Forward Secure Sealing (`journalctl --setup-keys`, then
+  `journalctl --verify`). The platform does not turn it on for you, because the verification key must be kept off the
+  server.
+
+Proof: `tests/unit/test_auditlog.py`, and `tests/realistic/audit_journal_e2e.py` against a real systemd-journald,
+4 of 4 (`release/evidence/sovereignty/audit_journal_e2e.jsonl`). Three events sent by pctl's own `Ctx.event` arrived with
+their real pid. A line added to the file and a line removed from it were both reported. The spoofed fields were
+dropped. The unit name in `_SYSTEMD_UNIT` needs systemd's cgroups, so the sandbox could not show it; the VM gate checks
+it on a real host.

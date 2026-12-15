@@ -25,6 +25,7 @@ class Settings(unittest.TestCase):
     def test_good_and_bad_settings(self):
         ok = {"strategy": "canary", "hosts": [HOST], "canary_steps": [5, 25, 50], "canary_step_seconds": 120}
         self.assertEqual(canary.violations(ok), [])
+        self.assertEqual(canary.violations({**ok, "canary_slo_error_rate": 0.01, "canary_slo_p95_ms": 300}), [])
         self.assertEqual(canary.settings(ok)["canary_min_requests"], 50)
         self.assertIsNone(canary.settings({"strategy": "blue-green"}))
         for bad, why in (({"canary_steps": [50, 10]}, "increasing"), ({"canary_steps": [0]}, "increasing"),
@@ -32,7 +33,10 @@ class Settings(unittest.TestCase):
                          ({"canary_steps": [10, 10]}, "increasing"), ({"canary_steps": [True]}, "increasing"),
                          ({"canary_step_seconds": 10}, "step_seconds"), ({"canary_min_requests": 1}, "min_requests"),
                          ({"canary_require_traffic": "yes"}, "require_traffic"), ({"hosts": []}, "public host"),
-                         ({"private": True}, "private"), ({"canary_stepz": 1}, "unknown canary")):
+                         ({"private": True}, "private"), ({"canary_stepz": 1}, "unknown canary"),
+                         ({"canary_slo_error_rate": 0}, "slo_error_rate"), ({"canary_slo_error_rate": 0.7}, "slo_error_rate"),
+                         ({"canary_slo_error_rate": True}, "slo_error_rate"), ({"canary_slo_p95_ms": 5}, "slo_p95_ms"),
+                         ({"canary_slo_p95_ms": "300"}, "slo_p95_ms"), ({"canary_slo_p95_ms": 300.5}, "slo_p95_ms")):
             with self.subTest(bad=bad):
                 self.assertTrue(any(why in v for v in canary.violations({**ok, **bad})), canary.violations({**ok, **bad}))
         self.assertTrue(canary.violations({"strategy": "blue-green", "canary_steps": [10]}))
@@ -176,6 +180,44 @@ class Life(unittest.TestCase):
         self.traffic(NEW, 80, ms=900)
         self.assertIn("regressed", canary.tick(self.p, self.ctx)[0])
 
+    # D-PROGRESSIVE: the release's own objective, absolute, judged with the same exact test as a regression
+    def test_a_broken_objective_retreats_even_when_the_previous_release_is_as_bad(self):
+        self.start(canary_slo_error_rate=0.01)
+        self.t += 30
+        self.traffic(OLD, 200, errors=10)                                       # 5 % on both: no regression
+        self.traffic(NEW, 200, errors=10)
+        out = canary.tick(self.p, self.ctx)
+        self.assertIn("regressed", out[0])
+        self.assertIn("objective broken: 5xx rate 5.0% (10 of 200) above the objective 1.00%", out[0])
+        hist = [json.loads(x) for x in (self.ctx.env_dir("shop", "prod") / "history.jsonl").read_text().splitlines()]
+        self.assertEqual(hist[-1]["canary"][-1]["objective"]["verdict"], "regression")
+        self.assertNotIn("hist", hist[-1]["canary"][-1]["canary"])               # buckets stay out of the record
+
+    def test_a_slow_tail_breaks_the_latency_objective(self):
+        self.start(canary_slo_p95_ms=300)
+        self.t += 30
+        self.traffic(OLD, 200, ms=400)                                          # as slow as before: no regression
+        self.traffic(NEW, 200, ms=400)
+        self.assertIn("slower than the objective's p95 of 300 ms", canary.tick(self.p, self.ctx)[0])
+
+    def test_within_the_objective_the_steps_go_on(self):
+        self.start(canary_slo_error_rate=0.01, canary_slo_p95_ms=300)
+        self.assertEqual(self.state()["slo"], {"error_rate": 0.01, "p95_ms": 300})
+        self.t += 301
+        self.traffic(OLD, 200, errors=2)
+        self.traffic(NEW, 200, errors=2)                                        # 1 %: not shown to be above 1 %
+        self.assertIn("now at 50%", canary.tick(self.p, self.ctx)[0])
+        ev = self.state()["evidence"][0]
+        self.assertEqual((ev["verdict"], ev["objective"]["verdict"]), ("ok", "ok"))
+
+    def test_without_an_objective_nothing_changes(self):
+        self.start()
+        self.assertIsNone(self.state()["slo"])
+        self.t += 30
+        self.traffic(OLD, 200, errors=10)
+        self.traffic(NEW, 200, errors=10)
+        self.assertEqual(canary.tick(self.p, self.ctx), [])
+
     def test_unhealthy_canary_retreats(self):
         self.start()
         self.healthy = False
@@ -288,6 +330,27 @@ class Statistics(unittest.TestCase):
     def test_a_real_rise_is_a_regression(self):
         self.assertEqual(self.v(5, 50, 0, 500), "regression")
         self.assertEqual(self.v(60, 1000, 10, 1000), "regression")
+
+    def test_an_objective_needs_evidence_to_be_broken(self):
+        slo = {"error_rate": 0.01}
+        self.assertEqual(intel.slo_verdict({"requests": 100, "errors_5xx": 2}, slo)["verdict"], "ok")   # p = 0.26
+        self.assertEqual(intel.slo_verdict({"requests": 100, "errors_5xx": 6}, slo)["verdict"], "regression")
+        self.assertEqual(intel.slo_verdict({"requests": 10, "errors_5xx": 0}, slo)["verdict"], "insufficient-data")
+        self.assertEqual(intel.slo_verdict({"requests": 10, "errors_5xx": 10}, slo)["verdict"], "regression")
+
+    def test_latency_objective_counts_only_requests_certainly_slower(self):
+        b = [0] * len(intel.LAT_EDGES)
+        b[intel.LAT_EDGES.index(500)] = 7                                      # (300, 500] ms
+        b[intel.LAT_EDGES.index(300)] = 5                                      # (200, 300] ms
+        self.assertEqual(intel.slow_count(b, 300), 7)
+        self.assertEqual(intel.slow_count(b, 200), 12)
+        self.assertEqual(intel.slow_count(b, 250), 7)                          # the bucket holding 250 is not counted
+        fast = {"requests": 100, "hist": [0] * len(intel.LAT_EDGES)}
+        fast["hist"][intel.LAT_EDGES.index(50)] = 96
+        fast["hist"][intel.LAT_EDGES.index(1000)] = 4                           # 4 % slower: within a p95 objective
+        self.assertEqual(intel.slo_verdict(fast, {"p95_ms": 300})["verdict"], "ok")
+        fast["hist"][intel.LAT_EDGES.index(50)], fast["hist"][intel.LAT_EDGES.index(1000)] = 85, 15
+        self.assertEqual(intel.slo_verdict(fast, {"p95_ms": 300})["verdict"], "regression")
 
     def test_the_tail_is_exact(self):
         self.assertAlmostEqual(intel.binomial_tail(9, 10, 0.5), 11 / 1024)

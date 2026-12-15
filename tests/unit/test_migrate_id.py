@@ -111,7 +111,7 @@ class MigrateId(unittest.TestCase):
         rules = (r / "etc/audit/rules.d/50-patuvra.rules").read_text()
         self.assertIn("-w /usr/local/lib/patuvra/ -p wa -k patuvra", rules)
         self.assertNotIn("oldname", rules)
-        kept = list((r / "var/lib/paas/upgrades").glob("*-migrate-id-oldname-patuvra.tgz"))
+        kept = list((r / "var/lib/paas-upgrades").glob("*-migrate-id-oldname-patuvra.tgz"))
         self.assertEqual(len(kept), 1)
         self.assertEqual(kept[0].stat().st_mode & 0o777, 0o600)
         # a second run finds nothing to do; the way back gives the same tree as before

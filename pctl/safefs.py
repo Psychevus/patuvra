@@ -78,7 +78,9 @@ def open_dir(path, trees, create: bool = True, mode: int = 0o777) -> int:
 def open_file(path, flags: int, mode: int, trees) -> int:
     """os.open(path, flags | O_NOFOLLOW), its directory reached by open_dir. Below a tree, a file opened for writing
     must be a regular file with one link: appending to, or truncating, a hard link would change the file it shares
-    an inode with (truncation is done only after that check)."""
+    an inode with (truncation is done only after that check). Below a tree the open does not block: a FIFO planted
+    where root appends its events (or takes a lock) made the open wait for a reader for ever up to 0.21.0, stopping
+    the watchdog, reconcile and every deploy (R9-5); it is refused instead."""
     p = Path(path)
     inside = tree_of(p, trees) is not None
     writing = flags & (os.O_WRONLY | os.O_RDWR)
@@ -86,22 +88,49 @@ def open_file(path, flags: int, mode: int, trees) -> int:
     dfd = open_dir(p.parent, trees)
     try:
         try:
-            fd = os.open(p.name, (flags & ~os.O_TRUNC if inside else flags) | os.O_NOFOLLOW | os.O_CLOEXEC, mode,
-                         dir_fd=dfd)
+            fd = os.open(p.name, (flags & ~os.O_TRUNC | os.O_NONBLOCK if inside else flags) | os.O_NOFOLLOW
+                         | os.O_CLOEXEC, mode, dir_fd=dfd)
         except OSError as e:
             if e.errno == errno.ELOOP:
                 raise LinkRefused(e.errno, f"refusing to write through a symbolic link: {p}") from e
+            if inside and e.errno == errno.ENXIO:          # a FIFO nobody reads (O_WRONLY | O_NONBLOCK)
+                raise LinkRefused(e.errno, f"refusing a file that is not a regular file: {p}") from e
             raise
-        if inside and writing:
+        if inside:
             st = os.fstat(fd)
-            if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1:
+            if not stat.S_ISREG(st.st_mode):         # a FIFO or a device: neither written nor read
+                os.close(fd)
+                raise LinkRefused(errno.EINVAL, f"refusing a file that is not a regular file: {p}")
+            if writing and st.st_nlink != 1:
                 os.close(fd)
                 raise LinkRefused(errno.EMLINK, f"refusing to write a file with another hard link: {p}")
             if trunc:
                 os.ftruncate(fd, 0)
+            if not flags & os.O_NONBLOCK:
+                os.set_blocking(fd, True)
         return fd
     finally:
         os.close(dfd)
+
+
+def replace_in_dir(path, data: str | bytes, mode: int = 0o600) -> None:
+    """write_atomic with the file's own directory as the tree: a fresh temporary name (O_EXCL | O_NOFOLLOW) renamed
+    over the file, in that directory opened without following a link. For modules that wrote "<name>.tmp" by name in
+    a directory the broker can write (R9-5)."""
+    write_atomic(path, data, {Path(path).parent}, mode=mode)
+
+
+@contextlib.contextmanager
+def dir_lock(path):
+    """flock(LOCK_EX) on a lock file in its own directory, opened as open_file opens files below a tree: no link,
+    no FIFO, no hard link (R9-5). Yields the descriptor."""
+    import fcntl
+    fd = open_file(path, os.O_RDWR | os.O_CREAT, 0o600, {Path(path).parent})
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield fd
+    finally:
+        os.close(fd)
 
 
 def fopen(path, how: str, trees, mode: int = 0o600):
@@ -166,5 +195,33 @@ def read_bounded(path, limit: int = READ_MAX) -> bytes:
         if total > limit:
             raise Unreadable(errno.EFBIG, f"larger than {limit} bytes: {path}")
         return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def read_tail(path, limit: int, trees) -> bytes:
+    """The last `limit` bytes of a regular file, cut back to whole lines; opened as open_file opens it (no link,
+    no FIFO, no device, never blocking). For files root only ever needs the end of (its jsonl records): their
+    growth can no longer make root read, or fail to read, the whole file (B-EXHAUST). FileNotFoundError passes."""
+    fd = open_file(path, os.O_RDONLY, 0, trees)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):                 # outside a tree open_file does not check
+            raise Unreadable(errno.EINVAL, f"not a regular file: {path}")
+        os.set_blocking(fd, True)
+        start = max(0, st.st_size - limit)
+        os.lseek(fd, start, os.SEEK_SET)
+        chunks, total = [], 0
+        while total < limit:
+            b = os.read(fd, min(1 << 20, limit - total))
+            if not b:
+                break
+            chunks.append(b)
+            total += len(b)
+        data = b"".join(chunks)
+        if start:                                        # the first line was cut part way: drop it
+            cut = data.find(b"\n")
+            data = data[cut + 1:] if cut >= 0 else b""
+        return data
     finally:
         os.close(fd)

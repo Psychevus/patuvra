@@ -116,14 +116,11 @@ def baseline(p, ctx, svc: dict, gap: int = DEFAULT_SEQUENCE_GAP) -> dict:
         advanced = open_sequence_gap(sess.q, storage, gap)
     finally:
         sess.close()
-    path = baseline_path(ctx, svc["name"])
-    path.parent.mkdir(parents=True, exist_ok=True)
-    tmp = path.with_suffix(".tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump({"ts": p.iso(), "service": svc["name"], "storage": storage, "tables": tables, "rows": rows,
-                   "sequence_gap": gap, "sequences_advanced": advanced}, f)
-    os.replace(tmp, path)
+    # the services tree is the broker's to write: through <name>.tmp, opened with O_TRUNC by name, root overwrote
+    # whatever a planted link named, up to 0.21.0 (R9-5). write_atomic reaches it without links
+    p.write_atomic(baseline_path(ctx, svc["name"]),
+                   json.dumps({"ts": p.iso(), "service": svc["name"], "storage": storage, "tables": tables, "rows": rows,
+                               "sequence_gap": gap, "sequences_advanced": advanced}))
     return {"tables": len(tables), "rows": sum(len(v) for t, v in rows.items() if v and "" not in v),
             "sequence_gap": gap, "sequences_advanced": len(advanced)}
 

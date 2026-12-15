@@ -48,7 +48,10 @@ container counts leave it alone. It starts with `docker compose run --rm --no-de
 - **Timeouts.** A run longer than `timeout` is stopped (SIGTERM, then removed) and recorded as `timeout`.
 - **Releases.** A changed schedule or command is a new release, deployed like any other (blue/green, no downtime).
   A rollback brings back the jobs of the older release with its code. When a deploy retires the release a job is
-  running on, the job is stopped with the release.
+  running on, the job is stopped with the release (after the switch with the rolling strategy, before it with
+  `recreate`; also by teardown and GC). That run is recorded as `interrupted` with a `why`, raises
+  `job.interrupted` (not `job.failed`) and is not run again: what it had done before the stop is not known, so a
+  job that must not run twice is the job's to make idempotent. 0.21.0 recorded such a run as `failed` (R9-3).
 - **Previews never run jobs**, just as they never receive production secrets.
 
 `paas-jobs.timer` runs `pctl jobs tick` every minute. The tick is idempotent per minute and starts each due run as

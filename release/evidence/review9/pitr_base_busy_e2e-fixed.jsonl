@@ -1,0 +1,3 @@
+{"check": "busy_base", "ok": true, "error": null, "base": "20261215T001731Z", "seconds": 12.0, "writer_batches": 12, "writer_errors": 0}
+{"check": "self_contained", "ok": true, "streamed_segments": 14, "rows": 241664, "loaded_before": 196608, "unpack_error": null, "log": null}
+{"check": "restorable", "ok": true, "base": "20261215T001731Z", "rows": 245760, "want": 245760, "seconds": 8.4}

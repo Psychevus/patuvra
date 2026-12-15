@@ -1,0 +1,122 @@
+"""The restore test trusts only the manifest root wrote for a snapshot (R9-2, B-BACKUP). The real-restic half is
+tests/realistic/backup_manifest_e2e.py.
+Run: python3 -m unittest discover -s tests/unit -v"""
+import hashlib
+import importlib.util
+import json
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
+
+ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(ROOT / "pctl"))
+spec = importlib.util.spec_from_file_location("pctl_manifest", ROOT / "pctl" / "pctl.py")
+pctl = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(pctl)
+
+VOL = "/var/lib/docker/volumes/appdata/_data"
+STUBS = {"services": SimpleNamespace(all_services=lambda c: []), "pitr": SimpleNamespace(on=lambda s: False)}
+
+
+def done(stdout=""):
+    return SimpleNamespace(returncode=0, stdout=stdout, stderr="")
+
+
+class Case(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.state = Path(tmp.name) / "state"
+        (self.state / "backup").mkdir(parents=True)
+        self.events = []
+        self.ctx = SimpleNamespace(state=self.state, event=lambda k, **kw: self.events.append((k, kw)))
+
+    def snapshot(self, manifest_bytes: bytes, files: dict, tags=None, paths=(VOL,)):
+        """A fake restic whose newest snapshot restores these files and this manifest."""
+        tags = tags if tags is not None else ["paas", pctl.MANIFEST_TAG + hashlib.sha256(manifest_bytes).hexdigest()]
+        mrel = str(self.state / "backup" / "manifest.json")
+
+        def run(cmd, **kw):
+            if cmd[1] == "snapshots":
+                return done(json.dumps([{"id": "f" * 64, "short_id": "ffffffff", "time": "2026-12-14T03:00:00Z",
+                                         "tags": tags, "paths": [str(self.state), *paths]}]))
+            if cmd[1] == "restore":
+                self.assertEqual(cmd[2], "f" * 64)            # the snapshot that was listed, not "latest" again
+                target = cmd[cmd.index("--target") + 1]
+                for rel, data in {mrel: manifest_bytes, **files}.items():
+                    p = Path(target + rel)
+                    p.parent.mkdir(parents=True, exist_ok=True)
+                    p.write_bytes(data)
+                return done()
+            raise AssertionError(cmd)
+        return run
+
+    def restore_test(self, run):
+        with mock.patch.object(pctl, "backup_env", return_value={}), mock.patch.object(pctl, "run", side_effect=run), \
+             mock.patch.object(pctl, "backup_note"):
+            return pctl.backup_restore_test(self.ctx)
+
+
+class Backup(Case):
+    def test_the_snapshot_carries_the_digest_of_the_manifest_root_wrote(self):
+        seen = []
+
+        def run(cmd, **kw):
+            seen.append(cmd)
+            out = json.dumps({"message_type": "summary", "snapshot_id": "abc"}) if cmd[1] == "backup" else ""
+            return done(out)
+        man = {f"{VOL}/orders.csv": "a" * 64}
+        with mock.patch.object(pctl, "backup_env", return_value={}), \
+             mock.patch.object(pctl, "backup_paths", return_value=[str(self.state), VOL]), \
+             mock.patch.object(pctl, "file_manifest", return_value=man), \
+             mock.patch.object(pctl, "run", side_effect=run), mock.patch.object(pctl, "backup_note"), \
+             mock.patch.dict(sys.modules, STUBS):
+            pctl.backup_run(self.ctx)
+        written = (self.state / "backup" / "manifest.json").read_bytes()
+        backup = next(c for c in seen if c[1] == "backup")
+        self.assertIn(pctl.MANIFEST_TAG + hashlib.sha256(written).hexdigest(), backup)
+
+
+class RestoreTest(Case):
+    def test_the_live_manifest_is_not_used(self):
+        data = b"rows\n"
+        man = json.dumps({f"{VOL}/orders.csv": hashlib.sha256(data).hexdigest()}).encode()
+        (self.state / "backup" / "manifest.json").write_text("{}")            # what a broker leaves behind
+        r = self.restore_test(self.snapshot(man, {f"{VOL}/orders.csv": data}))
+        self.assertEqual((r["ok"], r["checked"], r["manifest_verified"]), (True, 1, True), r)
+
+    def test_a_restored_file_that_differs_fails(self):
+        man = json.dumps({f"{VOL}/orders.csv": hashlib.sha256(b"rows\n").hexdigest()}).encode()
+        r = self.restore_test(self.snapshot(man, {f"{VOL}/orders.csv": b"other\n"}))
+        self.assertEqual((r["ok"], r["mismatched"]), (False, 1), r)
+
+    def test_a_manifest_changed_during_the_backup_is_not_proof(self):
+        man = json.dumps({f"{VOL}/orders.csv": hashlib.sha256(b"x").hexdigest()}).encode()
+        r = self.restore_test(self.snapshot(man, {f"{VOL}/orders.csv": b"x"},
+                                            tags=["paas", pctl.MANIFEST_TAG + "0" * 64]))
+        self.assertFalse(r["ok"])
+        self.assertFalse(r["manifest_verified"])
+        self.assertIn("not the one root wrote", r["why"])
+
+    def test_a_snapshot_without_the_digest_is_not_proof(self):
+        man = json.dumps({f"{VOL}/orders.csv": hashlib.sha256(b"x").hexdigest()}).encode()
+        r = self.restore_test(self.snapshot(man, {f"{VOL}/orders.csv": b"x"}, tags=["paas"]))
+        self.assertEqual((r["ok"], r["checked"]), (False, 0), r)
+        self.assertIn("no manifest digest", r["why"])
+
+    def test_entries_outside_the_snapshots_volumes_are_not_checked(self):
+        for path in ("/etc/hostname", f"{VOL}/../../../../etc/hostname", "relative/file", f"{VOL}x/file"):
+            man = json.dumps({path: "0" * 64}).encode()
+            r = self.restore_test(self.snapshot(man, {}))
+            self.assertEqual((r["ok"], r["checked"], r["manifest_verified"]), (False, 0, False), path)
+
+    def test_an_empty_manifest_of_a_snapshot_without_volumes_is_honest(self):
+        r = self.restore_test(self.snapshot(b"{}", {}, paths=()))
+        self.assertEqual((r["ok"], r["checked"]), (True, 0), r)
+
+
+if __name__ == "__main__":
+    unittest.main()

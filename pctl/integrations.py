@@ -36,6 +36,7 @@ import urllib.request
 from pathlib import Path
 
 from product import PRODUCT   # noqa: E402
+import safefs  # noqa: E402 - pctl's own module (R9-5)
 UA = "paas-integrations"
 P = PRODUCT["name"]
 SECRET_DIR = Path(os.environ.get("PAAS_INTEGRATION_SECRET_DIR", "/etc/paas/integrations"))
@@ -314,10 +315,7 @@ def public_meta(pid: str, cfg: dict) -> dict:
 
 
 def _write(path: Path, data: dict) -> None:
-    tmp = path.with_suffix(".tmp")
-    tmp.write_text(json.dumps(data, indent=1))
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, path)
+    safefs.replace_in_dir(path, json.dumps(data, indent=1))                         # the state tree (R9-5)
 
 
 def _read(path: Path) -> dict:

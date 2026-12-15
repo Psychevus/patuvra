@@ -12,6 +12,7 @@ mapfile -t timers < <(systemctl list-unit-files --no-legend 'paas-*.timer' 2>/de
 ((${#timers[@]} == 0)) || systemctl disable --now "${timers[@]}" 2>/dev/null || true
 systemctl stop 'paas-*.service' 2>/dev/null || true                    # a run in progress (stop matches loaded units)
 systemctl disable --now paas-boot.service 2>/dev/null || true
+systemctl disable paas-registry-fence.service 2>/dev/null || true   # its table stays until reboot (no open registry meanwhile)
 if systemctl is-enabled -q paas-ingress.service 2>/dev/null || systemctl is-active -q paas-ingress.service 2>/dev/null; then
   systemctl disable --now paas-ingress.service 2>/dev/null || true     # direct HTTPS (pctl ingress): close what it opened
   if command -v ufw >/dev/null; then for port in 80 443; do ufw delete allow "$port/tcp" >/dev/null 2>&1 || true; done; fi

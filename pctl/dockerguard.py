@@ -37,6 +37,7 @@ import time
 import tomllib
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlencode, urlsplit, urlunsplit
+import safefs
 
 GUARD_SOCKET = "/run/paas-guard/docker.sock"
 UPSTREAM = "/run/docker.sock"
@@ -884,17 +885,18 @@ def recorder(state_dir: Path):
 
     def record(method, path_, reason):
         with lock:
-            try:
-                data = json.loads(path.read_text())
-            except (OSError, ValueError):
+            try:                                   # the state tree: bounded, no FIFO (R9-5)
+                data = json.loads(safefs.read_bounded(path, 1 << 20))
+                data = data if isinstance(data, dict) else {}
+            except (OSError, ValueError, RecursionError):
                 data = {}
             recent = [r for r in data.get("recent", []) if time.time() - float(r.get("t", 0)) < 7 * 86400][-49:]
             recent.append({"t": time.time(), "method": method, "path": path_[:120], "reason": reason[:300]})
             data = {"refused_total": int(data.get("refused_total", 0)) + 1, "recent": recent}
-            tmp = path.with_suffix(".tmp")
-            tmp.write_text(json.dumps(data))
-            os.chmod(tmp, 0o600)
-            os.replace(tmp, path)
+            try:
+                safefs.replace_in_dir(path, json.dumps(data))
+            except OSError:
+                pass                               # a record lost never stops the guard answering
     return record
 
 

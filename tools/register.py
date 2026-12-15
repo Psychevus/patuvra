@@ -68,6 +68,8 @@ def problems(reg: dict, prev: dict | None = None, root: Path = ROOT) -> list[str
             out.append(f"{iid}: {st} needs a residual (what is missing, or why it is excluded)")
         if st in ("blocked-external", "awaiting-independent") and not (it.get("needs") or it.get("blocking")):
             out.append(f"{iid}: {st} needs to say what it waits for")
+        if st == "open" and not it.get("disposition"):
+            out.append(f"{iid}: open needs a disposition (next, later, or not planned, and why)")
     if prev:
         gone = [i.get("id") for i in prev.get("items") or [] if i.get("id") not in seen]
         for g in gone:
@@ -93,7 +95,8 @@ def render(reg: dict) -> str:
                   "|---|---|---|---|---|---|---|"]
         for it in (i for i in items if i["area"] == area):
             ev = "<br>".join(f"`{e}`" for e in it.get("evidence") or []) or "-"
-            rest = "; ".join(x for x in (it.get("residual"), it.get("needs")) if x) or "-"
+            rest = "; ".join(x for x in (it.get("residual"), it.get("needs"),
+                                         f"disposition: {it['disposition']}" if it.get("disposition") else "") if x) or "-"
             sev = f" ({it['severity']})" if it.get("severity") else ""
             lines.append(f"| {it['id']} | {it['priority']} | {it['title']}{sev} | {it['status']} | {ev} | {rest} | "
                          f"{it.get('blocking') or '-'} |")

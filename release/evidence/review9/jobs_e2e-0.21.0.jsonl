@@ -1,0 +1,13 @@
+{"check": "argv", "ok": true, "output": "a;b|$(id -u)|`x`|> /tmp/p|"}
+{"check": "secret+readonly+caps", "ok": true, "output": "k-123\nro\nCapEff:\t0000000000000000"}
+{"check": "hardening", "ok": true, "healthcheck": {"Test": ["NONE"], "Interval": 5000000000, "StartPeriod": 30000000000, "StartInterval": 1000000000, "Retries": 3}, "readonly": true, "capdrop": ["ALL"], "memory": 100663296, "restart": {"Name": "no", "MaximumRetryCount": 0}, "networks": ["paas.shop.production", "shop-production-97c61cd3d8d6_default"]}
+{"check": "counts", "ok": true, "counted": 1, "all": 2}
+{"check": "overlap", "ok": true, "got": {"ts": "2026-12-14T22:30:18Z", "job": "long", "result": "skipped", "why": "the previous run is still going", "slot": null, "trigger": "manual", "release": "97c61cd3d8d62811cb6b6764217a6b90cbaf91635281f7a1f43c1f84a8396929"}}
+{"check": "output", "ok": true, "seconds": 20.5, "leftover": []}
+{"check": "failure", "ok": true, "exit": 3}
+{"check": "timeout", "ok": true, "seconds": 10.2, "leftover": []}
+{"check": "retire", "ok": false, "job": "failed", "events": ["job.skipped", "job.failed"], "leftover": [], "seconds": 0.7}
+{"check": "tick", "ok": true, "started": ["argv", "inspect"]}
+{"check": "release-step", "ok": true, "output": "k-123ro\na;b|", "left": ""}
+{"check": "release-step-failure", "ok": true, "got": {"ok": false, "exit": 4, "seconds": 0.46, "outcome": "failed", "oom": false, "timed_out": false, "container": "paas-release-shop-production-cb995b8d", "output": "migration 7 failed"}}
+{"summary": "11/12 passed", "failed": ["retire"]}

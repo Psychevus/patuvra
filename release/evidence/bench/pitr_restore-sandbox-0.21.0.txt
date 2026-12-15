@@ -1,0 +1,7 @@
+{"case": "replay", "mib": 64, "seconds": 2.1, "wal_mib": 80.0, "base_mib": 4.1, "rows": 65536, "rows_ok": true}
+{"case": "base", "mib": 64, "seconds": 2.0, "base_mib": 42.1, "rows": 65536, "rows_ok": true}
+{"case": "replay", "mib": 256, "seconds": 4.2, "wal_mib": 368.0, "base_mib": 42.1, "rows": 327680, "rows_ok": true}
+{"case": "base", "mib": 256, "seconds": 6.0, "base_mib": 194.3, "rows": 327680, "rows_ok": true}
+{"case": "replay", "mib": 1024, "seconds": 14.2, "wal_mib": 1456.0, "base_mib": 194.3, "rows": 1376256, "rows_ok": true}
+pitr.PitrError: pitrbench: base backup failed: pg_basebackup: error: backup failed: ERROR:  requested WAL segment 000000010000000000000080 has already been removed
+pg_basebackup: removing data directory "/wal/base/20261215T000302Z"

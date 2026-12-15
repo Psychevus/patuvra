@@ -12,11 +12,27 @@ PKGS=(docker-ce docker-ce-cli docker-ce-rootless-extras containerd.io docker-bui
 OUT=/var/lib/paas/maintenance.json
 pending() { apt-get -s -o Debug::NoLocking=1 install --only-upgrade "${PKGS[@]}" 2>/dev/null | awk '/^Inst /{print $2" "$4}' | tr -d '(' ; }
 record() { python3 -I - "$OUT" "$@" <<'PY'
-import json, os, sys, time
+# /var/lib/paas is the console broker's to write: the old result is read without following a link or blocking on a
+# FIFO, and the new one goes to a fresh name, then a rename. 0.21.0 wrote through "<path>.tmp", so a link there made
+# this weekly root job overwrite any file (R9-4)
+import json, os, stat, sys, tempfile, time
 path, kind, ok, detail = sys.argv[1:5]
-d = json.load(open(path)) if os.path.exists(path) else {}
+d = {}
+try:
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if stat.S_ISREG(st.st_mode) and st.st_size < 1 << 20:
+            d = json.loads(f.read() or b"{}")
+except (OSError, ValueError, RecursionError):
+    d = {}
+d = d if isinstance(d, dict) else {}
 d[kind] = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "ok": ok == "true", "detail": detail}
-tmp = path + ".tmp"; open(tmp, "w").write(json.dumps(d, indent=1)); os.replace(tmp, path)
+fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path), prefix=".maintenance.")
+with os.fdopen(fd, "w") as f:
+    f.write(json.dumps(d, indent=1))
+os.chmod(tmp, 0o644)
+os.replace(tmp, path)
 PY
 }
 case ${1:-status} in
@@ -35,7 +51,11 @@ case ${1:-status} in
     active=$(systemctl list-units 'paas-*.timer' --state=active --plain --no-legend | awk '{print $1}' | xargs)
     echo "docker: $before -> upgrading: $(xargs <<<"$todo")"; [[ -n $active ]] && systemctl stop $active
     # measure what users see during the window: front door + every routed host, 5 requests/s each
-    hosts=$(python3 -I -c 'import json; r=json.load(open("/var/lib/paas/routes.json")); print(" ".join(v["hosts"][0] for v in r.values() if v.get("hosts")))' 2>/dev/null || true)
+    # routes.json is the broker's to write: read without following a link or waiting on a FIFO (R9-4)
+    hosts=$(python3 -I -c 'import json, os, stat, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK); st = os.fstat(fd)
+r = json.loads(os.read(fd, 1 << 20)) if stat.S_ISREG(st.st_mode) and st.st_size < 1 << 20 else {}
+print(" ".join(v["hosts"][0] for v in r.values() if v.get("hosts")))' /var/lib/paas/routes.json 2>/dev/null || true)
     probe_log=$(mktemp); ( end=$((SECONDS + 600)); while [[ ! -e $probe_log.stop ]] && ((SECONDS < end)); do
         for h in "" $hosts; do path=/; [[ -z $h ]] && path=/__paas/health
           curl -s -o /dev/null -m 5 -w "%{http_code} %{time_total}\n" ${h:+-H "Host: $h"} "http://127.0.0.1:8080$path" >> "$probe_log"

@@ -1,0 +1,3 @@
+{"check": "bridge_ubuntu2404", "system": "ubuntu:24.04: python 3.12.3, OpenSSL 3.0.13", "browser_group": "X25519", "pq_only": "handshake_failure", "pq": false}
+{"check": "bridge_ubuntu2604", "system": "ubuntu:26.04: python 3.14.4, OpenSSL 3.5.5", "browser_group": "X25519MLKEM768", "pq_only": "X25519MLKEM768", "pq": true}
+{"check": "caddy_pinned", "system": "caddy v2.11.9 (sha256:003a97808e78)", "browser_group": "X25519MLKEM768", "pq_only": "X25519MLKEM768", "pq": true}

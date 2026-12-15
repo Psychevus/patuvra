@@ -226,6 +226,15 @@ def _hba(svcmod, p, svc: dict) -> None:
 
 
 # ------------------------------------------------------------------------------------------ base backups
+def unpack_base_sh(bdir: str, data: str) -> str:
+    """The shell line that unpacks base backup BDIR into the data directory DATA.
+
+    A base made with "-X stream" (R9-7) keeps the WAL written during it in pg_wal.tar.gz, beside base.tar.gz rather
+    than inside it: unpacked into pg_wal, it makes the base consistent without the archive, as "-X fetch" did."""
+    return (f"tar -xzf {bdir}/base.tar.gz -C {data} && "
+            f"if [ -f {bdir}/pg_wal.tar.gz ]; then tar -xzf {bdir}/pg_wal.tar.gz -C {data}/pg_wal; fi")
+
+
 def base_backup(svcmod, p, ctx, name: str) -> dict:
     svc = svcmod.load(ctx, name)
     if not svc or not on(svc):
@@ -234,8 +243,12 @@ def base_backup(svcmod, p, ctx, name: str) -> dict:
     sid = stamp()
     start_wal = svcmod._exec(p, svc, "SELECT pg_walfile_name(pg_current_wal_lsn());").strip()
     dest = f"{MOUNT}/{BASE_DIR}/{sid}"
+    # R9-7: "-X fetch" (up to 0.21.0) fetched the WAL written during the backup at its end, which PostgreSQL may have
+    # removed by then (no wal_keep_size, no slot): measured, a base backup of 192 MiB failed while the database kept
+    # writing. "-X stream" streams it alongside through a temporary replication slot, which holds it (up to
+    # max_slot_wal_keep_size, 1 GiB, written during the backup). The restore still replays from the archive.
     r = p.run(["docker", "exec", svc["container"], "pg_basebackup", "-h", "/var/run/postgresql", "-U", "postgres",
-               "-D", dest, "-Ft", "-z", "-X", "fetch", "--checkpoint=fast", "--no-password",
+               "-D", dest, "-Ft", "-z", "-X", "stream", "--checkpoint=fast", "--no-password",
                "-l", f"paas {sid}"], check=False, timeout=6 * 3600)
     if r.returncode != 0:
         p.run(["docker", "exec", svc["container"], "rm", "-rf", dest], check=False)
@@ -372,12 +385,13 @@ def restore(svcmod, p, ctx, name: str, to: str, database: str | None = None, rep
     labels = ["--label", "paas.platform=true", "--label", f"paas.service-name={name}", "--label", "paas.pitr=true"]
     p.run(["docker", "volume", "create", *labels, tvol])
     res = {"service": name, "target": iso(target), "base": base["id"], "base_done": base["done"]}
+    bdir = f"{MOUNT}/{BASE_DIR}/{base['id']}"
     try:
         p.run(["docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{tvol}:/d",
                "--entrypoint", "chown", svc["image"], f"{uid}:{uid}", "/d"])
         p.run(["docker", "run", "--rm", "--network", "none", "--user", f"{uid}:{uid}", "--cap-drop", "ALL",
                "-v", f"{tvol}:{data}", "-v", f"{volume(name)}:{MOUNT}:ro", "--entrypoint", "sh", svc["image"], "-c",
-               f"chmod 700 {data} && tar -xzf {MOUNT}/{BASE_DIR}/{base['id']}/base.tar.gz -C {data} && "
+               f"chmod 700 {data} && {unpack_base_sh(bdir, data)} && "
                f"touch {data}/recovery.signal && rm -f {data}/postmaster.pid"], timeout=6 * 3600)
         settings = {**svcmod.pg_settings(svcmod.mb(p, svc["memory"]), svc.get("planner")),
                     "archive_mode": "off", "listen_addresses": "", "restore_command": f"cp {MOUNT}/{ARCHIVE_DIR}/%f %p",

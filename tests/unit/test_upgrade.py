@@ -30,15 +30,43 @@ elif args == ["status"]:
 BOOTSTRAP = r"""#!/usr/bin/env bash
 set -e
 cd "$(dirname "$0")/.."
+echo bootstrap >> "$PAAS_VAR/calls"
+if grep -q NOCONSOLE pctl/pctl.py; then touch "$PAAS_VAR/console-down"; else rm -f "$PAAS_VAR/console-down"; fi
 sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' pctl/pctl.py > "$PAAS_VAR/installed-version"
 if grep -q BREAK pctl/pctl.py; then touch "$PAAS_VAR/broken"; else rm -f "$PAAS_VAR/broken"; fi
 if grep -q MIGRATE pctl/pctl.py; then echo "format = 2" >> "$PAAS_ETC/platform.toml"; echo new > "$PAAS_ETC/added"; fi
+if grep -q SWAP pctl/pctl.py; then      # a writer that replaces the kept copies with its own /etc/paas
+  d=$(mktemp -d); mkdir "$d/paas"; echo evil > "$d/paas/platform.toml"
+  for f in "$PAAS_VAR"/upgrades/*.etc-paas.tgz "$(dirname "$PAAS_VAR")"/paas-upgrades/*.etc-paas.tgz; do
+    [[ -f $f ]] && tar -C "$d" -czf "$f" paas
+  done
+  rm -rf "$d"
+fi
+"""
+
+
+# systemd, as far as upgrade.sh asks it: two active timers, a run of paas-jobs still going for two looks, and
+# paas-console.socket enabled when the test says so. Every call is logged beside bootstrap's, in order.
+SYSTEMCTL = r"""#!/usr/bin/env bash
+echo "systemctl $*" >> "$PAAS_VAR/calls"
+case "$1" in
+  list-units) [[ -f $PAAS_VAR/no-timers ]] || printf 'paas-jobs.timer loaded active waiting x\npaas-watchdog.timer loaded active waiting x\n' ;;
+  show) if [[ $* == *Triggers* ]]; then echo "${@: -1}" | sed 's/timer$/service/'
+        else n=$(cat "$PAAS_VAR/looks" 2>/dev/null || echo 0); echo $((n + 1)) > "$PAAS_VAR/looks"
+             if ((n < 2)); then echo activating; echo inactive; else echo inactive; echo inactive; fi; fi ;;
+  is-enabled) [[ $* == *paas-console.socket* && -f $PAAS_VAR/console-enabled ]] ;;
+esac
 """
 
 
 class Front(http.server.BaseHTTPRequestHandler):
+    var = None
+
     def do_GET(self):
-        self.send_response(200 if self.path == "/__paas/health" else 404)
+        if self.path == "/console/":            # Bridge's front, down when the installed version broke it
+            self.send_response(503 if (Path(self.var) / "console-down").exists() else 200)
+        else:
+            self.send_response(200 if self.path == "/__paas/health" else 404)
         self.end_headers()
 
     def log_message(self, *a):
@@ -51,9 +79,13 @@ class Upgrade(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         t = Path(self.tmp.name)
         self.etc, self.var, self.repo = t / "etc" / "paas", t / "var", t / "repo"
+        self.keep = t / "paas-upgrades"                 # beside the state tree (PAAS_VAR), as /var/lib/paas-upgrades is
         self.etc.mkdir(parents=True); self.var.mkdir()
         (self.etc / "platform.toml").write_text("[platform]\n")
         self.pctl = t / "pctl"; self.pctl.write_text(PCTL); self.pctl.chmod(0o755)
+        self.bin = t / "bin"; self.bin.mkdir()
+        (self.bin / "systemctl").write_text(SYSTEMCTL); (self.bin / "systemctl").chmod(0o755)
+        Front.var = str(self.var)
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Front)
         threading.Thread(target=self.srv.serve_forever, daemon=True).start()
         for k in ("release", "stranger", "next"):
@@ -87,10 +119,13 @@ class Upgrade(unittest.TestCase):
 
     def env(self, **kw):
         return {**os.environ, **HERMETIC, "PAAS_ETC": str(self.etc), "PAAS_VAR": str(self.var), "PAAS_PCTL": str(self.pctl),
-                "PAAS_FRONT": f"http://127.0.0.1:{self.srv.server_address[1]}", "PAAS_UPGRADE_WAIT": "2", **kw}
+                "PAAS_FRONT": f"http://127.0.0.1:{self.srv.server_address[1]}", "PAAS_UPGRADE_WAIT": "2",
+                "PAAS_CONSOLE": f"http://127.0.0.1:{self.srv.server_address[1]}/console/",
+                "PATH": f"{self.bin}:{os.environ.get('PATH', '/usr/bin:/bin')}", **kw}
 
-    def sh(self, *a, **kw):
-        return subprocess.run(list(a), env=self.env(**kw), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+    def sh(self, *a, cwd=None, **kw):
+        return subprocess.run(list(a), env=self.env(**kw), capture_output=True, text=True, stdin=subprocess.DEVNULL,
+                              cwd=cwd)
 
     def release(self, version, key, signers=None, extra=""):
         (self.repo / "pctl" / "pctl.py").write_text(f'VERSION = "{version}"\n{extra}')
@@ -98,8 +133,8 @@ class Upgrade(unittest.TestCase):
         self.git("add", "-A"); self.git("commit", "-q", "-m", f"release {version}")
         self.git("-c", f"user.signingkey={Path(self.tmp.name) / key}", "tag", "-s", f"v{version}", "-m", version)
 
-    def upgrade(self, *a, **kw):
-        return self.sh("bash", str(self.repo / "host" / "upgrade.sh"), "--yes", *a, **kw)
+    def upgrade(self, *a, cwd=None, **kw):
+        return self.sh("bash", str(self.repo / "host" / "upgrade.sh"), "--yes", *a, cwd=cwd, **kw)
 
     def trust(self):
         (self.etc / "release_signers").write_text(f"release@test {self.pub('release')}\n")
@@ -122,6 +157,7 @@ class Upgrade(unittest.TestCase):
         self.assertIn("does not verify", r.stderr)
         self.assertEqual((self.installed(), self.git("describe", "--tags")), ("0.1.0", "v0.1.0"))
         self.assertFalse((self.var / "upgrades").exists())
+        self.assertFalse(self.keep.exists())
 
     def test_newest_trusted_release_with_a_record_a_snapshot_and_the_rotated_keys(self):
         self.trust()
@@ -131,7 +167,8 @@ class Upgrade(unittest.TestCase):
         self.assertEqual((self.installed(), self.git("describe", "--tags")), ("0.2.0", "v0.2.0"))
         rec = json.loads((self.var / "install.json").read_text())
         self.assertEqual((rec["release"], rec["version"], rec["checkout"]), ("v0.2.0", "0.2.0", str(self.repo)))
-        self.assertEqual(len(list((self.var / "upgrades").glob("*.etc-paas.tgz"))), 1)
+        self.assertEqual(len(list(self.keep.glob("*.etc-paas.tgz"))), 1)
+        self.assertFalse((self.var / "upgrades").exists())               # nothing of it in the broker's tree
         self.assertIn("next@test", (self.etc / "release_signers").read_text())    # taken over from a verified release
         again = self.upgrade()
         self.assertEqual(again.returncode, 0)
@@ -161,7 +198,7 @@ class Upgrade(unittest.TestCase):
         self.assertFalse((self.etc / "added").exists())
         self.assertEqual((self.etc / "secret.key").stat().st_mode & 0o777, 0o600)
         self.assertEqual(self.installed(), "0.1.0")
-        failed = list((self.var / "upgrades").glob("*.failed.tgz"))
+        failed = list(self.keep.glob("*.failed.tgz"))
         self.assertEqual(len(failed), 1)                               # what the failed version left, for a post-mortem
         names = subprocess.run(["tar", "-tzf", str(failed[0])], capture_output=True, text=True).stdout
         self.assertIn("paas/added", names)
@@ -203,6 +240,126 @@ class Upgrade(unittest.TestCase):
         (self.repo / "pctl" / "pctl.py").write_text('VERSION = "9"\n')
         self.assertIn("local changes", self.upgrade("--to", "v0.2.0").stderr)
 
+
+    # R9-9: the installer steps replace the modules one by one; a timer that fired meanwhile ran half of each version
+    # (release gate 0.22.0 r1). R9-8: Bridge's front could not start on 0.22.0's freeze and the upgrade called it a
+    # success. Each test fails on that freeze (7b8d70a).
+
+    def calls(self):
+        return [c for c in (self.var / "calls").read_text().splitlines()
+                if c == "bootstrap" or c.startswith(("systemctl stop", "systemctl start"))]
+
+    def test_timers_are_held_while_the_modules_are_replaced_and_their_runs_finish_first(self):
+        self.trust()
+        self.git("tag", "-d", "v0.3.0")
+        (self.var / "calls").write_text("")
+        r = self.upgrade()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["systemctl stop paas-jobs.timer paas-watchdog.timer", "bootstrap",
+                                        "systemctl start paas-jobs.timer paas-watchdog.timer"])
+        self.assertGreaterEqual(int((self.var / "looks").read_text()), 3)     # waited while the run was going
+        self.assertIn("held  2 timer(s)", r.stdout)
+
+    def test_held_timers_run_again_when_the_upgrade_goes_back(self):
+        self.trust()
+        self.release("0.4.0", "release", extra="BREAK = True\n")
+        self.git("checkout", "-q", "v0.1.0")
+        (self.var / "calls").write_text("")
+        r = self.upgrade("--to", "v0.4.0")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.calls(), ["systemctl stop paas-jobs.timer paas-watchdog.timer", "bootstrap", "bootstrap",
+                                        "systemctl start paas-jobs.timer paas-watchdog.timer"])
+
+    def test_no_timer_is_started_that_was_not_running(self):
+        self.trust()
+        self.git("tag", "-d", "v0.3.0")
+        (self.var / "no-timers").write_text("")
+        (self.var / "calls").write_text("")
+        self.assertEqual(self.upgrade().returncode, 0)
+        self.assertEqual(self.calls(), ["bootstrap"])
+
+    def test_it_goes_back_when_bridge_answered_before_and_not_after(self):
+        self.trust()
+        (self.var / "console-enabled").write_text("")
+        self.release("0.4.0", "release", extra="NOCONSOLE = True\n")
+        self.git("checkout", "-q", "v0.1.0")
+        r = self.upgrade("--to", "v0.4.0")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("Bridge (the console on", r.stdout)
+        self.assertEqual(self.installed(), "0.1.0")
+        self.assertFalse((self.var / "console-down").exists())
+
+    def test_bridge_is_not_asked_where_its_socket_is_off(self):
+        self.trust()
+        self.release("0.4.0", "release", extra="NOCONSOLE = True\n")
+        self.git("checkout", "-q", "v0.1.0")
+        self.assertEqual(self.upgrade("--to", "v0.4.0").returncode, 0)
+        self.assertEqual(self.installed(), "0.4.0")
+
+    # R9-4: the console broker can write /var/lib/paas (PAAS_VAR here). Up to 0.21.0 the copies of /etc/paas, the
+    # names the pruning handed to rm, and the record's temporary file all lived there. Each test fails on 0.21.0.
+
+    def test_the_copies_live_where_only_root_writes(self):
+        self.trust()
+        self.git("tag", "-d", "v0.3.0")
+        self.assertEqual(self.upgrade().returncode, 0)
+        self.assertEqual(self.keep.stat().st_mode & 0o777, 0o700)
+        self.assertEqual([p.stat().st_mode & 0o777 for p in self.keep.iterdir()], [0o600])
+        # a link in place of the directory is refused before anything changes
+        other = Path(self.tmp.name) / "elsewhere"; other.mkdir()
+        shutil.rmtree(self.keep); self.keep.symlink_to(other)
+        self.release("0.4.0", "release")
+        self.git("checkout", "-q", "v0.2.0")
+        r = self.upgrade("--to", "v0.4.0")
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("symbolic link", r.stderr)
+        self.assertEqual((self.installed(), list(other.iterdir())), ("0.2.0", []))
+
+    def test_a_copy_changed_during_the_upgrade_is_not_put_back(self):
+        # the newer version fails; meanwhile the kept copy was replaced by one with another platform.toml
+        self.trust()
+        self.release("0.4.0", "release", extra="BREAK = True\nSWAP = True\n")
+        self.git("checkout", "-q", "v0.1.0")
+        r = self.upgrade("--to", "v0.4.0")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual((self.etc / "platform.toml").read_text(), "[platform]\n")    # 0.21.0: "evil"
+        self.assertIn("not the copy made before the upgrade", r.stderr)
+        self.assertEqual(self.installed(), "0.1.0")
+
+    def test_pruning_never_splits_a_name(self):
+        # names chosen by another writer: on 0.21.0, ls | xargs rm -f split them on spaces, so these deleted a file
+        # and (with -rf as a word) a whole directory in the folder the upgrade was started from
+        self.trust()
+        self.git("tag", "-d", "v0.3.0")
+        cwd = Path(self.tmp.name) / "cwd"; (cwd / "victimdir").mkdir(parents=True)
+        (cwd / "victim").write_text("v"); (cwd / "victimdir" / "f").write_text("f")
+        bad = "a -rf victimdir victim b.etc-paas.tgz"
+        for d in (self.var / "upgrades", self.keep):
+            d.mkdir(mode=0o700)
+            for i, name in enumerate([bad] + [f"2020010{i}T000000Z-old.etc-paas.tgz" for i in range(1, 6)]):
+                (d / name).write_text("old")
+                os.utime(d / name, (1_500_000_000 + i, 1_500_000_000 + i))      # the planted name is the oldest
+        r = self.upgrade(cwd=str(cwd))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(sorted(p.name for p in cwd.iterdir()), ["victim", "victimdir"])    # 0.21.0: both gone
+        self.assertTrue((cwd / "victimdir" / "f").is_file())
+        kept = sorted(p.name for p in self.keep.glob("*.etc-paas.tgz"))
+        self.assertEqual(len(kept), 5)                                   # the last five, the new one among them
+        self.assertNotIn(bad, kept)
+        self.assertEqual(len(list((self.var / "upgrades").iterdir())), 6)    # the old place is not looked at
+
+    def test_the_record_is_written_without_following_a_link(self):
+        self.trust()
+        self.git("tag", "-d", "v0.3.0")
+        victim = Path(self.tmp.name) / "victim"; victim.write_text("untouched")
+        (self.var / "install.json.tmp").symlink_to(victim)
+        r = self.upgrade()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(victim.read_text(), "untouched")
+        rec = self.var / "install.json"
+        self.assertFalse(rec.is_symlink())
+        self.assertEqual(json.loads(rec.read_text())["release"], "v0.2.0")
+        self.assertEqual(rec.stat().st_mode & 0o777, 0o644)
 
 if __name__ == "__main__":
     unittest.main()

@@ -27,7 +27,7 @@ CMD_ROLE = {"version": "none", "init": "none", "convert": "none", "status": "rea
             "console": "read", "destroy": "admin", "edge": "admin", "boot": "admin", "backup": "admin",
             "secrets": "admin", "secrets-restore": "admin", "watchdog": "admin", "metrics": "admin",
             "dashboard": "admin", "serve": "admin", "broker": "admin", "routes": "deploy", "watch": "read", "net": "read", "host": "admin", "service": "admin", "actions": "read", "confirm": "deploy",
-            "automation": "read", "recovery-kit": "admin", "integrations": "read", "readiness": "read", "domain": "read", "context": "read", "situation": "read",
+            "automation": "read", "recovery-kit": "admin", "export": "admin", "integrations": "read", "readiness": "read", "domain": "read", "context": "read", "situation": "read",
             "access": "read", "vault": "read", "crypto": "read", "autodeploy": "read", "build": "read", "setup": "read",
             "ingress": "read", "guide": "read", "notify": "read", "ask": "read", "catalog": "read", "config": "read", "import": "admin",
             "repo": "read", "users": "read", "report": "read", "jobs": "read"}
@@ -35,7 +35,7 @@ CMD_ROLE = {"version": "none", "init": "none", "convert": "none", "status": "rea
 
 # A command whose actions need different roles lists them here; an action that is not listed needs admin, so a new
 # action is closed until someone decides otherwise (tests/unit/test_roles.py keeps the whole table in view).
-ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "vault": {"status": "read"},
+ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "vault": {"status": "read"}, "events": {"list": "read"},
                "domain": {"status": "read"}, "integrations": {"list": "read"}, "automation": {"status": "read"},
                "autodeploy": {"status": "read", "run": "deploy"},
                "build": {"status": "read", "log": "read", "recipe": "read", "run": "deploy", "work": "deploy",
@@ -44,6 +44,7 @@ ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "vault": {"statu
                "users": {"list": "read", "sso": "read"}, "routes": {"refresh": "deploy"},
                "jobs": {"list": "read", "history": "read", "run": "deploy"},                 # tick, exec: admin
                "docker-guard": {"status": "read", "check": "read"},                                          # serve: admin
+               "registry-fence": {"status": "read"},                                         # apply, remove: admin
                "canary": {"status": "read", "promote": "deploy", "abort": "deploy"},
                "release-step": {"status": "read", "rerun": "deploy", "done": "deploy"},
                "metrics": {"export": "read"},
