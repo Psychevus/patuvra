@@ -1,0 +1,4 @@
+23679 states, 42695 transitions, depth 6, witnesses: True, attacker: True
+VIOLATION I1: deploy->run:crash_running -> tamper:delete -> person -> finish:0 -> deploy->run:ok -> I1: ran again after its effect happened (a person asked for it to run again)
+VIOLATION I2: deploy->run:crash_running -> tamper:delete -> person -> finish:137 -> deploy->run:ok -> I2: ran again after it was cut off, before a person decided (a person asked for it to run again)
+rc=1

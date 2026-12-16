@@ -8,6 +8,7 @@ import shutil
 import sqlite3
 import time
 from pathlib import Path
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 RANGES = {"1h": (3600, 60), "6h": (6 * 3600, 300), "24h": (86400, 900), "7d": (7 * 86400, 3600),
           "30d": (30 * 86400, 4 * 3600)}
@@ -17,7 +18,7 @@ GAUGES = {"host": ("mem_used", "disk_used", "load1"), "app": ("mem",)}
 def host_cpu() -> tuple[int, int] | None:
     """(busy, total) jiffies since boot, from /proc/stat. Idle and I/O wait are not busy."""
     try:
-        f = [int(x) for x in Path("/proc/stat").read_text().splitlines()[0].split()[1:9]]
+        f = [int(x) for x in safefs.read_text(Path("/proc/stat")).splitlines()[0].split()[1:9]]
     except (OSError, ValueError, IndexError):
         return None
     total = sum(f)
@@ -84,7 +85,7 @@ def series(db: Path, scope: str, rng: str, now: float | None = None) -> dict:
 def host_limits() -> dict:
     mem = 0
     try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
+        for line in safefs.read_text(Path("/proc/meminfo")).splitlines():
             if line.startswith("MemTotal:"):
                 mem = int(line.split()[1]) * 1024
     except OSError:

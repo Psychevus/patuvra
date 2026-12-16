@@ -1,0 +1,7 @@
+The tree of 1bbda98 (R10-6 fixed, R10-7 not). tools/model/deploy_model.py of the commit that adds this file, rendered from its --json output.
+
+$ python3 tools/model/deploy_model.py --json --tree <1bbda98 tree>
+14695 runs, nested cut-offs: True
+VIOLATION I1: the edge answers 502 labelled aaaa from no container, active.json names aaaa (134 runs), first: strategy=rolling -> N=good -> cut off before effect 1 (write state/apps/shop/production/deploy.json) -> power -> proxy fails-once, restore-failed -> boot -> watchdog x2
+VIOLATION I1: the edge answers 502 labelled bbbb from no container, active.json names bbbb (16 runs), first: strategy=rolling -> N=good -> cut off before effect 13 (write state/apps/shop/production/deploy.json) -> power -> proxy fails-once, restore-failed -> boot -> watchdog x2
+exit 1

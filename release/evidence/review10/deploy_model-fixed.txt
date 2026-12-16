@@ -1,0 +1,6 @@
+tools/model/deploy_model.py of the commit that adds this file, rendered from its --json output.
+
+$ python3 tools/model/deploy_model.py --json  (this commit's tree)
+18363 runs, nested cut-offs: True
+I1, I2 and I3 hold in every explored run
+exit 0

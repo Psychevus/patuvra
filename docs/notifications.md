@@ -35,7 +35,8 @@ the same proxy.
 
 Failures and waits: `deploy.failed`, `rollback.auto`, `watchdog.giveup`, `backup.failed`, `vault.failed`,
 `audit.violation`, `external.down`, `autodeploy.failed`, `autodeploy.ci_failed`, `autodeploy.build_failed`,
-`preview.build_failed`, `deploy.awaiting_approval`, `autodeploy.awaiting_approval`, `upgrade.rolled_back`.
+`preview.build_failed`, `deploy.awaiting_approval`, `autodeploy.awaiting_approval`, `upgrade.rolled_back`,
+`boot.edge_failed` (the apps were started anyway and boot runs again in a minute).
 Good news you asked for by connecting a repository: `autodeploy.deployed`, `preview.deployed`.
 
 Serious problems the platform finds itself: `doctor.finding` and `doctor.resolved`. The hourly security audit

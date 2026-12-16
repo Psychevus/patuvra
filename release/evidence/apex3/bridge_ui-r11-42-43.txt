@@ -1,0 +1,29 @@
+# node tests/browser/ui_regressions.js TREE axe-core-4.10.2 (the gate's axe), demo fixtures, Chromium of Playwright; 2026-12-16T07:52:10Z
+## 13415b9 (round-4 tree)
+overview transfer: / 1011, /app.css 28244, /flows.js 2686, /app.js 72123, /bridge-sans.woff2 23652 = 127716 bytes (budget 120000)
+streams at each change: 0 4 0 4 0 4 0 4 0 4 | empty again after drawn: 4
+overview axe: none
+g a -> #/activity 
+g d -> #/doctor 
+g p -> #/platform 
+jobs: Reconcile, Watchdog, Metrics, Backup, Security audit, Maintenance window, Vault copy, Automatic deploys
+#/deployments: h1 "Deployments", 465 characters
+#/activity: h1 "Activity", 5165 characters
+#/doctor: h1 "Doctor", 1384 characters
+#/access: h1 "Access", 1658 characters
+#/authorize: h1 "Connect an AI client", 277 characters
+page errors: none
+## fixed
+overview transfer: / 1011, /app.css 28244, /flows.js 2686, /app.js 60515, /bridge-sans.woff2 23652 = 116108 bytes (budget 120000)
+streams at each change: 0 4 | empty again after drawn: 0
+overview axe: none
+g a -> #/activity 
+g d -> #/doctor 
+g p -> #/platform 
+jobs: Reconcile, Watchdog, Metrics, Backup, Security audit, Maintenance window, Vault copy, Automatic deploys
+#/deployments: h1 "Deployments", 465 characters
+#/activity: h1 "Activity", 5165 characters
+#/doctor: h1 "Doctor", 1384 characters
+#/access: h1 "Access", 1658 characters
+#/authorize: h1 "Connect an AI client", 277 characters
+page errors: none

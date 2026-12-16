@@ -571,6 +571,17 @@ class Intake:
 
 
 # --------------------------------------------------------------------------------------------- HTTP
+class _Body:
+    """The request body as upload reads it; marks it read on the first read."""
+
+    def __init__(self, h):
+        self.h = h
+
+    def read(self, n: int) -> bytes:
+        self.h.body_read = True
+        return self.h.rfile.read(n)
+
+
 def _handler(intake: Intake, touch, log):
     gate = threading.BoundedSemaphore(INFLIGHT_MAX)
 
@@ -612,7 +623,7 @@ def _handler(intake: Intake, touch, log):
 
         def _do(self, method: str) -> None:
             t0, code, who, sent, length = time.time(), 500, {}, 0, 0
-            self.body_read = False
+            self.body_read, drain = False, DRAIN_MAX
             if not gate.acquire(blocking=False):
                 self.close_connection = True
                 return self._send(503, {"error": "busy; try again shortly"})
@@ -634,6 +645,8 @@ def _handler(intake: Intake, touch, log):
                     code = 200
                     return self._send(200, {"ok": True, "service": "intake", "part_max": PART_MAX})
                 claims, app, entry = intake.identify(self.headers.get("Authorization"))
+                drain = PART_MAX    # a signed-in uploader's refused part (a wrong offset after a dropped connection)
+                #                     is read too: its answer tells the client where to carry on
                 who = {"repo": claims.get("repository"), "sha": str(claims.get("sha"))[:12], "app": app,
                        "run": claims.get("run_id")}
                 m = re.fullmatch(r"/sessions/([0-9a-f]{32})/blobs/(sha256:[0-9a-f]{64})", path)
@@ -646,8 +659,9 @@ def _handler(intake: Intake, touch, log):
                         raise Refused(400, "offset must be a number") from e
                     if length > PART_MAX:
                         raise Refused(413, f"parts are at most {PART_MAX} bytes")
-                    self.body_read = True
-                    out = intake.upload(claims, app, m.group(1), m.group(2), offset, self.rfile, length)
+                    # the body counts as read once upload starts reading it: a refusal before that (wrong offset,
+                    # unknown blob) still has it to read
+                    out = intake.upload(claims, app, m.group(1), m.group(2), offset, _Body(self), length)
                     sent = length
                 elif method == "POST" and (m2 := re.fullmatch(r"/sessions/([0-9a-f]{32})/commit", path)):
                     out = intake.commit(claims, app, m2.group(1), entry["token"])
@@ -669,13 +683,16 @@ def _handler(intake: Intake, touch, log):
             except Refused as e:
                 code = e.code
                 self.close_connection = True              # an unread body must never be parsed as a request
-                if not self.body_read and 0 < length <= DRAIN_MAX:
-                    # read a small unread body before answering: closing with it unread makes the client's send
-                    # fail (EPIPE/RST) before it sees why it was refused
+                if not self.body_read and 0 < length <= drain:
+                    # read an unread body before answering: closing with it unread makes the client's send fail
+                    # (EPIPE/RST) before it sees why it was refused
                     with contextlib.suppress(OSError, ValueError):
-                        self.connection.settimeout(5)     # an unauthenticated client gets seconds, not minutes
-                        self.rfile.read(length)
-                self._send(code, {"error": str(e), **e.extra})
+                        self.connection.settimeout(5 if drain == DRAIN_MAX else 60)   # unauthenticated: seconds
+                        left = length
+                        while left and (chunk := self.rfile.read(min(1024 * 1024, left))):
+                            left -= len(chunk)
+                with contextlib.suppress(OSError):        # a client that went away (a dropped upload) gets no answer
+                    self._send(code, {"error": str(e), **e.extra})
             except Exception as e:  # noqa: BLE001 - logged; the client sees a generic error
                 code = 500
                 log({"msg": "intake error", "error": f"{type(e).__name__}: {str(e)[:300]}"})
@@ -805,11 +822,16 @@ def write_feed(feed: Path, apps: dict, audience: str, statuses: dict[str, dict] 
             os.chmod(p, 0o2750 if p.is_dir() else 0o640)    # setgid: new files keep the intake's group
 
 
-if __name__ == "__main__":            # python3 -I intake.py serve [--idle S] [--unix PATH]
+def main(argv: list[str] | None = None) -> int:
+    """paas-intake serve [--idle S] [--unix PATH] (pctl/entry.py)."""
     import argparse
     ap = argparse.ArgumentParser(prog="paas-intake")
     ap.add_argument("cmd", choices=["serve"])
     ap.add_argument("--idle", type=int, default=900)
     ap.add_argument("--unix")
-    a = ap.parse_args()
-    sys.exit(serve(idle=a.idle, unix=a.unix))
+    a = ap.parse_args(argv)
+    return serve(idle=a.idle, unix=a.unix)
+
+
+if __name__ == "__main__":            # a checkout: python3 -I pctl/intake.py serve ... (installed: pctl/entry.py)
+    sys.exit(main())

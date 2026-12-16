@@ -27,8 +27,11 @@ def install_record() -> str:
 
 
 def bootstrap_modes() -> str:
+    """bootstrap's loop over the proxy's traverse-only directories, with the dir_mode function it calls (R11-21)."""
     s = (ROOT / "host" / "bootstrap.sh").read_text()
-    return re.search(r"\nfor d in /var/lib/paas /var/lib/paas/caddy; do.*?\ndone\n", s, re.S).group(0)
+    fn = re.search(r"\ndir_mode\(\) \{\n.*?\n\}\n", s, re.S)
+    loop = re.search(r"\nfor d in /var/lib/paas /var/lib/paas/caddy; do.*?\ndone\n", s, re.S).group(0)
+    return (fn.group(0) if fn else "") + loop
 
 
 def snippet(script: str, var: str) -> str:

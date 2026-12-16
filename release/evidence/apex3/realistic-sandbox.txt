@@ -1,0 +1,91 @@
+# The install test's realistic steps (poc/install-test-guest.sh: run_gate.py --needs host, then --one for each test of
+# run_gate.py --list host), run in the test sandbox on 2026-12-15 between 18:18 and 18:25 UTC, on the tree this file
+# was committed with (tools/release/evidence.py digest, which leaves release/evidence/ out: d409ac1508638bd2780b751094d8624102abded5f03a2b5c3e25ae16acaaec74).
+#
+# What the sandbox is: a container, not a VM. Docker 29.9.3 started with /etc/docker/daemon.json =
+# host/files/docker-daemon.json (userns-remap default, icc off, no-new-privileges, live-restore, ip 127.0.0.1, the
+# address pools) except log-driver json-file (no journald driver here); cgroup v1 with cgroupfs; no systemd, a
+# systemd-journald started on its own for the two journal tests; restic 0.16.4 (Ubuntu's; the installer's is upstream);
+# age v1.4.0 first on PATH (the installer puts 1.3.2 in /usr/local/bin); PowerShell 7.7.1; nftables v1.0.9.
+# For registry_fence_e2e.py's before/after commands a paas-registry container was started the way pctl setup --apply
+# starts it (same image digest, through mirror.gcr.io) and fenced with this tree's pctl (pctl registry-fence apply).
+#
+# What this does not show: real systemd units, cgroup v2, the journald log driver, the platform installed around the
+# tests (the VM gate's install test is that), and the 4 tests placed on the acceptance VM (not run here). It is not
+# release evidence: V-REALISTIC-GATE is verified only when the VM gate seals them.
+#
+# Two runs before this one found R11-5 (backup_manifest_e2e.py: 3 of 5 failed in the harness, see
+# backup_manifest_stale-8b34cea.txt) and that jobs_e2e.py needs pctl to see the daemon's userns-remap, as it does on an
+# installed host (/etc/docker/daemon.json; the first run had the config elsewhere: 10 of 12 there, a test setup error).
+
+## the step lines
+needs exit 0
+ok     1  realistic: apex_boundary_e2e.py (4s)
+ok     2  realistic: applied_floor_probe.py (0s)
+ok     3  realistic: audit_journal_e2e.py (5s)
+ok     4  realistic: backup_manifest_e2e.py (29s)
+ok     5  realistic: backup_plant_e2e.py (23s)
+ok     6  realistic: broker_tamper_e2e.py (4s)
+ok     7  realistic: build_tree_links_probe.py (1s)
+ok     8  realistic: canary_e2e.py (12s)
+ok     9  realistic: clone_e2e.py (4s)
+ok    10  realistic: docker_guard_e2e.py (8s)
+ok    11  realistic: export_e2e.py (18s)
+ok    12  realistic: git_trust_e2e.py (0s)
+ok    13  realistic: jobs_e2e.py (37s)
+ok    14  realistic: ledger_witness_e2e.py (9s)
+ok    15  realistic: pitr_base_busy_e2e.py (74s)
+ok    16  realistic: pitr_e2e.py (42s)
+ok    17  realistic: pq_tls_e2e.py (29s)
+ok    18  realistic: registry_fence_e2e.py (13s)
+ok    19  realistic: replicas_e2e.py (23s)
+ok    20  realistic: vault_plant_e2e.py (17s)
+ok    21  realistic: vault_ps1_signer.py (7s)
+finished
+
+## run_gate.py --summary
+ok     apex_boundary_e2e.py           4 checks     4.7s
+ok     applied_floor_probe.py         1 checks     0.2s
+ok     audit_journal_e2e.py           4 checks     4.9s
+ok     backup_manifest_e2e.py         5 checks    28.3s
+ok     backup_plant_e2e.py            4 checks    23.7s
+ok     broker_tamper_e2e.py           3 checks     4.0s
+ok     build_tree_links_probe.py      1 checks     0.1s
+ok     canary_e2e.py                  9 checks    12.1s
+ok     clone_e2e.py                   6 checks     4.1s
+ok     docker_guard_e2e.py           32 checks     8.1s
+ok     export_e2e.py                  6 checks    17.7s
+ok     git_trust_e2e.py               4 checks     0.4s
+ok     jobs_e2e.py                   12 checks    37.0s
+ok     ledger_witness_e2e.py          8 checks     8.7s
+ok     pitr_base_busy_e2e.py          3 checks    73.4s
+ok     pitr_e2e.py                   11 checks    42.2s
+ok     pq_tls_e2e.py                  0 checks    29.0s
+ok     registry_fence_e2e.py          9 checks    12.9s
+ok     replicas_e2e.py                7 checks    23.4s
+ok     vault_plant_e2e.py             3 checks    16.6s
+ok     vault_ps1_signer.py            3 checks     6.6s
+21 of 21 realistic tests passed
+
+## realistic.jsonl
+{"test": "apex_boundary_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 5, "checks": 4, "failed": [], "skipped": [], "why": null, "seconds": 4.7, "ts": "2026-12-15T18:18:21Z"}
+{"test": "applied_floor_probe.py", "where": "host", "ok": true, "rc": 0, "lines": 1, "checks": 1, "failed": [], "skipped": [], "why": null, "seconds": 0.2, "ts": "2026-12-15T18:18:21Z"}
+{"test": "audit_journal_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 7, "checks": 4, "failed": [], "skipped": [], "why": null, "seconds": 4.9, "ts": "2026-12-15T18:18:26Z"}
+{"test": "backup_manifest_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 7, "checks": 5, "failed": [], "skipped": [], "why": null, "seconds": 28.3, "ts": "2026-12-15T18:18:55Z"}
+{"test": "backup_plant_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 6, "checks": 4, "failed": [], "skipped": [], "why": null, "seconds": 23.7, "ts": "2026-12-15T18:19:18Z"}
+{"test": "broker_tamper_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 4, "checks": 3, "failed": [], "skipped": [], "why": null, "seconds": 4.0, "ts": "2026-12-15T18:19:22Z"}
+{"test": "build_tree_links_probe.py", "where": "host", "ok": true, "rc": 0, "lines": 1, "checks": 1, "failed": [], "skipped": [], "why": null, "seconds": 0.1, "ts": "2026-12-15T18:19:23Z"}
+{"test": "canary_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 9, "checks": 9, "failed": [], "skipped": [], "why": null, "seconds": 12.1, "ts": "2026-12-15T18:19:35Z"}
+{"test": "clone_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 7, "checks": 6, "failed": [], "skipped": [], "why": null, "seconds": 4.1, "ts": "2026-12-15T18:19:39Z"}
+{"test": "docker_guard_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 32, "checks": 32, "failed": [], "skipped": [], "why": null, "seconds": 8.1, "ts": "2026-12-15T18:19:47Z"}
+{"test": "export_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 6, "checks": 6, "failed": [], "skipped": [], "why": null, "seconds": 17.7, "ts": "2026-12-15T18:20:05Z"}
+{"test": "git_trust_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 5, "checks": 4, "failed": [], "skipped": [], "why": null, "seconds": 0.4, "ts": "2026-12-15T18:20:05Z"}
+{"test": "jobs_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 13, "checks": 12, "failed": [], "skipped": [], "why": null, "seconds": 37.0, "ts": "2026-12-15T18:20:42Z"}
+{"test": "ledger_witness_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 9, "checks": 8, "failed": [], "skipped": [], "why": null, "seconds": 8.7, "ts": "2026-12-15T18:20:51Z"}
+{"test": "pitr_base_busy_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 3, "checks": 3, "failed": [], "skipped": [], "why": null, "seconds": 73.4, "ts": "2026-12-15T18:22:05Z"}
+{"test": "pitr_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 12, "checks": 11, "failed": [], "skipped": [], "why": null, "seconds": 42.2, "ts": "2026-12-15T18:22:47Z"}
+{"test": "pq_tls_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 3, "checks": 0, "failed": [], "skipped": [], "why": null, "seconds": 29.0, "ts": "2026-12-15T18:23:16Z"}
+{"test": "registry_fence_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 13, "checks": 9, "failed": [], "skipped": [], "why": null, "seconds": 12.9, "ts": "2026-12-15T18:23:29Z"}
+{"test": "replicas_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 8, "checks": 7, "failed": [], "skipped": [], "why": null, "seconds": 23.4, "ts": "2026-12-15T18:23:52Z"}
+{"test": "vault_plant_e2e.py", "where": "host", "ok": true, "rc": 0, "lines": 8, "checks": 3, "failed": [], "skipped": [], "why": null, "seconds": 16.6, "ts": "2026-12-15T18:24:09Z"}
+{"test": "vault_ps1_signer.py", "where": "host", "ok": true, "rc": 0, "lines": 5, "checks": 3, "failed": [], "skipped": [], "why": null, "seconds": 6.6, "ts": "2026-12-15T18:24:16Z"}

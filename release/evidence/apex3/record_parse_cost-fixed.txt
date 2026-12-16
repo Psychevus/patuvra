@@ -1,0 +1,23 @@
+test_record_parse_cost.py run on the R11-13 fix (working tree on 80a9321): verdict per test. Each planted case runs
+in a child limited to 1 GiB of address space; EveryReader runs 8 readers x 4 plants (FIFO, 1 GiB sparse, 10,000-deep
+nesting, device link) as subtests, each with a 5 s limit.
+
+test_a_deep_journal_message_is_skipped (test_record_parse_cost.AuditJournal.test_a_deep_journal_message_is_skipped) ... ok
+test_loads_refuses_depth_as_a_value_error (test_record_parse_cost.AuditJournal.test_loads_refuses_depth_as_a_value_error) ... ok
+test_each_reader_each_plant (test_record_parse_cost.EveryReader.test_each_reader_each_plant) ... ok
+test_every_json_file_root_parses_goes_through_a_budget (test_record_parse_cost.NoUnbudgetedParse.test_every_json_file_root_parses_goes_through_a_budget) ... ok
+test_a_planted_history_costs_its_newest_records_not_the_file (test_record_parse_cost.PlantedRecords.test_a_planted_history_costs_its_newest_records_not_the_file) ... ok
+test_a_planted_json_array_is_not_parsed (test_record_parse_cost.PlantedRecords.test_a_planted_json_array_is_not_parsed) ... ok
+test_a_services_backup_record_is_found_from_the_end (test_record_parse_cost.PlantedRecords.test_a_services_backup_record_is_found_from_the_end) ... ok
+test_a_strict_reader_refuses_a_history_root_never_wrote (test_record_parse_cost.PlantedRecords.test_a_strict_reader_refuses_a_history_root_never_wrote) ... ok
+test_rotation_reads_only_what_it_keeps (test_record_parse_cost.PlantedRecords.test_rotation_reads_only_what_it_keeps) ... ok
+test_the_audit_export_reads_the_files_end (test_record_parse_cost.PlantedRecords.test_the_audit_export_reads_the_files_end) ... ok
+test_the_ledger_planted_with_lines_is_unreadable_not_parsed (test_record_parse_cost.PlantedRecords.test_the_ledger_planted_with_lines_is_unreadable_not_parsed) ... ok
+test_the_newest_events_cost_what_they_are (test_record_parse_cost.PlantedRecords.test_the_newest_events_cost_what_they_are) ... ok
+test_a_large_store_passes_its_own_budget (test_record_parse_cost.Readers.test_a_large_store_passes_its_own_budget) ... ok
+test_last_lines_from_the_end (test_record_parse_cost.Readers.test_last_lines_from_the_end) ... ok
+test_the_signals_store_names_its_budget (test_record_parse_cost.Readers.test_the_signals_store_names_its_budget) ... ok
+
+
+Ran 15 tests in 2.268s
+OK

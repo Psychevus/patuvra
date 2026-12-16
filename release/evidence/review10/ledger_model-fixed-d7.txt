@@ -1,0 +1,4 @@
+# python3 tools/model/ledger_model.py --depth 7 on this tree (A-CONSOLIDATE + R10-4), 2026-12-15, ran 571 s
+296639 states, 563892 transitions, depth 7, witnesses: True, attacker: True
+I1, I2 and I3 hold in every explored state
+rc=0 seconds=571

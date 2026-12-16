@@ -60,7 +60,7 @@ class AskError(Exception):
 # ------------------------------------------------------------------------------ settings
 def settings(ctx) -> dict:
     try:
-        return json.loads((ctx.state / "ask.json").read_text())
+        return safefs.load_json(ctx.state / "ask.json")
     except (OSError, ValueError):
         return {}
 
@@ -92,7 +92,7 @@ def status(ctx) -> dict:
     import integrations as ig
     meta = {}
     try:
-        meta = json.loads((ig.state_dir(ctx) / "ai.json").read_text())
+        meta = safefs.load_json((ig.state_dir(ctx) / "ai.json"))
     except (OSError, ValueError):
         pass
     pub = meta.get("public") or {}

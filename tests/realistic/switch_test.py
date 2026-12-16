@@ -188,10 +188,13 @@ ok = (all(s["complete"] and not s["error"] and len(s["versions"]) <= 1 for s in 
       and R["load"]["err5xx"] == 0
       and all(any(c in (1001, 1000) for c in w["close_codes"]) or len(w["ticks"]) == 1 for w in R["ws"])
       and all(len(w["ticks"]) >= 2 for w in R["ws"])                    # reconnected and served by the new release
-      and R["static"]["bad"] == 0)
+      and R["static"]["bad"] == 0
+      and R["switch"]["rc"] == 0                                         # the switch itself worked
+      and len(set(R["load"]["by_version"]) - {"?"}) >= 2)                   # and new requests reached the new release
 R["ok"] = ok
 json.dump(R, open(a.out, "w"), indent=1, default=list)
-summary = {"ok": ok, "switch_s": R["switch"]["seconds"],
+summary = {"ok": ok, "switch_s": R["switch"]["seconds"], "switch_rc": R["switch"]["rc"],
+           "switch_said": R["switch"]["tail"].strip().splitlines()[-3:],    # why, when the switch failed
            "streams": [f"{s['lines']}l {'+'.join(s['versions'])} {'ok' if s['complete'] else 'CUT'}" for s in R["streams"]],
            "sse": [f"{s['lines']}l {'ok' if s['complete'] else 'CUT'}" for s in R["sse"]],
            "ws": [{"ticks": w["ticks"], "close": w["close_codes"], "conns": len(w["connections"])} for w in R["ws"]],

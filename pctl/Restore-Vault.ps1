@@ -15,7 +15,9 @@
 .EXAMPLE
   .\Restore-Vault.ps1 -Key C:\keys\vault.key -Signer SHA256:abc...
   Verifies SHA256SUMS, rebuilds the restic repository into .\restore, runs restic check --read-data,
-  and prints the PVPROOF1 line that proves it.
+  and prints the PVPROOF1 line that proves it. -Signer is the manifest signer you wrote down (README.txt,
+  Bridge > Recovery, the recovery kit's RECOVERY.md): a manifest signed by another key is refused.
+  Lost it? -AnySigner takes any signed manifest and prints its signer first: compare it before you trust it.
 #>
 [CmdletBinding()]
 param(
@@ -24,6 +26,7 @@ param(
   [string]$Folder = (Join-Path $PSScriptRoot "vault"),
   [string]$Out = (Join-Path (Get-Location) "restore"),
   [string]$Signer,
+  [switch]$AnySigner,
   [switch]$NoCheck
 )
 $ErrorActionPreference = "Stop"
@@ -36,6 +39,10 @@ function Need([string]$name, [string]$hint) {
 }
 
 if (-not (Test-Path -LiteralPath $Key -PathType Leaf)) { Fail "key file not found: $Key" }
+if (-not $KeyCheck -and -not $Signer -and -not $AnySigner) {
+  Fail "pass -Signer SHA256:... (the manifest signer in README.txt, Bridge > Recovery or your recovery kit), or -AnySigner to see which key signed"
+}
+if ($Signer -and $AnySigner) { Fail "-Signer and -AnySigner exclude each other" }
 $age = Need "age" "Install it with: winget install FiloSottile.age (then open a new PowerShell window)"
 $ver = (& $age --version | Out-String).Trim()
 $m = [regex]::Match($ver, '(\d+)\.(\d+)\.(\d+)')
@@ -86,7 +93,7 @@ if (Test-Path -LiteralPath $Out) {
 $tool = Join-Path $PSScriptRoot "vault_restore.py"
 $cmd = @($pyArgs + @($tool, "folder", $Folder, "--identity", $Key, "--out", $Out))
 if (-not $NoCheck) { $cmd += "--check" }
-if ($Signer) { $cmd += @("--signer", $Signer) } else { Write-Host "note: no -Signer given, so the manifest's signer is shown but not enforced" -ForegroundColor Yellow }
+if ($Signer) { $cmd += @("--signer", $Signer) } else { $cmd += "--any-signer" }
 $env:AGE = $age
 & $py.Source @cmd
 if ($LASTEXITCODE -ne 0) { Fail "the restore did not complete (see above). Nothing on the server was changed." }

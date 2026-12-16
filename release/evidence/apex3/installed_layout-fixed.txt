@@ -1,0 +1,16 @@
+# tests/unit/test_installed_layout.py on the round-2 candidate (fixed), same machine
+# 2026-12-16T00:50:20Z
+In dash a failed redirection on the special builtin `:` ends the shell before `|| echo no`: T39 printed ... ok
+test_the_install_test_pauses_the_host_s_timers_around_the_realistic_tests (test_installed_layout.AcceptanceShell.test_the_install_test_pauses_the_host_s_timers_around_the_realistic_tests) ... ok
+test_a_second_run_sets_no_entry_again (test_installed_layout.BootstrapModes.test_a_second_run_sets_no_entry_again) ... ok
+test_bootstrap_uses_it_for_every_shared_tree_it_chmods (test_installed_layout.BootstrapModes.test_bootstrap_uses_it_for_every_shared_tree_it_chmods) ... ok
+test_without_an_acl_the_mode_as_given (test_installed_layout.BootstrapModes.test_without_an_acl_the_mode_as_given) ... ok
+test_a_link_there_is_not_followed (test_installed_layout.MetricsDatabase.test_a_link_there_is_not_followed) ... ok
+test_root_makes_it_with_the_broker_s_read_and_write_entry (test_installed_layout.MetricsDatabase.test_root_makes_it_with_the_broker_s_read_and_write_entry) ... ok
+test_a_repository_an_older_version_cloned_gets_its_entries_from_apply (test_installed_layout.StateRepository.test_a_repository_an_older_version_cloned_gets_its_entries_from_apply) ... ok
+test_nothing_else_of_root_s_git_home (test_installed_layout.StateRepository.test_nothing_else_of_root_s_git_home) ... ok
+test_the_broker_reads_the_repository_root_cloned_after_bootstrap (test_installed_layout.StateRepository.test_the_broker_reads_the_repository_root_cloned_after_bootstrap) ... ok
+git calls a repository of another user's dubious: inside the broker, root's state repository only is ... ok
+test_what_a_later_pull_adds_is_readable_too (test_installed_layout.StateRepository.test_what_a_later_pull_adds_is_readable_too) ... ok
+Ran 12 tests in 0.695s
+OK

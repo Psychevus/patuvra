@@ -32,6 +32,7 @@ import tomllib
 from pathlib import Path, PurePosixPath
 
 from product import PRODUCT
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 # ------------------------------------------------------------------------------------------- base images
 # Resolved from these tags by tools/recipes/pins.py; the digest is of the multi-platform index.
@@ -211,7 +212,7 @@ class DirTree(Tree):
         p = self.root / path
         if p.is_symlink() or not p.is_file():
             return None
-        return p.read_bytes()
+        return safefs.read_bytes(p)
 
 
 class GitTree(Tree):

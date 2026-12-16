@@ -1,0 +1,49 @@
+# Release gate 0.23.0, round 6: candidate 2ed653a (tree bd2d20db52d8, evidence digest f160c5919119...)
+# Unit paas-release-gate-0230-r6 on the VPS, started 2026-12-16 10:16:46 UTC, failed 12:07:16 UTC. Not sealed;
+# nothing committed from it. Logs: /root/release-gate-0.23.0-r6.log and the gate's archive (read-only extracts by
+# the operator's session; no unit-memory files: that measurement comes with 0.24).
+
+Suites
+  install-ubuntu      85 passed, 0 failed
+  acceptance-ubuntu   41 passed, 0 failed
+  faults-ubuntu       12 passed, 0 failed
+  reboot-ubuntu        1 passed
+  install-debian      85 passed, 0 failed
+  acceptance-debian   41 passed, 0 failed
+  upgrade              9 of 9
+  realistic-ubuntu    14 passed, 3 failed: the browser journeys 95 of 97 checks (and the wizard step counted with
+                      them); switch_test.py, timers_live.sh, vault.sh and private_access.sh passed
+
+realistic-ubuntu, browser journeys, FAIL lines (the gate's own checks, added in round 6):
+  the ready-made app is taken off again (room for the next launch)
+  the imported app is taken off again (room for the release switch)
+      Both looked for /var/lib/paas/apps/<app>, which `pctl destroy` keeps (an environment's records), so both
+      failed although the apps were gone: the Compose import's review showed the same 1 GB in use as the ready-made
+      app's had before Uptime Kuma (384 MB) was launched, and the suite read 1 GB of 1.5 GB committed before the
+      switch. The check now asks what matters: out of the desired state, no container left, no environment live,
+      and prints what is left when it fails.
+
+Passed on a real server for the first time in this gate
+  the browser: live traffic draws a stream for every public app environment (hello/production, hello/staging,
+      other/production: R11-42); the stream of the app that just had visitors shows them (R11-45); static assets
+      within 120 KB (R11-43); the wizard's launch goes live; the ready-made app's image fetched and launched; the
+      Compose import reviewed, pinned by digest, running without root and live behind its pass.
+  switch_test.py ok (88.7 s on the wizard's Next.js app, with 1 GB of 1.5 GB committed before the switch).
+  timers_live.sh all 4: the watchdog heals an unhealthy app (healthy again after 45 s); the reconcile timer applies
+      a commit (new release live 32 s after the push, timer period 60 s); a deploy killed mid-way is recovered by the
+      timer (journal present, consistent again in 1 s, serving 200); manual operations during the timers (errors 0,
+      units failed meanwhile 0).
+
+Memory (median MB, measured in this round; not sealed)
+  Ubuntu 24.04 at rest: engine 152.1, proxy 52.0, platform 79.8 (docker-guard 15.4, edge-relay 1.3, routes 10.2);
+      total 283.8, without the engine 131.8
+  Ubuntu with Bridge open: platform 123.2 (console 11.1, broker 19.1, docker-guard 14.7, hostctl 14.4, routes 9.7,
+      edge-relay 1.3); total 328.0, without the engine 175.2
+  Debian 12 at rest: platform 83.4; total 301.6, without the engine 139.1
+  Debian 12 with Bridge open: platform 126.0 (console 11.0, broker 18.6, hostctl 14.3); total 349.4, without the
+      engine 181.8
+  Timer peaks, Ubuntu: reconcile 23.4, watchdog 24.0 to 24.2, metrics 27.8, autodeploy 15.2, jobs 13.7
+  Timer peaks, Debian: reconcile 30.9, watchdog 31.6, metrics 35.3, autodeploy 15.1 to 15.2, jobs 13.7
+
+Cause
+  the two new checks of the gate's own harness, as above (fixed for round 7). No finding in the product.

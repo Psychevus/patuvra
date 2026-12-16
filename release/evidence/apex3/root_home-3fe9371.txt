@@ -1,0 +1,154 @@
+test_root_home.py run on 3fe9371 (apex-0.23 before R11-14's fix): verdict per test and per failing subtest, then each
+failure's assertion or exception (cut at 300 characters). Each of the 13 root units with a HOME runs ufw, curl (as
+the build worker runs it), rsync and git with its environment: all four planted settings are read in every unit.
+
+test_every_curl_root_runs_reads_no_curlrc (test_root_home.Curl.test_every_curl_root_runs_reads_no_curlrc) ... FAIL
+test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) ... (subtests or log lines below)
+  test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-audit.service', home='/var/lib/paas') ... FAIL
+  test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-autodeploy.service', home='/var/lib/paas') ... FAIL
+  test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-backup.service', home='/var/lib/paas') ... FAIL
+  test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-boot.service', home='/var/lib/paas') ... FAIL
+  test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-build.service', home='/var/lib/paas') ... FAIL
+  test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-jobs.service', home='/var/lib/paas') ... FAIL
+  test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-metrics.service', home='/var/lib/paas') ... FAIL
+  test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-reconcile.service', home='/var/lib/paas') ... FAIL
+  test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-registry-fence.service', home='/var/lib/paas') ... FAIL
+  test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-standby-ship.service', home='/var/lib/paas') ... FAIL
+  test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-standby-warm.service', home='/var/lib/paas') ... FAIL
+  test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-vault.service', home='/var/lib/paas') ... FAIL
+  test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-watchdog.service', home='/var/lib/paas') ... FAIL
+test_planted_anyway_ufw_and_curl_still_read_nothing (test_root_home.HostileHome.test_planted_anyway_ufw_and_curl_still_read_nothing) ... FAIL
+test_the_harness_sees_a_planted_home (test_root_home.HostileHome.test_the_harness_sees_a_planted_home) ... ok
+test_settings_left_in_the_state_tree_are_reported (test_root_home.TheDoctor.test_settings_left_in_the_state_tree_are_reported) ... ERROR
+test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) ... (subtests or log lines below)
+  test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-audit.service') ... FAIL
+  test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-autodeploy.service') ... FAIL
+  test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-backup.service') ... FAIL
+  test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-boot.service') ... FAIL
+  test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-build.service') ... FAIL
+  test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-jobs.service') ... FAIL
+  test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-metrics.service') ... FAIL
+  test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-reconcile.service') ... FAIL
+  test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-registry-fence.service') ... FAIL
+  test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-standby-ship.service') ... FAIL
+  test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-standby-warm.service') ... FAIL
+  test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-vault.service') ... FAIL
+  test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-watchdog.service') ... FAIL
+test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) ... (subtests or log lines below)
+  test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-audit.service') ... FAIL
+  test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-autodeploy.service') ... FAIL
+  test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-backup.service') ... FAIL
+  test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-boot.service') ... FAIL
+  test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-build.service') ... FAIL
+  test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-jobs.service') ... FAIL
+  test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-metrics.service') ... FAIL
+  test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-reconcile.service') ... FAIL
+  test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-registry-fence.service') ... FAIL
+  test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-standby-ship.service') ... FAIL
+  test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-standby-warm.service') ... FAIL
+  test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-vault.service') ... FAIL
+  test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-watchdog.service') ... FAIL
+test_the_home_is_made_root_only_by_each_unit_and_by_bootstrap (test_root_home.TheUnits.test_the_home_is_made_root_only_by_each_unit_and_by_bootstrap) ... ERROR
+test_bridges_root_commands (test_root_home.TransientUnits.test_bridges_root_commands) ... ERROR
+test_host_control_refuses_the_old_home_and_any_other (test_root_home.TransientUnits.test_host_control_refuses_the_old_home_and_any_other) ... (subtests or log lines below)
+  test_host_control_refuses_the_old_home_and_any_other (test_root_home.TransientUnits.test_host_control_refuses_the_old_home_and_any_other) (env='--setenv=HOME=/var/lib/paas') ... FAIL
+test_host_control_refuses_the_old_home_and_any_other (test_root_home.TransientUnits.test_host_control_refuses_the_old_home_and_any_other) ... ERROR
+test_scheduled_jobs (test_root_home.TransientUnits.test_scheduled_jobs) ... ERROR
+
+ERROR: test_settings_left_in_the_state_tree_are_reported (test_root_home.TheDoctor.test_settings_left_in_the_state_tree_are_reported)
+  AttributeError: module 'pctl' has no attribute 'home_settings_left'
+ERROR: test_the_home_is_made_root_only_by_each_unit_and_by_bootstrap (test_root_home.TheUnits.test_the_home_is_made_root_only_by_each_unit_and_by_bootstrap)
+  AttributeError: module 'hostctl' has no attribute 'ROOT_HOME'
+ERROR: test_bridges_root_commands (test_root_home.TransientUnits.test_bridges_root_commands)
+  AttributeError: module 'hostctl' has no attribute 'ROOT_HOME'
+ERROR: test_host_control_refuses_the_old_home_and_any_other (test_root_home.TransientUnits.test_host_control_refuses_the_old_home_and_any_other)
+  AttributeError: module 'hostctl' has no attribute 'ROOT_HOME'
+ERROR: test_scheduled_jobs (test_root_home.TransientUnits.test_scheduled_jobs)
+  AttributeError: module 'hostctl' has no attribute 'ROOT_HOME'
+FAIL: test_every_curl_root_runs_reads_no_curlrc (test_root_home.Curl.test_every_curl_root_runs_reads_no_curlrc)
+  AssertionError: '-fsSL' != '-q'
+FAIL: test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-audit.service', home='/var/lib/paas')
+  AssertionError: Lists differ: ['curlrc', 'gitconfig', 'popt', 'python-user-site'] != []
+FAIL: test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-autodeploy.service', home='/var/lib/paas')
+  AssertionError: Lists differ: ['curlrc', 'gitconfig', 'popt', 'python-user-site'] != []
+FAIL: test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-backup.service', home='/var/lib/paas')
+  AssertionError: Lists differ: ['curlrc', 'gitconfig', 'popt', 'python-user-site'] != []
+FAIL: test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-boot.service', home='/var/lib/paas')
+  AssertionError: Lists differ: ['curlrc', 'gitconfig', 'popt', 'python-user-site'] != []
+FAIL: test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-build.service', home='/var/lib/paas')
+  AssertionError: Lists differ: ['curlrc', 'gitconfig', 'popt', 'python-user-site'] != []
+FAIL: test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-jobs.service', home='/var/lib/paas')
+  AssertionError: Lists differ: ['curlrc', 'gitconfig', 'popt', 'python-user-site'] != []
+FAIL: test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-metrics.service', home='/var/lib/paas')
+  AssertionError: Lists differ: ['curlrc', 'gitconfig', 'popt', 'python-user-site'] != []
+FAIL: test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-reconcile.service', home='/var/lib/paas')
+  AssertionError: Lists differ: ['curlrc', 'gitconfig', 'popt', 'python-user-site'] != []
+FAIL: test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-registry-fence.service', home='/var/lib/paas')
+  AssertionError: Lists differ: ['curlrc', 'gitconfig', 'popt', 'python-user-site'] != []
+FAIL: test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-standby-ship.service', home='/var/lib/paas')
+  AssertionError: Lists differ: ['curlrc', 'gitconfig', 'popt', 'python-user-site'] != []
+FAIL: test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-standby-warm.service', home='/var/lib/paas')
+  AssertionError: Lists differ: ['curlrc', 'gitconfig', 'popt', 'python-user-site'] != []
+FAIL: test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-vault.service', home='/var/lib/paas')
+  AssertionError: Lists differ: ['curlrc', 'gitconfig', 'popt', 'python-user-site'] != []
+FAIL: test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) (unit='paas-watchdog.service', home='/var/lib/paas')
+  AssertionError: Lists differ: ['curlrc', 'gitconfig', 'popt', 'python-user-site'] != []
+FAIL: test_planted_anyway_ufw_and_curl_still_read_nothing (test_root_home.HostileHome.test_planted_anyway_ufw_and_curl_still_read_nothing)
+  AssertionError: Lists differ: ['python-user-site', 'curlrc'] != []
+FAIL: test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-audit.service')
+  AssertionError: None != '1'
+FAIL: test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-autodeploy.service')
+  AssertionError: None != '1'
+FAIL: test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-backup.service')
+  AssertionError: None != '1'
+FAIL: test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-boot.service')
+  AssertionError: None != '1'
+FAIL: test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-build.service')
+  AssertionError: None != '1'
+FAIL: test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-jobs.service')
+  AssertionError: None != '1'
+FAIL: test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-metrics.service')
+  AssertionError: None != '1'
+FAIL: test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-reconcile.service')
+  AssertionError: None != '1'
+FAIL: test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-registry-fence.service')
+  AssertionError: None != '1'
+FAIL: test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-standby-ship.service')
+  AssertionError: None != '1'
+FAIL: test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-standby-warm.service')
+  AssertionError: None != '1'
+FAIL: test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-vault.service')
+  AssertionError: None != '1'
+FAIL: test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) (unit='paas-watchdog.service')
+  AssertionError: None != '1'
+FAIL: test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-audit.service')
+  AssertionError: True is not false : paas-audit.service: HOME=/var/lib/paas is in a tree the broker writes
+FAIL: test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-autodeploy.service')
+  AssertionError: True is not false : paas-autodeploy.service: HOME=/var/lib/paas is in a tree the broker writes
+FAIL: test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-backup.service')
+  AssertionError: True is not false : paas-backup.service: HOME=/var/lib/paas is in a tree the broker writes
+FAIL: test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-boot.service')
+  AssertionError: True is not false : paas-boot.service: HOME=/var/lib/paas is in a tree the broker writes
+FAIL: test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-build.service')
+  AssertionError: True is not false : paas-build.service: HOME=/var/lib/paas is in a tree the broker writes
+FAIL: test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-jobs.service')
+  AssertionError: True is not false : paas-jobs.service: HOME=/var/lib/paas is in a tree the broker writes
+FAIL: test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-metrics.service')
+  AssertionError: True is not false : paas-metrics.service: HOME=/var/lib/paas is in a tree the broker writes
+FAIL: test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-reconcile.service')
+  AssertionError: True is not false : paas-reconcile.service: HOME=/var/lib/paas is in a tree the broker writes
+FAIL: test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-registry-fence.service')
+  AssertionError: True is not false : paas-registry-fence.service: HOME=/var/lib/paas is in a tree the broker writes
+FAIL: test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-standby-ship.service')
+  AssertionError: True is not false : paas-standby-ship.service: HOME=/var/lib/paas is in a tree the broker writes
+FAIL: test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-standby-warm.service')
+  AssertionError: True is not false : paas-standby-warm.service: HOME=/var/lib/paas is in a tree the broker writes
+FAIL: test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-vault.service')
+  AssertionError: True is not false : paas-vault.service: HOME=/var/lib/paas is in a tree the broker writes
+FAIL: test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) (unit='paas-watchdog.service')
+  AssertionError: True is not false : paas-watchdog.service: HOME=/var/lib/paas is in a tree the broker writes
+FAIL: test_host_control_refuses_the_old_home_and_any_other (test_root_home.TransientUnits.test_host_control_refuses_the_old_home_and_any_other) (env='--setenv=HOME=/var/lib/paas')
+  AssertionError: Refused not raised
+
+Ran 11 tests in 2.074s
+FAILED (failures=42, errors=5)

@@ -1,0 +1,237 @@
+# tests/unit/test_rootcall.py of the A-CONSOLIDATE step 3 commit, run on 0.22.0: classes TheStateGoesThroughRoot, Requests, TheSigningKey, RootSide; 2026-12-15T17:09:37Z, Python 3.13.18
+FFFFFFEEEEEFEEEEEEEEE
+======================================================================
+ERROR: test_every_request_action_has_a_shape_and_passes (test_rootcall.Requests.test_every_request_action_has_a_shape_and_passes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 284, in setUp
+    import rootcall
+ModuleNotFoundError: No module named 'rootcall'
+
+======================================================================
+ERROR: test_near_misses_are_refused (test_rootcall.Requests.test_near_misses_are_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 284, in setUp
+    import rootcall
+ModuleNotFoundError: No module named 'rootcall'
+
+======================================================================
+ERROR: test_reading_the_request (test_rootcall.Requests.test_reading_the_request)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 284, in setUp
+    import rootcall
+ModuleNotFoundError: No module named 'rootcall'
+
+======================================================================
+ERROR: test_the_broker_does_not_ask_with_a_wrong_request (test_rootcall.Requests.test_the_broker_does_not_ask_with_a_wrong_request)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 284, in setUp
+    import rootcall
+ModuleNotFoundError: No module named 'rootcall'
+
+======================================================================
+ERROR: test_no_function_the_broker_runs_signs_a_commit (test_rootcall.TheSigningKey.test_no_function_the_broker_runs_signs_a_commit)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 636, in test_no_function_the_broker_runs_signs_a_commit
+    spec_.loader.exec_module(reach)
+    ~~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^
+  File "<frozen importlib._bootstrap_external>", line 1023, in exec_module
+  File "<frozen importlib._bootstrap_external>", line 1160, in get_code
+  File "<frozen importlib._bootstrap_external>", line 1218, in get_data
+FileNotFoundError: [Errno 2] No such file or directory: '<0.22.0>/tools/arch/reach.py'
+
+======================================================================
+ERROR: test_commits_take_one_lock_and_reviews_none (test_rootcall.RootSide.test_commits_take_one_lock_and_reviews_none)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 464, in setUp
+    import rootcall
+ModuleNotFoundError: No module named 'rootcall'
+
+======================================================================
+ERROR: test_data_errors_come_back_as_errors (test_rootcall.RootSide.test_data_errors_come_back_as_errors)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 464, in setUp
+    import rootcall
+ModuleNotFoundError: No module named 'rootcall'
+
+======================================================================
+ERROR: test_each_action_takes_the_lock_it_took_in_the_broker (test_rootcall.RootSide.test_each_action_takes_the_lock_it_took_in_the_broker)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 464, in setUp
+    import rootcall
+ModuleNotFoundError: No module named 'rootcall'
+
+======================================================================
+ERROR: test_envelopes (test_rootcall.RootSide.test_envelopes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 464, in setUp
+    import rootcall
+ModuleNotFoundError: No module named 'rootcall'
+
+======================================================================
+ERROR: test_module_refusals_come_back_as_errors (test_rootcall.RootSide.test_module_refusals_come_back_as_errors)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 464, in setUp
+    import rootcall
+ModuleNotFoundError: No module named 'rootcall'
+
+======================================================================
+ERROR: test_the_command_answers_in_one_line (test_rootcall.RootSide.test_the_command_answers_in_one_line)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 464, in setUp
+    import rootcall
+ModuleNotFoundError: No module named 'rootcall'
+
+======================================================================
+ERROR: test_the_command_reads_the_request_on_standard_input (test_rootcall.RootSide.test_the_command_reads_the_request_on_standard_input)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 464, in setUp
+    import rootcall
+ModuleNotFoundError: No module named 'rootcall'
+
+======================================================================
+ERROR: test_the_command_refuses_to_run_in_the_broker (test_rootcall.RootSide.test_the_command_refuses_to_run_in_the_broker)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 464, in setUp
+    import rootcall
+ModuleNotFoundError: No module named 'rootcall'
+
+======================================================================
+ERROR: test_the_state_changes_run_here_with_the_request (test_rootcall.RootSide.test_the_state_changes_run_here_with_the_request)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 464, in setUp
+    import rootcall
+ModuleNotFoundError: No module named 'rootcall'
+
+======================================================================
+FAIL: test_a_root_refusal_comes_back_as_bridges_error (test_rootcall.TheStateGoesThroughRoot.test_a_root_refusal_comes_back_as_bridges_error)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 275, in test_a_root_refusal_comes_back_as_bridges_error
+    self.run_patched(self.api.settings_apply, {"app": "shop", "env": "production", "changes": {"memory": "1g"},
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                                              "base": "0" * 64}, "user:kim")
+                                              ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 95, in run_patched
+    return fn(*a)
+  File "<0.22.0>/pctl/console.py", line 712, in settings_apply
+    return appsettings.apply(self.p, ctx, str(body.get("app", "")), str(body.get("env", "")),
+           ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                             body.get("changes") or {}, str(body.get("base", "")), who)
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 39, in ran_in_broker
+    raise AssertionError("the broker ran a change to what runs in its own process")
+AssertionError: the broker ran a change to what runs in its own process
+
+======================================================================
+FAIL: test_checks_before_asking (test_rootcall.TheStateGoesThroughRoot.test_checks_before_asking)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 269, in test_checks_before_asking
+    self.run_patched(route, body, "user:kim")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 95, in run_patched
+    return fn(*a)
+  File "<0.22.0>/pctl/console.py", line 712, in settings_apply
+    return appsettings.apply(self.p, ctx, str(body.get("app", "")), str(body.get("env", "")),
+           ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                             body.get("changes") or {}, str(body.get("base", "")), who)
+                             ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 39, in ran_in_broker
+    raise AssertionError("the broker ran a change to what runs in its own process")
+AssertionError: the broker ran a change to what runs in its own process
+
+======================================================================
+FAIL: test_clone_review_and_apply (test_rootcall.TheStateGoesThroughRoot.test_clone_review_and_apply)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 225, in test_clone_review_and_apply
+    self.run_patched(self.api.clone_propose, body, "user:kim")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 95, in run_patched
+    return fn(*a)
+  File "<0.22.0>/pctl/console.py", line 727, in clone_propose
+    return envclone.public(envclone.propose(self.p, self.ctx(), str(body.get("app", "")), str(body.get("from", "")),
+                           ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                                            str(body.get("env", "")), **self._clone_kw(body)))
+                                            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 39, in ran_in_broker
+    raise AssertionError("the broker ran a change to what runs in its own process")
+AssertionError: the broker ran a change to what runs in its own process
+
+======================================================================
+FAIL: test_import_review_and_apply (test_rootcall.TheStateGoesThroughRoot.test_import_review_and_apply)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 239, in test_import_review_and_apply
+    self.assertEqual(self.run_patched(route, {"text": text, "options": {"name": "web"}}, "user:kim"), {"name": "web"})
+                     ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 95, in run_patched
+    return fn(*a)
+  File "<0.22.0>/pctl/console.py", line 779, in import_propose
+    return ci.public(ci.propose(self.p, self.ctx(), body.get("text") or "", body.get("options") or {}))
+                     ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 39, in ran_in_broker
+    raise AssertionError("the broker ran a change to what runs in its own process")
+AssertionError: the broker ran a change to what runs in its own process
+
+======================================================================
+FAIL: test_launch_review_and_apply_carry_the_analysis (test_rootcall.TheStateGoesThroughRoot.test_launch_review_and_apply_carry_the_analysis)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 250, in test_launch_review_and_apply_carry_the_analysis
+    self.run_patched(self.api.ob_propose, {"id": "0123456789abcdef", "options": {"name": "web"}}, "user:kim")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 95, in run_patched
+    return fn(*a)
+  File "<0.22.0>/pctl/console.py", line 809, in ob_propose
+    return ob.propose(self.p, ctx, a, body.get("options") or {})
+           ~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 39, in ran_in_broker
+    raise AssertionError("the broker ran a change to what runs in its own process")
+AssertionError: the broker ran a change to what runs in its own process
+
+======================================================================
+FAIL: test_settings_review_and_apply (test_rootcall.TheStateGoesThroughRoot.test_settings_review_and_apply)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 208, in test_settings_review_and_apply
+    out = self.run_patched(self.api.settings_propose, {"app": "shop", "env": "production",
+                                                      "changes": {"memory": "512m"}}, "user:kim")
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 95, in run_patched
+    return fn(*a)
+  File "<0.22.0>/pctl/console.py", line 702, in settings_propose
+    return appsettings.propose(self.p, self.ctx(), str(body.get("app", "")), str(body.get("env", "")),
+           ~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                               body.get("changes") or {})
+                               ^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 39, in ran_in_broker
+    raise AssertionError("the broker ran a change to what runs in its own process")
+AssertionError: the broker ran a change to what runs in its own process
+
+======================================================================
+FAIL: test_the_broker_unit_hides_the_key_and_not_its_public_half (test_rootcall.TheSigningKey.test_the_broker_unit_hides_the_key_and_not_its_public_half)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0>/tests/unit/test_rootcall.py", line 629, in test_the_broker_unit_hides_the_key_and_not_its_public_half
+    self.assertIn("-/etc/paas/keys/state-signing", hidden.split())
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '-/etc/paas/keys/state-signing' not found in ['-/run/containerd', '-/run/docker', '-/var/lib/containerd', '-/run/dbus/system_bus_socket', '-/run
+
+----------------------------------------------------------------------
+Ran 21 tests in 0.027s
+
+FAILED (failures=7, errors=14)

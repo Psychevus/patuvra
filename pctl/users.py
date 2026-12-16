@@ -22,12 +22,14 @@ import hashlib
 import hmac
 import json
 import os
+import stat
 import re
 import secrets
 import time
 from pathlib import Path
 
 import weblogin as wl
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 STATE = Path(os.environ.get("PAAS_USERS_STATE", "/etc/paas/keys/users/users.json"))
 ROLES = ("read", "deploy", "admin")
@@ -92,7 +94,7 @@ def load(path: Path | None = None, legacy: dict | None = None) -> dict:
     p = path or STATE
     db = None
     with contextlib.suppress(OSError, ValueError):
-        d = json.loads(p.read_text())
+        d = safefs.load_json(p)
         if isinstance(d, dict):
             db = d
     if db is None:
@@ -120,7 +122,14 @@ def edit(path: Path | None = None, legacy: dict | None = None):
     import fcntl
     p = path or STATE
     p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with open(p.with_name(f".{p.name}.lock"), "a") as lk:
+    # the broker writes this directory: the lock file is opened without following a link and without blocking on a
+    # FIFO (up to 0.23 open(..., "a") by name created any file a link pointed to, as root from the CLI: R11-4)
+    fd = os.open(p.with_name(f".{p.name}.lock"), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
+                 | os.O_CLOEXEC, 0o600)
+    if not stat.S_ISREG(os.fstat(fd).st_mode):
+        os.close(fd)
+        raise OSError(f"{p.name}'s lock is not a regular file")
+    with os.fdopen(fd, "a") as lk:
         fcntl.flock(lk, fcntl.LOCK_EX)
         db = load(p, legacy)
         _expire(db)

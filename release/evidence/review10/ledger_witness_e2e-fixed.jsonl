@@ -1,0 +1,8 @@
+{"check": "deleted", "ok": true, "decision": "skip", "why": "it finished for this release on 2026-12-15T02:09:10Z; not run again (recorded as finished by root's mirror of the ledger; the ledger file says nothing)", "expected": "skip", "witness": true}
+{"check": "rewritten", "ok": true, "decision": "skip", "why": "it finished for this release on 2026-12-15T02:09:11Z; not run again (recorded as finished by root's mirror of the ledger; the ledger file says failed)", "expected": "skip", "witness": true}
+{"check": "appended", "ok": true, "decision": "skip", "why": "it finished for this release on 2026-12-15T02:09:13Z; not run again (recorded as finished by root's mirror of the ledger; the ledger file says resolved-rerun)", "expected": "skip", "witness": true}
+{"check": "cut_off", "ok": true, "decision": "hold", "why": "is recorded differently by the ledger file (nothing (no entry, or no ledger file)) and by root's mirror of the ledger (last: started on 2026-12-15T02:09:13Z): the file was changed outside pctl, or a write was lost; check the database, then:", "expected": "hold", "witness": true}
+{"check": "agree", "ok": true, "decision": "run", "why": "its last run failed", "expected": "run", "witness": true}
+{"check": "forged_nobody", "ok": true, "decision": "run", "why": "its last run failed", "expected": "run", "witness": true}
+{"check": "broker_refused", "ok": true, "why": "lwf25e5c-broker/production: release 99e1a2427fd9: the ledger is not written from inside the broker (started); its changes run as root units"}
+{"check": "source", "ok": true, "records": [["started", "11675", "python3"], ["failed", "11675", "python3"]], "me": 11675}

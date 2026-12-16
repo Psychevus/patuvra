@@ -30,7 +30,7 @@ run it before upgrading a server to 0.20.
 | Data | Its own named volume, used by exactly **one** container | The single-writer guard refuses to start the service while any other container (running or stopped) mounts the volume. Drills restore into a separate, throw-away volume. |
 | Privileges | Engine runs as its own uid (postgres 70, valkey 10079, reserved by policy), `--read-only`, `cap-drop ALL`, no-new-privileges, memory, CPU and pids limits | The superuser cannot log in over the network (`pg_hba`: reject, ahead of every allow rule). Valkey's default user is disabled. |
 | Credentials | Generated, never chosen; **age-encrypted on disk** (`/etc/paas/services/<name>/`); delivered like any secret | Bindings default to a file in `/run/secrets/<NAME>` (tmpfs, 0400). `inject = "env"` is opt-in for frameworks that only read environment variables. The boot path restores them without Docker. |
-| App access | Per app environment: **own database and own role** (`<app>_<env>`), CONNECT only to it, no superuser, CREATEDB or CREATEROLE rights, a connection limit | Staging can never share a database with production: the environment is always part of the name. `postgres`/`template1` CONNECT is revoked from PUBLIC. Valkey: an ACL user per binding without `@dangerous` (no FLUSHALL, CONFIG, …). |
+| App access | Per app environment: **own database and own role** (`<app>_<env>`), CONNECT only to it, no superuser, CREATEDB or CREATEROLE rights, a connection limit | Staging can never share a database with production: the environment is always part of the name. A database that exists is bound only by the role that owns it (PostgreSQL's catalogue decides, not the service record), and a seed copies only a database one of the same app's environments owns: `database` in paas.toml names a database of the app's own, never another app's (R11-19). `postgres`/`template1` CONNECT is revoked from PUBLIC. Valkey: an ACL user per binding without `@dangerous` (no FLUSHALL, CONFIG, …). |
 | Admission | Service memory counts against `platform.memory_budget` together with apps | A database cannot be created if it would not fit; nothing is overcommitted silently. |
 | Sizing | Derived from the memory budget (`pg_settings`) | `shared_buffers` 25 %; `max_connections` budget/6, between 20 and 100; `work_mem` sized so that buffers plus all connections fit the container limit; checkpoints, slow statements over 500 ms and I/O timing are logged. |
 
@@ -290,7 +290,7 @@ are compared without parentheses, because Postgres re-deparses nested `AND` grou
   `REPEATABLE READ` snapshot, as `postgres` or as a temporary read-only login (below).
 - **A read-only login instead of the postgres password** (`pctl service import-login NAME --source-host
   aws-N-<region>.pooler.supabase.com --source-ref REF [--hours 6]`). The password is generated here and
-  written only to `/run/paas/import/NAME.url` (tmpfs, root, 0600), the import's `--source-url-file`. The SQL
+  written only to `/run/paas-import/NAME.url` (tmpfs, root, 0600; outside the run tree the console broker writes), the import's `--source-url-file`. The SQL
   to run once in the source's SQL editor carries its SCRAM-SHA-256 verifier, never the password. It creates
   `paas_export_<random>` with `pg_read_all_data`, `BYPASSRLS` and Vault's decrypted view, no write privilege
   and no membership in `postgres`; `VALID UNTIL` ends it even if nobody drops it; `drop_sql` takes it back.

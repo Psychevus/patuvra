@@ -60,12 +60,15 @@ def mint_token(run_dir: Path, role: str, ttl: int = TOKEN_TTL, email: str | None
     assert role in ("read", "deploy", "admin")
     import safefs     # root's side only: the front runs as `python3 -I console.py` and imports the stdlib alone (R9-8)
     path = token_file(run_dir)
-    path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
+    # The run tree is the broker's to write, and root mints sessions too (`pctl console`): the directory is reached
+    # without following a link (0.23 up to A-BROKER-UID step 3 ran chmod 0700 by name on it, so a link left there
+    # made root's next `pctl console` chmod any directory, /etc or /usr, to 0700: R11-9), and the file is written by
+    # safefs
+    os.close(safefs.open_dir(path.parent, {Path(run_dir)}))
     with safefs.dir_lock(path.with_suffix(".lock")):           # one writer at a time (review BR-09); no link (R9-5)
         data = {}
         with contextlib.suppress(OSError, ValueError):
-            data = {k: v for k, v in json.loads(path.read_text()).items() if v["exp"] > time.time()}
+            data = {k: v for k, v in safefs.load_json(path).items() if v["exp"] > time.time()}   # no link (R11-12)
         if email or device:   # reuse a live session for the same identity and role instead of piling up tokens (BR-08)
             for k, v in data.items():
                 if (v.get("email"), v.get("device"), v.get("user")) == (email, device, user) and v["role"] == role \
@@ -77,10 +80,7 @@ def mint_token(run_dir: Path, role: str, ttl: int = TOKEN_TTL, email: str | None
                      **({"email": email} if email else {}),
                      **({"device": device} if device else {}), **({"web": True} if web else {}),
                      **({"user": user} if user else {})}
-        tmp = path.with_name(f".tokens.{secrets.token_hex(4)}.tmp")
-        tmp.write_text(json.dumps(data))
-        os.chmod(tmp, 0o600)
-        os.replace(tmp, path)
+        safefs.write_atomic(path, json.dumps(data), {Path(run_dir)}, mode=0o600)
         return tok
 
 
@@ -103,10 +103,9 @@ def revoke_tokens(run_dir: Path, tid: str) -> int:
     path = token_file(run_dir)
     with safefs.dir_lock(path.with_suffix(".lock")):
         with contextlib.suppress(OSError, ValueError):
-            data = json.loads(path.read_text())
+            data = safefs.load_json(path)           # root rewrites what it read: no link (R11-12)
             keep = {k: v for k, v in data.items() if tid != "all" and v["id"] != tid}
-            tmp = path.with_name(f".tokens.{secrets.token_hex(4)}.tmp")
-            tmp.write_text(json.dumps(keep)); os.chmod(tmp, 0o600); os.replace(tmp, path)
+            safefs.write_atomic(path, json.dumps(keep), {Path(run_dir)}, mode=0o600)
             return len(data) - len(keep)
     return 0
 
@@ -117,10 +116,9 @@ def revoke_others(run_dir: Path, keep: str) -> int:
     path = token_file(run_dir)
     with safefs.dir_lock(path.with_suffix(".lock")):
         with contextlib.suppress(OSError, ValueError):
-            data = json.loads(path.read_text())
+            data = safefs.load_json(path)           # root rewrites what it read: no link (R11-12)
             kept = {k: v for k, v in data.items() if v["id"] == keep}
-            tmp = path.with_name(f".tokens.{secrets.token_hex(4)}.tmp")
-            tmp.write_text(json.dumps(kept)); os.chmod(tmp, 0o600); os.replace(tmp, path)
+            safefs.write_atomic(path, json.dumps(kept), {Path(run_dir)}, mode=0o600)
             return len(data) - len(kept)
     return 0
 
@@ -306,15 +304,17 @@ class Api:
         return {**metrics.series(ctx.state / "metrics.db", scope, rng), "limits": limits}
 
     def rollback(self, body, who):
-        ctx = self.ctx()
+        """Root does the rollback, in its own unit (rootcall.py): the broker checks the person and the confirmation."""
+        import rootcall
         app, env = body["app"], body["env"]
         self.p.validate_target(app, env)
         if body.get("confirm") != f"{app}/{env}":
             raise self.p.PctlError("type the app/environment to confirm")
-        with self.p.locked(ctx, blocking=False):
-            ctx.actor = who
-            return {"result": self.p.rollback(ctx, app, env, body.get("to") or None, reason="console",
-                                              schema_changed_ok=bool(body.get("schema_changed_ok")))}
+        to = body.get("to") or None
+        if to is not None and not (isinstance(to, str) and re.fullmatch(rootcall.RID, to)):
+            raise self.p.PctlError("invalid release id")
+        return {"result": rootcall.run(self.p, "rollback", [app, env], who, to=to,
+                                       schema_changed_ok=bool(body.get("schema_changed_ok")))}
 
     # ------------------------------------------------------------ Ask Bridge (pctl/ask.py)
     def _ask(self):
@@ -358,9 +358,8 @@ class Api:
         act = next((a for a in self.p.list_actions(ctx) if a["id"] == aid), None)
         if not act:
             raise self.p.PctlError("this request has expired or was already handled")
-        with self.p.locked(ctx, blocking=False):
-            ctx.actor = who
-            return self.p.confirm_action(ctx, aid)
+        import rootcall                 # what it asks for (a rollback) runs as root, in its own unit
+        return rootcall.run(self.p, "confirm", [aid], who)
 
     def action_dismiss(self, body, who):
         ctx = self.ctx()
@@ -423,35 +422,36 @@ class Api:
                                                   "min_memory": v["min_memory"]} for k, v in sv.CATALOG.items()},
                 "memory": {"budget": budget, "committed": self.p.committed_memory(ctx)}}
 
-    def svc_create(self, body, who):
+    # creating a service, its backup and its restore drill start containers and read the backups: root does them
+    # in its own unit (rootcall.py); the broker checks the request and asks
+    def _svc_name(self, body) -> str:
         import services as sv
-        ctx = self.ctx()
-        with self.p.locked(ctx, "services", blocking=False):
-            try:
-                svc = sv.create(self.p, ctx, body["kind"], body["name"], body.get("memory") or None, who=who)
-            except sv.ServiceError as e:
-                raise self.p.PctlError(str(e))
-        return {"created": svc["name"], "kind": svc["kind"], "ip": svc["ip"]}
+        name = str(body.get("name") or "")
+        if not sv.NAME_RE.match(name):
+            raise self.p.PctlError("service names: lowercase letters, digits and '-', starting with a letter")
+        return name
+
+    def svc_create(self, body, who):
+        import rootcall
+        import services as sv
+        kind, name, memory = str(body.get("kind") or ""), self._svc_name(body), str(body.get("memory") or "")
+        if kind not in sv.CATALOG:
+            raise self.p.PctlError(f"unknown kind {kind[:40]!r} (supported: {', '.join(sv.CATALOG)})")
+        if memory and not re.fullmatch(rootcall.SIZE, memory):
+            raise self.p.PctlError(f"invalid size: {memory[:40]!r}")
+        return rootcall.run(self.p, "service-create", [kind, name], who, memory=memory or None)
 
     def svc_backup(self, body, who):
+        import rootcall
         import services as sv
-        ctx = self.ctx()
-        with self.p.locked(ctx, f"service-{body['name']}", blocking=False):
-            try:
-                r = sv.backup(self.p, ctx, body["name"])
-            except sv.ServiceError as e:
-                raise self.p.PctlError(str(e))
-        self.p.cached(ctx, f"svc_health_{body['name']}", 0, lambda: sv.health(self.p, ctx, body["name"]))
-        return {"ok": r["ok"], "seconds": r["seconds"], "databases": len(r["items"])}
+        ctx, name = self.ctx(), self._svc_name(body)
+        r = rootcall.run(self.p, "service-backup", [name], who)
+        self.p.cached(ctx, f"svc_health_{name}", 0, lambda: sv.health(self.p, ctx, name))
+        return r
 
     def svc_drill(self, body, who):
-        import services as sv
-        ctx = self.ctx()
-        with self.p.locked(ctx, f"service-{body['name']}", blocking=False):
-            try:
-                return sv.drill(self.p, ctx, body["name"], who=who)
-            except sv.ServiceError as e:
-                raise self.p.PctlError(str(e))
+        import rootcall
+        return rootcall.run(self.p, "service-drill", [self._svc_name(body)], who)
 
     # ------------------------------------------------------------ integration center
     def _ig(self):
@@ -473,27 +473,20 @@ class Api:
         return self._ig().disconnect(self.ctx(), body["provider"], who)
 
     def backup(self, body, who):
+        import rootcall
         act = body.get("action")
         if act not in ("run", "verify"):
             raise self.p.PctlError("unknown backup action")
-        ctx = self.ctx()
-        with self.p.locked(ctx, "backup", blocking=False):
-            if act == "run":
-                return self.p.backup_run(ctx)
-            p = self.p.run(["restic", "check", "--read-data-subset=10%"], env=self.p.backup_env(ctx), check=False, timeout=3600)
-            ok = p.returncode == 0
-            ctx.event("backup.verify" if ok else "backup.failed", stage="verify")
-            self.p.backup_note(ctx, "verify", ok=ok, read_data_subset="10%")
-            return {"ok": ok}
+        return rootcall.run(self.p, f"backup-{act}", [], who)          # root's unit runs restic, not the broker
 
     def vault(self, body, who):
         import vault
         act = body.get("action")
         ctx = self.ctx()
         try:
-            if act == "push":
-                with self.p.locked(ctx, "vault", blocking=False):
-                    return vault.push(self.p, ctx)
+            if act == "push":                                 # reads the whole repository: root's unit
+                import rootcall
+                return rootcall.run(self.p, "vault-push", [], who)
             if act == "check":
                 return vault.check(self.p, ctx, full=False)
             if act == "proof":
@@ -669,7 +662,7 @@ class Api:
             e = catalog.entry(str(body.get("id", "")))
         except catalog.CatalogError as err:
             raise self.p.PctlError(str(err)) from err
-        if catalog.present(e):
+        if catalog.here(ctx, e):
             return {"id": e["id"], "state": "ready"}
         if catalog.record(ctx, e["id"]).get("state") == "fetching" and \
                 time.time() - float(catalog.record(ctx, e["id"]).get("t", 0)) < 3600:
@@ -697,22 +690,20 @@ class Api:
             raise self.p.PctlError(str(e)) from e
 
     def settings_propose(self, body, who):
-        import appsettings
-        try:
-            return appsettings.propose(self.p, self.ctx(), str(body.get("app", "")), str(body.get("env", "")),
-                                       body.get("changes") or {})
-        except appsettings.SettingsError as e:
-            raise self.p.PctlError(str(e)) from e
+        import rootcall                 # the review runs the validator the apply relies on: in root's unit too
+        app, env = str(body.get("app", "")), str(body.get("env", ""))
+        self.p.validate_target(app, env)
+        return rootcall.run(self.p, "settings-propose", [app, env], who, payload={"changes": body.get("changes") or {}})
 
+    # The four applies commit to the state repository, signed with the host's key: root does them, each in its own
+    # unit (rootcall.py, A-CONSOLIDATE step 3), and the broker's unit hides the key. The broker checks the person
+    # and the names; root proposes again from the request and checks everything again before it commits.
     def settings_apply(self, body, who):
-        import appsettings
-        ctx = self.ctx()
-        ctx.actor = who
-        try:
-            return appsettings.apply(self.p, ctx, str(body.get("app", "")), str(body.get("env", "")),
-                                     body.get("changes") or {}, str(body.get("base", "")), who)
-        except appsettings.SettingsError as e:
-            raise self.p.PctlError(str(e)) from e
+        import rootcall
+        app, env = str(body.get("app", "")), str(body.get("env", ""))
+        self.p.validate_target(app, env)
+        return rootcall.run(self.p, "settings-apply", [app, env], who,
+                            payload={"changes": body.get("changes") or {}, "base": str(body.get("base", ""))})
 
     def _clone_kw(self, body) -> dict:
         hosts = body.get("hosts")
@@ -721,23 +712,23 @@ class Api:
                 "data": body.get("data") is True,
                 "drop": [str(k) for k in body.get("drop_secrets")][:200] if isinstance(body.get("drop_secrets"), list) else None}
 
+    def _clone_target(self, body) -> tuple[str, str, str]:
+        app, src, dst = str(body.get("app", "")), str(body.get("from", "")), str(body.get("env", ""))
+        self.p.validate_target(app, src)
+        if not self.p.ENV_RE.match(dst):
+            raise self.p.PctlError(f"the new environment's name must match {self.p.ENV_RE.pattern} (letters and digits)")
+        return app, src, dst
+
     def clone_propose(self, body, who):
-        import envclone
-        try:
-            return envclone.public(envclone.propose(self.p, self.ctx(), str(body.get("app", "")), str(body.get("from", "")),
-                                                    str(body.get("env", "")), **self._clone_kw(body)))
-        except envclone.CloneError as e:
-            raise self.p.PctlError(str(e)) from e
+        import rootcall                 # it reads the source's secrets to show what a copy takes: root's unit
+        app, src, dst = self._clone_target(body)
+        return rootcall.run(self.p, "clone-propose", [app, dst], who, payload={"from": src, **self._clone_kw(body)})
 
     def clone_apply(self, body, who):
-        import envclone
-        ctx = self.ctx()
-        ctx.actor = who
-        try:
-            return envclone.apply(self.p, ctx, str(body.get("app", "")), str(body.get("from", "")), str(body.get("env", "")),
-                                  str(body.get("base", "")), who, **self._clone_kw(body))
-        except envclone.CloneError as e:
-            raise self.p.PctlError(str(e)) from e
+        import rootcall
+        app, src, dst = self._clone_target(body)
+        return rootcall.run(self.p, "clone-apply", [app, dst], who,
+                            payload={"from": src, "base": str(body.get("base", "")), **self._clone_kw(body)})
 
     def platform_settings(self, q):
         import serversettings as ss
@@ -774,20 +765,14 @@ class Api:
 
     # ------------------------------------------------------------ Compose import (composeimport.py)
     def import_propose(self, body, who):
-        import composeimport as ci
-        try:
-            return ci.public(ci.propose(self.p, self.ctx(), body.get("text") or "", body.get("options") or {}))
-        except ci.ImportError_ as e:
-            raise self.p.PctlError(str(e)) from e
+        import rootcall
+        return rootcall.run(self.p, "import-propose", [], who,
+                            payload={"text": str(body.get("text") or ""), "options": body.get("options") or {}})
 
     def import_apply(self, body, who):
-        import composeimport as ci
-        ctx = self.ctx()
-        ctx.actor = who
-        try:
-            return ci.apply(self.p, ctx, body.get("text") or "", body.get("options") or {}, who)
-        except ci.ImportError_ as e:
-            raise self.p.PctlError(str(e)) from e
+        import rootcall
+        return rootcall.run(self.p, "import-apply", [], who,
+                            payload={"text": str(body.get("text") or ""), "options": body.get("options") or {}})
 
     def import_status(self, q):
         import composeimport as ci
@@ -797,16 +782,10 @@ class Api:
             raise self.p.PctlError(str(e)) from e
 
     def ob_propose(self, body, who):
-        import onboarding as ob
+        import rootcall
         ctx = self.ctx()
-        aid = str(body.get("id", ""))
-        if not re.fullmatch(r"[0-9a-f]{16}", aid):
-            raise self.p.PctlError("unknown analysis")
-        try:
-            a = json.loads((ctx.run / "onboarding" / f"{aid}.json").read_text())
-        except OSError:
-            raise self.p.PctlError("this analysis expired - analyse the repository again")
-        return ob.propose(self.p, ctx, a, body.get("options") or {})
+        return rootcall.run(self.p, "onboard-propose", [], who,
+                            payload={"analysis": self._analysis(ctx, body.get("id")), "options": body.get("options") or {}})
 
     def _analysis(self, ctx, aid):
         if not re.fullmatch(r"[0-9a-f]{16}", str(aid)):
@@ -817,9 +796,13 @@ class Api:
             raise self.p.PctlError("this analysis expired - analyse the repository again")
 
     def ob_apply(self, body, who):
-        import onboarding as ob
+        """The analysis goes with the request: root never opens a file in the broker's tree for it, and takes it as
+        what it is, the sandboxed parser's reading of a repository (onboarding.propose checks what it uses)."""
+        import rootcall
         ctx = self.ctx()
-        return ob.apply(self.p, ctx, self._analysis(ctx, body.get("id")), body.get("options") or {}, body.get("secrets") or {}, who)
+        return rootcall.run(self.p, "onboard-apply", [], who,
+                            payload={"analysis": self._analysis(ctx, body.get("id")), "options": body.get("options") or {},
+                                     "secrets": {str(k): str(v) for k, v in (body.get("secrets") or {}).items()}})
 
     def ob_approve(self, body, who):
         """Approve a launch held by the risk gate, then let reconcile continue right away."""
@@ -878,16 +861,10 @@ class Api:
             raise ValueError("action must be promote or abort")
         if body.get("confirm") != env:
             raise ValueError(f"type the environment's name ({env}) to {action} the canary")
-        ctx = self.ctx()
-        ctx.actor = who
-        with self.p.locked(ctx):
-            st = canary.load(self.p, ctx, app, env)
-            if not st:
-                raise ValueError(f"{app}/{env}: no canary is running")
-            if action == "abort":
-                return canary.abort(self.p, ctx, app, env, f"stopped in Bridge by {who}", by=who)
-            ev = canary.evidence(self.p, ctx, app, env, st)
-            return {"promoted": st["release"], "result": canary.advance(self.p, ctx, app, env, st, ev, by=who, forced=True)}
+        if not canary.load(self.p, self.ctx(), app, env):
+            raise ValueError(f"{app}/{env}: no canary is running")
+        import rootcall                 # the switch itself runs as root, in its own unit
+        return rootcall.run(self.p, f"canary-{action}", [app, env], who)
 
     def retry(self, body, who):
         import autodeploy as ad
@@ -1064,6 +1041,10 @@ BODY_SCHEMA = {
     "/api/mcp/remote": {"enabled": bool, "host": S, "role": S, "bridge": S},
 }
 LONG_FIELDS = {("/api/import/propose", "text"): 64 * 1024, ("/api/import/apply", "text"): 64 * 1024}   # a Compose file
+# and the body that carries one: JSON writes a newline or a quote in two bytes, so twice the field and room for the
+# options (R11-1: up to 0.22.0 these routes took the 4 KB default, and a Compose file over about 4 KB got 413)
+for _path, _field in LONG_FIELDS:
+    BODY_MAX[_path] = max(BODY_MAX.get(_path, BODY_DEFAULT), 2 * LONG_FIELDS[(_path, _field)] + 16384)
 
 
 def teamapi_paths() -> tuple[str, ...]:
@@ -1108,7 +1089,7 @@ class Broker:
         import weblogin
         import wgaccess
         self.pctl, self.access, self.wgaccess, self.weblogin = pctl, access, wgaccess, weblogin
-        self._wg_state = wg_state or (lambda: wgaccess.load())
+        self._wg_state = wg_state or self._wg_read
         self._web_state = web_state or (lambda: weblogin.load())
         api = self.api = Api(pctl, intel)
         conf = dict(pctl.Ctx().p)
@@ -1175,6 +1156,16 @@ class Broker:
         self.mcp_hosts = {mh} if mh else set()
         self.allowed_hosts = self._hosts[0] | self.mcp_hosts
         self.public_hosts = self._hosts[1] | self.mcp_hosts
+
+    def _wg_read(self) -> dict:
+        """The access state, or nothing when the broker cannot read it: private access is then off, and Bridge
+        stays up on its other listeners (up to 0.23 an unreadable file stopped the broker from starting; the
+        doctor's broker-access check names the file)."""
+        try:
+            return self.wgaccess.load()
+        except (OSError, ValueError) as e:
+            self.pctl.log("warn", "console: the WireGuard access state is not readable", error=str(e)[:160])
+            return {}
 
     def wg_ip(self) -> str | None:
         """The address of the WireGuard listener (pctl access), re-read so that a change applies at once."""
@@ -1909,9 +1900,10 @@ def serve_broker(pctl, intel, *, idle: int = 600, allowed_hosts: set[str], path:
     return 0
 
 
-if __name__ == "__main__":      # the unprivileged front: python3 -I console.py front [--port N] [--idle S] [--assets DIR]
+def main(argv: list[str] | None = None) -> int:
+    """The unprivileged front: paas-console-front front [--port N] [--idle S] [--assets DIR] (pctl/entry.py)."""
     import argparse
-    ap = argparse.ArgumentParser(prog="console.py")
+    ap = argparse.ArgumentParser(prog="paas-console-front")
     ap.add_argument("mode", choices=["front"])
     ap.add_argument("--port", type=int, default=7070)
     ap.add_argument("--idle", type=int, default=600)
@@ -1921,5 +1913,9 @@ if __name__ == "__main__":      # the unprivileged front: python3 -I console.py 
         assets = lib.parent.parent / "share" / lib.name / "console"
     ap.add_argument("--assets", default=str(assets))
     ap.add_argument("--broker", default=BROKER_SOCKET)
-    a = ap.parse_args()
-    sys.exit(serve_front(port=a.port, idle=a.idle, console_dir=Path(a.assets), broker_path=a.broker))
+    a = ap.parse_args(argv)
+    return serve_front(port=a.port, idle=a.idle, console_dir=Path(a.assets), broker_path=a.broker)
+
+
+if __name__ == "__main__":      # a checkout: python3 -I pctl/console.py front ... (installed: pctl/entry.py)
+    sys.exit(main())

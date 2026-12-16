@@ -1,0 +1,18 @@
+test_bridge_s_fetch_button_too (test_installed_reads.Catalog.test_bridge_s_fetch_button_too) ... ok
+test_root_asks_the_registry (test_installed_reads.Catalog.test_root_asks_the_registry) ... ok
+test_the_broker_reads_root_s_record_of_its_fetch (test_installed_reads.Catalog.test_the_broker_reads_root_s_record_of_its_fetch) ... ok
+test_every_run_writes_it (test_installed_reads.Deployments.test_every_run_writes_it) ... ok
+test_root_reads_the_feed_itself (test_installed_reads.Deployments.test_root_reads_the_feed_itself) ... ok
+test_root_s_run_records_what_the_page_shows_without_the_token (test_installed_reads.Deployments.test_root_s_run_records_what_the_page_shows_without_the_token) ... ok
+test_the_broker_reads_root_s_record_never_the_feed (test_installed_reads.Deployments.test_the_broker_reads_root_s_record_never_the_feed) ... ok
+test_facts_name_it_safe_in_the_broker (test_installed_reads.StandaloneRepository.test_facts_name_it_safe_in_the_broker) ... ok
+test_root_gives_the_entries_when_it_makes_it (test_installed_reads.StandaloneRepository.test_root_gives_the_entries_when_it_makes_it) ... ok
+test_the_broker_s_user_reads_its_branch (test_installed_reads.StandaloneRepository.test_the_broker_s_user_reads_its_branch) ... ok
+test_the_plan_gives_read_on_it_and_traverse_above (test_installed_reads.StandaloneRepository.test_the_plan_gives_read_on_it_and_traverse_above) ... ok
+test_a_process_by_its_name (test_installed_reads.Tunnel.test_a_process_by_its_name) ... ok
+test_no_pgrep (test_installed_reads.Tunnel.test_no_pgrep) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.296s
+
+OK

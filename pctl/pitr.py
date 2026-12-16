@@ -24,6 +24,7 @@ import re
 import shutil
 import time
 from pathlib import Path
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 ARCHIVE_DIR, BASE_DIR, MOUNT = "archive", "base", "/wal"
 # an already archived segment with the same bytes is success (a crash between copy and Postgres noting it); a
@@ -97,7 +98,7 @@ def bases(root: str) -> list[dict]:
             rec = os.path.join(d, n, "backup.json")
             if BASE_RE.match(n) and os.path.isfile(rec) and not os.path.islink(rec):
                 with contextlib.suppress(ValueError, OSError):
-                    out.append({"id": n, **json.loads(Path(rec).read_text())})
+                    out.append({"id": n, **safefs.load_json(Path(rec))})
     return out
 
 
@@ -452,6 +453,12 @@ def _copy_back(svcmod, p, ctx, svc: dict, eng: dict, db: str, replace: bool, sid
     role = (svc["databases"][db] or {}).get("role")
     if not role or not DB_RE.match(role):
         raise PitrError(f"{db}: its role is not recorded")
+    # the copy goes to the role that owns the database now, as PostgreSQL says: a service record's role is the
+    # console broker's to write, and up to 0.23 a binding of another app that named this database rewrote it (R11-19)
+    live = svcmod.database_owner(p, svc, db)
+    if live is not None and live != role:
+        raise PitrError(f"{db}: the service record names {role} as its role, PostgreSQL says {live} owns it: refusing "
+                        "to give the copy to either (look at the record: pctl service show)")
     when = sid[:13].lower()                         # 20261211t2015
     q = svcmod._q
     X = lambda sql, d="postgres": svcmod._exec(p, svc, sql, db=d, timeout=600)  # noqa: E731
@@ -478,7 +485,7 @@ def _copy_back(svcmod, p, ctx, svc: dict, eng: dict, db: str, replace: bool, sid
         except svcmod.ServiceError as e:
             raise PitrError(f"copying {db} back failed: {e}") from e
         if replace:        # pg_restore ran as one transaction and committed: the copy is whole from here on
-            p.write_atomic(jpath, json.dumps({**json.loads(jpath.read_text()), "phase": "restored", "ts": p.iso()}))
+            p.write_atomic(jpath, json.dumps({**safefs.load_json(jpath), "phase": "restored", "ts": p.iso()}))
         X(f"ALTER DATABASE {q(new)} OWNER TO {q(role)}; GRANT CONNECT, TEMPORARY ON DATABASE {q(new)} TO {q(role)};")
     except Exception:
         X(f"DROP DATABASE IF EXISTS {q(new)} WITH (FORCE);")
@@ -579,7 +586,7 @@ def resume(svcmod, p, ctx, name: str | None = None, discard: bool = False) -> li
     jdir = ctx.state / "pitr"
     for j in sorted(jdir.glob("*.replace.json")) if jdir.is_dir() else []:
         try:
-            rec = json.loads(j.read_text())
+            rec = safefs.load_json(j)
         except (OSError, ValueError):
             rec = {"service": j.name.removesuffix(".replace.json"), "unreadable": True}
         if name and rec.get("service") != name:
@@ -687,7 +694,7 @@ def pending_findings(ctx) -> list[dict]:
     out = []
     for j in sorted(jdir.glob("*.replace.json")) if jdir.is_dir() else []:
         with contextlib.suppress(OSError, ValueError):
-            rec = json.loads(j.read_text())
+            rec = safefs.load_json(j)
             if rec.get("unsettled"):
                 out.append({"severity": "critical", "kind": "pitr_replace_unsettled",
                             "title": f"a point-in-time replace of {rec.get('db')} in {rec.get('service')} cannot be settled",

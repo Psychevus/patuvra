@@ -127,10 +127,52 @@ first_app() {
   curl -fsS -H "Host: $APP_HOST" http://127.0.0.1:8080/ | seen -q '"version": "v1"'
 }
 
-footprint() {   # the platform's own memory with one app, measured the same way on every run (tools/bench/footprint.py)
-  python3 -I "$P/tools/bench/footprint.py" --label "fresh install, one app, $(. /etc/os-release; echo "$ID $VERSION_ID")" \
-    --out "$OUT/footprint.json" >/dev/null
-  cat "$OUT/footprint.json"
+# The platform's own memory with one app, measured the same way on every run (tools/bench/footprint.py) and judged
+# against release/footprint-budget.json, in the two conditions a server is in (P-MEM-1): at rest, nobody using Bridge
+# (the on-demand units stopped, as their idle timeouts leave them; their sockets stay), and with a page of Bridge
+# just served. Up to 0.22.0 one measurement was taken in whatever state the steps before left: 0.22.0's gate r2 added
+# a request to Bridge just before it, and its "platform" grew by the console's 60 MB.
+guest_os() { (. /etc/os-release; echo "$ID $VERSION_ID"); }
+# One JSON line of chosen fields: brief FILE [name=]dotted.path... (python3, which every supported OS has; jq is not on
+# a fresh Debian 12, and r3 of the 0.23.0 gate lost three measurement steps to "jq: command not found")
+brief() {
+  python3 -I - "$@" <<'PY'
+import json, sys
+doc = json.load(open(sys.argv[1]))
+out = {}
+for spec in sys.argv[2:]:
+    name, _, path = spec.partition("=")
+    v = doc
+    for part in (path or name).split("."):
+        v = v[int(part)] if isinstance(v, list) else (v or {}).get(part)
+    out[name] = v
+print(json.dumps(out, separators=(",", ":")))
+PY
+}
+footprint_at_rest() {
+  systemctl stop paas-console.service paas-console-broker.service paas-hostctl.service paas-intake.service \
+    paas-metrics-export.service 2>/dev/null || true
+  sleep 3; local rc=0
+  python3 -I "$P/tools/bench/footprint.py" --state at-rest --label "fresh install, one app, at rest, $(guest_os)" \
+    --budget "$P/release/footprint-budget.json" --out "$OUT/footprint.json" >/dev/null || rc=$?
+  brief "$OUT/footprint.json" 'state' 'platform=components.platform.median_mb' 'without_engine=without_engine.median_mb' \
+    'units' 'budget=budget.checks'
+  return "$rc"
+}
+footprint_bridge_open() {
+  local R; R=$(pctl console --role read | grep -o 'k=[A-Za-z0-9_-]*' | cut -c3-)
+  curl -fsS -o /dev/null -m 10 http://127.0.0.1:7070/
+  curl -fsS -o /dev/null -m 30 -H "Authorization: Bearer $R" http://127.0.0.1:7070/api/overview
+  sleep 8; local rc=0          # the broker's warm-up runs 4 s after it starts
+  python3 -I "$P/tools/bench/footprint.py" --state bridge-open --label "fresh install, one app, Bridge open, $(guest_os)" \
+    --budget "$P/release/footprint-budget.json" --out "$OUT/footprint-bridge.json" >/dev/null || rc=$?
+  brief "$OUT/footprint-bridge.json" 'state' 'bridge=bridge_mb' 'units' 'budget=budget.checks'
+  return "$rc"
+}
+startup_cost() {   # what starting a command costs on this OS's Python (tools/bench/startup.py), measured, not judged
+  python3 -I "$P/tools/bench/startup.py" --tree "$P" --runs 5 --label "$(guest_os)" --out "$OUT/startup.json" >/dev/null
+  brief "$OUT/startup.json" 'pctl=trees.0.pctl' 'bridge_pss_mb=trees.0.resident.bridge_pss_mb' \
+    'helpers_pss_mb=trees.0.resident.helpers_pss_mb'
 }
 
 # ---------------------------------------------------------------- direct HTTPS
@@ -533,12 +575,32 @@ notify_off() {
 guard_check_clean() {   # nothing the platform itself runs is refused by the guard (0.18.0 refused Supabase stacks)
   local out rc=0; out=$(pctl docker-guard check 2>&1) || rc=$?; echo "$out"; [[ $rc == 0 ]]
 }
-guard_e2e_real() {      # the adversarial checks against this host's dockerd, under real systemd and cgroup v2
-  cd "$P"; local out rc=0
-  out=$(python3 -I tests/realistic/docker_guard_e2e.py 2>&1) || rc=$?
-  grep -v '"ok": true' <<<"$out" || true; tail -n 2 <<<"$out"
-  [[ $rc == 0 ]]
+# ---------------------------------------------------------------- the realistic tests on this installed host
+# Every test tests/realistic/manifest.json places on the host, each its own step, against this host's systemd,
+# journald, cgroup v2 and dockerd (userns-remap). Results go to $OUT/realistic.jsonl, which the gate seals.
+# Each test runs a platform of its own (a scratch state tree) beside this host's, and labels its containers as the
+# platform labels its own: this host's watchdog (every 30 s) and reconcile removed them mid-test as belonging to no
+# release of theirs (gc: release gate 0.23.0 r1, jobs_e2e and replicas_e2e). The host's timers are paused for these
+# steps, as the acceptance run pauses them, and started again after them.
+realistic_needs() { cd "$P"; python3 -I tests/realistic/run_gate.py --needs host; }
+realistic_pause() {
+  local t; t=$(systemctl list-units 'paas-*.timer' --state=active --plain --no-legend | awk '{print $1}' | xargs)
+  echo "$t" > "$OUT/realistic-paused-timers"
+  [[ -z $t ]] || systemctl stop $t
+  for _ in $(seq 120); do      # a run already going finishes first
+    systemctl is-active -q paas-reconcile.service paas-watchdog.service paas-metrics.service paas-backup.service \
+      paas-audit.service paas-jobs.service || break
+    sleep 1
+  done
+  echo "timers paused: ${t:-none}"
 }
+realistic_one() { cd "$P"; python3 -I tests/realistic/run_gate.py --one "$1" --out "$OUT" </dev/null; }
+realistic_resume() {
+  local t; t=$(cat "$OUT/realistic-paused-timers" 2>/dev/null || true)
+  [[ -z $t ]] || systemctl start $t
+  echo "timers started again: ${t:-none}"
+}
+mapfile -t REALISTIC < <(cd "$P" && python3 -I tests/realistic/run_gate.py --list host)
 
 # ---------------------------------------------------------------- the unit tests on a real host, then removal
 unit_tests() {
@@ -575,7 +637,9 @@ step "installer --finish switches automation on"    finish
 step "guide after setup"                            guide_after_setup
 step "Bridge answers on loopback (front as paas-console)" bridge_answers
 step "first app from a signed commit"               first_app
-step "footprint with one app (measured, not judged)" footprint
+step "footprint at rest, within its budget"          footprint_at_rest
+step "footprint with Bridge open, within its budget" footprint_bridge_open
+step "starting a command: memory and CPU (measured)"  startup_cost
 step "ingress plan"                                 ingress_plan
 step "ingress --apply (own CA)"                     ingress_apply
 step "ingress serves HTTPS and redirects HTTP"      https_served
@@ -613,7 +677,10 @@ step "notify: a serious finding is told once, then resolved" alert_on_a_serious_
 step "notify: an address connected in Bridge"        notify_bridge
 step "notify: --off"                                 notify_off
 step "docker guard: nothing of the platform refused" guard_check_clean
-step "docker guard: adversarial checks on real dockerd" guard_e2e_real
+step "realistic: what the tests need (PowerShell)"    realistic_needs
+step "realistic: the host's timers paused"            realistic_pause
+for t in "${REALISTIC[@]}"; do step "realistic: $t" realistic_one "$t"; done
+step "realistic: the host's timers started again"     realistic_resume
 step "unit tests on the installed host"             unit_tests
 step "doctor after everything"                      doctor_quiet
 [[ ${INSTALL_TEST_KEEP:-0} == 1 ]] || step "uninstall" uninstall

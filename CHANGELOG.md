@@ -1,5 +1,368 @@
 # Changelog
 
+## 0.23.0
+
+Two more reviews of the trusted core with the console broker assumed taken over (docs/threat-model.md, Reviews #10
+and #11): R10-1 to R10-8, R11-1 to R11-16 and R11-19, each reproduced on the code before it and covered by a test
+that fails there, six of them high (R10-5, R10-8, R11-4, R11-10, R11-14, R11-19). R11-19 needed no broker: one app's
+own paas.toml could reach another app's databases on a shared PostgreSQL service. The release gate's first round
+found three more on installed servers (R11-20 to R11-22), one of them high: Bridge answered 500 on its main pages;
+its second round three more (R11-24 to R11-26), one of them high: the deployments page answered 500; its third
+round four more (R11-31 to R11-34), one of them high: a settings change stopped Bridge from starting, and private
+access over WireGuard never worked; its fourth round three low ones (R11-41 to R11-43); its fifth round one more low one (R11-45). The console broker no longer runs as root (its own user, no capability, reaching root's files only through the ACL entries root sets); Bridge's
+changes to what runs, its backups and the vault's push are made in root's units; every realistic test runs in the
+release gate or says why it cannot; the deploy and the release-command ledger are model-checked on their real code.
+Upgrading: nothing to run first. After the upgrade, make a new recovery kit (`sudo pctl recovery-kit --to <your
+key>`): it carries the integration store's new key and the backups' new restore steps. If you use the vault, write
+down its manifest signer (`pctl vault status`); scripts that call `vault_restore.py` need `--signer`. Going back to
+an older release now needs `--allow-older`. The first backup may rebuild restic's cache (it follows root's new home
+unless `backup.env` sets `RESTIC_CACHE_DIR`).
+
+* **An app binds only its own databases (R11-19, high).** A binding's database is `<database>_<env>`, and `database`
+  is whatever the app's paas.toml says: root granted the binding's role an existing database of that name whoever
+  owned it, and seeded a new database from another of that name whoever owned it. Whoever could change one app's
+  paas.toml (its repository, or a person limited to that app) could start its preview as a copy of another app's
+  production database, or connect to another app's databases; no broker takeover was needed. Measured on PostgreSQL 17
+  against the first 0.23.0 candidate. Root now asks PostgreSQL who owns a database before it grants or seeds: an
+  existing database goes only to the role that owns it, a seed comes only from one of the same app's environments, and
+  a point-in-time copy back goes to the database's owner. A database owned by another role (made by hand, say) stops
+  that binding's next deploy with the reason. `tests/unit/test_binding_owner.py` (5 cases fail without the fix) and
+  `tests/realistic/binding_owner_e2e.py` (2 of 4 without it). Live 0.22.0 has it.
+* **The unit tests pass under sudo too (found by the public checks after the gate's round 7).** GitHub's runner runs
+  the unit tests as root through sudo, where pctl takes the caller's role from `SUDO_UID`: eight tests new in 0.23 ran
+  pctl as that caller instead of as root (refused, 77), or had another user import a module from a home it cannot
+  enter. They now run pctl as root itself, as the installed host and the release gate do, skip when not root, and
+  copy the module where the other user can read it. No change to the platform.
+* **Found by the release gate (round 5), fixed before release (R11-45).** Bridge's request rate for an app was its
+  last complete minute alone, so a visit showed there only once its minute had ended, up to a minute later: right
+  after 60 requests the app's stream read 0/min (R11-45, low). The rate is now the last 60 seconds, the minute in
+  progress included; the per-minute series stay complete minutes. `test_pctl.py` (1 new test and 1 changed, both
+  fail on the round-5 tree). The round's other failures were the gate's own: the ready-made app the browser launched
+  (384 MB) was still running when the Compose import asked for 512 MB more, and Bridge rightly refused it for want
+  of memory in the test VM's 1.5 GB; the release switch and the timers' deploys after it had no room for a second
+  copy either. Each browser launch is now taken off again once its journey has checked it, the Compose import asks
+  for 128 MB a service, and `poc/realistic.sh` removes any launch a journey left before the switch. The switch test
+  now fails when the switch command fails or no request reached the new release, and says what the command said;
+  the timers test says why a reconcile did not apply a commit, and counts only units that failed during its own
+  manual operations.
+* **Found by the release gate (round 4), fixed before release (R11-41 to R11-43).** A CI upload whose connection
+  dropped in the middle of a part could not carry on: the intake answers a part sent again from the old offset with
+  where it has got to (409), but it refused the part before reading it and closed the connection with it unread, so
+  the client's send failed before it saw the answer, at every try (R11-41, low; the install test's unit suite met it
+  as a broken pipe on a two-byte part). A refused part of a signed-in upload is now read before the answer (up to a
+  whole part, 95 MiB, within 60 s; anyone else's up to 64 KiB, within 5 s). `test_intake.py` (2 new tests, both fail
+  on the round-4 tree). Bridge's live traffic picture was empty for a frame each time the overview drew it again
+  (when traffic data arrives, and every 10 s): it now starts from the width it was last drawn at (R11-42, low). The
+  overview transferred 127.4 KB against its budget of 120 KB, unnoticed because the browser check counted the font
+  only when it had arrived before it looked (R11-43, low): the Deployments, Activity, Doctor, Access and AI client
+  pages come with the pages loaded on demand (`pages.js`), and the overview now transfers 115.8 KB.
+  `test_console_ui_regressions.py` (2 new tests, both fail on the round-4 tree) sums what Bridge serves for the
+  overview, the way it serves it, and `tests/browser/ui_regressions.js` counts the empty frames (4 in 11 s before, none
+  after). The browser journeys start a new launch for the ready-made app and the Compose import, and the gate's
+  realistic suite runs the release switch and the timers whenever the wizard's launch went live.
+* **Found by the release gate (round 3), fixed before release (R11-31 to R11-34).** The broker's own user reads
+  /etc/paas through the entries bootstrap sets there, and a file root replaces is a new file without them: after
+  `pctl notify --set` or `pctl ingress --apply` rewrote platform.toml, the broker, which reads it at every start,
+  could not start (Bridge down until the next upgrade); `pctl access enable` made /etc/paas/access and its state
+  unreadable to it, so private access over WireGuard failed (421 for the Bridge name, 403 "origin not verifiable": 4 of
+  the gate's 9 private-access checks); web sign-in's state likewise (R11-31, high: availability). Root now gives each
+  file it writes there, and a directory of the plan made after bootstrap, the entries bootstrap gives them; enabling
+  WireGuard access restarts Bridge, as web sign-in does, so a running broker learns the name; an unreadable access
+  state turns private access off instead of stopping the broker. `tests/unit/test_broker_etc_rewrite.py` (5 of 7 fail
+  on the round-3 tree, with the real broker user). `pctl events export` failed on Debian 12, whose journalctl (systemd
+  252) refuses an ISO time: it now passes "@seconds", resolves relative times ("30 days ago") with systemd-analyze
+  and cuts the journal and the file by the same window (R11-32, low; 4 new tests in `test_auditlog.py`, all fail on
+  the round-3 tree). A new install has no backup target until its owner sets one, and the nightly backup failed every
+  night: the doctor called it a failed job (high) and the owner's alerts said so (R11-33, low; the Debian install met
+  it when the timer fired during the run). The nightly unit now does nothing and succeeds until a target exists, and
+  the doctor says "Backups are not configured" (medium); `pctl backup run` by hand still refuses
+  (`test_backup_unconfigured.py`, 4 of 5 fail). Bridge: "g a" opened Ask instead of Activity, the overview's live
+  traffic map was marked as an image while it holds a link per app (screen readers announced none; axe:
+  nested-interactive), and the scheduled jobs' timer was listed by its id (R11-34, low; `test_console_ui_regressions.py`,
+  3 of 4 fail). The browser journeys' checks follow four elements renamed or added since 0.20, and the install test no
+  longer needs jq, which a fresh Debian 12 lacks.
+* **Found by the release gate (round 2), fixed before release (R11-24 to R11-26).** The broker's own user met two
+  more of root's trees on the gate's installed server that the sandbox did not have. Bridge's deployments page asked
+  whether root's feed for the image intake exists (root's, for the intake's group only): Python refuses to answer
+  that for anyone else, and the page answered 500 on every installation (R11-24, high: availability). It now reads
+  what root's autodeploy run records each minute: whether the feed is published, and each intake app's last upload,
+  without its token. Ready-made apps already fetched showed as "not fetched": the registry answers root and the
+  intake only (R11-25, low); Bridge now reads root's record of its verified fetch (a launch is still checked by root,
+  against the registry). The setup guide counted a standalone server's desired state wrong: the broker could not open
+  root's own state repository (R11-26, low); it now has a read entry on it (it reads the clone root makes of it
+  already) and git names it safe. The crypto posture's tunnel line no longer runs `pgrep -a`, which looked into
+  every process's descriptors (refused for root's; harmless). `tests/unit/test_installed_reads.py` (13 tests, 12 fail
+  on the round-2 tree); the broker-user test binds scratch copies of these trees too (5 of 8 checks on the round-2
+  tree, 8 of 8 now).
+* **Found by the release gate (round 1), fixed before release (R11-20 to R11-22).** On installed servers the
+  console broker's own user could not open root's state repository, below root's 0700 git home: Bridge's overview,
+  deployments, doctor and app settings answered 500 on every installation (R11-20, high: availability). The broker
+  read it as root up to 0.23, and the sandbox's broker-user test had no git home. The broker now reads the state
+  repository and traverses the git home above it, nothing else there; root clones into a directory that already
+  carries that entry, and an upgrade's bootstrap gives it to an existing clone. A second bootstrap run set 7 of the
+  broker's entries again each time, because its chmods set the ACL's mask (R11-21, low): it keeps the mask now.
+  metrics.db, made by sqlite 0644, gave the broker read only where it is given read and write (R11-22, low): root
+  makes it first. `tests/unit/test_installed_layout.py` (12 tests, all fail on the round-1 tree); the broker-user test
+  now builds root's trees as an installer does (3 of 8 checks fail without the fix). The gate's own harness: the
+  realistic tests on the installed host run with the host's timers paused (its watchdog removed the tests' containers
+  as belonging to no release of its own, mid-test: jobs_e2e and replicas_e2e; reproduced here with that clean-up
+  running beside them), the broker-user test runs where /etc/paas exists (in its own mount namespace), the boundary
+  test no longer counts the fixture's own health check as a teardown hook, T39 prints "no" for a refused write (dash
+  ended the shell first) and T01 and T39 log what changed or what is missing.
+* **Security (R11-16): a repository or mirror cannot take a server back to an older signed release.** git verifies
+  a tag's signature, not that the signed tag is the one its name says: a newer tag name moved onto an older release's
+  signed tag verified, and `install.sh --upgrade` and `get.sh` installed the older release; a mirror that dropped its
+  newest tags made an older release the newest. Now a signed tag must name itself and its release's version, the
+  upgrade refuses a release older than the one running and `get.sh` one older than the release it comes from, unless
+  `--allow-older` (a moved name is refused even then). `get.sh` also runs again after an earlier run refused its
+  release (it reported "local changes" in its own clone). `tests/unit/test_release_rollback.py`. Upgrade note: going
+  back on purpose (`install.sh --upgrade --to vOLD`) now needs `--allow-older`.
+* **Console broker (A-BROKER-UID step 3b): it runs as its own user, with no capability.** The unit runs as
+  `paas-broker` with an empty capability bounding set (0.22.0: root with CAP_CHOWN, CAP_DAC_OVERRIDE,
+  CAP_DAC_READ_SEARCH, CAP_FOWNER and CAP_KILL), so outside what `pctl broker-access` gives it, file permissions apply
+  to it like to any user. Host control and the Docker guard listen for its group (`root:paas-broker 0660`; bootstrap
+  makes a changed socket again and restarts the broker after its ACLs are set), and host control accepts root and
+  that user only. An app's logs come through host control, which runs one journalctl shape and has root redact the
+  running release's secret values before the answer leaves; nothing is shown if it cannot. The repository parser
+  always runs in a transient unit as nobody; drift, the offsite copy's status, the count of encrypted files and
+  WireGuard's peers are root's records (WireGuard's peers need CAP_NET_ADMIN, which the 0.22 broker lacked too); the
+  direct-HTTPS check reads listeners by uid. The proxy writes its access log 0640 so Bridge's traffic view can read
+  it. The doctor reports what root's hourly `broker-access check` finds. `tests/realistic/broker_user_e2e.py` runs
+  Bridge's requests as root with 0.22's capabilities and as the new user with none (8 of 8 checks; 5 of 8 on the tree
+  before), `edge_log_mode_probe.py` checks the pinned Caddy's log mode; both run in the gate. Acceptance T40 checks the
+  running unit on the gate VM. Upgrade note: an access log the proxy made 0600 before is opened to the broker by
+  `pctl broker-access apply`, which the upgrade runs.
+* **Security (R11-15): importing a build costs root what an image costs.** The build worker read the build VM's
+  image archive index whole, followed any number of nested manifests and read QEMU's monitor lines to their end: a
+  build VM whose guest was taken over could run it out of memory. Indexes and monitor lines are now at most 1 MiB, an
+  archive names at most 256 manifests and holds at most 100,000 entries. `tests/unit/test_build_archive_cost.py`.
+* **Security (R11-14): root's units have a home of their own.** Thirteen root units ran with HOME=/var/lib/paas,
+  the state tree the broker writes, and the tools they run read their settings from $HOME: a `.pth` file left in
+  `~/.local` ran as root at the hourly audit (ufw is a Python program), `~/.curlrc` made the build worker write any
+  file, `~/.popt` made the standby shipper's rsync run a command, `~/.gitconfig` ran one through git. Root's units,
+  Bridge's root commands and the scheduled jobs now run with HOME=/var/lib/paas-home (root's, 0700) and
+  PYTHONNOUSERSITE=1, curl reads no `.curlrc`, and the doctor reports such files left in the state tree.
+  `tests/unit/test_root_home.py` fails on the old code; acceptance T41 checks it on the gate VM. Needs a broker taken
+  over first; live 0.22.0 has the old units. Upgrade note: restic's cache follows $HOME unless backup.env sets
+  RESTIC_CACHE_DIR, so the first backup after the upgrade rebuilds it; an old one in /var/lib/paas/.cache stays
+  until removed.
+* **Security (R11-13): what root's readers parse costs what they return.** Root's readers of the broker's records
+  were bounded in bytes, not in parse cost: 64 MB of short lines planted in a history cost the root process that
+  read it 2.7 GB and 26 s, and a deeply nested line stopped the audit export. Line records are now read from their
+  end, a strict reader refuses a file with more lines than root writes, a JSON file over 1 MiB that could make more
+  than 2 million values is refused before parsing (`safefs.load_json`, `pctl.read_json`), and nesting too deep is a
+  ValueError (`safefs.loads`). The same history now costs 8 MB and 0.03 s. `tests/unit/test_record_parse_cost.py`
+  fails on the old code. Needs a broker taken over first; live 0.22.0 has the old code.
+* **Security (R11-12): root no longer reads through a link in the broker's trees.** Root read its state files by
+  name, so a link the broker left at one had root read a file the broker cannot read; the autodeploy timer then
+  merged it into the record it wrote after a failed check, which put the registry token (hidden from the broker) in
+  the state tree. Every read below the broker's trees now opens its directory without following a link and refuses
+  a link, a FIFO or a device (`safefs.open_read`, behind `pctl.read_json` and 183 former reads by name);
+  `tests/unit/test_no_raw_reads.py` lists the rest with their reasons. Needs a broker taken over first; live 0.21.0
+  and 0.22.0 have the old code.
+* **Security (R11-11): root no longer chmods or chowns through a link in the broker's trees.** Root made
+  directories there with `mkdir(exist_ok=True)` and then `os.chmod` / `os.chown` by name, which follow a link: a
+  broker taken over that left one had the autodeploy timer chmod its target 0700 within a minute (`/usr` or `/etc`
+  among them, which stops every service not running as root), every boot chown it to the proxy's uid, a service's
+  creation chmod it and write the sealed password into it. The `/etc/paas` directories the broker writes were not
+  treated as its at all. Every such change is now made on a descriptor reached without following a link
+  (`safefs.ensure_dir`, `set_file`), those `/etc/paas` directories are registered with the state and run trees, the
+  temporary import login moved to `/run/paas-import`, and `tests/unit/test_no_raw_chmods.py` lists every remaining
+  chmod or chown by name with its reason. Needs a broker taken over first; live 0.21.0 and 0.22.0 have the old code.
+* **Security (R11-10, high): root parses Compose files where nothing of the broker's reaches.** Every deploy rendered
+  an app's `compose.yaml` in a fresh directory below `/run/paas-sandbox`, which the console broker's unit lets it
+  write: a broker taken over could swap the file between root's copy and the parser's read (20 of 20 runs with the
+  real Docker CLI), so root deployed a Compose file nobody signed for an app with its secrets, or leave links there
+  that root wrote and chmodded through. Root now parses in `/run/paas-parse`, its own; the broker in its unit's
+  RuntimeDirectory. The Supabase drill and key generation no longer make temporary directories in the broker's trees.
+  `tests/realistic/parse_swap_e2e.py` runs in the gate. Needs a broker taken over first; live 0.21.0 and 0.22.0 have
+  the old code.
+* **Console broker (A-BROKER-UID step 3a): a user of its own, given root's files by ACL.** Bootstrap makes the system
+  user `paas-broker`, and `pctl broker-access apply` gives it what Bridge uses of the state, run and build trees and
+  of `/etc/paas` with POSIX ACLs (default ACLs carry them to what root makes later); `pctl broker-access check` lists
+  what is missing or too narrow. The proxy's admin socket, the apps' secret values and the services' runtime files are
+  kept from it; the proxy's route files and default pages it reads, never writes. New files in a shared tree get their group bits (the ACL's mask) only
+  where an ACL is there to hold them. Acceptance T39 checks the user on the gate VM.
+* **Security (R11-9):** root's `pctl console` made and chmodded `/run/paas/console` by name: with a link left there by
+  a broker taken over, an admin minting a sign-in link chmodded any directory 0700 (and on 0.21.0 wrote the session
+  list into it). Now reached and written without following links. Live 0.21.0 has the old code.
+* **Console broker (A-BROKER-UID step 2, R11-7): what it can read is a list.** Its unit hid named files and left it,
+  as root with CAP_DAC_READ_SEARCH, every other secret of the host: the password hashes, the SSH host keys, the
+  private keys of the Bridge certificate and of the direct-HTTPS proxy with its ACME account, the registry login,
+  WireGuard's keys, the standby's key, and the build VM's SSH key and QEMU monitor socket. `/etc/paas/keys` is now an
+  empty directory in its namespace with only the nine entries Bridge uses bound into it, and those secrets are hidden
+  by name. Bridge reads the public half where it asked whether a private key exists, and the SSH posture is root's
+  reading of `sshd -T` from the last two hours (`pctl metrics collect` records it). `tests/unit/test_broker_view.py`
+  keeps the list and the code in step; acceptance T35 plants a key, a file beside the build key and a listening socket
+  beside the monitor, and checks the running broker sees none of them. Needs a broker taken over first; live 0.21.0
+  and 0.22.0 have the old unit.
+* **Measurement (R11-8):** `tools/arch/reach.py` now follows a module a method hands back; Bridge's integration routes
+  were counted at a few lines each, and every figure for the broker's routes together was about 230 lines low
+  (`release/evidence/apex3/reach-accessors.txt`).
+* **Release gate (V-REALISTIC-GATE): every realistic test runs in the gate, or says why it cannot.**
+  `tests/realistic/manifest.json` gives each file in `tests/realistic/` a place: 24 run as steps of their own in the
+  install test on Ubuntu 24.04 and Debian 12, against the installed host's systemd, journald and its own dockerd
+  (userns-remap); 4 run on the acceptance VM after the reboot (`poc/install-test.sh --realistic`: the browser launch,
+  the release switch under live traffic, the timers, the vault, private access); 2 are left out with the reason and
+  what covers them instead. `tests/realistic/run_gate.py` runs each with a timeout and judges it: it passes only when
+  it exits 0, prints JSON, no line says `"ok": false` and none says it skipped. The gate seals each machine's results
+  into the evidence, and `tools/release/evidence.py check` refuses evidence in which a placed test did not run or
+  failed. The docker guard test is now one of those steps. A re-run of the gate in the same results directory no
+  longer passes an earlier seal to the new one as a suite, and takes the measurements of this run only.
+* **Fixed: two realistic results that proved nothing (R11-5, R11-6).** `backup_manifest_e2e.py` (the restore test
+  against a broker that writes the manifest) had failed 3 of 5 cases since 0.23's foreign-path check, for a reason
+  in the harness, and nothing ran it. `vault_ps1_signer.py` (Restore-Vault.ps1 against a forged manifest) printed its
+  three runs with no verdict: it now checks each (0.22.0: 1 of 3; this tree: 3 of 3) and refuses to run without
+  PowerShell or age 1.3+. `poc/realistic.sh` never read `switch_test.py`'s `"ok": false`: it does now.
+
+* **Security (A-BROKER-UID step 1): the console broker no longer holds the host's age identity.** That identity
+  decrypts every app's secrets and every service's admin password, and the broker read it for three things. The
+  integration store now has its own key (`/etc/paas/keys/integrations.agekey`, made by bootstrap, which moves an older
+  store to it once with `pctl integrations rekey`; after that the host's key never opens anything in the store, the
+  broker writes that directory). Log redaction in Bridge takes the values root wrote for the running release on
+  tmpfs. A Valkey service's health in Bridge shows root's reading from the last minute (`pctl metrics collect`), and
+  says when there is none. The broker's unit hides `host.agekey`. **After upgrading, make a new recovery kit**
+  (`pctl recovery-kit --to <your key>`): it carries the store's new key, and Bridge shows the old kit as out of date.
+
+* **Fix (R11-2, medium): root wrote the integration store through a link the broker could leave.** Root's
+  `age -o /etc/paas/integrations/<id>.tmp`, chmod and rename followed a link at that name in a directory the broker
+  writes, so a broker taken over could make the next `pctl integrations connect` or `check` (or `pctl notify
+  telegram`) run as root overwrite any file with a ciphertext and make it 0600. The ciphertext now comes back on
+  age's standard output and is written with safefs; reads do not follow links either.
+
+* **Fix (R11-4, high): root wrote by name in the `/etc/paas` directories the console broker writes.** The deploy
+  keys' `known_hosts` was rewritten through `known_hosts.tmp` with every line the broker had put in it, so a link the
+  broker left there made an admin's `pctl repo trust` or `pctl repo connect` write the broker's command into root's
+  shell start-up file (reproduced: the next shell ran it); autodeploy does the same write every minute when a built-in
+  host is missing. The tunnel token, the web accounts' lock file and a new deploy key had the same flaw. All of them
+  now write with safefs and read without following links, and the unit test that lists root's writes by name checks
+  that no write it calls root-only is in a directory the broker can write (two of its reasons were wrong).
+
+* **Fix (R11-3, medium): root's tools wrote their outputs in the build tree through links.** ssh-keygen (the build
+  keys), curl (the cloud image), qemu-img (the base and the builds' disks) and cloud-localds wrote by name in
+  directories the build VM's user and the console broker write, so a link there made root create or truncate
+  another file and give the disks to the build user. Each tool now writes into a fresh directory only root can write
+  and the file moves into place; the guest's console is read without following a link; and the broker's unit no
+  longer writes `/var/lib/paas-build` at all (Bridge only reads it).
+
+* **Security (A-CONSOLIDATE step 3): Bridge no longer signs the desired state in the broker.** An app's settings, an
+  environment's clone, a Compose import and a launch from a repository, and the reviews before them, run as root
+  units (`paas-bridge-settings-apply-*` and so on, through host control), with the request on the unit's standard
+  input; root proposes again and checks everything again before it commits. The broker's unit hides
+  `/etc/paas/keys/state-signing`, the key reconcile trusts: up to 0.22.0 a broker taken over could sign any commit
+  with it, here or anywhere it copied the key to. Every POST route of the broker together now reaches 4,214 lines of
+  `pctl/` (11,642 on 0.22.0), 2,354 without the analysis of a repository, which stays in the broker because it parses
+  untrusted input. Acceptance T35 drives a settings review and apply through the real broker.
+
+* **Fix (R11-1, low): a Compose file of more than about 4 KB can be imported from Bridge.** The import routes'
+  schema took a 64 KB file, but the front and the broker refused any body over the 4 KB default with 413 "body too
+  large". Each route with a long field now takes a body of twice that field plus room for its options.
+
+* **Performance (P-MEM-1): every command starts from cached bytecode; the 0.22 "memory regression" explained.**
+  0.22.0's evidence showed the platform's memory without Docker 51 % above 0.21.0's (Ubuntu 116.7 to 176.3 MB). The
+  code did not grow: the gate's round 2 added a request to Bridge (the R9-8 check) just before the measurement, and
+  the console front and broker it started, 59.7 MB, had never been running when earlier gates measured. Looking
+  into it found two real costs. Python never caches the bytecode of the file it runs, and the installed commands
+  were links to the modules themselves: every `pctl` command and timer run compiled pctl.py's 6,000 lines, and so
+  did each start of the broker, the Docker guard and hostctl. Every command now starts from `pctl/entry.py`, which
+  loads its module from the bytecode the installer writes (`compileall --invalidation-mode checked-hash`, checked
+  against the source's hash). Measured on one machine (`tools/bench/startup.py`, 0.22.0 against now): a command's
+  peak 42.7 to 22.7 MB and its CPU 0.18 to 0.11 s; the Docker guard and hostctl 68.4 to 28.2 MB; the console front
+  and broker 56.6 to 30.6 MB (0.21.0: 42.2 MB, 67.6, 56.3). And the footprint never counted the Docker guard, which every timer's docker call keeps running,
+  nor hostctl or the metrics export: `tools/bench/footprint.py` now counts every resident `paas-*` unit, names each,
+  and the gate measures two states (at rest, Bridge open) against `release/footprint-budget.json`; a figure over its
+  limit fails the gate (docs/footprint.md). `pctl doctor` says when the bytecode is missing or stale. The unprivileged
+  front, intake and metrics export still import the standard library alone, and `import pctl` in a run is the running
+  module, no longer a second copy beside it. Upgrading: nothing to do; the installer writes the bytecode and relinks
+  the commands, and `host/uninstall.sh` now removes all five links.
+* **Architecture (A-CONSOLIDATE): Bridge's changes to what runs are made by root, not inside the console broker.**
+  A rollback, a canary's promote or abort, and a request an agent prepared and a person confirmed used to run the
+  whole deploy engine inside the broker's process. Each now runs as its own transient root unit,
+  `paas-bridge-<action>-<id>.service`, started through host control (`pctl --json bridge ...`, one fixed shape per
+  action, `pctl/rootcall.py`); the broker checks the person, their role and the typed confirmation and reads the
+  answer back. Measured on a static call graph (`tools/arch/reach.py`): the code these three routes can reach in the
+  broker went from 3,351 lines to 204, and no function of the console's modules reaches the deploy engine any more
+  (`tests/unit/test_arch_reach.py` keeps it so). Bridge shows the same answers, including the database comparison
+  of a held rollback; the run's log lines are in the broker's journal, and `journalctl -u 'paas-bridge-*'`
+  shows when each ran. On a host without systemd (`pctl serve` on a
+  development machine) Bridge cannot make these changes; `sudo pctl rollback` still can.
+  The same now holds for Bridge's backup run and check, a stateful service's creation, backup and restore drill, and
+  the vault's push: restic, `pg_dump` and the containers they start run in root's unit, under the same locks as
+  before, for up to 59 minutes. Those five routes went from 4,050 lines to 1,099, every POST route together from
+  9,910 to 7,175 (0.22.0: 11,642). The acceptance suite checks a backup check through the real broker.
+* **Reliability (R10-6): a deploy cut off in its switch could leave an app serving a failing release, or nothing.**
+  Found by model-checking the deploy journal on the real code (`tools/model/deploy_model.py`: a deploy cut off before
+  each of its effects, then the watchdog, a reconcile or boot). A deploy killed or cut off by a power loss after the
+  new release started was finished when its containers were healthy to Docker, but a release without a health check
+  of its own is healthy whatever it answers: one that answered 500 became active, which the deploy's own check
+  through the edge would have refused (1,650 of 10,808 runs on 0.22.0). And a recovery while the proxy was down left
+  its route on a release it had just torn down (or moved it to one), until something else applied the routes: the
+  app answered 502. Now an interrupted switch is committed only when the edge answers 200 from the new
+  release, checked again; without that evidence it is undone and the next reconcile deploys it again. Recovery writes
+  the routes whatever the proxy's state, and the watchdog puts any live route back on the release `active.json`
+  names (`routes.converged` event). Upgrading: nothing to do.
+* **Reliability (R10-7, low): two failures after a power loss could leave an app down until someone ran
+  `pctl boot`.** Secret files live on tmpfs; docker.service writes them again before Docker starts the containers,
+  and when that fails (it may: it never keeps Docker down) Docker cannot start a container whose secret file is
+  missing (measured: `release/evidence/review10/docker_tmpfs_secret-sandbox.txt`), and the watchdog's restarts
+  cannot either. Only boot brought it back, and boot stopped at its first error, the edge proxy, before any app,
+  and ran once. Now boot starts the data services and apps even when the edge does not start, writes the routes
+  for when it does, and fails, so systemd runs it again (`Restart=on-failure`, bounded); the watchdog starts a
+  release whose secret files are missing with its files written again. New event and notification:
+  `boot.edge_failed`. Upgrading: nothing to do (the upgrade installs the new unit).
+* **Security (R10-8, high): a vault restore could take a vault the console broker wrote, recovery kit included.**
+  A restore took the newest manifest it could open, signed by any key or by none, unless `--signer` was given; and
+  the broker could read the key that signs the server's manifests, so even `--signer` took one it signed. The kit in
+  a manifest holds the restic password, the host's keys and the steps a new machine follows: a broker taken over,
+  which can decrypt the bot token and knows the owner's public key, could hand the next machine a vault of its own
+  (reproduced on 0.22.0 with the real age, restic and ssh-keygen: `tests/realistic/vault_plant_e2e.py`). Now the
+  broker's unit hides the signing key (Bridge still shows its fingerprint), an unsigned manifest is always refused,
+  and every restore names its signer: `vault_restore.py fetch|folder|mirror` refuse to start without
+  `--signer SHA256:...`, or `--any-signer`, which prints the key that signed before anything else
+  (`Restore-Vault.ps1`: `-Signer` or `-AnySigner`). The recovery kit's `RECOVERY.md` records the signer.
+  Upgrading: write down the manifest signer from `pctl vault status` (or Bridge > Recovery) if you use the vault,
+  and make a new recovery kit (`sudo pctl recovery-kit ...`) so it records it; scripts that call `vault_restore.py` need
+  `--signer`.
+* **Security (R10-5): the console broker could plant a backup snapshot that a recovery restores as root.** The
+  broker could read the backups' password and the repository's credentials (`/etc/paas/keys/restic.pass`,
+  `/etc/paas/backup.env`, and root's copies of `/etc/paas`). With them anyone can write a snapshot of any path, and
+  it becomes the newest; the recovery kit restored the newest snapshot whole onto `/` of the new machine, so a
+  broker taken over could leave a cron file for the machine that replaces the one it was caught on, and the restore
+  test called a forged snapshot proven (reproduced on 0.22.0 with the real restic:
+  `release/evidence/review10/backup_plant_e2e-0.22.0.jsonl`). The broker's unit now hides these files, the upgrade
+  moves the copies 0.21.0 and older left in `/var/lib/paas/upgrades` to `/var/lib/paas-upgrades/legacy` (nothing is
+  deleted), and Bridge shows root's record of the backups (`pctl backup facts`, refreshed after every backup, check
+  and restore test and hourly). `pctl backup restore-test` refuses a snapshot holding paths the backup never takes,
+  and the kit's steps restore only `/var/lib/paas` and `/etc/paas` of a snapshot that holds only the platform's
+  paths. Upgrading: nothing to do; if a recovery kit is printed or stored, make a new one (`pctl recovery-kit`) for the
+  new steps. With R2 connected the broker can still delete the bucket's objects: the bucket lock protects them.
+* **Security (R10-4, found before release): the ledger's journal witness believed any local sender.** Every process
+  on the host can write to the systemd journal. The first version of the witnesses (unreleased) took a `done` record
+  from anyone who sent one with the right fields, so a process of the console's front, the build user or a parser
+  sandbox (nobody), or the broker, could make the next deploy skip a release command that never ran (reproduced with
+  a real journald: `release/evidence/review10/ledger_witness_e2e-d59b3d2.jsonl`). A journal record now counts only
+  when journald stored uid 0 and a unit other than the broker's for it, and the ledger is no longer written inside
+  the broker at all.
+* **Security (R10-2, closes most of R9-6's residual): the release-command ledger is witnessed where the console
+  cannot write.** The ledger is in the state tree, which the console broker writes: a broker taken over could delete
+  it with the release history, or rewrite its last line, and a finished migration ran again on the next deploy or
+  rollback (reproduced on 0.22.0 with a real journald: 6 of 6 tampering cases). Every transition now also goes to
+  root's mirror, `/var/lib/paas-ledger/<app>/<env>.jsonl`, and to the systemd journal (`SYSLOG_IDENTIFIER=paas-ledger`,
+  with its sender). A witness that says the command finished skips it whatever the file says; one that disagrees with
+  the file, or cannot be read, holds the deploy for a person (`pctl release-step APP ENV rerun|done --release ID`).
+  The witnesses never make a command run, and a start root's mirror cannot record is refused (docs/jobs.md).
+  Nothing to run on upgrade; records from before it are the file's alone.
+* **Verification: the release-command ledger is model-checked on its real code.** `tools/model/ledger_model.py`
+  explores every sequence of deploy outcomes, crashes, container exits, garbage collection, a person's decisions,
+  tampering, journal rotation and forged journal records up to a bound (296 639 states at 7 events) and checks
+  that a finished command is never run again, a cut-off one never before a person decided, and one that never
+  finished is never skipped as finished. It found two bugs in the first versions of the witnesses before release
+  (R10-3: a person's decision was accepted while the command still ran; R10-4: a forged record was believed);
+  depth 5 runs with the unit tests.
+* **Uninstall (R10-1): `--purge-data` deletes every directory of the platform.** Up to 0.22.0 it left the root-only
+  directories beside `/var/lib/paas`, among them `/var/lib/paas-upgrades`, which holds copies of `/etc/paas` with its
+  keys, and `/var/lib/paas-git`. It now removes `/var/lib/paas-*`, `/var/lib/private/paas-*` and `/run/paas-*` too.
+
 ## 0.22.0
 
 A fourth review of the trusted core with the console broker assumed taken over (docs/threat-model.md, Review #9):

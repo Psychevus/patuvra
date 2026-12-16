@@ -1,0 +1,7 @@
+{"check": "own", "ok": true, "error": null, "owner": "shop_production", "public_connect": "f", "as_shop": [0, "500"]}
+{"ts": "2026-12-16T00:06:09Z", "level": "info", "msg": "database seeded", "service": "bindowne2e", "database": "shop_pr_8", "source": "shop_production", "bytes": 5790, "seconds": 0.2}
+{"check": "seed-own", "ok": true, "error": null, "as_preview": [0, "500"]}
+{"check": "connect", "ok": false, "error": null, "blog_into_shop": [0, "1"], "recorded_role": "blog_production"}
+{"ts": "2026-12-16T00:06:10Z", "level": "info", "msg": "database seeded", "service": "bindowne2e", "database": "shop_pr_9", "source": "shop_production", "bytes": 5790, "seconds": 0.2}
+{"check": "seed-other", "ok": false, "error": null, "shop_pr_9_owner": "blog_pr_9", "as_blog": [0, "500"]}
+{"summary": "2/4 passed", "failed": ["connect", "seed-other"]}

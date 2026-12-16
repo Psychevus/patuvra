@@ -1,0 +1,17 @@
+# tests/unit/test_vault_signer.py run against the e6f8a59 tree (git archive e6f8a59), 2026-12-15T10:53:59Z
+test_its_public_half_stays_readable_for_bridge (test_vault_signer.TheBrokerCannotSign.test_its_public_half_stays_readable_for_bridge) ... ok
+test_the_signing_key_is_hidden_from_the_broker (test_vault_signer.TheBrokerCannotSign.test_the_signing_key_is_hidden_from_the_broker) ... FAIL
+test_the_kits_readme_records_the_vault_signer (test_vault_signer.TheOwnerHasTheFingerprint.test_the_kits_readme_records_the_vault_signer) ... FAIL
+test_a_signed_manifest_needs_the_signer_named (test_vault_signer.TheRestoreNamesItsSigner.test_a_signed_manifest_needs_the_signer_named) ... FAIL
+test_an_unsigned_manifest_is_refused_with_no_signer_named (test_vault_signer.TheRestoreNamesItsSigner.test_an_unsigned_manifest_is_refused_with_no_signer_named) ... FAIL
+test_each_command_refuses_to_start_without_a_signer (test_vault_signer.TheRestoreNamesItsSigner.test_each_command_refuses_to_start_without_a_signer) ... FAIL
+test_restore_vault_ps1_never_runs_the_restore_unpinned (test_vault_signer.TheWindowsScriptAsksForIt.test_restore_vault_ps1_never_runs_the_restore_unpinned) ... FAIL
+AssertionError: '/etc/paas/keys/vault_sign' not found in {'/etc/paas/keys/restic.pass', '/run/systemd/private', '/var/lib/paas-upgrades', '/var/lib/systemd/coredump', '/run/dbus/system_bus_socket', '/run/docker', '/run/containerd', '/etc/paas/backup.env', '/va
+AssertionError: 'Vault manifest signer: SHA256:yJvEoTdRId9OzRQsHoqGRGF0phkjZ37V9Okvlk/XoOc' not found in '# Patuvra recovery kit - instance Patuvra\ncreated: 2026-12-15T10:53:59Z\npctl: 0.22.0\nhost: vm\nbackup target: local directory at local path (this host)
+AssertionError: VaultError not raised
+AssertionError: VaultError not raised
+AssertionError: '--signer SHA256:' not found in 'error: no readable manifest in that folder (pass --no-manifest to rebuild from volumes alone)\n' : ['folder', '/tmp/tmpktos2zbf/folder', '--out', '/tmp/tmpktos2zbf/o1']
+AssertionError: '[switch]$AnySigner' not found in '<#\n.SYNOPSIS\n  Rebuild the server\'s backups from a vault recovery package (or a Telegram Desktop export) on Windows,\n  or check that your vault key opens a key-check file. Works in Windows PowerShell 5.1 a
+Ran 7 tests in 0.125s
+FAILED (failures=6)
+rc=1

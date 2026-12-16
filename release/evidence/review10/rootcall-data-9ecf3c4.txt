@@ -1,0 +1,12 @@
+# tests/unit/test_rootcall.py TheDataGoesThroughRoot run against the 9ecf3c4 tree (git archive), 2026-12-15T02:33:49Z
+test_a_service_created_backed_up_and_drilled (tests.unit.test_rootcall.TheDataGoesThroughRoot.test_a_service_created_backed_up_and_drilled) ... FAIL
+test_backup_run_and_verify (tests.unit.test_rootcall.TheDataGoesThroughRoot.test_backup_run_and_verify) ... FAIL
+test_checks_before_asking (tests.unit.test_rootcall.TheDataGoesThroughRoot.test_checks_before_asking) ... FAIL
+test_the_vault_push (tests.unit.test_rootcall.TheDataGoesThroughRoot.test_the_vault_push) ... FAIL
+AssertionError: the broker ran a change to what runs in its own process
+AssertionError: the broker ran a change to what runs in its own process
+AssertionError: the broker ran a change to what runs in its own process
+AssertionError: the broker ran a change to what runs in its own process
+Ran 4 tests in 0.011s
+FAILED (failures=4)
+rc=1

@@ -69,6 +69,7 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 IMAGE_RE = re.compile(r"^ghcr\.io/([a-z0-9][a-z0-9-]*)/([a-z0-9][a-z0-9._/-]*)$")
@@ -212,9 +213,14 @@ def configs(pctl, ctx) -> list[tuple[str, dict]]:
 
 # ---------------------------------------------------------------------------------------------- records
 def _dir(ctx) -> Path:
+    import safefs
     d = ctx.state / "autodeploy"
-    d.mkdir(parents=True, exist_ok=True)
-    os.chmod(d, 0o700)
+    # on a descriptor (0770 where the broker shares the tree, A-BROKER-UID): root's timer runs this every minute, and
+    # up to 0.23 its chmod by name followed a link the broker left here, to /usr or /etc as well (R11-11)
+    try:
+        safefs.ensure_dir(d, 0o700)
+    except safefs.LinkRefused as e:
+        raise AutodeployError(e.strerror) from e
     return d
 
 
@@ -230,8 +236,13 @@ def src_cache(ctx, app: str) -> Path:
 
 
 def load_record(ctx, app: str) -> dict:
+    """The app's record, {} when it is missing or unreadable. Never through a link: root writes what it read back
+    here (save_record merges it), so up to 0.23 a link the broker left at <app>.json had the timer copy a file the
+    broker cannot read (/etc/paas/docker/config.json, the registry token) into the state tree (R11-12)."""
+    import safefs
     with contextlib.suppress(OSError, ValueError):
-        return json.loads((_dir(ctx) / f"{app}.json").read_text())
+        rec = safefs.load_json(_dir(ctx) / f"{app}.json")
+        return rec if isinstance(rec, dict) else {}
     return {}
 
 
@@ -273,7 +284,7 @@ def _git_env(ctx, remote: dict | None = None) -> dict:
     else:
         cfg = str(ctx.p.get("autodeploy_ssh_config") or "/root/.ssh/config")
         ssh = f"ssh -F {cfg} -o BatchMode=yes -o ConnectTimeout=20"
-    return {"PATH": "/usr/bin:/bin", "HOME": str(ctx.state), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
+    return {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null",
             "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_SSH_COMMAND": ssh}
 
 
@@ -553,7 +564,7 @@ def build_env_of(ctx, app: str, cfg: dict) -> dict:
         for f in d.iterdir():
             if f.is_file() and f.name.startswith(_intake().PUBLIC_PREFIXES):
                 with contextlib.suppress(OSError, UnicodeDecodeError):
-                    vals[f.name] = f.read_text().strip()
+                    vals[f.name] = safefs.read_text(f).strip()
     return {"env": _intake().public_env(vals), "from": f"{app}/{env}" + (f"@{str(act.get('release'))[:12]}" if act else "")}
 
 
@@ -596,7 +607,7 @@ def publish_status(pctl, ctx, cfg: dict, rec: dict) -> None:
           "updated": rec.get("updated"), "t": time.time(), "panel": audience(ctx), "require_ci": cfg.get("require_ci")}
     _, feed = intake_paths(ctx)
     if (feed / "apps.json").exists():
-        _intake().write_feed(feed, json.loads((feed / "apps.json").read_text()).get("repos") or {}, audience(ctx), {app: st})
+        _intake().write_feed(feed, safefs.load_json(feed / "apps.json").get("repos") or {}, audience(ctx), {app: st})
 
 
 # --------------------------------------------------------------------------------------- the state commit
@@ -650,7 +661,7 @@ def commit_state(pctl, ctx, app: str, service: str, ref: str, message: str, also
         f = wd / "apps" / app / "compose.yaml"
         if not f.is_file() or f.is_symlink():
             raise AutodeployError(f"{app}: no compose.yaml in the state repository")
-        old = f.read_text()
+        old = safefs.read_text(f)
         new = set_image(old, service, ref, also)
         if new == old:
             return None
@@ -821,7 +832,7 @@ def _previews_file(ctx, app: str) -> Path:
 
 def load_previews(ctx, app: str) -> dict:
     with contextlib.suppress(OSError, ValueError):
-        d = json.loads(_previews_file(ctx, app).read_text())
+        d = safefs.load_json(_previews_file(ctx, app))
         return d if isinstance(d, dict) else {}
     return {}
 
@@ -904,7 +915,7 @@ def commit_files(pctl, ctx, files: dict[str, str | None], message: str) -> str |
                     pctl.git(ctx, "-C", str(wd), "rm", "-q", "--", rel)
                     changed.append(rel)
                 continue
-            if f.is_file() and f.read_text() == text:
+            if f.is_file() and safefs.read_text(f) == text:
                 continue
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_text(text)
@@ -1179,8 +1190,34 @@ def run(pctl, ctx, *, only: str | None = None, dry_run: bool = False, retry: boo
                 except (AutodeployError, pctl.PctlError, OSError, ValueError, subprocess.SubprocessError) as e:
                     out["targets"][-1]["previews_error"] = _redact(pctl, str(e))[:300]
         if not dry_run:
+            out.update(intake_facts(ctx, cfgs))
             pctl.write_atomic(_dir(ctx) / "last_run.json", json.dumps(out, indent=1))
         return out
+
+
+UPLOAD_SHOWN = ("sha", "tree", "at", "size", "uploaded", "run_url", "actor", "event")
+
+
+def last_upload(ctx, app: str) -> dict | None:
+    """An app's newest upload from the intake's own records (root; the broker's user may not read them)."""
+    up = (_intake().records(app, intake_paths(ctx)[0]) or [None])[0]
+    return {k: up.get(k) for k in UPLOAD_SHOWN} if up else None
+
+
+def intake_facts(ctx, cfgs) -> dict:
+    """Root, at each run: what Bridge shows of the image intake. The intake's records are its own user's and root
+    publishes its feed for the intake's group only (/var/lib/paas-intake-feed, root:paas-intake 2750): the broker's own
+    user (A-BROKER-UID step 3b) may read neither, and Bridge's deployments page answered 500 on every installed
+    server (release gate 0.23.0 r2, R11-24). Only what the page shows: no token."""
+    uploads = {}
+    for app, cfg in cfgs:
+        if cfg.get("source") == "intake":
+            with contextlib.suppress(Exception):
+                uploads[app] = last_upload(ctx, app)
+    ready = False
+    with contextlib.suppress(OSError):
+        ready = (intake_paths(ctx)[1] / "apps.json").is_file()
+    return {"intake_ready": ready, "uploads": uploads}
 
 
 def build_behind(rec: dict, recs: list[dict]) -> dict | None:
@@ -1193,9 +1230,12 @@ def build_behind(rec: dict, recs: list[dict]) -> dict | None:
 
 
 def status(pctl, ctx) -> dict:
+    """Bridge's deployments page (the broker) and `pctl autodeploy status` (root). The broker's own user reads root's
+    record of the intake (intake_facts, at each run), never the intake's own files (R11-24)."""
     import integrations
     rows = []
     last = pctl.read_json(_dir(ctx) / "last_run.json", {}) or {}
+    broker = os.environ.get("PAAS_SANDBOXED") == "1"
     last_by_app = {t.get("app"): t for t in last.get("targets") or []}
     for app, cfg in configs(pctl, ctx):
         rec = load_record(ctx, app)
@@ -1223,10 +1263,9 @@ def status(pctl, ctx) -> dict:
                                      key=lambda x: -int(x.get("pr") or 0))
         if cfg.get("source") == "intake":
             with contextlib.suppress(Exception):
-                up = (_intake().records(app, intake_paths(ctx)[0]) or [None])[0]
+                up = (last.get("uploads") or {}).get(app) if broker else last_upload(ctx, app)
                 if up:
-                    row["last_upload"] = {k: up.get(k) for k in ("sha", "tree", "at", "size", "uploaded", "run_url", "actor",
-                                                                 "event")}
+                    row["last_upload"] = {k: up.get(k) for k in UPLOAD_SHOWN}
         if row.get("state") in ("waiting-for-build", "waiting-for-ci", "building") and rec.get("since"):
             with contextlib.suppress(Exception):
                 if time.time() - pctl.parse_iso(rec["since"]) > WAIT_WARN:
@@ -1239,7 +1278,7 @@ def status(pctl, ctx) -> dict:
     sd = integrations.state_dir(ctx)
     return {"apps": rows, "ghcr_connected": (sd / "ghcr.json").exists(), "github_connected": (sd / "github.json").exists(),
             "paused": "autodeploy" in pctl.automation_paused(ctx), "audience": audience(ctx),
-            "intake_ready": (intake_paths(ctx)[1] / "apps.json").exists(),
+            "intake_ready": bool(last.get("intake_ready")) if broker else intake_facts(ctx, [])["intake_ready"],
             "last_run": last.get("ts")}
 
 

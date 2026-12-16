@@ -25,12 +25,14 @@ from __future__ import annotations
 
 import base64
 import ipaddress
+import contextlib
 import json
 import os
 import re
 import subprocess
 import time
 from pathlib import Path
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 IFACE = "paas-wg"
 STATE = Path("/etc/paas/access/wireguard.json")
@@ -66,7 +68,7 @@ def valid_key(k: str) -> bool:
 
 def load(path: Path = STATE) -> dict:
     try:
-        return json.loads(Path(path).read_text())
+        return safefs.load_json(Path(path))
     except FileNotFoundError:
         return {}
 
@@ -144,7 +146,7 @@ def device_psks(st: dict) -> dict:
     for name, d in (st.get("devices") or {}).items():
         f = PSK_DIR / name
         if d.get("psk") and f.is_file():
-            out[name] = f.read_text().strip()
+            out[name] = safefs.read_text(f).strip()
     return out
 
 
@@ -272,7 +274,7 @@ def _run(cmd: list[str], inp: str | None = None, check: bool = True) -> subproce
 
 def _write(path: Path, text: str, mode: int) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
-    if path.exists() and path.read_text() == text and (path.stat().st_mode & 0o777) == mode:
+    if path.exists() and safefs.read_text(path) == text and (path.stat().st_mode & 0o777) == mode:
         return False
     tmp = path.with_name(f".{path.name}.tmp")
     fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
@@ -280,7 +282,18 @@ def _write(path: Path, text: str, mode: int) -> bool:
         f.write(text)
     os.chmod(tmp, mode)
     os.replace(tmp, path)
+    _share(path)
     return True
+
+
+def _share(path: Path) -> None:
+    """The broker reads the access state (the device list and the Bridge name) as its own user: the file and its
+    directory, made after bootstrap, get the entries its plan gives them (R11-31). Nothing for the keys."""
+    if os.geteuid() != 0:
+        return
+    import brokeraccess
+    with contextlib.suppress(OSError):
+        brokeraccess.share(path)
 
 
 def save(st: dict, path: Path = STATE) -> None:
@@ -298,7 +311,7 @@ def server_keys() -> tuple[str, str]:
     if not kf.exists():
         priv, _ = genkey()
         _write(kf, priv + "\n", 0o600)
-    priv = kf.read_text().strip()
+    priv = safefs.read_text(kf).strip()
     return priv, _run(["wg", "pubkey"], inp=priv + "\n").stdout.strip()
 
 

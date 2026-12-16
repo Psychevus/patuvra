@@ -30,12 +30,12 @@ CMD_ROLE = {"version": "none", "init": "none", "convert": "none", "status": "rea
             "automation": "read", "recovery-kit": "admin", "export": "admin", "integrations": "read", "readiness": "read", "domain": "read", "context": "read", "situation": "read",
             "access": "read", "vault": "read", "crypto": "read", "autodeploy": "read", "build": "read", "setup": "read",
             "ingress": "read", "guide": "read", "notify": "read", "ask": "read", "catalog": "read", "config": "read", "import": "admin",
-            "repo": "read", "users": "read", "report": "read", "jobs": "read"}
+            "repo": "read", "users": "read", "report": "read", "jobs": "read", "bridge": "admin"}
 
 
 # A command whose actions need different roles lists them here; an action that is not listed needs admin, so a new
 # action is closed until someone decides otherwise (tests/unit/test_roles.py keeps the whole table in view).
-ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "vault": {"status": "read"}, "events": {"list": "read"},
+ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "broker-access": {"check": "read"}, "vault": {"status": "read"}, "events": {"list": "read"},
                "domain": {"status": "read"}, "integrations": {"list": "read"}, "automation": {"status": "read"},
                "autodeploy": {"status": "read", "run": "deploy"},
                "build": {"status": "read", "log": "read", "recipe": "read", "run": "deploy", "work": "deploy",
@@ -77,6 +77,23 @@ def required_role(args) -> str:
         w = args.words
         need = MCP_ROLE.get(w[1] if w[0] == "remote" and len(w) > 1 else w[0], "admin")
     return need
+
+
+# A system user of the platform's own runs one command and nothing else: the console broker's user (A-BROKER-UID step
+# 3b) runs the broker, whose requests carry their roles in the sessions it checks. Any other command it starts gets
+# role none, as for every other user that is not root.
+OWN_USERS = {"paas-broker": frozenset({"broker"})}
+
+
+def own_user_may(cmd: str) -> bool:
+    """The caller is not root but one of the platform's own users, and cmd is the one it runs."""
+    if os.geteuid() == 0:
+        return False
+    try:
+        name = pwd.getpwuid(os.geteuid()).pw_name
+    except KeyError:
+        return False
+    return cmd in OWN_USERS.get(name, frozenset())
 
 
 def caller() -> tuple[str, str]:

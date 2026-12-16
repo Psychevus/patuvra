@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 UNITS = sorted((ROOT / "host").rglob("*.service"))
-PY_ENTRY = ("pctl/pctl.py", "pctl/console.py", "pctl/routewatch.py", "pctl/intake.py", "pctl/openmetrics.py")
+PY_ENTRY = ("pctl/entry.py", "pctl/pctl.py", "pctl/console.py", "pctl/routewatch.py", "pctl/intake.py", "pctl/openmetrics.py")
 
 
 class EntryPoints(unittest.TestCase):
@@ -27,11 +27,14 @@ class EntryPoints(unittest.TestCase):
         src = (ROOT / "pctl" / "jobs.py").read_text()
         self.assertIn('cmd = [sys.executable, "-I",', src)
 
-    def test_units_with_home_in_the_state_tree_set_docker_config(self):
+    def test_root_units_with_a_home_set_docker_config(self):
+        n = 0
         for unit in UNITS:
             text = unit.read_text()
-            if re.search(r"^Environment=.*HOME=/var/lib/paas(\s|$)", text, re.M):
+            if re.search(r"^Environment=.*HOME=/var/lib/paas-home(\s|$)", text, re.M):
+                n += 1
                 self.assertIn("DOCKER_CONFIG=/etc/paas/docker", text, unit.name)
+        self.assertGreaterEqual(n, 13)       # the check must see the units it is about (test_root_home lists them)
 
 
 if __name__ == "__main__":

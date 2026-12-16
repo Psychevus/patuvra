@@ -255,12 +255,17 @@ def serve(path: Path = OUT_DIR / OUT_FILE, *, port: int = 9464, idle: int = 300)
             c.sendall(head + (body if line[0] == "GET" else b""))
 
 
-if __name__ == "__main__":         # python3 -I openmetrics.py serve [--port N] [--idle S]  (the unprivileged server)
+def main(argv: list[str] | None = None) -> int:
+    """paas-metrics-export serve [--port N] [--idle S]: the unprivileged server (pctl/entry.py)."""
     import argparse
-    ap = argparse.ArgumentParser()
+    ap = argparse.ArgumentParser(prog="paas-metrics-export")
     ap.add_argument("cmd", choices=["serve"])
     ap.add_argument("--port", type=int, default=9464)
     ap.add_argument("--idle", type=int, default=300)
     ap.add_argument("--file", default=str(OUT_DIR / OUT_FILE))
-    a = ap.parse_args()
-    sys.exit(serve(Path(a.file), port=a.port, idle=a.idle))
+    a = ap.parse_args(argv)
+    return serve(Path(a.file), port=a.port, idle=a.idle)
+
+
+if __name__ == "__main__":         # a checkout: python3 -I pctl/openmetrics.py serve ... (installed: pctl/entry.py)
+    sys.exit(main())

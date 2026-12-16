@@ -1,0 +1,18 @@
+tests/unit/test_session_links.py run on 0.22.0 (R11-9). The test file copied into a checkout of 0.22.0 and run there with
+python3 -m unittest tests.unit.test_session_links, as root. Generated 2026-12-15T19:09:29Z in the development sandbox.
+What fails: root's mint_token chmods the link's target to 0700 before it notices the link.
+
+F..
+======================================================================
+FAIL: test_minting_a_session_does_not_chmod_what_the_link_points_at (tests.unit.test_session_links.ALinkInTheRunTree.test_minting_a_session_does_not_chmod_what_the_link_points_at)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_session_links.py", line 45, in test_minting_a_session_does_not_chmod_what_the_link_points_at
+    self.assertEqual(self.mode(), 0o755, "root changed the mode of the link's target")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 448 != 493 : root changed the mode of the link's target
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.005s
+
+FAILED (failures=1)

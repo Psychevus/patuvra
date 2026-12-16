@@ -1,0 +1,28 @@
+# tests/realistic/vault_ps1_signer.py of this tree (with its verdicts, R11-6), run against the 0.22.0 tree (git archive
+[31;1mParserError: [0m
+[31;1m[36;1mLine |[0m
+[31;1m[36;1m[36;1m   1 | [0m \$PSVersionTable.PSVersion.ToString([36;1m)[0m
+[36;1m     | [31;1m                                     ~[0m
+[36;1m[31;1m[31;1m[36;1m     | [31;1mAn expression was expected after '('.[0m
+[36;1m[31;1m[31;1m[36;1m[31;1m[0m
+# 7b8d70a at /tmp/wt-0220) and against this tree, in the test sandbox, 2026-12-15T18:17:55Z: PowerShell ,
+# age v1.4.0 (AGE_DIR; the sandbox's own age 1.1.1 is refused, shown first). Expected: -Signer with the server's key
+# restores the server's kit; neither flag is refused; -AnySigner restores the server's kit (the forged manifest is unsigned).
+
+## age 1.1.1 first on PATH (no AGE_DIR): nothing can be checked
+{"skipped": "age 1.1.1 is first on PATH; Restore-Vault.ps1 needs 1.3.0 or newer (give AGE_DIR)"}
+exit 2
+
+## 0.22.0 (7b8d70a)
+{"run": "-Signer <server's>", "ok": true, "rc": 0, "kit": "the server's", "want": "the server's", "said": "skipping manifest pv-g9999999-manifest-00001.age: manifest signed by nobody, expected SHA256:wZtpbuY6xzZHSSkqJomFJc4dPda+I4bAuUnODDkxOME"}
+{"run": "neither flag", "ok": false, "rc": 0, "kit": "the forger's", "want": "none", "said": ""}
+{"run": "-AnySigner", "ok": false, "rc": 1, "kit": "none", "want": "the server's", "said": ""}
+{"summary": "1/3 passed", "failed": ["neither flag", "-AnySigner"]}
+exit 1
+
+## this tree
+{"run": "-Signer <server's>", "ok": true, "rc": 0, "kit": "the server's", "want": "the server's", "said": "manifest signed by SHA256:U7aVk9cLdIDk3oYnwIYk2mtz3RSwSlSE9RPfh+CCnMs"}
+{"run": "neither flag", "ok": true, "rc": 1, "kit": "none", "want": "none", "said": "ERROR: pass -Signer SHA256:... (the manifest signer in README.txt, Bridge > Recovery or your recovery kit), or -AnySigner to see which key signed"}
+{"run": "-AnySigner", "ok": true, "rc": 0, "kit": "the server's", "want": "the server's", "said": "WARNING: --any-signer: this manifest is signed by SHA256:U7aVk9cLdIDk3oYnwIYk2mtz3RSwSlSE9RPfh+CCnMs, which nothing here checked. Compare it with the manifest signer you wrote down, Bridge > Recovery "}
+{"summary": "3/3 passed", "failed": []}
+exit 0

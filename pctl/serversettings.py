@@ -12,6 +12,7 @@ import re
 import tomllib
 
 from product import PRODUCT
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 
 class ConfigError(Exception):
@@ -24,7 +25,7 @@ def _cpus() -> int:
 
 def _mem_total() -> int:
     try:
-        for line in open("/proc/meminfo"):
+        for line in safefs.ropen("/proc/meminfo"):
             if line.startswith("MemTotal:"):
                 return int(line.split()[1]) * 1024
     except OSError:

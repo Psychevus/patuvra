@@ -14,31 +14,43 @@ or never written there) are listed, not reconciled.
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import json
+import math
 import os
+import re
 import socket
 import subprocess
 from pathlib import Path
 
+import safefs
+
 JOURNAL_SOCKET = "/run/systemd/journal/socket"
 IDENTIFIER = "paas-event"
+LEDGER_IDENTIFIER = "paas-ledger"        # the release-command ledger's witness (jobs.JournalWitness)
+FIELD_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}\Z")       # journald: upper case, digits, "_", not starting with "_"
+FIELD_VALUE_RE = re.compile(r"[A-Za-z0-9_.:/@+-]{1,200}\Z")
 MAX_DATAGRAM = 48 * 1024
 SOURCE_FIELDS = ("_SYSTEMD_UNIT", "_UID", "_PID", "_COMM", "_BOOT_ID", "_HOSTNAME")
 
 
-def encode(rec: dict) -> bytes | None:
-    """journald's native protocol for one event: KEY=value lines (none of them holds a newline: JSON escapes it)."""
+def encode(rec: dict, identifier: str = IDENTIFIER, fields: dict | None = None) -> bytes | None:
+    """journald's native protocol for one record: KEY=value lines (none of them holds a newline: JSON escapes it).
+    `fields` are extra journal fields to match on later (default: PAAS_EVENT, the event's kind)."""
     msg = json.dumps(rec, sort_keys=True, default=str, separators=(",", ":"))
-    kind = str(rec.get("event", ""))
-    if "\n" in kind or "\n" in msg:
+    if fields is None:
+        fields = {"PAAS_EVENT": str(rec.get("event", ""))}
+    if "\n" in msg or not FIELD_VALUE_RE.match(identifier) or any(
+            not FIELD_NAME_RE.match(str(k)) or "\n" in str(v) for k, v in fields.items()):
         return None
-    data = f"MESSAGE={msg}\nPRIORITY=6\nSYSLOG_IDENTIFIER={IDENTIFIER}\nPAAS_EVENT={kind}\n".encode()
+    data = (f"MESSAGE={msg}\nPRIORITY=6\nSYSLOG_IDENTIFIER={identifier}\n" +
+            "".join(f"{k}={v}\n" for k, v in fields.items())).encode()
     return data if len(data) <= MAX_DATAGRAM else None
 
 
-def send(rec: dict, path: str = JOURNAL_SOCKET) -> bool:
+def send(rec: dict, path: str = JOURNAL_SOCKET, identifier: str = IDENTIFIER, fields: dict | None = None) -> bool:
     """Best effort: an event that cannot reach the journal is still in events.jsonl, and the export says which."""
-    data = encode(rec)
+    data = encode(rec, identifier, fields)
     if data is None or not os.path.exists(path):
         return False
     with contextlib.suppress(OSError):
@@ -48,24 +60,66 @@ def send(rec: dict, path: str = JOURNAL_SOCKET) -> bool:
     return False
 
 
+SLACK = 5                       # seconds around the window: an event's own ts and its journal time differ a little
+
+
+def window_time(t: str, runner=subprocess.run) -> tuple[float, str]:
+    """A time as the operator wrote it -> (UNIX seconds, ISO 'Z' string). ISO dates and times are read here (no
+    zone = UTC); anything else ("30 days ago", "yesterday") is resolved by systemd-analyze, which reads journalctl's
+    own forms. journalctl itself is given "@seconds": systemd 252 (Debian 12) refuses an ISO "T...Z" time."""
+    t = str(t).strip()
+    with contextlib.suppress(ValueError):
+        d = dt.datetime.fromisoformat(t[:-1] + "+00:00" if t[-1:] in ("Z", "z") else t)
+        if d.tzinfo is None:
+            d = d.replace(tzinfo=dt.timezone.utc)
+        e = d.timestamp()
+        return e, _iso(e)
+    try:
+        r = runner(["systemd-analyze", "timestamp", t], capture_output=True, text=True, timeout=30)
+    except (OSError, subprocess.SubprocessError) as e:
+        raise ValueError(f"cannot read the time {t!r}: {e}") from None
+    m = re.search(r"UNIX seconds:\s*@(\d+(?:\.\d+)?)", r.stdout or "") if r.returncode == 0 else None
+    if not m:
+        raise ValueError(f"cannot read the time {t!r}: {((r.stderr or r.stdout or '').strip())[-200:]}")
+    e = float(m.group(1))
+    return e, _iso(e)
+
+
+def _iso(e: float) -> str:
+    return dt.datetime.fromtimestamp(e, dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
 def journal(since: str, until: str | None = None, runner=subprocess.run) -> list[dict]:
-    argv = ["journalctl", "--no-pager", "-o", "json", f"SYSLOG_IDENTIFIER={IDENTIFIER}", "--since", since]
-    if until:
-        argv += ["--until", until]
+    """The journal's events whose own ts lies in [since, until] (both normalised by window_time)."""
+    s_epoch, s_iso = window_time(since, runner)
+    u_epoch, u_iso = window_time(until, runner) if until else (None, None)
+    argv = ["journalctl", "--no-pager", "-o", "json", f"SYSLOG_IDENTIFIER={IDENTIFIER}",
+            "--since", f"@{max(0, math.floor(s_epoch) - SLACK)}"]
+    if u_epoch is not None:
+        argv += ["--until", f"@{math.ceil(u_epoch) + SLACK}"]
     r = runner(argv, capture_output=True, text=True, timeout=600)
     if r.returncode != 0:
         raise RuntimeError(f"journalctl failed: {(r.stderr or '').strip()[-200:]}")
     out = []
     for line in r.stdout.splitlines():
         with contextlib.suppress(ValueError):
-            j = json.loads(line)
+            j = json.loads(line)                 # journalctl's own line; MESSAGE is what the sender wrote
             msg = j.get("MESSAGE")
             if isinstance(msg, list):            # journald sends a non-UTF-8 message as a byte list
                 continue
-            rec = json.loads(msg)
-            if isinstance(rec, dict):
+            rec = safefs.loads(msg, "a journal message")    # any process may log as paas-event: deep is refused
+            if isinstance(rec, dict) and _inside(rec, s_iso, u_iso):
                 out.append({**rec, "source": {k.lstrip("_").lower(): j.get(k) for k in SOURCE_FIELDS if k in j}})
     return out
+
+
+def _inside(rec: dict, since: str, until: str | None) -> bool:
+    """The window rule both sides share: an event's own ts, ISO 'Z' strings compared as strings. An event without
+    a string ts is kept on the journal side (the journal's own time put it in the window)."""
+    ts = rec.get("ts")
+    if not isinstance(ts, str) or not ts:
+        return True
+    return ts >= since and (until is None or ts <= until)
 
 
 def key(rec: dict) -> str:
@@ -73,7 +127,7 @@ def key(rec: dict) -> str:
 
 
 def compare(journal_events: list[dict], file_events: list[dict], since: str, until: str | None) -> dict:
-    """Which events only one side has, within the window (ISO times compare as strings when both are UTC 'Z')."""
+    """Which events only one side has, within the window. since/until are ISO 'Z' strings (window_time)."""
     def inside(e):
         ts = str(e.get("ts", ""))
         return ts >= since and (until is None or ts <= until)
@@ -93,20 +147,21 @@ def file_events(state: Path) -> list[dict]:
         p = state / name
         if p.is_symlink() or not p.is_file():
             continue
-        import safefs
         try:
-            raw = safefs.read_bounded(p)
+            raw = safefs.read_tail(p, 8 << 20, {state})     # root moves the file aside at 5 MB (R11-13)
         except (OSError, safefs.Unreadable):
             continue
-        for line in raw.decode(errors="replace").splitlines():
+        for line in (b.decode("utf-8", "replace") for b in safefs.last_lines(raw, 100_000)):
             with contextlib.suppress(ValueError):
-                rec = json.loads(line)
+                rec = safefs.loads(line, "an event line")
                 if isinstance(rec, dict):
                     out.append(rec)
     return out
 
 
 def export(ctx, since: str, until: str | None = None, out: str | None = None, runner=subprocess.run) -> dict:
+    since = window_time(since, runner)[1]                # one form for the journal, the file and the summary
+    until = window_time(until, runner)[1] if until else None
     jev = journal(since, until, runner)
     cmp = compare(jev, file_events(ctx.state), since, until)
     lines = [json.dumps(e, sort_keys=True, default=str) for e in jev]

@@ -1,0 +1,111 @@
+# PAAS_REACH_TREE=<0.22.0> python3 -m unittest test_arch_reach (test at the A-CONSOLIDATE step 3 commit), 2026-12-15T17:09:19Z, Python 3.13.18
+FFFF.FFF
+======================================================================
+FAIL: test_no_broker_function_proposes_or_commits_the_desired_state (test_arch_reach.Reach.test_no_broker_function_proposes_or_commits_the_desired_state)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_arch_reach.py", line 59, in test_no_broker_function_proposes_or_commits_the_desired_state
+    self.assertEqual([k for k in STATE if k in self.got], [])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: ['appsettings.propose', 'appsettings.apply[161 chars]ply'] != []
+
+First list contains 9 additional elements.
+First extra element 0:
+'appsettings.propose'
+
++ []
+- ['appsettings.propose',
+-  'appsettings.apply',
+-  'appsettings.commit_and_reconcile',
+-  'envclone.propose',
+-  'envclone.apply',
+-  'composeimport.propose',
+-  'composeimport.apply',
+-  'onboarding.propose',
+-  'onboarding.apply']
+
+======================================================================
+FAIL: test_no_broker_function_reaches_backups_services_or_the_vault_push (test_arch_reach.Reach.test_no_broker_function_reaches_backups_services_or_the_vault_pu
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_arch_reach.py", line 56, in test_no_broker_function_reaches_backups_services_or_the_vault_push
+    self.assertEqual([k for k in DATA if k in self.got], [])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: ['pctl.backup_run', 'services.create', 'se[42 chars]ush'] != []
+
+First list contains 5 additional elements.
+First extra element 0:
+'pctl.backup_run'
+
++ []
+- ['pctl.backup_run',
+-  'services.create',
+-  'services.backup',
+-  'services.drill',
+-  'vault.push']
+
+======================================================================
+FAIL: test_no_broker_function_reaches_the_engine (test_arch_reach.Reach.test_no_broker_function_reaches_the_engine)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_arch_reach.py", line 53, in test_no_broker_function_reaches_the_engine
+    self.assertEqual([k for k in ENGINE if k in self.got], [])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: ['pctl.deploy', 'pctl.rollback', 'pctl.tea[154 chars]val'] != []
+
+First list contains 10 additional elements.
+First extra element 0:
+'pctl.deploy'
+
++ []
+- ['pctl.deploy',
+-  'pctl.rollback',
+-  'pctl.teardown',
+-  'pctl.stage_release',
+-  'pctl.confirm_action',
+-  'canary.advance',
+-  'canary.abort',
+-  'jobs.step_mark',
+-  'jobs.run_release_step',
+-  'jobs.settle_before_removal']
+
+======================================================================
+FAIL: test_the_eight_routes_that_used_to_commit_stay_small (test_arch_reach.Reach.test_the_eight_routes_that_used_to_commit_stay_small)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_arch_reach.py", line 77, in test_the_eight_routes_that_used_to_commit_stay_small
+    self.assertLess(sum(self.ix.lines[k] for k in got), 400, route)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1609 not less than 400 : /api/app/settings/propose
+
+======================================================================
+FAIL: test_the_routes_that_used_to_run_them_stay_small (test_arch_reach.Reach.test_the_routes_that_used_to_run_them_stay_small)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_arch_reach.py", line 83, in test_the_routes_that_used_to_run_them_stay_small
+    self.assertLess(sum(self.ix.lines[k] for k in got), 400, route)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1102 not less than 400 : /api/backup
+
+======================================================================
+FAIL: test_the_routes_together_stay_within_the_budget (test_arch_reach.Reach.test_the_routes_together_stay_within_the_budget)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_arch_reach.py", line 69, in test_the_routes_together_stay_within_the_budget
+    self.assertLessEqual(sum(self.ix.lines[k] for k in got), BUDGET)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 9854 not less than or equal to 3000
+
+======================================================================
+FAIL: test_the_three_routes_that_used_to_deploy_stay_small (test_arch_reach.Reach.test_the_three_routes_that_used_to_deploy_stay_small)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_arch_reach.py", line 89, in test_the_three_routes_that_used_to_deploy_stay_small
+    self.assertLess(sum(self.ix.lines[k] for k in got), 400, route)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 3061 not less than 400 : /api/rollback
+
+----------------------------------------------------------------------
+Ran 8 tests in 1.822s
+
+FAILED (failures=7)

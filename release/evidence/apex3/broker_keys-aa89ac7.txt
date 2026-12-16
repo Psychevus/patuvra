@@ -1,0 +1,199 @@
+tests/unit/test_broker_keys.py (A-BROKER-UID step 1, R11-2) on aa89ac7 (tree aa89ac7), run from apex-0.23 work
+Static part: PAAS_REACH_TREE=<that tree> python3 -m unittest tests.unit.test_broker_keys.Static
+Functional parts: the test file (and tools/arch/reach.py, which only the static part uses) copied into that tree,
+  python3 -m unittest tests.unit.test_broker_keys.TheStore ...Redactions ...Valkey (Python 3.13.18, age 1.x, root)
+
+Static: FAILED (failures=2)
+  FAIL: test_nothing_the_broker_runs_opens_anything_with_the_host_key
+  FAIL: test_the_unit_hides_the_host_key_but_not_its_recipient
+
+Functional: FAILED (failures=7, errors=6)
+  ERROR: test_before_bootstrap_gives_it_a_key_the_store_uses_the_hosts_as_before
+  ERROR: test_rekey_moves_an_older_store_once_and_then_the_host_key_is_never_used_there
+  ERROR: test_the_broker_never_opens_the_store_with_the_hosts_key
+  ERROR: test_a_stale_or_missing_reading_is_unknown_and_says_so
+  ERROR: test_root_reads_live_and_records_for_bridge
+  ERROR: test_the_broker_shows_roots_fresh_reading
+  FAIL: test_a_new_credential_is_encrypted_to_the_stores_own_key
+  FAIL: test_root_reads_a_credential_without_following_a_link
+  FAIL: test_root_writes_the_store_without_following_a_link_the_broker_left_R11_2
+  FAIL: test_the_cli_rekey_is_refused_in_the_broker
+  FAIL: test_the_recovery_kit_carries_the_stores_key_and_its_move
+  FAIL: test_root_also_decrypts_the_release
+  FAIL: test_the_broker_redacts_with_the_running_releases_files_without_decrypting
+
+---- static output ----
+F.F
+======================================================================
+FAIL: test_nothing_the_broker_runs_opens_anything_with_the_host_key (tests.unit.test_broker_keys.Static.test_nothing_the_broker_runs_opens_anything_with_the_host_key)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/user/patuvra-private/tests/unit/test_broker_keys.py", line 70, in test_nothing_the_broker_runs_opens_anything_with_the_host_key
+    self.assertEqual(bad, [])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^
+AssertionError: Lists differ: ['integrations.load_secret', 'pctl.decrypt_secrets', 'services._open'] != []
+
+First list contains 3 additional elements.
+First extra element 0:
+'integrations.load_secret'
+
+- ['integrations.load_secret', 'pctl.decrypt_secrets', 'services._open']
++ []
+
+======================================================================
+FAIL: test_the_unit_hides_the_host_key_but_not_its_recipient (tests.unit.test_broker_keys.Static.test_the_unit_hides_the_host_key_but_not_its_recipient)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/home/user/patuvra-private/tests/unit/test_broker_keys.py", line 75, in test_the_unit_hides_the_host_key_but_not_its_recipient
+    self.assertIn("-/etc/paas/keys/host.agekey", hidden)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '-/etc/paas/keys/host.agekey' not found in ['-/run/containerd -/run/docker -/var/lib/containerd -/run/dbus/system_bus_socket -/run/systemd/private', '-/etc/paas/backup.env -/etc/paas/keys/restic.pass -/var/lib/paas-upgrades -/var/lib/systemd/coredump', '-/etc/paas/keys/vault_sign', '-/etc/paas/keys/state-signing']
+
+----------------------------------------------------------------------
+Ran 3 tests in 2.851s
+
+FAILED (failures=2)
+
+---- functional output ----
+FEEFFEFF.FFEEE
+======================================================================
+ERROR: test_before_bootstrap_gives_it_a_key_the_store_uses_the_hosts_as_before (tests.unit.test_broker_keys.TheStore.test_before_bootstrap_gives_it_a_key_the_store_uses_the_hosts_as_before)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-aa89/tests/unit/test_broker_keys.py", line 134, in test_before_bootstrap_gives_it_a_key_the_store_uses_the_hosts_as_before
+    self.assertEqual(ig.rekey(self.ctx)["skipped"].split()[0], "no")
+                     ^^^^^^^^
+AttributeError: module 'integrations' has no attribute 'rekey'
+
+======================================================================
+ERROR: test_rekey_moves_an_older_store_once_and_then_the_host_key_is_never_used_there (tests.unit.test_broker_keys.TheStore.test_rekey_moves_an_older_store_once_and_then_the_host_key_is_never_used_there)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-aa89/tests/unit/test_broker_keys.py", line 153, in test_rekey_moves_an_older_store_once_and_then_the_host_key_is_never_used_there
+    r = ig.rekey(self.ctx)
+        ^^^^^^^^
+AttributeError: module 'integrations' has no attribute 'rekey'
+
+======================================================================
+ERROR: test_the_broker_never_opens_the_store_with_the_hosts_key (tests.unit.test_broker_keys.TheStore.test_the_broker_never_opens_the_store_with_the_hosts_key)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-aa89/tests/unit/test_broker_keys.py", line 140, in test_the_broker_never_opens_the_store_with_the_hosts_key
+    self.assertEqual(ig.identities(self.ctx), [str(self.keys / "integrations.agekey")])
+                     ^^^^^^^^^^^^^
+AttributeError: module 'integrations' has no attribute 'identities'
+
+======================================================================
+ERROR: test_a_stale_or_missing_reading_is_unknown_and_says_so (tests.unit.test_broker_keys.Valkey.test_a_stale_or_missing_reading_is_unknown_and_says_so)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-aa89/tests/unit/test_broker_keys.py", line 268, in test_a_stale_or_missing_reading_is_unknown_and_says_so
+    self.record(S.VK_FRESH + 60)
+                ^^^^^^^^^^
+AttributeError: module 'services' has no attribute 'VK_FRESH'
+
+======================================================================
+ERROR: test_root_reads_live_and_records_for_bridge (tests.unit.test_broker_keys.Valkey.test_root_reads_live_and_records_for_bridge)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-aa89/tests/unit/test_broker_keys.py", line 279, in test_root_reads_live_and_records_for_bridge
+    mock.patch.object(S, "valkey_numbers", return_value=self.NUMS) as vn:
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1503, in __enter__
+    original, local = self.get_original()
+                      ~~~~~~~~~~~~~~~~~^^
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1473, in get_original
+    raise AttributeError(
+        "%s does not have the attribute %r" % (target, name)
+    )
+AttributeError: <module 'services' from '/tmp/wt-aa89/pctl/services.py'> does not have the attribute 'valkey_numbers'
+
+======================================================================
+ERROR: test_the_broker_shows_roots_fresh_reading (tests.unit.test_broker_keys.Valkey.test_the_broker_shows_roots_fresh_reading)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-aa89/tests/unit/test_broker_keys.py", line 261, in test_the_broker_shows_roots_fresh_reading
+    self.record(30)
+    ~~~~~~~~~~~^^^^
+  File "/tmp/wt-aa89/tests/unit/test_broker_keys.py", line 256, in record
+    f = S.state_dir(self.ctx) / "cache" / S.VK_INFO
+                                          ^^^^^^^^^
+AttributeError: module 'services' has no attribute 'VK_INFO'
+
+======================================================================
+FAIL: test_a_new_credential_is_encrypted_to_the_stores_own_key (tests.unit.test_broker_keys.TheStore.test_a_new_credential_is_encrypted_to_the_stores_own_key)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-aa89/tests/unit/test_broker_keys.py", line 125, in test_a_new_credential_is_encrypted_to_the_stores_own_key
+    self.assertTrue(self.opens_with(f, self.keys / "integrations.agekey"))
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true
+
+======================================================================
+FAIL: test_root_reads_a_credential_without_following_a_link (tests.unit.test_broker_keys.TheStore.test_root_reads_a_credential_without_following_a_link)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-aa89/tests/unit/test_broker_keys.py", line 174, in test_root_reads_a_credential_without_following_a_link
+    self.assertIsNone(ig.load_secret(self.ctx, "github"))
+    ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: {'x': 'y'} is not None
+
+======================================================================
+FAIL: test_root_writes_the_store_without_following_a_link_the_broker_left_R11_2 (tests.unit.test_broker_keys.TheStore.test_root_writes_the_store_without_following_a_link_the_broker_left_R11_2)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-aa89/tests/unit/test_broker_keys.py", line 183, in test_root_writes_the_store_without_following_a_link_the_broker_left_R11_2
+    self.assertEqual(victim.read_bytes(), b"root's file\n")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: b'age-encryption.org/v1\n-> X25519 aWvg7Bl[306 chars]de%}' != b"root's file\n"
+
+======================================================================
+FAIL: test_the_cli_rekey_is_refused_in_the_broker (tests.unit.test_broker_keys.TheStore.test_the_cli_rekey_is_refused_in_the_broker)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-aa89/tests/unit/test_broker_keys.py", line 196, in test_the_cli_rekey_is_refused_in_the_broker
+    self.assertIn("outside the broker", p.stderr + p.stdout)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'outside the broker' not found in "usage: pctl integrations [-h]\n                         [{list,check,connect,disconnect,verify-lock}]\n                         [provider]\npctl integrations: error: argument action: invalid choice: 'rekey' (choose from 'list', 'check', 'connect', 'disconnect', 'verify-lock')\n"
+
+======================================================================
+FAIL: test_the_recovery_kit_carries_the_stores_key_and_its_move (tests.unit.test_broker_keys.TheStore.test_the_recovery_kit_carries_the_stores_key_and_its_move)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-aa89/tests/unit/test_broker_keys.py", line 201, in test_the_recovery_kit_carries_the_stores_key_and_its_move
+    self.assertIn(n, files)
+    ~~~~~~~~~~~~~^^^^^^^^^^
+AssertionError: 'keys/integrations.agekey' not found in {'keys/restic.pass': PosixPath('/tmp/tmppwi_237f/keys/restic.pass'), 'keys/host.agekey': PosixPath('/tmp/tmppwi_237f/keys/host.agekey'), 'keys/host.recipient': PosixPath('/tmp/tmppwi_237f/keys/host.recipient'), 'etc/backup.env': PosixPath('/etc/paas/backup.env'), 'etc/platform.toml': PosixPath('/tmp/tmppwi_237f/platform.toml'), 'etc/allowed_signers': PosixPath('/etc/paas/allowed_signers')}
+
+======================================================================
+FAIL: test_root_also_decrypts_the_release (tests.unit.test_broker_keys.Redactions.test_root_also_decrypts_the_release)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-aa89/tests/unit/test_broker_keys.py", line 241, in test_root_also_decrypts_the_release
+    self.assertIn("sk_live_abcdefgh", pctl._KNOWN_SECRETS)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'sk_live_abcdefgh' not found in set()
+
+======================================================================
+FAIL: test_the_broker_redacts_with_the_running_releases_files_without_decrypting (tests.unit.test_broker_keys.Redactions.test_the_broker_redacts_with_the_running_releases_files_without_decrypting)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-aa89/tests/unit/test_broker_keys.py", line 226, in test_the_broker_redacts_with_the_running_releases_files_without_decrypting
+    pctl.load_redactions(self.ctx, "shop", "production")
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/wt-aa89/pctl/pctl.py", line 1370, in load_redactions
+    spec = load_release(ctx, app, env, act["release"])
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1169, in __call__
+    return self._mock_call(*args, **kwargs)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1173, in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1234, in _execute_mock_call
+    raise effect
+AssertionError: read the release
+
+----------------------------------------------------------------------
+Ran 14 tests in 0.391s
+
+FAILED (failures=7, errors=6)

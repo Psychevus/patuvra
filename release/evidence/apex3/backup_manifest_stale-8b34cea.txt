@@ -1,0 +1,15 @@
+# tests/realistic/backup_manifest_e2e.py as committed in 8b34cea (unchanged since R10-5, ba77191), run through
+# tests/realistic/run_gate.py --one in the test sandbox at 2026-12-15T18:07Z, restic 0.16.4 (Ubuntu).
+# 3 of 5 cases fail in the harness (its fake context has no conf or p, which R10-5's foreign_backup_paths reads),
+# not in pctl's restore test. After the fix (a context that grants the volume as a host directory): 5 of 5, see
+# realistic-sandbox.txt.
+{"restic": "restic 0.16.4 compiled with go1.22.2 on linux/amd64", "tree": "with MANIFEST_TAG"}
+{"ts": "2026-12-15T18:07:03Z", "level": "warn", "msg": "backups' record not written", "error": "'types.SimpleNamespace' object has no attribute 'p'"}
+{"check": "honest", "ok": false, "result": {"ok": false, "error": "AttributeError: 'types.SimpleNamespace' object has no attribute 'conf'"}}
+{"ts": "2026-12-15T18:07:08Z", "level": "warn", "msg": "backups' record not written", "error": "'types.SimpleNamespace' object has no attribute 'p'"}
+{"check": "emptied_after", "ok": false, "result": {"ok": false, "error": "AttributeError: 'types.SimpleNamespace' object has no attribute 'conf'"}}
+{"ts": "2026-12-15T18:07:12Z", "level": "warn", "msg": "backups' record not written", "error": "'types.SimpleNamespace' object has no attribute 'p'"}
+{"check": "outside_after", "ok": false, "result": {"ok": false, "error": "AttributeError: 'types.SimpleNamespace' object has no attribute 'conf'"}}
+{"ts": "2026-12-15T18:07:17Z", "level": "warn", "msg": "backups' record not written", "error": "'types.SimpleNamespace' object has no attribute 'p'"}
+{"passed": 2, "of": 5, "failed": ["honest", "emptied_after", "outside_after"]}
+{"test": "backup_manifest_e2e.py", "ok": false, "rc": 1, "checks": 5, "seconds": 23.5, "why": "exit 1; failed: honest, emptied_after, outside_after"}

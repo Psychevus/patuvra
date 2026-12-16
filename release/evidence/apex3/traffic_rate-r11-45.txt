@@ -1,0 +1,30 @@
+R11-45 (low, found by the release gate 0.23.0 round 5): Bridge's request rate lagged a visit by up to a minute
+
+What the gate saw (round 5, realistic-ubuntu, tests/browser/console_e2e.py): "the stream of the app that just had
+visitors shows them" read 0/min right after the journey sent its requests to the seeded app.
+
+Cause: pctl/intel.py traffic() set per_second from the last complete minute alone (requests[-1] / 60). Requests in
+the minute in progress were in the store fold_requests keeps but were left out until that minute ended, so a visit
+showed in Bridge up to a minute after it came.
+
+Fix: per_second is the last 60 seconds: the minute in progress so far, plus the share of the minute before it that
+the minute in progress does not cover yet. The per-minute series (requests, errors) stay complete minutes.
+
+Tests (tests/unit/test_pctl.py TestIntel), run 2026-12-16 in a sandbox:
+  test_traffic_shows_a_visit_in_the_minute_it_came (new): 60 requests 20 s into a minute; 10 s later the rate is
+    1.0/s and the series still all zeros; at 30 s into the next minute 0.5/s and the series' last minute 60.
+  test_traffic_counts_each_app_per_minute (changed): 10 s into a minute the rate counts that minute's request and
+    50 of the 60 s of the minute before it.
+
+== 8577b32 (round-5 tree, new tests)
+FAIL: test_traffic_counts_each_app_per_minute (test_pctl.TestIntel.test_traffic_counts_each_app_per_minute)
+AssertionError: 1.0 != 0.85
+FAIL: test_traffic_shows_a_visit_in_the_minute_it_came (test_pctl.TestIntel.test_traffic_shows_a_visit_in_the_minute_it_came)
+AssertionError: 0.0 != 1.0
+Ran 2 tests in 0.001s
+FAILED (failures=2)
+== 8577b32 + round-6 fix
+Ran 2 tests in 0.001s
+OK
+
+Not yet measured on a real server: the gate's next round runs the same browser check.

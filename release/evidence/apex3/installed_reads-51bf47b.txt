@@ -1,0 +1,152 @@
+test_bridge_s_fetch_button_too (test_installed_reads.Catalog.test_bridge_s_fetch_button_too) ... FAIL
+test_root_asks_the_registry (test_installed_reads.Catalog.test_root_asks_the_registry) ... ERROR
+test_the_broker_reads_root_s_record_of_its_fetch (test_installed_reads.Catalog.test_the_broker_reads_root_s_record_of_its_fetch) ... ERROR
+test_every_run_writes_it (test_installed_reads.Deployments.test_every_run_writes_it) ... FAIL
+test_root_reads_the_feed_itself (test_installed_reads.Deployments.test_root_reads_the_feed_itself) ... ok
+test_root_s_run_records_what_the_page_shows_without_the_token (test_installed_reads.Deployments.test_root_s_run_records_what_the_page_shows_without_the_token) ... ERROR
+test_the_broker_reads_root_s_record_never_the_feed (test_installed_reads.Deployments.test_the_broker_reads_root_s_record_never_the_feed) ... FAIL
+test_facts_name_it_safe_in_the_broker (test_installed_reads.StandaloneRepository.test_facts_name_it_safe_in_the_broker) ... FAIL
+test_root_gives_the_entries_when_it_makes_it (test_installed_reads.StandaloneRepository.test_root_gives_the_entries_when_it_makes_it) ... ERROR
+test_the_broker_s_user_reads_its_branch (test_installed_reads.StandaloneRepository.test_the_broker_s_user_reads_its_branch) ... FAIL
+test_the_plan_gives_read_on_it_and_traverse_above (test_installed_reads.StandaloneRepository.test_the_plan_gives_read_on_it_and_traverse_above) ... FAIL
+test_a_process_by_its_name (test_installed_reads.Tunnel.test_a_process_by_its_name) ... ERROR
+test_no_pgrep (test_installed_reads.Tunnel.test_no_pgrep) ... FAIL
+
+======================================================================
+ERROR: test_root_asks_the_registry (test_installed_reads.Catalog.test_root_asks_the_registry)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_installed_reads.py", line 138, in test_root_asks_the_registry
+    self.assertFalse(catalog.here(self.ctx, self.e), "root believes the registry, not a record")
+                     ^^^^^^^^^^^^
+AttributeError: module 'catalog' has no attribute 'here'
+
+======================================================================
+ERROR: test_the_broker_reads_root_s_record_of_its_fetch (test_installed_reads.Catalog.test_the_broker_reads_root_s_record_of_its_fetch)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_installed_reads.py", line 125, in test_the_broker_reads_root_s_record_of_its_fetch
+    self.assertFalse(catalog.here(self.ctx, self.e))
+                     ^^^^^^^^^^^^
+AttributeError: module 'catalog' has no attribute 'here'
+
+======================================================================
+ERROR: test_root_s_run_records_what_the_page_shows_without_the_token (test_installed_reads.Deployments.test_root_s_run_records_what_the_page_shows_without_the_token)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_installed_reads.py", line 99, in test_root_s_run_records_what_the_page_shows_without_the_token
+    facts = ad.intake_facts(self.ctx, [("shop", {"source": "intake"}), ("web", {"source": "ghcr"})])
+            ^^^^^^^^^^^^^^^
+AttributeError: module 'autodeploy' has no attribute 'intake_facts'. Did you mean: 'intake_paths'?
+
+======================================================================
+ERROR: test_root_gives_the_entries_when_it_makes_it (test_installed_reads.StandaloneRepository.test_root_gives_the_entries_when_it_makes_it)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_installed_reads.py", line 208, in test_root_gives_the_entries_when_it_makes_it
+    ap = src[src.index("def apply(pctl, ctx"):src.index("def broker_entries")]
+                                              ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+ValueError: substring not found
+
+======================================================================
+ERROR: test_a_process_by_its_name (test_installed_reads.Tunnel.test_a_process_by_its_name)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_installed_reads.py", line 163, in test_a_process_by_its_name
+    self.assertTrue(cryptoposture._process_named("cloudflared", t))
+                    ^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: module 'cryptoposture' has no attribute '_process_named'
+
+======================================================================
+FAIL: test_bridge_s_fetch_button_too (test_installed_reads.Catalog.test_bridge_s_fetch_button_too)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_installed_reads.py", line 144, in test_bridge_s_fetch_button_too
+    self.assertIn("catalog.here(ctx, e)", fetch)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'catalog.here(ctx, e)' not found in '    def catalog_fetch(self, body, who):\n        """Start the verified copy of a ready-made app\'s image in the background (it can take minutes); Bridge\n        follows it through GET /api/catalog."""\n        import catalog\n        ctx = self.ctx()\n        try:\n            e = catalog.entry(str(body.get("id", "")))\n        except catalog.CatalogError as err:\n            raise self.p.PctlError(str(err)) from err\n        if catalog.present(e):\n            return {"id": e["id"], "state": "ready"}\n        if catalog.record(ctx, e["id"]).get("state") == "fetching" and \\\n                time.time() - float(catalog.record(ctx, e["id"]).get("t", 0)) < 3600:\n            return {"id": e["id"], "state": "fetching"}\n        unit = f"paas-catalog-{e[\'id\']}-{secrets.token_hex(3)}"\n        # recorded before the unit starts, so Bridge\'s next look already sees it (the unit takes a moment to save its own)\n        catalog._save(ctx, e["id"], {"state": "fetching", "t": time.time(), "digest": e["digest"], "progress": "starting",\n                                     "unit": unit})\n        try:\n            self.p.run(["systemd-run", f"--unit={unit}", "--collect", "--quiet", "--description", f"fetch {e[\'title\']}",\n                        shutil.which("pctl") or "/usr/local/sbin/pctl", "catalog", "fetch", e["id"]])\n        except Exception as err:\n            catalog._save(ctx, e["id"], {"state": "failed", "t": time.time(), "digest": e["digest"],\n                                         "error": f"the fetch did not start: {err}"})\n            raise\n        ctx.actor = who\n        ctx.event("catalog.fetch_started", app=e["id"], by=who)\n        return {"id": e["id"], "state": "fetching", "unit": unit}\n\n'
+
+======================================================================
+FAIL: test_every_run_writes_it (test_installed_reads.Deployments.test_every_run_writes_it)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_installed_reads.py", line 108, in test_every_run_writes_it
+    self.assertIn("out.update(intake_facts(ctx, cfgs))", run)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'out.update(intake_facts(ctx, cfgs))' not found in 'def run(pctl, ctx, *, only: str | None = None, dry_run: bool = False, retry: bool = False) -> dict:\n    # the run tree is the broker\'s to write: "w" through a link it left here truncated any file root can write,\n    # Docker\'s volumes included, every minute (R9-5)\n    lk = pctl.open_lock(ctx.run / "autodeploy.lock")\n    with os.fdopen(lk, "r+b"):\n        try:\n            fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)\n        except BlockingIOError:\n            return {"skipped": "another autodeploy run is in progress"}\n        sync_error = None\n        try:\n            _sync(pctl, ctx)                    # the current config and state; nothing is deployed by this\n        except pctl.PctlError as e:\n            sync_error = _redact(pctl, str(e))[:300]\n        out = {"ts": pctl.iso(), "targets": []}\n        if sync_error:\n            out["sync_error"] = sync_error\n        cfgs = configs(pctl, ctx)\n        asked = set() if dry_run else take_retries(ctx)\n        if not dry_run:\n            try:\n                publish_apps(ctx, cfgs)\n            except Exception as e:  # noqa: BLE001 - the GHCR path and running deploys go on without the intake\n                out["intake_error"] = _redact(pctl, str(e))[:300]\n        for app, cfg in cfgs:\n            if only and app != only:\n                continue\n            if "error" in cfg:\n                out["targets"].append({"app": app, "state": "config-error", "detail": cfg["error"]})\n                continue\n            try:\n                rec = check_app(pctl, ctx, app, cfg, dry_run=dry_run, retry=retry or app in asked)\n            except (AutodeployError, pctl.PctlError, OSError, ValueError, subprocess.SubprocessError) as e:\n                why = _redact(pctl, str(e))[:300]\n                prev = load_record(ctx, app)\n                if prev.get("error") != why and not dry_run:\n                    ctx.event("autodeploy.error", app=app, reason=why[:200])\n                    if prev:\n                        save_record(pctl, ctx, app, {**prev, "error": why})\n                rec = {"state": "error", "detail": why}\n            else:\n                if rec.get("error") and not dry_run:\n                    rec = save_record(pctl, ctx, app, {k: v for k, v in rec.items() if k != "error"})\n            out["targets"].append({"app": app, **{k: rec.get(k) for k in\n                                   ("state", "commit", "subject", "detail", "since", "updated", "envs")}})\n            if cfg.get("previews") or load_previews(ctx, app):\n                try:\n                    pv = check_previews(pctl, ctx, app, cfg, dry_run=dry_run, retry=retry)\n                    out["targets"][-1]["previews"] = {e: {k: r.get(k) for k in ("commit", "state", "detail")}\n                                                      for e, r in pv.items()}\n                except (AutodeployError, pctl.PctlError, OSError, ValueError, subprocess.SubprocessError) as e:\n                    out["targets"][-1]["previews_error"] = _redact(pctl, str(e))[:300]\n        if not dry_run:\n            pctl.write_atomic(_dir(ctx) / "last_run.json", json.dumps(out, indent=1))\n        return out\n\n\n'
+
+======================================================================
+FAIL: test_the_broker_reads_root_s_record_never_the_feed (test_installed_reads.Deployments.test_the_broker_reads_root_s_record_never_the_feed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_installed_reads.py", line 84, in test_the_broker_reads_root_s_record_never_the_feed
+    st = self.status([app])
+  File "./tests/unit/test_installed_reads.py", line 62, in status
+    return ad.status(self.pc, self.ctx)
+           ~~~~~~~~~^^^^^^^^^^^^^^^^^^^
+  File "./pctl/autodeploy.py", line 1253, in status
+    "intake_ready": (intake_paths(ctx)[1] / "apps.json").exists(),
+                     ~~~~~~~~~~~~^^^^^
+  File "./pctl/autodeploy.py", line 488, in intake_paths
+    it = _intake()
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1169, in __call__
+    return self._mock_call(*args, **kwargs)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1173, in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1234, in _execute_mock_call
+    raise effect
+  File "./pctl/autodeploy.py", line 1237, in status
+    up = (_intake().records(app, intake_paths(ctx)[0]) or [None])[0]
+          ~~~~~~~^^
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1169, in __call__
+    return self._mock_call(*args, **kwargs)
+           ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1173, in _mock_call
+    return self._execute_mock_call(*args, **kwargs)
+           ~~~~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1234, in _execute_mock_call
+    raise effect
+AssertionError: the intake's own records
+
+======================================================================
+FAIL: test_facts_name_it_safe_in_the_broker (test_installed_reads.StandaloneRepository.test_facts_name_it_safe_in_the_broker)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_installed_reads.py", line 204, in test_facts_name_it_safe_in_the_broker
+    self.assertTrue(git and f"safe.directory={self.repo}" in git[0], seen)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true : [['git', '--git-dir', '/var/tmp/tmplszek7b2/srv-git/state.git', 'rev-parse', '--verify', '-q', 'refs/heads/main'], ['docker', 'inspect', '-f', '{{.State.Running}}', 'paas-registry'], ['docker', 'ps', '--filter', 'publish=5000', '--format', '{{.Names}}']]
+
+======================================================================
+FAIL: test_the_broker_s_user_reads_its_branch (test_installed_reads.StandaloneRepository.test_the_broker_s_user_reads_its_branch)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_installed_reads.py", line 193, in test_the_broker_s_user_reads_its_branch
+    self.assertTrue(as_broker(self.g, sys.executable, "-I", "-c", code, str(self.repo)))
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true
+
+======================================================================
+FAIL: test_the_plan_gives_read_on_it_and_traverse_above (test_installed_reads.StandaloneRepository.test_the_plan_gives_read_on_it_and_traverse_above)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_installed_reads.py", line 184, in test_the_plan_gives_read_on_it_and_traverse_above
+    self.assertEqual(plan.get(self.srv), ("x", False))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: None != ('x', False)
+
+======================================================================
+FAIL: test_no_pgrep (test_installed_reads.Tunnel.test_no_pgrep)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_installed_reads.py", line 155, in test_no_pgrep
+    self.assertFalse([c for c in seen if c and c[0] == "pgrep"], seen)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [['pgrep', '-a', 'cloudflared']] is not false : [['pgrep', '-a', 'cloudflared']]
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.311s
+
+FAILED (failures=7, errors=5)

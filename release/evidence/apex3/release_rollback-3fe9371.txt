@@ -1,0 +1,38 @@
+test_release_rollback.py run on 3fe9371 (get.sh and host/upgrade.sh are the same as at e58697b, before R11-16's
+fix): verdict per test, then each failure's assertion (cut at 300 characters). The two that pass are the
+controls: a newer release, and the newest one by get.sh, still install.
+"0 == 0" is the exit code of a run that should have been refused: it installed.
+
+test_the_floor_is_this_release (test_release_rollback.Floor.test_the_floor_is_this_release) ... FAIL
+test_a_mirror_that_moves_a_newer_name_onto_an_older_signed_tag (test_release_rollback.GetSh.test_a_mirror_that_moves_a_newer_name_onto_an_older_signed_tag) ... FAIL
+test_a_mirror_without_the_newest_tag (test_release_rollback.GetSh.test_a_mirror_without_the_newest_tag) ... FAIL
+test_a_signed_tag_whose_release_states_another_version (test_release_rollback.GetSh.test_a_signed_tag_whose_release_states_another_version) ... FAIL
+test_an_older_release_asked_for_by_name (test_release_rollback.GetSh.test_an_older_release_asked_for_by_name) ... FAIL
+test_the_newest_release_with_the_options_passed_on (test_release_rollback.GetSh.test_the_newest_release_with_the_options_passed_on) ... ok
+test_a_mirror_that_moves_a_known_name (test_release_rollback.Upgrade.test_a_mirror_that_moves_a_known_name) ... FAIL
+test_a_mirror_that_moves_the_newest_name_onto_an_older_signed_tag (test_release_rollback.Upgrade.test_a_mirror_that_moves_the_newest_name_onto_an_older_signed_tag) ... FAIL
+test_a_newer_release_and_the_same_one_still_go_through (test_release_rollback.Upgrade.test_a_newer_release_and_the_same_one_still_go_through) ... ok
+test_a_signed_tag_whose_release_states_another_version (test_release_rollback.Upgrade.test_a_signed_tag_whose_release_states_another_version) ... FAIL
+test_an_older_release_only_on_purpose (test_release_rollback.Upgrade.test_an_older_release_only_on_purpose) ... FAIL
+
+FAIL: test_the_floor_is_this_release (test_release_rollback.Floor.test_the_floor_is_this_release)
+  AssertionError: unexpectedly None : get.sh: the line  local FLOOR="vX.Y.Z"  is missing
+FAIL: test_a_mirror_that_moves_a_newer_name_onto_an_older_signed_tag (test_release_rollback.GetSh.test_a_mirror_that_moves_a_newer_name_onto_an_older_signed_tag)
+  AssertionError: 0 == 0 : 
+FAIL: test_a_mirror_without_the_newest_tag (test_release_rollback.GetSh.test_a_mirror_without_the_newest_tag)
+  AssertionError: 0 == 0 : 
+FAIL: test_a_signed_tag_whose_release_states_another_version (test_release_rollback.GetSh.test_a_signed_tag_whose_release_states_another_version)
+  AssertionError: 0 == 0 : 
+FAIL: test_an_older_release_asked_for_by_name (test_release_rollback.GetSh.test_an_older_release_asked_for_by_name)
+  AssertionError: 0 == 0 : 
+FAIL: test_a_mirror_that_moves_a_known_name (test_release_rollback.Upgrade.test_a_mirror_that_moves_a_known_name)
+  AssertionError: 0 == 0 : 
+FAIL: test_a_mirror_that_moves_the_newest_name_onto_an_older_signed_tag (test_release_rollback.Upgrade.test_a_mirror_that_moves_the_newest_name_onto_an_older_signed_tag)
+  AssertionError: 0 == 0 : 
+FAIL: test_a_signed_tag_whose_release_states_another_version (test_release_rollback.Upgrade.test_a_signed_tag_whose_release_states_another_version)
+  AssertionError: 'v0.5.0 holds version 0.1.0, not 0.5.0' not found in 'upgrade: unknown option: --allow-older\n'
+FAIL: test_an_older_release_only_on_purpose (test_release_rollback.Upgrade.test_an_older_release_only_on_purpose)
+  AssertionError: 0 == 0 : 
+
+Ran 11 tests in 17.246s
+FAILED (failures=9)

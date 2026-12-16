@@ -1,0 +1,57 @@
+FF.F
+======================================================================
+FAIL: test_every_platform_directory_is_purged (tests.unit.test_uninstall.Purge.test_every_platform_directory_is_purged)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/g022/tests/unit/test_uninstall.py", line 46, in test_every_platform_directory_is_purged
+    self.assertEqual(missing, [], f"--purge-data leaves {missing}")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: ['/run/paas-console', '/run/paas-console-p[394 chars]dby'] != []
+
+First list contains 19 additional elements.
+First extra element 0:
+'/run/paas-console'
+
++ []
+- ['/run/paas-console',
+-  '/run/paas-console-public',
+-  '/run/paas-edge',
+-  '/run/paas-exec',
+-  '/run/paas-guard',
+-  '/run/paas-hostctl',
+-  '/run/paas-intake',
+-  '/run/paas-metrics',
+-  '/run/paas-sandbox',
+-  '/var/lib/paas-ask',
+-  '/var/lib/paas-build',
+-  '/var/lib/paas-functions',
+-  '/var/lib/paas-git',
+-  '/var/lib/paas-intake',
+-  '/var/lib/paas-intake-feed',
+-  '/var/lib/paas-net-changes',
+-  '/var/lib/paas-offsite-telegram',
+-  '/var/lib/paas-poc',
+-  '/var/lib/paas-standby'] : --purge-data leaves ['/run/paas-console', '/run/paas-console-public', '/run/paas-edge', '/run/paas-exec', '/run/paas-guard', '/run/paas-hostctl', '/run/paas-intake', '/run/paas-metrics', '/run/paas-sandbox', '/var/lib/paas-ask', '/var/lib/paas-build', '/var/lib/paas-functions', '/var/lib/paas-git', '/var/lib/paas-intake', '/var/lib/paas-intake-feed', '/var/lib/paas-net-changes', '/var/lib/paas-offsite-telegram', '/var/lib/paas-poc', '/var/lib/paas-standby']
+
+======================================================================
+FAIL: test_patterns_stay_inside_the_platforms_names (tests.unit.test_uninstall.Purge.test_patterns_stay_inside_the_platforms_names)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/g022/tests/unit/test_uninstall.py", line 56, in test_patterns_stay_inside_the_platforms_names
+    self.assertRegex(p, r"^/(var/lib|etc|run)/(docker|containerd|paas|paas-\*|private/paas-\*)$|^/run/paas-\*$")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Regex didn't match: '^/(var/lib|etc|run)/(docker|containerd|paas|paas-\\*|private/paas-\\*)$|^/run/paas-\\*$' not found in '/var/lib/private/paas-ingress'
+
+======================================================================
+FAIL: test_the_known_root_only_directories_are_among_them (tests.unit.test_uninstall.Purge.test_the_known_root_only_directories_are_among_them)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/g022/tests/unit/test_uninstall.py", line 52, in test_the_known_root_only_directories_are_among_them
+    self.assertTrue(any(fnmatch.fnmatchcase(d, p) for p in pats), d)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true : /var/lib/paas-git
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.035s
+
+FAILED (failures=3)

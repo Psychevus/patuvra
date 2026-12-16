@@ -61,7 +61,7 @@ def _unb64(s: str) -> bytes:
 # ------------------------------------------------------------------ state
 def load(path: Path | None = None) -> dict:
     with contextlib.suppress(OSError, ValueError):
-        d = json.loads((path or STATE).read_text())
+        d = safefs.load_json(path or STATE)
         if isinstance(d, dict):
             return d
     return {}
@@ -75,6 +75,10 @@ def save(st: dict, path: Path | None = None) -> None:
     with os.fdopen(fd, "w") as f:
         json.dump(st, f, indent=1)
     os.replace(tmp, p)
+    if os.geteuid() == 0:             # the broker reads it as its own user: the new file gets its entry (R11-31)
+        import brokeraccess
+        with contextlib.suppress(OSError):
+            brokeraccess.share(p)
 
 
 def host(st: dict) -> str | None:
@@ -190,8 +194,7 @@ def _rt_path(run_dir: Path) -> Path:
 def _locked(run_dir: Path):
     import fcntl
     p = _rt_path(run_dir)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(p.parent, 0o700)
+    safefs.ensure_dir(p.parent, 0o700)     # a descriptor, not the name: the run tree is the broker's too (R11-11)
     lk = os.fdopen(safefs.open_file(p.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600, {p.parent}), "r+b")
     fcntl.flock(lk, fcntl.LOCK_EX)                 # no link, no FIFO (R9-5)
     return lk
@@ -200,7 +203,7 @@ def _locked(run_dir: Path):
 def _rt_load(run_dir: Path, now: float) -> dict:
     rt = {}
     with contextlib.suppress(OSError, ValueError):
-        rt = json.loads(_rt_path(run_dir).read_text())
+        rt = safefs.load_json(_rt_path(run_dir))
     keep = max(PER_CLIENT[1], OVERALL[1])
     return {"fails": [f for f in rt.get("fails", []) if now - f[0] < keep],
             "blocked": {c: t for c, t in (rt.get("blocked") or {}).items() if t > now},

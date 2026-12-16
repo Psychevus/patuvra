@@ -1,0 +1,13 @@
+{"ts": "2026-12-15T21:27:32Z", "level": "info", "msg": "deploy.done", "app": "shop", "env": "production", "release": "fb370ee98fce0c27dbddfb423c498471952acd776f556bec4159637e72b7481a"}
+{"check": "setup", "ok": true, "applied": {"applied": true, "changed": 0, "unsupported": [], "left_alone": []}, "secrets": 1}
+{"check": "access", "ok": true, "missing": []}
+{"ts": "2026-12-15T21:27:33Z", "level": "info", "msg": "console.revoked", "sessions": 0, "actor": "console:796100f0", "which": "deadbeef"}
+{"ts": "2026-12-15T21:27:33Z", "level": "info", "msg": "integration.disconnected", "provider": "telegram", "by": "console:796100f0"}
+{"check": "starts", "ok": true, "init": "ok"}
+{"check": "answers", "ok": true, "differ": []}
+{"check": "content", "ok": true, "differ": []}
+{"check": "refused", "ok": true, "unexpected": [], "total": 15}
+{"check": "hidden", "ok": true, "probes": {"host-key": "Permission denied", "registry-login": "Permission denied", "backup-env": "Permission denied", "app-secret": "Permission denied", "proxy-admin": "Permission denied", "store-key": "opened", "events": "opened"}}
+{"check": "writes", "ok": true, "tokens": 1, "owner": 996, "last_events": ["integration.disconnected", "console.revoked", "integration.disconnected"], "disconnect": 200, "credential_left": false}
+{"summary": "8/8 passed", "failed": [], "report": "/tmp/bu8"}
+exit 0

@@ -7,8 +7,9 @@ OnSuccess=paas-vault.service
 
 [Service]
 Type=oneshot
-ExecStart=/usr/local/sbin/pctl backup run
-ExecStartPost=/usr/local/sbin/pctl backup verify
+# until the owner sets a backup target both do nothing and succeed: a new install's first night was a failed job
+ExecStart=/usr/local/sbin/pctl backup run --if-configured
+ExecStartPost=/usr/local/sbin/pctl backup verify --if-configured
 TimeoutStartSec=30min
 Nice=5
 UMask=0077
@@ -20,5 +21,10 @@ ProtectKernelTunables=yes
 ProtectKernelModules=yes
 RestrictSUIDSGID=yes
 Environment=DOCKER_CONFIG=/etc/paas/docker
-Environment=HOME=/var/lib/paas
+# root's own home, which the console broker cannot write: tools root runs read their settings from
+# $HOME (curl's .curlrc, rsync's .popt, git's config, a Python program's user site-packages), and up to
+# 0.22.0 it was the state tree (R11-14)
+Environment=HOME=/var/lib/paas-home PYTHONNOUSERSITE=1
+StateDirectory=paas-home
+StateDirectoryMode=0700
 Environment="GIT_SSH_COMMAND=ssh -i /etc/paas/keys/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/paas/ssh_known_hosts -o StrictHostKeyChecking=yes"

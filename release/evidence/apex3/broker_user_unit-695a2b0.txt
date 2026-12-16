@@ -1,0 +1,112 @@
+test_broker_user.py run on 695a2b0 (the tree before A-BROKER-UID step 3b): verdict per test, then each failure's
+assertion or exception (cut at 300 characters; the full run printed bootstrap.sh in a regex failure).
+
+test_only_an_apps_container_logs_in_one_shape (test_broker_user.HostControl.test_only_an_apps_container_logs_in_one_shape) ... ERROR
+test_pctl_hostctl_serve_hands_it_roots_redaction (test_broker_user.HostControl.test_pctl_hostctl_serve_hands_it_roots_redaction) ... FAIL
+test_the_brokers_uid_is_a_peer_and_no_other (test_broker_user.HostControl.test_the_brokers_uid_is_a_peer_and_no_other) ... ERROR
+test_only_root_asks_ss_for_processes (test_broker_user.Ingress.test_only_root_asks_ss_for_processes) ... ERROR
+test_the_broker_reads_the_sign_in_host_itself (test_broker_user.Ingress.test_the_broker_reads_the_sign_in_host_itself) ... FAIL
+test_the_ingress_is_known_by_its_user_where_its_process_is_not_visible (test_broker_user.Ingress.test_the_ingress_is_known_by_its_user_where_its_process_is_not_visible) ... ERROR
+test_a_refusal_is_said_not_shown_as_no_logs (test_broker_user.Logs.test_a_refusal_is_said_not_shown_as_no_logs) ... FAIL
+test_in_the_broker_logs_come_from_host_control_and_no_secret_file_is_read (test_broker_user.Logs.test_in_the_broker_logs_come_from_host_control_and_no_secret_file_is_read) ... FAIL
+test_load_redactions_reads_nothing_in_the_broker (test_broker_user.Logs.test_load_redactions_reads_nothing_in_the_broker) ... FAIL
+test_mcp_logs_go_the_same_way (test_broker_user.Logs.test_mcp_logs_go_the_same_way) ... FAIL
+test_roots_redactor_takes_the_running_values_out (test_broker_user.Logs.test_roots_redactor_takes_the_running_values_out) ... ERROR
+test_the_broker_shows_roots_copy_of_the_add_ons_status (test_broker_user.Offsite.test_the_broker_shows_roots_copy_of_the_add_ons_status) ... ERROR
+test_the_broker_reads_drift_it_does_not_compute_it (test_broker_user.Parser.test_the_broker_reads_drift_it_does_not_compute_it) ... ERROR
+test_the_broker_renders_as_nobody_in_pid1s_unit_never_as_its_own_user (test_broker_user.Parser.test_the_broker_renders_as_nobody_in_pid1s_unit_never_as_its_own_user) ... FAIL
+test_the_broker_reads_the_proxys_log_directory (test_broker_user.ProxyLog.test_the_broker_reads_the_proxys_log_directory) ... ERROR
+test_the_proxy_makes_its_log_0640 (test_broker_user.ProxyLog.test_the_proxy_makes_its_log_0640) ... FAIL
+test_the_brokers_user_runs_the_broker_and_nothing_else (test_broker_user.Roles.test_the_brokers_user_runs_the_broker_and_nothing_else) ... ERROR
+test_the_cli_lets_it_through (test_broker_user.Roles.test_the_cli_lets_it_through) ... FAIL
+test_metrics_collect_writes_the_record (test_broker_user.RootsRecords.test_metrics_collect_writes_the_record) ... FAIL
+test_root_still_measures_itself (test_broker_user.RootsRecords.test_root_still_measures_itself) ... ERROR
+test_the_posture_counts_come_from_root_in_the_broker (test_broker_user.RootsRecords.test_the_posture_counts_come_from_root_in_the_broker) ... ERROR
+test_without_a_fresh_record_the_broker_says_so (test_broker_user.RootsRecords.test_without_a_fresh_record_the_broker_says_so) ... ERROR
+test_a_link_at_the_record_is_not_followed (test_broker_user.TheDoctor.test_a_link_at_the_record_is_not_followed) ... ERROR
+test_an_entry_that_must_not_be_there_is_high_a_missing_one_medium (test_broker_user.TheDoctor.test_an_entry_that_must_not_be_there_is_high_a_missing_one_medium) ... ERROR
+test_an_old_or_missing_record_claims_nothing (test_broker_user.TheDoctor.test_an_old_or_missing_record_claims_nothing) ... ERROR
+test_metrics_records_it_as_root_and_the_doctor_reads_it (test_broker_user.TheDoctor.test_metrics_records_it_as_root_and_the_doctor_reads_it) ... ERROR
+test_no_user_is_high_nothing_found_is_nothing (test_broker_user.TheDoctor.test_no_user_is_high_nothing_found_is_nothing) ... ERROR
+test_root_records_what_check_finds_at_most_hourly (test_broker_user.TheDoctor.test_root_records_what_check_finds_at_most_hourly) ... ERROR
+test_bootstrap_makes_changed_sockets_again_and_starts_the_broker_after_its_access (test_broker_user.TheUnits.test_bootstrap_makes_changed_sockets_again_and_starts_the_broker_after_its_access) ... FAIL
+  test_its_sockets_to_docker_and_systemd_open_for_its_group_only (test_broker_user.TheUnits.test_its_sockets_to_docker_and_systemd_open_for_its_group_only) [paas-hostctl.socket] ... FAIL
+  test_its_sockets_to_docker_and_systemd_open_for_its_group_only (test_broker_user.TheUnits.test_its_sockets_to_docker_and_systemd_open_for_its_group_only) [paas-docker-guard.socket] ... FAIL
+test_the_broker_runs_as_its_own_user_with_no_capability (test_broker_user.TheUnits.test_the_broker_runs_as_its_own_user_with_no_capability) ... FAIL
+
+ERROR: test_a_peer_not_allowed_is_refused_before_its_request (test_broker_user.HostControl.test_a_peer_not_allowed_is_refused_before_its_request)
+  TimeoutError: timed out
+ERROR: test_another_user_reaches_it_only_when_it_is_the_brokers (test_broker_user.HostControl.test_another_user_reaches_it_only_when_it_is_the_brokers)
+  FileNotFoundError: [Errno 2] No such file or directory: '/var/tmp/tmpehlp3rdv/ctl.sock'
+ERROR: test_logs_leave_root_redacted (test_broker_user.HostControl.test_logs_leave_root_redacted)
+  FileNotFoundError: [Errno 2] No such file or directory
+ERROR: test_only_an_apps_container_logs_in_one_shape (test_broker_user.HostControl.test_only_an_apps_container_logs_in_one_shape)
+  AttributeError: module 'hostctl' has no attribute 'check_journalctl'
+ERROR: test_the_brokers_uid_is_a_peer_and_no_other (test_broker_user.HostControl.test_the_brokers_uid_is_a_peer_and_no_other)
+  AttributeError: module 'hostctl' has no attribute 'pwd'
+ERROR: test_without_redaction_no_logs_and_a_failing_one_shows_none (test_broker_user.HostControl.test_without_redaction_no_logs_and_a_failing_one_shows_none)
+  FileNotFoundError: [Errno 2] No such file or directory
+ERROR: test_only_root_asks_ss_for_processes (test_broker_user.Ingress.test_only_root_asks_ss_for_processes)
+  AttributeError: module 'ingress' has no attribute 'ss_argv'
+ERROR: test_the_ingress_is_known_by_its_user_where_its_process_is_not_visible (test_broker_user.Ingress.test_the_ingress_is_known_by_its_user_where_its_process_is_not_visible)
+  TypeError: listeners() got an unexpected keyword argument 'user_of'
+ERROR: test_roots_redactor_takes_the_running_values_out (test_broker_user.Logs.test_roots_redactor_takes_the_running_values_out)
+  AttributeError: module 'pctl' has no attribute 'journal_redactor'
+ERROR: test_the_broker_shows_roots_copy_of_the_add_ons_status (test_broker_user.Offsite.test_the_broker_shows_roots_copy_of_the_add_ons_status)
+  KeyError: 'offsite_status'
+ERROR: test_the_broker_reads_drift_it_does_not_compute_it (test_broker_user.Parser.test_the_broker_reads_drift_it_does_not_compute_it)
+  AttributeError: 'types.SimpleNamespace' object has no attribute 'run'
+ERROR: test_the_broker_reads_the_proxys_log_directory (test_broker_user.ProxyLog.test_the_broker_reads_the_proxys_log_directory)
+  AttributeError: module 'brokeraccess' has no attribute 'EDGE_LOGS'
+ERROR: test_the_brokers_user_runs_the_broker_and_nothing_else (test_broker_user.Roles.test_the_brokers_user_runs_the_broker_and_nothing_else)
+  AttributeError: module 'roles' has no attribute 'own_user_may'
+ERROR: test_root_still_measures_itself (test_broker_user.RootsRecords.test_root_still_measures_itself)
+  AttributeError: <module 'cryptoposture' from '/tmp/wt-695a/pctl/cryptoposture.py'> does not have the attribute '_age_files'
+ERROR: test_the_posture_counts_come_from_root_in_the_broker (test_broker_user.RootsRecords.test_the_posture_counts_come_from_root_in_the_broker)
+  AttributeError: <module 'cryptoposture' from '/tmp/wt-695a/pctl/cryptoposture.py'> does not have the attribute '_age_files'
+ERROR: test_without_a_fresh_record_the_broker_says_so (test_broker_user.RootsRecords.test_without_a_fresh_record_the_broker_says_so)
+  AttributeError: module 'cryptoposture' has no attribute 'HOST_RECORD'. Did you mean: 'SSHD_RECORD'?
+ERROR: test_a_link_at_the_record_is_not_followed (test_broker_user.TheDoctor.test_a_link_at_the_record_is_not_followed)
+  AttributeError: module 'brokeraccess' has no attribute 'RECORD'
+ERROR: test_an_entry_that_must_not_be_there_is_high_a_missing_one_medium (test_broker_user.TheDoctor.test_an_entry_that_must_not_be_there_is_high_a_missing_one_medium)
+  AttributeError: module 'brokeraccess' has no attribute 'RECORD'
+ERROR: test_an_old_or_missing_record_claims_nothing (test_broker_user.TheDoctor.test_an_old_or_missing_record_claims_nothing)
+  AttributeError: module 'brokeraccess' has no attribute 'findings'
+ERROR: test_metrics_records_it_as_root_and_the_doctor_reads_it (test_broker_user.TheDoctor.test_metrics_records_it_as_root_and_the_doctor_reads_it)
+  ValueError: substring not found
+ERROR: test_no_user_is_high_nothing_found_is_nothing (test_broker_user.TheDoctor.test_no_user_is_high_nothing_found_is_nothing)
+  AttributeError: module 'brokeraccess' has no attribute 'RECORD'
+ERROR: test_root_records_what_check_finds_at_most_hourly (test_broker_user.TheDoctor.test_root_records_what_check_finds_at_most_hourly)
+  AttributeError: module 'brokeraccess' has no attribute 'record'
+FAIL: test_pctl_hostctl_serve_hands_it_roots_redaction (test_broker_user.HostControl.test_pctl_hostctl_serve_hands_it_roots_redaction)
+  AssertionError: 'hostctl.serve(idle=args.idle, redact=pctl.journal_redactor(ctx))' not found in '"""The command line: its arguments and help, and the dispatch from a parsed command to the platform\'s functions in\npctl.py. Nothing here keeps state or touches the system by itself: every action goes t
+FAIL: test_the_broker_reads_the_sign_in_host_itself (test_broker_user.Ingress.test_the_broker_reads_the_sign_in_host_itself)
+  AssertionError: None != 'bridge.example.org'
+FAIL: test_a_refusal_is_said_not_shown_as_no_logs (test_broker_user.Logs.test_a_refusal_is_said_not_shown_as_no_logs)
+  AssertionError: PctlError not raised
+FAIL: test_in_the_broker_logs_come_from_host_control_and_no_secret_file_is_read (test_broker_user.Logs.test_in_the_broker_logs_come_from_host_control_and_no_secret_file_is_read)
+  AssertionError: read the app's secrets
+FAIL: test_load_redactions_reads_nothing_in_the_broker (test_broker_user.Logs.test_load_redactions_reads_nothing_in_the_broker)
+  AssertionError: read
+FAIL: test_mcp_logs_go_the_same_way (test_broker_user.Logs.test_mcp_logs_go_the_same_way)
+  AssertionError: 'app_journal(ctx, a["app"], a["env"]' not found in '    def logs(a):\n        validate_target(a["app"], a["env"])\n        if not re.fullmatch(r"[a-z][a-z0-9_-]{0,30}", str(a.get("service", "web"))):\n            raise PctlError("invalid service name")\n        load_redactions(ctx, a
+FAIL: test_the_broker_renders_as_nobody_in_pid1s_unit_never_as_its_own_user (test_broker_user.Parser.test_the_broker_renders_as_nobody_in_pid1s_unit_never_as_its_own_user)
+  AssertionError: Lists differ: ['docker', 'compose'] != ['systemd-run', '--wait']
+FAIL: test_the_proxy_makes_its_log_0640 (test_broker_user.ProxyLog.test_the_proxy_makes_its_log_0640)
+  AssertionError: None != '0640'
+FAIL: test_the_cli_lets_it_through (test_broker_user.Roles.test_the_cli_lets_it_through)
+  AssertionError: 'if pctl.ROLES[role] < pctl.ROLES[need] and not pctl.own_user_may(c):' not found in '"""The command line: its arguments and help, and the dispatch from a parsed command to the platform\'s functions in\npctl.py. Nothing here keeps state or touches the system by itself: every action go
+FAIL: test_metrics_collect_writes_the_record (test_broker_user.RootsRecords.test_metrics_collect_writes_the_record)
+  AssertionError: '_cp.record_host(ctx.state, write_atomic, now(), _wg.IFACE)' not found in '#!/usr/bin/python3 -I\n"""pctl - single-host GitOps control plane for the lean PaaS.\n\nOne small, dependency-free program (Python 3.12 stdlib only) that owns the whole\ndeployment loop: desired state from Git
+FAIL: test_bootstrap_makes_changed_sockets_again_and_starts_the_broker_after_its_access (test_broker_user.TheUnits.test_bootstrap_makes_changed_sockets_again_and_starts_the_broker_after_its_access)
+  AssertionError: Regex didn't match: 'changed_units\\+="\\$\\(basename "\\$u"\\) "' not found in '#!/usr/bin/env bash\n# Idempotent host bootstrap for the lean PaaS. Safe to re-run; prints "changed=N".\n#\n#   sudo PAAS_MODE=poc        host/bootstrap.sh   # isolated test VM\n#   sudo PAAS_MODE=produc
+FAIL: test_its_sockets_to_docker_and_systemd_open_for_its_group_only (test_broker_user.TheUnits.test_its_sockets_to_docker_and_systemd_open_for_its_group_only) [paas-hostctl.socket]
+  AssertionError: Tuples differ: (['root'], ['root'], ['0600']) != (['root'], ['paas-broker'], ['0660'])
+FAIL: test_its_sockets_to_docker_and_systemd_open_for_its_group_only (test_broker_user.TheUnits.test_its_sockets_to_docker_and_systemd_open_for_its_group_only) [paas-docker-guard.socket]
+  AssertionError: Tuples differ: (['root'], ['root'], ['0600']) != (['root'], ['paas-broker'], ['0660'])
+FAIL: test_the_broker_runs_as_its_own_user_with_no_capability (test_broker_user.TheUnits.test_the_broker_runs_as_its_own_user_with_no_capability)
+  AssertionError: None != ['paas-broker']
+
+Ran 35 tests in 25.177s
+FAILED (failures=14, errors=22)
+exit 1

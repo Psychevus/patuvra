@@ -1,0 +1,7 @@
+{"run": "sudo python3 tests/realistic/vault_plant_e2e.py on the fixed tree, sandbox"}
+{"tree": "0.22.0", "age": "1.1.1", "restic": "restic 0.16.4", "hidden": ["/etc/paas/keys/vault_sign"]}
+{"check": "broker_signs", "ok": true, "hidden": ["/etc/paas/backup.env", "/etc/paas/keys/restic.pass", "/etc/paas/keys/vault_sign"], "attacker_rc": 3, "attacker": "could not sign with the key it can read: No private key found for \"/tmp/paas-vault-plant-j197k17k/broker_signs/etc/paas/keys/vault_sign\"", "restore_rc": 0, "kit": "the server's", "restore": "dge > Recovery, or run `pctl vault proof '<line>'` on the server):\n  PVPROOF1 4b3df0159f24b1d1.1000001.1.6.3043.skipped.20261215T105308Z.45be055b5cf466b5be74f7ec5f6dea3c\n\nmanifest signed by SHA256:PDOe8NDBj17NR4FlGZ3mqS6dFjOxGzSn2h0SVYcWXKI"}
+{"check": "unsigned_no_pin", "ok": true, "restore_rc": 1, "kit": "none", "restore": "ay which key signs this vault's manifests: --signer SHA256:... (Bridge > Recovery and `pctl vault status` show it as the manifest signer; the recovery kit's RECOVERY.md records it), or --any-signer to accept any key and see which one signed"}
+{"check": "honest", "ok": true, "restore_rc": 0, "restore": "o Bridge > Recovery, or run `pctl vault proof '<line>'` on the server):\n  PVPROOF1 afbc1bb3bca2ebc2.1000001.1.6.3029.ok.20261215T105317Z.3e8593df1ea0616257b66336aebcf54e\n\nmanifest signed by SHA256:lBB8ISJy25F9qSR9cxIhXQQXjd209B34eCofESHzvbU"}
+{"passed": 3, "of": 3, "failed": []}
+rc=0

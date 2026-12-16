@@ -46,3 +46,11 @@ Proof: `tests/unit/test_auditlog.py`, and `tests/realistic/audit_journal_e2e.py`
 their real pid. A line added to the file and a line removed from it were both reported. The spoofed fields were
 dropped. The unit name in `_SYSTEMD_UNIT` needs systemd's cgroups, so the sandbox could not show it; the VM gate checks
 it on a real host.
+
+## The release-command ledger
+
+The release-command ledger uses the same channel with its own identifier, `SYSLOG_IDENTIFIER=paas-ledger`, and a
+root-only mirror beside it (docs/jobs.md, "Release command"; docs/threat-model.md R10-2). Its records are not part of
+`pctl events export`; `journalctl -t paas-ledger -o json` lists them with their senders. Every local process can
+write to the journal, so a record counts as a witness only when journald stored uid 0 and a unit other than the
+console broker's for it (R10-4); others are ignored and logged as a warning when a decision meets them.

@@ -5,11 +5,14 @@
     python3 tools/register.py check [--previous REF]   refuse a register that breaks the rules below
     python3 tools/register.py render                   write docs/register.md from the register
     python3 tools/register.py summary                  counts by status, and what blocks the next releases
+    python3 tools/register.py plan                     the unfinished items in the order their dependencies allow
 
 Rules (`check`):
 * every item has an id (unique), area, priority (P0, P1, P2), title and a status from the register's own list;
 * "verified" needs evidence, and every evidence path must exist in this tree: a status is not evidence;
 * "partial" needs a residual saying what is missing; "blocked-external" and "awaiting-independent" say what they need;
+* every item that is not verified or excluded has an acceptance criterion: what, measured, makes it verified;
+* "depends" names items of this register only, and the dependencies have no cycle (the plan is their order);
 * no item disappears: every id in the register of REF (a git ref, default HEAD) is still here. An item that no
   longer applies is marked "excluded" with its reason, never removed;
 * docs/register.md is the rendering of this register (run render after editing).
@@ -70,10 +73,44 @@ def problems(reg: dict, prev: dict | None = None, root: Path = ROOT) -> list[str
             out.append(f"{iid}: {st} needs to say what it waits for")
         if st == "open" and not it.get("disposition"):
             out.append(f"{iid}: open needs a disposition (next, later, or not planned, and why)")
+        if st not in ("verified", "excluded") and not it.get("acceptance"):
+            out.append(f"{iid}: {st} needs an acceptance criterion (what, measured, makes it verified)")
+        deps = it.get("depends") or []
+        if not isinstance(deps, list):
+            out.append(f"{iid}: depends must be a list of ids")
+    ids = {it.get("id") for it in reg.get("items") or []}
+    for it in reg.get("items") or []:
+        for d in it.get("depends") or []:
+            if d not in ids:
+                out.append(f"{it.get('id')}: depends on {d}, which is not in the register")
+            if d == it.get("id"):
+                out.append(f"{d}: depends on itself")
+    try:
+        waves(reg)
+    except ValueError as e:
+        out.append(str(e))
     if prev:
         gone = [i.get("id") for i in prev.get("items") or [] if i.get("id") not in seen]
         for g in gone:
             out.append(f"{g}: was in the previous register and is gone (mark it excluded with a reason instead)")
+    return out
+
+
+def waves(reg: dict) -> list[list[dict]]:
+    """The unfinished items in waves: an item comes after every unfinished item it depends on (Kahn's order;
+    within a wave by priority, then id). Raises ValueError on a cycle."""
+    items = {it["id"]: it for it in reg.get("items") or [] if it.get("status") not in ("verified", "excluded")}
+    left = {i: {d for d in (it.get("depends") or []) if d in items} for i, it in items.items()}
+    out = []
+    while left:
+        ready = sorted((i for i, d in left.items() if not d), key=lambda i: (items[i].get("priority", "P9"), i))
+        if not ready:
+            raise ValueError("depends has a cycle among: " + ", ".join(sorted(left)))
+        out.append([items[i] for i in ready])
+        for i in ready:
+            del left[i]
+        for d in left.values():
+            d.difference_update(ready)
     return out
 
 
@@ -90,6 +127,14 @@ def render(reg: dict) -> str:
              + ", ".join(f"{k}: {v}" for k, v in sorted(counts.items())) + ".", "",
              "| Status | Meaning |", "|---|---|"]
     lines += [f"| {k} | {v} |" for k, v in reg["statuses"].items()]
+    lines += ["", "## Plan", "",
+              "The unfinished items in the order their dependencies allow (`tools/register.py plan`): an item is in a "
+              "wave after every unfinished item it depends on. Within a wave, by priority. Each says what, measured, "
+              "makes it verified.", "", "| Wave | ID | Pri | Status | Acceptance | Depends on |", "|---|---|---|---|---|---|"]
+    for n, wave in enumerate(waves(reg), 1):
+        for it in wave:
+            lines.append(f"| {n} | {it['id']} | {it['priority']} | {it['status']} | {it.get('acceptance') or '-'} | "
+                         f"{', '.join(it.get('depends') or []) or '-'} |")
     for area in dict.fromkeys(it["area"] for it in items):
         lines += ["", f"## {area}", "", "| ID | Pri | Item | Status | Evidence | Residual / needs | Blocks |",
                   "|---|---|---|---|---|---|---|"]
@@ -110,11 +155,19 @@ def main(argv: list[str] | None = None) -> int:
     c.add_argument("--previous", default="HEAD", help="git ref whose register must still be covered (default HEAD)")
     sub.add_parser("render")
     sub.add_parser("summary")
+    sub.add_parser("plan")
     a = ap.parse_args(argv)
     reg = load()
     if a.cmd == "render":
         RENDERED.write_text(render(reg))
         print(f"wrote {RENDERED.relative_to(ROOT)}")
+        return 0
+    if a.cmd == "plan":
+        for n, wave in enumerate(waves(reg), 1):
+            for it in wave:
+                deps = ", ".join(it.get("depends") or [])
+                print(f"{n:>2}  {it['priority']}  {it['id']:<18} {it['status']:<21} {it['title'][:70]}"
+                      + (f"  (after {deps})" if deps else ""))
         return 0
     if a.cmd == "summary":
         for it in reg["items"]:

@@ -25,6 +25,7 @@ import re
 import tempfile
 import tomllib
 from pathlib import Path
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 STATE_REPO = Path("/srv/git/state.git")
 SIGN_KEY = Path("/etc/paas/keys/state-signing")
@@ -113,16 +114,19 @@ def facts(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_
     on_host = [s for s in go["signers"] if s.get("private_key_on_host")]
     signer = next((s for s in on_host if s["private_key_on_host"] == str(key)), None)
     others = [s for s in on_host if s["private_key_on_host"] != str(key)]
-    head = pctl.run(["git", "--git-dir", str(repo), "rev-parse", "--verify", "-q", "refs/heads/" + ctx.p["repo_branch"]],
+    # the broker's own user reads root's repository through its entry (R11-26): git calls a repository of another
+    # user's dubious unless it is named
+    trust = ["-c", f"safe.directory={repo}"] if os.environ.get("PAAS_SANDBOXED") == "1" else []
+    head = pctl.run(["git", *trust, "--git-dir", str(repo), "rev-parse", "--verify", "-q", "refs/heads/" + ctx.p["repo_branch"]],
                     check=False).stdout.strip() if (repo / "HEAD").is_file() else ""
     reg = pctl.run(["docker", "inspect", "-f", "{{.State.Running}}", REGISTRY_NAME], check=False)
     other = "" if reg.returncode == 0 else _port_owner(pctl)
     try:
-        conf_changes = edit_conf(conf_path.read_text(), str(repo), REGISTRY)[1] if conf_path.is_file() and not remote else []
+        conf_changes = edit_conf(safefs.read_text(conf_path), str(repo), REGISTRY)[1] if conf_path.is_file() and not remote else []
         conf_error = "" if conf_path.is_file() else f"{conf_path} does not exist (run the installer first)"
     except SetupError as e:
         conf_changes, conf_error = [], str(e)
-    return {"repo_url": url, "remote": remote, "signer": signer, "other_signers": others, "key_exists": key.exists(), "repo_exists": (repo / "HEAD").is_file(),
+    return {"repo_url": url, "remote": remote, "signer": signer, "other_signers": others, "key_exists": pctl.key_present(key), "repo_exists": (repo / "HEAD").is_file(),
             "repo_head": head, "registry_running": reg.returncode == 0 and reg.stdout.strip() == "true",
             "registry_exists": reg.returncode == 0, "registry_other": other, "conf_changes": conf_changes, "conf_error": conf_error}
 
@@ -197,10 +201,12 @@ def apply(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_
         _start_registry(pctl)
         done.append("registry")
     if "conf" in todo:
-        new, changed = edit_conf(conf_path.read_text(), str(repo), REGISTRY)
+        new, changed = edit_conf(safefs.read_text(conf_path), str(repo), REGISTRY)
         if changed:
             pctl.write_atomic(conf_path, new, 0o600)
         done.append("conf")
+    if "repo" in done:
+        broker_entries(ctx)
     after = plan(pctl, pctl.Ctx(conf_path), conf_path, repo, key)
     if done:
         ctx.event("setup.standalone", steps=done, remaining=after["todo"])
@@ -215,11 +221,11 @@ def _make_signer(pctl, ctx, key: Path) -> None:
         pctl.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", PRINCIPAL, "-f", str(key)])
         os.chmod(key, 0o400)
     pub = key.with_suffix(".pub") if key.suffix else Path(str(key) + ".pub")
-    fields = pub.read_text().split()
+    fields = safefs.read_text(pub).split()
     if len(fields) < 2 or fields[0] != "ssh-ed25519":
         raise SetupError(f"{pub} is not an Ed25519 public key")
     line = f'{PRINCIPAL} namespaces="git" {fields[0]} {fields[1]}'
-    old = signers.read_text() if signers.is_file() else ""
+    old = safefs.read_text(signers) if signers.is_file() else ""
     if fields[1] not in old:
         pctl.write_atomic(signers, old + ("" if not old or old.endswith("\n") else "\n") + line + "\n", 0o644)
 
@@ -246,12 +252,12 @@ def _untrust(pctl, ctx, olds: list[dict]) -> None:
     """Drop the old signers' lines from allowed_signers (a copy of the file stays next to it). Only lines whose
     key is one of theirs go; their private key files are left for the owner to delete."""
     signers = Path(ctx.p["allowed_signers"])
-    text = signers.read_text()
+    text = safefs.read_text(signers)
     blobs = set()
     for s in olds:
         pub = Path(s["private_key_on_host"] + ".pub")
         if pub.is_file():
-            blobs.add(pub.read_text().split()[1])
+            blobs.add(safefs.read_text(pub).split()[1])
     keep = [l for l in text.splitlines() if not (l.split() and any(b in l.split() for b in blobs))]
     if len(keep) == len(text.splitlines()):
         return
@@ -259,9 +265,18 @@ def _untrust(pctl, ctx, olds: list[dict]) -> None:
     pctl.write_atomic(signers, "\n".join(keep) + "\n", 0o644)
 
 
+def broker_entries(ctx) -> None:
+    """Root, after it made the state repository (here, or a standby's promotion): the broker's read entries on it, as
+    bootstrap's `pctl broker-access apply` gives them (R11-26). A failure is the doctor's to report."""
+    import contextlib
+    with contextlib.suppress(Exception):
+        import brokeraccess
+        brokeraccess.apply(ctx)
+
+
 def _make_repo(pctl, ctx, repo: Path, key: Path) -> None:
     branch = ctx.p["repo_branch"]
-    recipient = (Path(ctx.p["age_identity"]).parent / "host.recipient").read_text().strip()
+    recipient = safefs.read_text((Path(ctx.p["age_identity"]).parent / "host.recipient")).strip()
     pctl.native_age_recipients([recipient])
     if not (repo / "HEAD").is_file():
         repo.parent.mkdir(parents=True, exist_ok=True)

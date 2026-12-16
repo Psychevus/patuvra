@@ -13,7 +13,7 @@ phone / laptop ── WireGuard (UDP 51820, one key per device) ──▶ paas-w
                        https://bridge.example.org ──▶ 10.147.83.1:443 (bound to paas-wg only)
                        (DNS-only A record → private address)            │ TLS (Let's Encrypt, DNS-01)
                                                                        ▼
-                                                    unprivileged front ──▶ root broker
+                                                    unprivileged front ──▶ broker (own user)
                                                     peer address → device → role (live)
 emergency: ssh -L 17070:127.0.0.1:7070 host, then `pctl console` (always available, unchanged)
 ```
@@ -71,7 +71,7 @@ Native WireGuard wins on every criterion that matters here:
 ## Authentication and origin trust, redesigned for the tunnel
 
 - **The tunnel is the authentication:**
-  - the front passes the peer address to the root broker, which maps it to the registered device;
+  - the front passes the peer address to the broker, which maps it to the registered device;
   - an address no device owns gets 403;
   - WireGuard has already proven the key, and AllowedIPs pins the address to that key.
 - **Sessions:**
@@ -188,7 +188,7 @@ password and code.
 ```
 browser ── HTTPS ──▶ Cloudflare (TLS, rate limit on the sign-in path) ── tunnel (outbound only) ──▶
    /run/paas-console-public/http.sock (only the tunnel connector's group can open it)
-      ──▶ unprivileged front (HTTPS-only redirect, HSTS, noindex) ──▶ root broker (password + code, limits)
+      ──▶ unprivileged front (HTTPS-only redirect, HSTS, noindex) ──▶ broker (password + code, limits)
 ```
 
 Without Cloudflare, the same listener can be reached through direct HTTPS (docs/network.md):

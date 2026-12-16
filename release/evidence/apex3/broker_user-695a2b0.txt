@@ -1,0 +1,13 @@
+{"ts": "2026-12-15T21:27:44Z", "level": "info", "msg": "deploy.done", "app": "shop", "env": "production", "release": "8012b777e29408eb62f015868c653936f9183ffd959a9becda826b67374c6f8c"}
+{"check": "setup", "ok": true, "applied": {"applied": true, "changed": 0, "unsupported": [], "left_alone": []}, "secrets": 1}
+{"check": "access", "ok": true, "missing": []}
+{"ts": "2026-12-15T21:27:45Z", "level": "info", "msg": "console.revoked", "sessions": 0, "actor": "console:e3ab77c4", "which": "deadbeef"}
+{"ts": "2026-12-15T21:27:45Z", "level": "info", "msg": "integration.disconnected", "provider": "telegram", "by": "console:e3ab77c4"}
+{"check": "starts", "ok": true, "init": "ok"}
+{"check": "answers", "ok": false, "differ": ["GET /api/logs", "GET /api/guide"]}
+{"check": "content", "ok": false, "differ": ["GET /api/logs", "GET /api/guide", "GET /api/readiness", "GET /api/recovery"]}
+{"check": "refused", "ok": false, "unexpected": ["openat /var/tmp/paas-broker-user-y_81i2mj/offsite/status.json EACCES", "openat /etc/paas/ EACCES", "openat /etc/paas EACCES"], "total": 85}
+{"check": "hidden", "ok": true, "probes": {"host-key": "Permission denied", "registry-login": "Permission denied", "backup-env": "Permission denied", "app-secret": "Permission denied", "proxy-admin": "Permission denied", "store-key": "opened", "events": "opened"}}
+{"check": "writes", "ok": true, "tokens": 1, "owner": 996, "last_events": ["integration.disconnected", "console.revoked", "integration.disconnected"], "disconnect": 200, "credential_left": false}
+{"summary": "5/8 passed", "failed": ["answers", "content", "refused"], "report": "/tmp/bu-old3"}
+exit 1

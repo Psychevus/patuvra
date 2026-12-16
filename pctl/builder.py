@@ -44,6 +44,7 @@ import re
 import shlex
 import shutil
 import socket
+import stat
 import subprocess
 import tarfile
 import time
@@ -51,7 +52,8 @@ from pathlib import Path
 from words import plural
 import safefs
 
-# R8-12: the build tree may be written by the console broker; every write of the worker below it goes through safefs
+# R8-12: the build tree is written by others (the build VM's user owns run/ and cache/; the console broker wrote all of
+# it up to 0.23): every write of the worker below it goes through safefs, and its tools' outputs through _fresh (R11-3)
 _TREES: set[Path] = set()
 
 ROOT = "/var/lib/paas-build"
@@ -157,7 +159,7 @@ def _now() -> str:
 
 def _read(path: Path, default):
     with contextlib.suppress(OSError, ValueError):
-        return json.loads(path.read_text())
+        return safefs.load_json(path)
     return default
 
 
@@ -411,7 +413,7 @@ def vm_resolvers() -> list[str]:
     out = []
     for f in ("/etc/resolv.conf", "/run/systemd/resolve/resolv.conf"):
         with contextlib.suppress(OSError):
-            for ln in Path(f).read_text().splitlines():
+            for ln in safefs.read_text(Path(f)).splitlines():
                 parts = ln.split()
                 if len(parts) >= 2 and parts[0] == "nameserver":
                     with contextlib.suppress(ValueError):
@@ -495,12 +497,22 @@ def _qmp(P: Paths, *commands: str) -> None:
                     raise BuildError(f"the build VM did not start: {unit_error()}") from None
                 time.sleep(0.2)
         f = s.makefile("rwb")
-        json.loads(f.readline())                                  # greeting
+
+        def line() -> dict:                                       # QEMU's monitor: one JSON object a line
+            raw = f.readline(QMP_LINE_MAX)
+            if not raw.endswith(b"\n"):
+                raise BuildError("QEMU's monitor closed, or sent a line longer than it ever does")
+            try:
+                r = safefs.loads(raw, "a QEMU monitor line")
+            except ValueError as e:
+                raise BuildError(f"QEMU's monitor sent something other than JSON: {e}") from None
+            return r if isinstance(r, dict) else {}
+        line()                                                    # greeting
         for c in ("qmp_capabilities", *commands):
             f.write(json.dumps({"execute": c}).encode() + b"\n")
             f.flush()
             while True:
-                r = json.loads(f.readline())
+                r = line()
                 if "return" in r or "error" in r:
                     break
             if "error" in r:
@@ -520,10 +532,17 @@ def unit_error() -> str:
     return "see journalctl -u " + UNIT
 
 
-def console_tail(P: Paths, n: int = 600) -> str:
+def console_text(P: Paths, limit: int) -> str:
+    """The end of the guest's console log, which the build user's qemu writes: read without following a link (a link
+    there made root read, and show in an error, any file it pointed to)."""
     with contextlib.suppress(OSError):
-        return P.console.read_text(errors="replace")[-n:].replace("\n", " | ")
-    return "(no console output)"
+        return safefs.read_tail(P.console, limit, _TREES).decode(errors="replace")
+    return ""
+
+
+def console_tail(P: Paths, n: int = 600) -> str:
+    text = console_text(P, max(4 * n, 4096))
+    return text[-n:].replace("\n", " | ") if text else "(no console output)"
 
 
 def vm_start(ctx, P: Paths, *, disk: Path, cache: Path | None = None, seed: Path | None = None) -> None:
@@ -589,7 +608,7 @@ def _halt(ctx, P: Paths, *, graceful: bool) -> None:
 
 def mem_available_mb() -> int:
     with contextlib.suppress(OSError, ValueError):
-        for line in Path("/proc/meminfo").read_text().splitlines():
+        for line in safefs.read_text(Path("/proc/meminfo")).splitlines():
             if line.startswith("MemAvailable:"):
                 return int(line.split()[1]) // 1024
     return 0
@@ -605,6 +624,35 @@ def _ensure_user() -> int:
         return pwd.getpwnam(USER).pw_uid
 
 
+@contextlib.contextmanager
+def _fresh(P: Paths):
+    """A directory only root can write, on the build tree's filesystem. A tool writes its output there by name; the
+    file then moves into place by rename, which replaces whatever entry has that name, a link included, and follows
+    none. Root's tools wrote their outputs (keys, downloads, disks) by name in directories others write: the build
+    VM's user owns run/ and cache/, and up to 0.23 the console broker wrote the whole tree, so a link left at the name
+    made root create or truncate another file and hand it to the build user (R11-3, a residual of R8-12)."""
+    import tempfile
+    d = Path(tempfile.mkdtemp(prefix=".make-", dir=P.root))
+    try:
+        yield d
+    finally:
+        shutil.rmtree(d, ignore_errors=True)
+
+
+def _place(src: Path, dest: Path, mode: int, uid: int | None = None, gid: int | None = None) -> None:
+    """Owner and mode set on the file itself (opened without following a link), then renamed onto dest."""
+    fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise BuildError(f"{src.name} is not a regular file")
+        if uid is not None:
+            os.fchown(fd, uid, gid if gid is not None else -1)
+        os.fchmod(fd, mode)
+    finally:
+        os.close(fd)
+    os.replace(src, dest)
+
+
 def _layout(P: Paths) -> None:
     uid = _ensure_user()
     gid = pwd.getpwnam(USER).pw_gid
@@ -618,23 +666,29 @@ def _layout(P: Paths) -> None:
         os.chown(d, uid, gid)
         os.chmod(d, 0o700)
     for k, comment in ((P.key, "paas-build-client"), (P.host_key, "paas-build-guest")):
-        if not k.exists():
-            _run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", str(k)])
+        if not all(x.is_file() and not x.is_symlink() for x in (k, k.with_suffix(".pub"))):
+            with _fresh(P) as d:
+                _run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", comment, "-f", str(d / "key")])
+                _place(d / "key.pub", k.with_suffix(".pub"), 0o644)
+                _place(d / "key", k, 0o600)
 
 
 def _cloud_image(P: Paths, log) -> Path:
     img = P.images / CLOUD_IMG
     sums, sig = P.images / "SHA256SUMS", P.images / "SHA256SUMS.gpg"
     poc = Path("/var/lib/paas-poc/images")
-    for f in (CLOUD_IMG, "SHA256SUMS", "SHA256SUMS.gpg"):
-        if not (P.images / f).exists() and (poc / f).exists():
-            shutil.copy2(poc / f, P.images / f)
     for f, dest in ((CLOUD_IMG, img), ("SHA256SUMS", sums), ("SHA256SUMS.gpg", sig)):
-        if not dest.exists():
-            log(f"downloading {f}")
-            _run(["curl", "-fsSL", "--proto", "=https", "-o", str(dest), f"{CLOUD}/{f}"], timeout=1800)
+        if dest.is_file() and not dest.is_symlink():
+            continue
+        with _fresh(P) as d:
+            if (poc / f).is_file():
+                shutil.copyfile(poc / f, d / f)
+            else:
+                log(f"downloading {f}")
+                _run(["curl", "-q", "-fsSL", "--proto", "=https", "-o", str(d / f), f"{CLOUD}/{f}"], timeout=1800)
+            _place(d / f, dest, 0o600)
     _run(["gpgv", "--keyring", KEYRING, str(sig), str(sums)], timeout=60)
-    want = next((ln.split()[0] for ln in sums.read_text().splitlines() if ln.split()[-1].lstrip("*") == CLOUD_IMG), "")
+    want = next((ln.split()[0] for ln in safefs.read_text(sums).splitlines() if ln.split()[-1].lstrip("*") == CLOUD_IMG), "")
     h = hashlib.sha256()
     with img.open("rb") as f:
         while chunk := f.read(8 * 1024 * 1024):
@@ -646,9 +700,9 @@ def _cloud_image(P: Paths, log) -> Path:
 
 
 def user_data(P: Paths) -> str:
-    pub = P.key.with_suffix(".pub").read_text().strip()
-    hk = P.host_key.read_text().strip().splitlines()
-    hpub = P.host_key.with_suffix(".pub").read_text().strip()
+    pub = safefs.read_text(P.key.with_suffix(".pub")).strip()
+    hk = safefs.read_text(P.host_key).strip().splitlines()
+    hpub = safefs.read_text(P.host_key.with_suffix(".pub")).strip()
     cache_sh = """#!/bin/sh
 # The app's build cache disk (serial paascache), when the VM has one: formatted on first use, then Docker's and
 # containerd's state live on it. Without it (preparing the base) Docker keeps its state on the system disk.
@@ -757,25 +811,21 @@ def setup(pctl, ctx, *, refresh: bool = False, log=print, locked: bool = False) 
     if not Path("/dev/kvm").exists():
         raise BuildError(f"{note}/dev/kvm is missing: this host cannot run the build VM (no hardware virtualization)")
     _layout(P)
-    kind, key = P.host_key.with_suffix(".pub").read_text().split()[:2]
+    kind, key = safefs.read_text(P.host_key.with_suffix(".pub")).split()[:2]
     safefs.write_atomic(P.known, f"[127.0.0.1]:{opt(ctx, 'build_vm_ssh_port')} {kind} {key}\n", _TREES, mode=0o644)
     if P.base.exists() and not refresh:
         return {"base": str(P.base), **_read(P.base_meta, {}), "prepared": False}
     with contextlib.nullcontext(True) if locked else worker_lock(P, wait=True):
         img = _cloud_image(P, log)
         prep, seed = P.run / "prep.qcow2", P.run / "seed.iso"
-        for f in (prep, seed):
-            f.unlink(missing_ok=True)
         uid, gid = pwd.getpwnam(USER).pw_uid, pwd.getpwnam(USER).pw_gid
-        _run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(img), str(prep), "20G"])
-        work = Path(__import__("tempfile").mkdtemp(prefix="paas-build-seed-"))   # root's own, not the build tree
-        safefs.write_atomic(work / "user-data", user_data(P), ())
-        safefs.write_atomic(work / "meta-data", "instance-id: paas-build-base\nlocal-hostname: paas-build\n", ())
-        _run(["cloud-localds", str(seed), str(work / "user-data"), str(work / "meta-data")])
-        shutil.rmtree(work, ignore_errors=True)         # held the guest's host key
-        for f in (prep, seed):
-            os.chown(f, uid, gid)
-            os.chmod(f, 0o600)
+        with _fresh(P) as work:                         # root's own: it holds the guest's host key for a moment
+            _run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(img), str(work / "prep"), "20G"])
+            safefs.write_atomic(work / "user-data", user_data(P), ())
+            safefs.write_atomic(work / "meta-data", "instance-id: paas-build-base\nlocal-hostname: paas-build\n", ())
+            _run(["cloud-localds", str(work / "seed"), str(work / "user-data"), str(work / "meta-data")])
+            _place(work / "prep", prep, 0o600, uid, gid)
+            _place(work / "seed", seed, 0o600, uid, gid)
         os.chmod(img, 0o644)
         os.chmod(P.images, 0o711)
         log("preparing the base: Ubuntu updates, Docker and Buildx (a few minutes)")
@@ -788,15 +838,15 @@ def setup(pctl, ctx, *, refresh: bool = False, log=print, locked: bool = False) 
             time.sleep(3)
         vm_stop(ctx, P, graceful=False)
         seed.unlink(missing_ok=True)
-        if "PAAS-BASE-READY" not in P.console.read_text(errors="replace"):
+        if "PAAS-BASE-READY" not in console_text(P, 1 << 20):
             prep.unlink(missing_ok=True)
             raise BuildError(f"the base was not prepared: {console_tail(P, 1500)}")
-        new = P.root / "base.new.qcow2"
-        _run(["qemu-img", "convert", "-q", "-O", "qcow2", str(prep), str(new)], timeout=1800)
+        if prep.is_symlink() or not prep.is_file():     # the build user's directory: its own disk, nothing else
+            raise BuildError("the prepared disk is not a regular file")
+        with _fresh(P) as d:                            # qcow2 only: never another file read as a raw disk
+            _run(["qemu-img", "convert", "-q", "-f", "qcow2", "-O", "qcow2", str(prep), str(d / "base")], timeout=1800)
+            _place(d / "base", P.base, 0o640, 0, gid)
         prep.unlink(missing_ok=True)
-        os.chown(new, 0, gid)
-        os.chmod(new, 0o640)
-        os.replace(new, P.base)
         meta = {"created": _now(), "t": time.time(), "image": CLOUD_IMG, "seconds": round(time.time() - t0)}
         try:                                       # boot it once, the way a build does, and record what it runs
             _overlay(P)
@@ -814,20 +864,19 @@ def setup(pctl, ctx, *, refresh: bool = False, log=print, locked: bool = False) 
 
 
 def _overlay(P: Paths) -> None:
-    P.disk.unlink(missing_ok=True)
-    _run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(P.base), str(P.disk)])
     pw = pwd.getpwnam(USER)
-    os.chown(P.disk, pw.pw_uid, pw.pw_gid)
-    os.chmod(P.disk, 0o600)
+    with _fresh(P) as d:
+        _run(["qemu-img", "create", "-q", "-f", "qcow2", "-F", "qcow2", "-b", str(P.base), str(d / "disk")])
+        _place(d / "disk", P.disk, 0o600, pw.pw_uid, pw.pw_gid)
 
 
 def _cache_disk(ctx, P: Paths, app: str) -> Path:
     f = P.cache / f"{app}.qcow2"
-    if not f.exists():
-        _run(["qemu-img", "create", "-q", "-f", "qcow2", str(f), f"{opt(ctx, 'build_cache_gb')}G"])
+    if f.is_symlink() or not f.is_file():
         pw = pwd.getpwnam(USER)
-        os.chown(f, pw.pw_uid, pw.pw_gid)
-        os.chmod(f, 0o600)
+        with _fresh(P) as d:
+            _run(["qemu-img", "create", "-q", "-f", "qcow2", str(d / "cache"), f"{opt(ctx, 'build_cache_gb')}G"])
+            _place(d / "cache", f, 0o600, pw.pw_uid, pw.pw_gid)
     return f
 
 
@@ -877,7 +926,7 @@ def resolvers() -> list[str]:
     """The DNS servers Docker forwards a container's lookups to (systemd-resolved's upstreams when it runs)."""
     for f in ("/run/systemd/resolve/resolv.conf", "/etc/resolv.conf"):
         try:
-            lines = Path(f).read_text().splitlines()
+            lines = safefs.read_text(Path(f)).splitlines()
         except OSError:
             continue
         out = []
@@ -922,13 +971,13 @@ table inet {CTR_TABLE} {{
 
 def apparmor_enabled() -> bool:
     with contextlib.suppress(OSError):
-        return Path("/sys/module/apparmor/parameters/enabled").read_text().strip() == "Y" and APPARMOR_SYS.is_dir()
+        return safefs.read_text(Path("/sys/module/apparmor/parameters/enabled")).strip() == "Y" and APPARMOR_SYS.is_dir()
     return False
 
 
 def apparmor_loaded() -> bool:
     with contextlib.suppress(OSError):
-        return any(ln.split(" (")[0] == APPARMOR for ln in (APPARMOR_SYS / "profiles").read_text().splitlines())
+        return any(ln.split(" (")[0] == APPARMOR for ln in safefs.read_text(APPARMOR_SYS / "profiles").splitlines())
     return False
 
 
@@ -936,7 +985,7 @@ def userns_restricted() -> bool:
     """Ubuntu 23.10 and later: AppArmor withholds user namespaces from unconfined programs. Debian 12 has no such
     switch (AppArmor 3), so there the container runs unconfined, which is what the profile amounts to."""
     with contextlib.suppress(OSError):
-        return Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns").read_text().strip() == "1"
+        return safefs.read_text(Path("/proc/sys/kernel/apparmor_restrict_unprivileged_userns")).strip() == "1"
     return False
 
 
@@ -957,7 +1006,7 @@ def install_apparmor(log) -> None:
     """Root, outside the worker's sandbox (pctl build setup): the profile file, loaded now and at every boot."""
     if not shutil.which("apparmor_parser"):
         raise BuildError("AppArmor is on but apparmor_parser is missing: apt-get install apparmor")
-    if not APPARMOR_FILE.exists() or APPARMOR_FILE.read_text() != APPARMOR_PROFILE:
+    if not APPARMOR_FILE.exists() or safefs.read_text(APPARMOR_FILE) != APPARMOR_PROFILE:
         APPARMOR_FILE.write_text(APPARMOR_PROFILE)
         os.chmod(APPARMOR_FILE, 0o644)
     _run(["apparmor_parser", "--replace", "--write-cache", str(APPARMOR_FILE)], timeout=120)
@@ -1044,7 +1093,7 @@ def ctr_ready(ctx, P: Paths, log=None) -> tuple[str, str]:
     _run(["nft", "-f", "-"], input=ctr_nft_rules(resolvers()), timeout=30)
     P.ctr.mkdir(parents=True, exist_ok=True)
     os.chmod(P.ctr, 0o755)
-    if not P.subid.exists() or P.subid.read_text() != CTR_SUBID:
+    if not P.subid.exists() or safefs.read_text(P.subid) != CTR_SUBID:
         safefs.write_atomic(P.subid, CTR_SUBID, _TREES, mode=0o644)
     return image, aa
 
@@ -1126,7 +1175,7 @@ def _ctr_run(ctx, P: Paths, app: str | None, image: str, aa: str, script: str, *
     if p.returncode != 0:
         last = ""
         with contextlib.suppress(OSError):
-            with open(log.name, "rb") as f:
+            with safefs.ropen(log.name, "rb") as f:
                 f.seek(start)
                 lines = [ln.strip() for ln in f.read()[-4000:].decode(errors="replace").splitlines()]
             last = next((ln for ln in reversed(lines) if ln and not ln.startswith("#")), "")
@@ -1137,8 +1186,8 @@ def setup_container(ctx, P: Paths, *, log=print, locked: bool = False) -> dict:
     """Everything container builds need, checked by one tiny build (setup is not done until a build can pull and
     run)."""
     for d in (P.root, P.queue, P.records, P.logs, P.tmp):
-        d.mkdir(parents=True, exist_ok=True)
-        os.chmod(d, 0o711 if d == P.root else 0o700)
+        d.mkdir(parents=True, exist_ok=True)       # records, logs and the queue stay readable to the broker's user
+        os.chmod(d, 0o711 if d == P.root else safefs.shared_mode(d, 0o700, is_dir=True))
     if apparmor_profile_needed() and not apparmor_loaded():
         install_apparmor(log)
     elif not apparmor_profile_needed():
@@ -1171,12 +1220,23 @@ def setup_container(ctx, P: Paths, *, log=print, locked: bool = False) -> dict:
 
 
 # ------------------------------------------------------------------------------------------- the image
+# what the build VM's archive may hold, so that importing it costs root what an image costs (R11-15): buildkit writes
+# one index of a few hundred bytes, an index or two below it, and a few entries per layer
+ARCHIVE_MEMBERS_MAX, INDEX_MAX, MANIFESTS_MAX = 100_000, 1 << 20, 256
+QMP_LINE_MAX = 1 << 20                  # QEMU's monitor answers in lines of a few hundred bytes
+
+
 def import_image(tar: Path, app: str, tag: str, reg, tmpdir: Path) -> tuple[str, bytes, int]:
     """Copy the linux/amd64 image of an OCI archive into the registry, each blob checked against its digest.
     Returns (manifest digest, config bytes, image size)."""
     import intake
     with tarfile.open(tar) as tf:
-        files = {m.name.removeprefix("./"): m for m in tf.getmembers() if m.isfile()}
+        files = {}
+        for n, m in enumerate(tf):                       # the build VM wrote it: its size of everything is bounded
+            if n >= ARCHIVE_MEMBERS_MAX:
+                raise BuildError(f"the build's archive has more than {ARCHIVE_MEMBERS_MAX} entries")
+            if m.isfile():
+                files[m.name.removeprefix("./")] = m
 
         def read(digest: str, limit: int = 64 * 1024 * 1024) -> bytes:
             m = files.get(f"blobs/sha256/{digest[7:]}") if DIGEST_RE.match(digest) else None
@@ -1189,12 +1249,30 @@ def import_image(tar: Path, app: str, tag: str, reg, tmpdir: Path) -> tuple[str,
 
         if "index.json" not in files:
             raise BuildError("the build produced no OCI archive")
-        todo, manifest, mdigest = list(json.loads(tf.extractfile(files["index.json"]).read()).get("manifests") or []), b"", ""
+        if files["index.json"].size > INDEX_MAX:
+            raise BuildError(f"the build's index.json is larger than {INDEX_MAX} bytes")
+
+        named = 0
+
+        def manifests(raw: bytes) -> list:
+            nonlocal named
+            try:
+                doc = safefs.loads(raw, "an image index")
+            except ValueError as e:
+                raise BuildError(f"the build's archive has an unreadable index: {e}") from None
+            got = doc.get("manifests") if isinstance(doc, dict) else None
+            got = [d for d in got if isinstance(d, dict)] if isinstance(got, list) else []
+            named += len(got)
+            if named > MANIFESTS_MAX:                    # an index naming indexes naming ...: R11-15
+                raise BuildError(f"the build's archive names more than {MANIFESTS_MAX} manifests")
+            return got
+
+        todo, manifest, mdigest = manifests(tf.extractfile(files["index.json"]).read()), b"", ""
         while todo:
             d = todo.pop(0)
             mt, p = d.get("mediaType", ""), d.get("platform") or {}
             if mt in ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json"):
-                todo.extend(json.loads(read(d["digest"])).get("manifests") or [])
+                todo.extend(manifests(read(str(d.get("digest")), INDEX_MAX)))
                 continue
             if (d.get("annotations") or {}).get("vnd.docker.reference.type") == "attestation-manifest":
                 continue
@@ -1384,10 +1462,10 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
     P = Paths(ctx)
     app, commit = job["app"], job["commit"]
     rid = f"{commit[:12]}-{int(time.time())}"
-    for old in P.tmp.glob("*"):                      # left by a build that was killed: never needed again
+    for old in [*P.tmp.glob("*"), *P.root.glob(".make-*")]:      # left by a build or a setup that was killed
         with contextlib.suppress(OSError):
-            if time.time() - old.stat().st_mtime > 3600:
-                shutil.rmtree(old) if old.is_dir() else old.unlink()
+            if time.time() - old.lstat().st_mtime > 3600:
+                shutil.rmtree(old) if old.is_dir() and not old.is_symlink() else old.unlink()
     (P.logs / app).mkdir(parents=True, exist_ok=True)
     logf = P.logs / app / f"{rid}.log"
     mode = isolation(ctx)
@@ -1480,7 +1558,7 @@ def _short(s: str) -> str:
 def _detail_from_log(logf: Path) -> str:
     """The first BuildKit error line, if the log has one: more useful than 'exit 1'."""
     with contextlib.suppress(OSError):
-        for ln in logf.read_text(errors="replace").splitlines():
+        for ln in safefs.read_text(logf, errors="replace").splitlines():
             if ln.startswith("ERROR: ") or ln.startswith("error: "):
                 return _short(ln)
     return ""
@@ -1489,8 +1567,11 @@ def _detail_from_log(logf: Path) -> str:
 def _truncate(logf: Path) -> None:
     with contextlib.suppress(OSError):
         if logf.stat().st_size > LOG_MAX:
-            data = logf.read_bytes()
-            safefs.write_atomic(logf, data[:LOG_MAX // 4] + b"\n[... cut ...]\n" + data[-LOG_MAX // 2:], _TREES)
+            with safefs.ropen(logf, "rb") as f:      # its head and its tail, never the whole of a runaway log
+                head = f.read(LOG_MAX // 4)
+                f.seek(-(LOG_MAX // 2), os.SEEK_END)
+                tail = f.read()
+            safefs.write_atomic(logf, head + b"\n[... cut ...]\n" + tail, _TREES)
 
 
 # ----------------------------------------------------------------------------------------------- the worker
@@ -1733,7 +1814,7 @@ def read_log(ctx, app: str, sha: str | None = None) -> str:
     if not r:
         raise BuildError(f"no build of {app}" + (f" matching {sha}" if sha else ""))
     with contextlib.suppress(OSError):
-        return Path(r["log"]).read_text(errors="replace")
+        return safefs.read_text(Path(r["log"]), errors="replace")
     return f"(the log of {r['id']} is gone)"
 
 

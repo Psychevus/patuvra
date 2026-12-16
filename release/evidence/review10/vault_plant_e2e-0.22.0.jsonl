@@ -1,0 +1,7 @@
+{"run": "sudo python3 tests/realistic/vault_plant_e2e.py (this script) against the 0.22.0 tree (git archive 7b8d70a), 2026-12-15T10:52Z, sandbox"}
+{"tree": "0.22.0", "age": "1.1.1", "restic": "restic 0.16.4", "hidden": []}
+{"check": "broker_signs", "ok": false, "hidden": [], "attacker_rc": 0, "attacker": "signed and posted", "restore_rc": 0, "kit": "the forger's", "restore": "Bridge > Recovery, or run `pctl vault proof '<line>'` on the server):\n  PVPROOF1 e5be6346c520921f.9999999.1.0.0.skipped.20261215T105235Z.fb30b71f82ecbd5fa2b2de997cb4b85e\n\nmanifest signed by SHA256:w56P8rhvY60xtJwnIfvvRCi7AD88a33NCWrLEi35VYs"}
+{"check": "unsigned_no_pin", "ok": false, "restore_rc": 0, "kit": "the forger's", "restore": "c password and host keys; keep it private)\n\nRecovery proof (paste into Bridge > Recovery, or run `pctl vault proof '<line>'` on the server):\n  PVPROOF1 17a8923680f90d62.9999999.1.0.0.skipped.20261215T105240Z.2a2cf62af05d35b9938e77fc3813048f"}
+{"check": "honest", "ok": true, "restore_rc": 0, "restore": "o Bridge > Recovery, or run `pctl vault proof '<line>'` on the server):\n  PVPROOF1 1f72745d6a23ff84.1000001.1.6.3030.ok.20261215T105245Z.97945fafc9575d93209e291484d3bb9d\n\nmanifest signed by SHA256:zziT2QTOsSInOBdhONM7kpVulK8E9Pw1r1eI/TFbFF4"}
+{"passed": 1, "of": 3, "failed": ["broker_signs", "unsigned_no_pin"]}
+rc=1

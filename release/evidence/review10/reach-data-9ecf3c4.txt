@@ -1,0 +1,46 @@
+# PAAS_REACH_TREE=<9ecf3c4 tree, git archive> python3 -m unittest -v tests.unit.test_arch_reach, 2026-12-15T02:33:37Z
+test_no_broker_function_reaches_backups_services_or_the_vault_push (tests.unit.test_arch_reach.Reach.test_no_broker_function_reaches_backups_services_or_the_vault_push) ... FAIL
+test_no_broker_function_reaches_the_engine (tests.unit.test_arch_reach.Reach.test_no_broker_function_reaches_the_engine) ... ok
+test_the_engine_exists_where_it_is_looked_for (tests.unit.test_arch_reach.Reach.test_the_engine_exists_where_it_is_looked_for) ... ok
+test_the_routes_that_used_to_run_them_stay_small (tests.unit.test_arch_reach.Reach.test_the_routes_that_used_to_run_them_stay_small) ... FAIL
+test_the_three_routes_that_used_to_deploy_stay_small (tests.unit.test_arch_reach.Reach.test_the_three_routes_that_used_to_deploy_stay_small) ... ok
+AssertionError: Lists differ: ['pctl.backup_run', 'services.create', 'se[42 chars]ush'] != []
++ []
+- ['pctl.backup_run',
+-  'services.create',
+-  'services.backup',
+-  'services.drill',
+-  'vault.push']
+AssertionError: 1106 not less than 400 : /api/backup
+Ran 5 tests in 1.114s
+FAILED (failures=2)
+rc=1
+
+# python3 tools/arch/reach.py --tree <tree> --route /api/backup --route /api/services/create --route /api/services/backup --route /api/services/drill --route /api/vault
+## 0.22.0
+/api/backup                           95 functions   1102 lines
+/api/services/create                 152 functions   1874 lines
+/api/services/backup                 104 functions   1245 lines
+/api/services/drill                  103 functions   1301 lines
+/api/vault                            86 functions   1094 lines
+together                             298 functions   4046 lines (of 1926 functions, 33335 lines in pctl/)
+## 0.22.0, every POST route
+together                             697 functions  11642 lines (of 1926 functions, 33335 lines in pctl/)
+## 9ecf3c4
+/api/backup                           95 functions   1106 lines
+/api/services/create                 152 functions   1878 lines
+/api/services/backup                 104 functions   1249 lines
+/api/services/drill                  103 functions   1305 lines
+/api/vault                            86 functions   1098 lines
+together                             298 functions   4050 lines (of 1953 functions, 33690 lines in pctl/)
+## 9ecf3c4, every POST route
+together                             594 functions   9912 lines (of 1953 functions, 33690 lines in pctl/)
+## this-tree
+/api/backup                           11 functions    122 lines
+/api/services/create                  12 functions    131 lines
+/api/services/backup                  59 functions    685 lines
+/api/services/drill                   12 functions    125 lines
+/api/vault                            51 functions    592 lines
+together                              96 functions   1099 lines (of 1957 functions, 33726 lines in pctl/)
+## this-tree, every POST route
+together                             419 functions   7175 lines (of 1957 functions, 33726 lines in pctl/)

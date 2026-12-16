@@ -94,7 +94,10 @@ def watch_once() -> None:
         refresh(item)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
+    """paas-routewatch (paas-routes.service, pctl/entry.py): no arguments; it runs until stopped."""
+    import argparse
+    argparse.ArgumentParser(prog="paas-routewatch", description=__doc__.splitlines()[0]).parse_args(argv)
     backoff = 1.0
     while True:
         started = time.time()

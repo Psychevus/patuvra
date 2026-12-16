@@ -1,0 +1,13 @@
+# node tests/browser/ui_regressions.js TREE axe-core-4.10.2 (the gate's axe), demo fixtures, Chromium of Playwright; 2026-12-16T04:46:38Z
+## 3b14e82 (round-3 tree)
+overview axe: nested-interactive(serious): .fl-svg
+g a -> #/ (a dialog is open)
+g d -> #/ (a dialog is open)
+g p -> #/ (a dialog is open)
+jobs: Reconcile, Watchdog, Metrics, Backup, Security audit, Maintenance window, Vault copy, Automatic deploys
+## fixed
+overview axe: none
+g a -> #/activity 
+g d -> #/doctor 
+g p -> #/platform 
+jobs: Reconcile, Watchdog, Metrics, Backup, Security audit, Maintenance window, Vault copy, Automatic deploys

@@ -45,6 +45,28 @@ class Register(unittest.TestCase):
         it.pop("disposition", None)
         self.assertTrue(any("needs a disposition" in p for p in register.problems(now)))
 
+    def test_an_unfinished_item_says_what_makes_it_verified(self):
+        now = copy.deepcopy(self.reg)
+        it = next(i for i in now["items"] if i["status"] not in ("verified", "excluded"))
+        it.pop("acceptance", None)
+        self.assertTrue(any("acceptance criterion" in p for p in register.problems(now)))
+
+    def test_dependencies_exist_and_have_no_cycle(self):
+        now = copy.deepcopy(self.reg)
+        a, b = [i for i in now["items"] if i["status"] not in ("verified", "excluded")][:2]
+        a["depends"] = ["NO-SUCH-ITEM"]
+        self.assertTrue(any("not in the register" in p for p in register.problems(now)))
+        a["depends"], b["depends"] = [b["id"]], [a["id"]]
+        self.assertTrue(any("cycle" in p for p in register.problems(now)))
+
+    def test_the_plan_puts_an_item_after_what_it_depends_on(self):
+        order = {it["id"]: n for n, wave in enumerate(register.waves(self.reg)) for it in wave}
+        for it in self.reg["items"]:
+            for d in it.get("depends") or []:
+                if it["id"] in order and d in order:
+                    self.assertLess(order[d], order[it["id"]], f"{it['id']} before {d}")
+        self.assertEqual(set(order), {i["id"] for i in self.reg["items"] if i["status"] not in ("verified", "excluded")})
+
     def test_every_review_8_finding_is_listed(self):
         ids = {i["id"] for i in self.reg["items"]}
         self.assertTrue({f"R8-{n}" for n in range(1, 16)} <= ids)

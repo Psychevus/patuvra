@@ -19,6 +19,7 @@ import tomllib
 from pathlib import Path
 
 from product import PRODUCT, instance as instance_identity
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 pctl = None   # the pctl module (whichever name it was loaded under), set by bind() before anything here runs
 
@@ -187,7 +188,7 @@ def users_command(args, ctx: Ctx, role: str, emit, who: str) -> None:
             if sub == "set":
                 secret = None
                 if args.secret_file:
-                    secret = Path(args.secret_file).read_text().strip()
+                    secret = safefs.read_text(Path(args.secret_file)).strip()
                 elif not args.no_secret:
                     import getpass
                     if not sys.stdin.isatty():
@@ -337,7 +338,7 @@ HELP = {
     "watchdog": "policy-driven self-healing pass (timer)",
     "boot": "restore edge and active releases after a host start",
     "edge": "start/reload the edge proxy",
-    "backup": "encrypted backups: run | verify | restore-test",
+    "backup": "encrypted backups: status | run | verify | restore-test | recovery | facts (root's record for Bridge)",
     "metrics": "collect a metrics sample (timer) | export (print the Prometheus/OpenMetrics snapshot)",
     "domain": "platform domain: status | plan | apply | verify  [--domain D] [--email owner@...] (plan/apply/verify: admin)",
     "access": "private access to Bridge: status | enable --host bridge.D | add DEVICE [--pubkey K] [--role R] | psk DEVICE | remove DEVICE | web setup|status|off"
@@ -353,6 +354,7 @@ HELP = {
     "release-step": "a release command that was cut off half way: status | rerun (run it again) | done (it completed)",
     "docker-guard": "the policy proxy in front of the Docker socket: status (refusals) | check (existing containers it would refuse) | serve",
     "registry-fence": "the image registry answers root and the intake only: status | apply (admin, also at boot) | remove (admin)",
+    "bridge": "Bridge's changes to what runs and to the data (rollback, canary, confirmed requests, backups, services, vault push), started by its broker as root units",
     "hostctl": "the broker's only way to systemd: serve (paas-hostctl.socket; checks every systemctl/systemd-run)",
     "jobs": "scheduled jobs of live releases ([jobs.NAME] in paas.toml): list [APP] | history APP ENV JOB [-n N] | run APP ENV JOB"
             " (deploy) | tick (the timer, admin)",
@@ -365,7 +367,8 @@ HELP = {
     "import": "an app from a Docker Compose file: compose FILE [--name N] (review; --yes imports, --out DIR writes the files) | status N | finish N (admin)",
     "ingress": "direct HTTPS without a tunnel: TLS on ports 80/443 of this server; shows the plan, --apply switches it on, --off off, --check verifies certificates (admin)",
     "setup": "standalone setup on this server: state repository, signing key and image registry; shows the plan, --apply does it (admin)",
-    "integrations": "integration center: list | check P | connect P (JSON on stdin) | disconnect P | verify-lock (admin)",
+    "integrations": "integration center: list | check P | connect P (JSON on stdin) | disconnect P | verify-lock | rekey (admin)",
+    "broker-access": "what the console broker's own user may reach of root's files (ACLs): check | apply (admin; bootstrap runs it)",
     "recovery-kit": "encrypt the keys a restore needs (not in any backup) for the owner's offline storage",
     "export": "every app's configuration, databases and volumes in open formats, with where the data lives: --to NEW_DIR [--no-volumes] (admin)",
     "automation": "background jobs: status | pause JOB --reason TEXT | resume JOB (pause/resume: admin)",
@@ -560,6 +563,10 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--idle", type=int, default=0, help=argparse.SUPPRESS)
     p = cmd("registry-fence"); p.add_argument("action", nargs="?", default="status", choices=["status", "apply", "remove"])
     p = cmd("hostctl"); p.add_argument("action", choices=["serve"]); p.add_argument("--idle", type=int, default=600)
+    import rootcall
+    p = cmd("bridge"); p.add_argument("action", choices=list(rootcall.SHAPES))
+    p.add_argument("words", nargs="*"); p.add_argument("--by", required=True); p.add_argument("--to")
+    p.add_argument("--schema-changed-ok", action="store_true"); p.add_argument("--memory")
     p = cmd("jobs"); p.add_argument("action", nargs="?", default="list", choices=["list", "history", "run", "tick", "exec"])
     p.add_argument("words", nargs="*", metavar="APP [ENV JOB]")
     p.add_argument("-n", type=int, default=20, help="history: how many entries")
@@ -610,8 +617,11 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--intake-host", metavar="NAME", help="with --apply --intake: the public name CI delivers to (becomes intake_audience)")
     p.add_argument("--email", help="contact address for the certificate authority (optional, with --apply)")
     p.add_argument("--ca", help='ACME directory URL, or "internal" for the proxy\'s own CA (with --apply; default Let\'s Encrypt)')
-    p = cmd("backup"); p.add_argument("action", choices=["status", "run", "verify", "restore-test", "lock-rules", "recovery"])
+    p = cmd("backup"); p.add_argument("action", choices=["status", "run", "verify", "restore-test", "lock-rules", "recovery",
+                                                         "facts"])
     p.add_argument("--months", type=int, default=24); p.add_argument("--lock-days", type=int, default=45)
+    p.add_argument("--if-configured", action="store_true",
+                   help="run, verify: do nothing (exit 0) while backup_env does not exist (the nightly unit)")
     p = cmd("export"); p.add_argument("--to", required=True, help="a new directory (absolute path)")
     p.add_argument("--no-volumes", action="store_true", help="leave the volumes out")
     p = cmd("recovery-kit"); p.add_argument("--to", help="ssh-ed25519/age public key, or a .pub file")
@@ -657,7 +667,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--done", help="cleanup: GEN or all, after deleting the listed messages in Telegram")
     p = cmd("domain"); p.add_argument("action", choices=["status", "plan", "apply", "verify"])
     p.add_argument("--domain"); p.add_argument("--email", action="append", default=[])
-    p = cmd("integrations"); p.add_argument("action", nargs="?", choices=["list", "check", "connect", "disconnect", "verify-lock"], default="list")
+    p = cmd("broker-access"); p.add_argument("action", nargs="?", choices=["check", "apply"], default="check")
+    p = cmd("integrations"); p.add_argument("action", nargs="?", choices=["list", "check", "connect", "disconnect", "verify-lock", "rekey"], default="list")
     p.add_argument("provider", nargs="?")
     p = cmd("automation"); p.add_argument("action", nargs="?", choices=["status", "pause", "resume"], default="status")
     p.add_argument("job", nargs="?", choices=list(pctl.AUTOMATION_JOBS)); p.add_argument("--reason", default="")
@@ -796,7 +807,7 @@ def main(argv: list[str] | None = None) -> int:
     c = args.cmd
     role, who = pctl.caller()
     need = pctl.required_role(args)
-    if pctl.ROLES[role] < pctl.ROLES[need]:
+    if pctl.ROLES[role] < pctl.ROLES[need] and not pctl.own_user_may(c):
         what = c + (f" {args.action}" if isinstance(getattr(args, "action", None), str) else "")
         pctl.log("error", f"'{what}' needs role {need}; {who} has {role}")
         print(f"pctl: permission denied - '{what}' needs the {need} role (you: {who}, role {role}).", file=sys.stderr)
@@ -949,7 +960,7 @@ def main(argv: list[str] | None = None) -> int:
                     raise pctl.PctlError("events export needs --since (e.g. 2026-12-01 or '30 days ago')")
                 try:
                     emit(auditlog.export(ctx, args.since, args.until, args.out))
-                except (RuntimeError, FileExistsError) as e:
+                except (RuntimeError, ValueError, FileExistsError) as e:
                     raise pctl.PctlError(str(e)) from e
             else:
                 d = pctl.read_events(ctx, args.n)
@@ -1091,7 +1102,7 @@ def main(argv: list[str] | None = None) -> int:
                             import getpass
                             key = getpass.getpass("source secret key (not shown): ") if sys.stdin.isatty() else sys.stdin.readline()
                         else:
-                            key = Path(args.source_key_file).read_text()
+                            key = safefs.read_text(Path(args.source_key_file))
                         key = key.strip()
                         pctl._KNOWN_SECRETS.add(key)
                         with contextlib.suppress(Exception):
@@ -1200,6 +1211,9 @@ def main(argv: list[str] | None = None) -> int:
             if role == "admin":
                 with contextlib.suppress(Exception):    # host profile and drift ride on the hourly audit timer
                     pctl.host_watch(ctx)
+                if not pctl.in_broker():
+                    with contextlib.suppress(Exception):    # so does the record of the backups Bridge shows (R10-5)
+                        pctl.record_backup_facts(ctx)
             res = pctl.audit(ctx, emit=role == "admin")
             if role == "admin":
                 with contextlib.suppress(Exception):    # serious findings reach the owner (pctl notify), once a day each
@@ -1347,8 +1361,21 @@ def main(argv: list[str] | None = None) -> int:
                  f" (uids {', '.join(map(str, st['uids']))}, bridge {st['bridge']})")
             return 0 if st["current"] else 1
         elif c == "hostctl":
-            import hostctl
-            return hostctl.serve(idle=args.idle)
+            import hostctl          # root: an app's logs leave it redacted with the values only root may read
+            return hostctl.serve(idle=args.idle, redact=pctl.journal_redactor(ctx))
+        elif c == "bridge":               # Bridge's changes, as root units the broker starts (rootcall.py)
+            import rootcall
+            if os.environ.get("PAAS_SANDBOXED") == "1":
+                raise pctl.PctlError("pctl bridge runs outside the broker, as its own unit")
+            try:
+                body = rootcall.read_payload(sys.stdin.buffer) if args.action in rootcall.PAYLOADS else None
+                env_ = rootcall.execute(pctl, ctx, args.action, args.words, args.by,
+                                        {"to": args.to, "schema_changed_ok": args.schema_changed_ok,
+                                         "memory": args.memory}, body)
+            except rootcall.Refused as e:
+                env_ = {"ok": False, "error": str(e)}
+            print(pctl.redact(json.dumps(env_, default=str)), flush=True)     # one line: the broker reads it back
+            return 0 if env_["ok"] else 1
         elif c == "jobs":
             import jobs
             w = args.words
@@ -1419,7 +1446,7 @@ def main(argv: list[str] | None = None) -> int:
                     if url:
                         notify.format_for(url, fmt or None)
                     with pctl.locked(ctx):
-                        text, changed = notify.edit_conf(pctl.CONF_PATH.read_text(), url, fmt)
+                        text, changed = notify.edit_conf(safefs.read_text(pctl.CONF_PATH), url, fmt)
                         if changed:
                             pctl.write_atomic(pctl.CONF_PATH, text, mode=pctl.CONF_PATH.stat().st_mode & 0o777)
                             ctx.p.update(tomllib.loads(text)["platform"])
@@ -1475,7 +1502,7 @@ def main(argv: list[str] | None = None) -> int:
             mod = pctl
             try:
                 if args.action == "show":
-                    r = ss.show(mod, ctx, pctl.CONF_PATH.read_text())
+                    r = ss.show(mod, ctx, safefs.read_text(pctl.CONF_PATH))
                     emit(r, "\n".join(f"{x['key']:24} {x['value']!s:12} {'(platform.toml)' if x['set_in_file'] else '(default)'}  {x['label']}"
                                       for x in r["settings"]))
                 else:
@@ -1488,7 +1515,7 @@ def main(argv: list[str] | None = None) -> int:
                             raise pctl.PctlError(f"{pair!r}: expected KEY=VALUE")
                         changes[k.strip()] = v
                     with pctl.locked(ctx):
-                        text = pctl.CONF_PATH.read_text()
+                        text = safefs.read_text(pctl.CONF_PATH)
                         pl = ss.plan(mod, ctx, text, changes)
                         if not pl["nothing"]:
                             pctl.write_atomic(pctl.CONF_PATH, pl["text"], mode=pctl.CONF_PATH.stat().st_mode & 0o777)
@@ -1516,7 +1543,7 @@ def main(argv: list[str] | None = None) -> int:
                     r = ci.finish(pctl, ctx, args.target)
                     emit(r, f"{args.target}: committed {str(r.get('commit'))[:12]}; reconcile deploys it")
                 else:
-                    text = sys.stdin.read() if args.target == "-" else Path(args.target).read_text()
+                    text = sys.stdin.read() if args.target == "-" else safefs.read_text(Path(args.target))
                     values = {}
                     for pair in args.set:
                         k, sep, v = pair.partition("=")
@@ -1725,13 +1752,34 @@ def main(argv: list[str] | None = None) -> int:
                 build_command(args, ctx, role, mod, server, emit)
             except bd.BuildError as e:
                 raise pctl.PctlError(str(e)) from e
+        elif c == "broker-access":             # A-BROKER-UID step 3: root's files the broker's own user may reach
+            import brokeraccess as ba
+            if pctl.in_broker():
+                raise pctl.PctlError("pctl broker-access runs as root, outside the broker")
+            if args.action == "apply":
+                r = ba.apply(ctx)
+                emit(r, r.get("why") or f"broker-access: {r['changed']} entries set"
+                        + (f"; no ACLs on {', '.join(r['unsupported'])}" if r["unsupported"] else ""))
+            else:
+                miss = ba.check(ctx)
+                emit({"group": ba.gid(), "missing": miss},
+                     f"broker-access: no group {ba.USER}" if ba.gid() is None else
+                     "broker-access: the broker reaches everything it is given" if not miss else
+                     "\n".join(f"{m['path']}: needs {m['needs']} ({m['why']})" for m in miss))
+                return 1 if miss else 0
         elif c == "integrations":
             import integrations as ig
             if args.action == "list":
                 emit(ig.overview(ctx))
             elif pctl.ROLES[role] < pctl.ROLES["admin"]:
                 raise pctl.PctlError("changing or probing integrations needs the admin role")
-            elif not args.provider and args.action != "verify-lock":
+            elif args.action == "rekey":         # bootstrap: the store to its own identity (A-BROKER-UID)
+                if pctl.in_broker():
+                    raise pctl.PctlError("pctl integrations rekey runs as root, outside the broker")
+                r = ig.rekey(ctx)
+                emit(r, r.get("skipped") or f"integrations: {len(r['rekeyed'])} re-encrypted to the store's own key, "
+                        f"{len(r['kept'])} already, {len(r['unreadable'])} unreadable")
+            elif not args.provider and args.action not in ("verify-lock", "rekey"):
                 raise pctl.PctlError(f"which provider? one of: {', '.join(ig.PROVIDERS)}")
             elif args.action == "check":
                 emit(ig.check(pctl, ctx, args.provider))
@@ -1760,6 +1808,15 @@ def main(argv: list[str] | None = None) -> int:
                 if not args.job:
                     raise pctl.PctlError(f"which job? one of: {', '.join(pctl.AUTOMATION_JOBS)}")
                 emit(pctl.automation_set(ctx, args.job, args.action == "pause", args.reason))
+        elif c == "backup" and args.action == "facts":     # root's record of the backups, for Bridge (R10-5); no lock:
+            emit(pctl.record_backup_facts(ctx))              # a backup running meanwhile writes it again when it ends
+        elif c == "backup" and args.action in ("run", "verify") and args.if_configured \
+                and not Path(ctx.p["backup_env"]).exists():
+            # a new install has no backup target until its owner sets one: the nightly unit then has nothing to do,
+            # and the doctor says "Backups are not configured" (medium). It used to fail every night, which the
+            # doctor and the owner's alerts called a failed job (high) (0.23.0 gate r3)
+            pctl.log("info", "backups are not configured: nothing to do", backup_env=ctx.p["backup_env"])
+            emit({"skipped": "backups are not configured", "backup_env": ctx.p["backup_env"]})
         elif c == "backup":
             with pctl.locked(ctx, "backup"):
                 if args.action == "status":
@@ -1903,7 +1960,7 @@ def main(argv: list[str] | None = None) -> int:
                 raise pctl.PctlError("PAAS_SCOPE in input does not match --scope")
             if "PAAS_SCOPE" not in vals:
                 data = f"PAAS_SCOPE={args.scope}\n".encode() + data
-            recips = [l.strip() for l in Path(args.recipients).read_text().splitlines()
+            recips = [l.strip() for l in safefs.read_text(Path(args.recipients)).splitlines()
                       if l.strip() and not l.startswith("#")]
             pctl.native_age_recipients(recips)            # native keys only, one kind (see the function)
             pctl.run(["age", *sum((["-r", r] for r in recips), []), "-o", args.out], input=data, binary=True)

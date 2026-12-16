@@ -842,7 +842,8 @@ class TestIntel(unittest.TestCase):
         self.assertEqual(out["until"], t0 + 120)               # only complete minutes
         self.assertEqual(by["a/production"]["requests"], [0, 60, 60])
         self.assertEqual(by["a/production"]["errors"], [0, 1, 0])
-        self.assertEqual(by["a/production"]["per_second"], 1.0)
+        # the last 60 s: the request of the minute in progress, and 50 of the 60 s of the minute before it
+        self.assertEqual(by["a/production"]["per_second"], round((1 + 60 * 50 / 60) / 60, 2))
         self.assertEqual((by["a/production"]["app"], by["a/production"]["env"]), ("a", "production"))
         self.assertEqual(by["b/production"]["requests"], [0, 0, 30])
         self.assertEqual(by["b/production"]["window"]["requests"], 30)
@@ -854,6 +855,23 @@ class TestIntel(unittest.TestCase):
         self.assertEqual(quiet["apps"][0]["requests"], [0] * 5)
         self.assertEqual(quiet["apps"][0]["window"], {"requests": 0})
         self.assertEqual([a["key"] for a in quiet["apps"]], ["c/staging"])   # no "other" row without traffic
+
+    def test_traffic_shows_a_visit_in_the_minute_it_came(self):
+        """Release gate 0.23.0 r5: right after 60 requests Bridge read 0/min for the app (the rate was the last
+        complete minute alone, so a visit showed only once its minute had ended)."""
+        t0 = 1_800_000_000.0 - 1_800_000_000.0 % 60
+        reqs = [{"host": "hello.test", "release": "r1", "status": 200, "ms": 2.0, "ts": t0 + 20 + i / 20} for i in range(60)]
+        reqs += [{"host": "stray.test", "release": "r9", "status": 200, "ms": 1.0, "ts": t0 + 21}]
+        store = intel.fold_requests({}, reqs)
+        out = intel.traffic(store, {"hello/production": {"hello.test"}}, t0 + 30, 30)
+        by = {a["key"]: a for a in out["apps"]}
+        self.assertEqual(by["hello/production"]["per_second"], 1.0)        # 60 in the last 60 s
+        self.assertEqual(by["hello/production"]["requests"], [0] * 30)     # the series: complete minutes only
+        self.assertIn("other", by)                                         # the stray host shows at once too
+        self.assertEqual(out["total"]["per_second"], round(61 / 60, 2))
+        later = intel.traffic(store, {"hello/production": {"hello.test"}}, t0 + 90, 30)   # half into the next minute
+        self.assertEqual(later["apps"][0]["per_second"], 0.5)                # 60 * 30 s of 60 still in the window
+        self.assertEqual(later["apps"][0]["requests"][-1], 60)
 
     def test_release_diff(self):
         a = {"release": "a" * 64, "compose": good_compose(), "env_config": {"memory": "128m", "hosts": ["x.test"]}, "secrets_sha256": "1"}

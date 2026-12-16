@@ -11,19 +11,25 @@ Your age identity (private key) stays on this computer: it is handed to `age` as
 never read, printed or sent anywhere by this tool.
 
   Restore from Telegram (the bot token is asked for without echo, or read from VAULT_BOT_TOKEN):
-    python3 vault_restore.py fetch --chat -1001234567890 --identity vault.key --out restore --check
+    python3 vault_restore.py fetch --chat -1001234567890 --identity vault.key --signer SHA256:... --out restore --check
   Restore from a Telegram Desktop export ("Export chat history" with files), no bot needed:
-    python3 vault_restore.py folder ChatExport_2026-12-03 --identity vault.key --out restore --check
+    python3 vault_restore.py folder ChatExport_2026-12-03 --identity vault.key --signer SHA256:... --out restore --check
   Keep an encrypted copy on this computer or an external drive (resumable, only new volumes):
-    python3 vault_restore.py mirror --chat -1001234567890 --identity vault.key --dir D:/vault
-    python3 vault_restore.py folder D:/vault --identity vault.key --out restore
+    python3 vault_restore.py mirror --chat -1001234567890 --identity vault.key --signer SHA256:... --dir D:/vault
+    python3 vault_restore.py folder D:/vault --identity vault.key --signer SHA256:... --out restore
   Then, with restic:
     restic -r restore/repo --password-file restore/kit/keys/restic.pass snapshots
     restic -r restore/repo --password-file restore/kit/keys/restic.pass restore latest --target restored
 
-Add --signer SHA256:... (the vault signing key fingerprint you wrote down) to refuse a manifest that
-your server did not sign. If the bot was deleted, create a new one, make it an administrator of the
-channel and add --rebind: messages are forwarded once to obtain file ids for the new bot, then deleted.
+Every restore names the key that signs your server's manifests: --signer SHA256:... (Bridge > Recovery
+and `pctl vault status` show it as the manifest signer; the recovery kit's RECOVERY.md records it). A
+manifest signed by any other key, or by none, is refused: the channel's members, Telegram and whoever
+holds the bot token can post files encrypted to your public key, and the manifest's kit holds the
+restic password and the steps a new machine follows. Lost the fingerprint? --any-signer accepts a
+manifest signed by any key (never an unsigned one) and prints that key first: compare it with every
+record you have before you use what it rebuilds. If the bot was deleted, create a new one, make it an
+administrator of the channel and add --rebind: messages are forwarded once to obtain file ids for the
+new bot, then deleted.
 """
 from __future__ import annotations
 
@@ -409,14 +415,31 @@ def sshsig_verify(armored: bytes, message: bytes, namespace: str = NAMESPACE) ->
     return key_fingerprint(pub)
 
 
-def open_manifest(cipher: bytes, identity: str, signer: str | None) -> tuple[dict, str | None]:
+NO_SIGNER = ("say which key signs this vault's manifests: --signer SHA256:... (Bridge > Recovery and `pctl vault "
+             "status` show it as the manifest signer; the recovery kit's RECOVERY.md records it), or --any-signer to "
+             "accept any key and see which one signed")
+
+
+def open_manifest(cipher: bytes, identity: str, signer: str | None, any_signer: bool = False) -> tuple[dict, str]:
+    """The manifest, once its signature holds and its signer is the one the owner named (R10-8). Unsigned is refused
+    whatever the flags: every manifest the server writes is signed, and age encryption to the owner's public key
+    proves nothing about who wrote it."""
     man, body, sig = parse_manifest(age_decrypt(cipher, identity))
-    fp = None
-    if sig.strip():
-        fp = sshsig_verify(sig, body)
-    if signer and fp != signer:
-        raise VaultError(f"manifest signed by {fp or 'nobody'}, expected {signer}")
+    if not sig.strip():
+        raise VaultError("the manifest carries no signature (every manifest the server writes is signed): refused")
+    fp = sshsig_verify(sig, body)
+    if signer:
+        if fp != signer:
+            raise VaultError(f"manifest signed by {fp}, expected {signer}")
+    elif not any_signer:
+        raise VaultError(NO_SIGNER)
     return man, fp
+
+
+def warn_any_signer(fp: str) -> None:
+    print(f"WARNING: --any-signer: this manifest is signed by {fp}, which nothing here checked. Compare it with "
+          "the manifest signer you wrote down, Bridge > Recovery or your recovery kit's RECOVERY.md before you use "
+          "what this rebuilds: whoever can post to the channel can sign with a key of their own.", flush=True)
 
 
 # ---------------------------------------------------------------------------------- proof
@@ -747,7 +770,9 @@ def locate_manifest(bot: Bot, chat, manifest_message: int | None = None, index_m
 def cmd_fetch(a) -> int:
     bot = Bot(read_token(), a.api)
     man_cipher = locate_manifest(bot, a.chat, a.manifest_message, a.index_message)
-    man, fp = open_manifest(man_cipher, a.identity, a.signer)
+    man, fp = open_manifest(man_cipher, a.identity, a.signer, a.any_signer)
+    if not a.signer:
+        warn_any_signer(fp)
     print(f"vault {man['vault']} generation {man['gen']} manifest {man['n']} from {man['ts']}: "
           f"{len(man['files'])} files in {len(man['volumes'])} volumes")
     out = Path(a.out)
@@ -803,7 +828,7 @@ def cmd_folder(a) -> int:
     best, fp = None, None
     for f, cipher, plain in mans:
         try:
-            man, sfp = open_manifest(cipher, a.identity, a.signer)
+            man, sfp = open_manifest(cipher, a.identity, a.signer, a.any_signer)
         except VaultError as e:
             print(f"  skipping manifest {f.name}: {e}")
             continue
@@ -830,6 +855,8 @@ def cmd_folder(a) -> int:
               "authenticated (no signature) and completeness rests on restic check")
         man_files, chosen = None, by_seq[key]
     else:
+        if not a.signer:
+            warn_any_signer(fp)
         print(f"vault {best['vault']} generation {best['gen']} manifest {best['n']} from {best['ts']}")
         man_files, chosen = best["files"], by_seq.get((best["vault"], best["gen"]), {})
     writer = RepoWriter(out, man_files)
@@ -845,7 +872,9 @@ def cmd_mirror(a) -> int:
     d = Path(a.dir)
     d.mkdir(parents=True, exist_ok=True)
     cipher = locate_manifest(bot, a.chat, None, a.index_message)
-    man, fp = open_manifest(cipher, a.identity, a.signer)
+    man, fp = open_manifest(cipher, a.identity, a.signer, a.any_signer)
+    if not a.signer:
+        warn_any_signer(fp)
     new = 0
     for v in man["volumes"]:
         dst = d / v["name"]
@@ -879,7 +908,9 @@ def main(argv=None) -> int:
     for name in ("fetch", "folder", "mirror"):
         p = sub.add_parser(name)
         p.add_argument("--identity", required=True, help="your age identity file (or SSH private key)")
-        p.add_argument("--signer", help="expected manifest signer, SHA256:... (refuse anything else)")
+        p.add_argument("--signer", help="the manifest signer you wrote down, SHA256:... (anything else is refused)")
+        p.add_argument("--any-signer", action="store_true",
+                       help="accept a manifest signed by any key (never an unsigned one) and print that key first")
         if name != "folder":
             p.add_argument("--chat", required=True, help="the vault channel id, e.g. -1001234567890")
             p.add_argument("--api", help=argparse.SUPPRESS)
@@ -899,6 +930,12 @@ def main(argv=None) -> int:
             p.add_argument("--prune", action="store_true", help="delete local volumes the current manifest no longer lists")
     a = ap.parse_args(argv)
     try:
+        if a.signer and a.any_signer:
+            raise VaultError("--signer and --any-signer exclude each other")
+        if a.signer and not re.fullmatch(r"SHA256:[A-Za-z0-9+/]{43}", a.signer):
+            raise VaultError(f"--signer {a.signer!r}: expected SHA256: and 43 characters, as `pctl vault status` shows it")
+        if not a.signer and not a.any_signer and not getattr(a, "no_manifest", False):
+            raise VaultError(NO_SIGNER)          # before any download: a restore always knows whose manifest it takes
         if a.cmd != "mirror" and Path(a.out).exists() and any(Path(a.out).iterdir()):
             raise VaultError(f"{a.out} is not empty")
         return {"fetch": cmd_fetch, "folder": cmd_folder, "mirror": cmd_mirror}[a.cmd](a)

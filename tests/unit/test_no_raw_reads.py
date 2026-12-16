@@ -1,0 +1,81 @@
+"""No new read by name in pctl without a reason (R11-12).
+
+Root reads its state below trees the console broker writes. Path.read_text(), read_bytes() and open(path) follow a
+link at the path: up to 0.23 a link the broker left at a state file made root read a file the broker cannot read and,
+where root writes back what it read (the autodeploy record after an error), copy it into the state tree. Reads go
+through safefs (read_text, read_bytes, ropen, read_bounded, and pctl.read_json / read_text built on them): below the
+registered trees they refuse a link, a FIFO and a device; elsewhere they read as before. This test lists every read
+by name left in pctl/*.py; each must be in REVIEWED with the reason it is safe.
+Run: python3 -m unittest discover -s tests/unit -v"""
+import ast
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+MODULES = {"pctl", "safefs"}           # pctl.read_text and safefs.read_text are the safe ones
+
+BROKER = ("the console broker's own process (Bridge's API): it reads what it can read itself; once it is not root "
+          "(A-BROKER-UID step 3b) a link it follows reaches nothing it could not open")
+FRONT = "the unprivileged console front or the broker: console.py imports the standard library alone (R9-8)"
+INTAKE = "the intake's own account and tree (paas-intake); it imports the standard library alone (R9-8)"
+METRICS = "the metrics export's own account, serving its own textfile directory; standard library alone (R9-8)"
+KIT = "vault_restore.py runs on the owner's machine from the recovery kit, with no pctl beside it"
+
+REVIEWED = {
+    ("console.py", "_analysis"): BROKER,
+    ("console.py", "_http_handler"): FRONT + "; its own packaged assets",
+    ("console.py", "asset_version"): FRONT + "; its own packaged assets",
+    ("console.py", "build_log"): BROKER,
+    ("console.py", "check_token"): FRONT,
+    ("console.py", "do_GET"): FRONT + "; its own packaged assets",
+    ("console.py", "ig_github_finish"): BROKER,
+    ("console.py", "list_tokens"): FRONT,
+    ("console.py", "machine"): BROKER,
+    ("console.py", "platform_settings"): BROKER,
+    ("console.py", "platform_settings_apply"): BROKER + "; `pctl config set` reads the file again as root",
+    ("console.py", "platform_settings_propose"): BROKER,
+    ("console.py", "services"): BROKER,
+    ("intake.py", "__init__"): INTAKE,
+    ("intake.py", "_read"): INTAKE,
+    ("intake.py", "commit"): INTAKE,
+    ("openmetrics.py", "serve"): METRICS,
+    ("vault_restore.py", "cmd_mirror"): KIT,
+    ("vault_restore.py", "finish"): KIT,
+    ("vault_restore.py", "scan_folder"): KIT,
+}
+
+
+def by_name_reads() -> dict:
+    out = {}
+    for f in sorted((ROOT / "pctl").glob("*.py")):
+        tree = ast.parse(f.read_text(), str(f))
+        for fn in ast.walk(tree):
+            if not isinstance(fn, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                continue
+            for n in ast.walk(fn):
+                hit = False
+                if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("read_text", "read_bytes"):
+                    hit = ast.unparse(n.func.value) not in MODULES
+                elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "open":
+                    mode = n.args[1] if len(n.args) > 1 else next((k.value for k in n.keywords if k.arg == "mode"), None)
+                    m = mode.value if isinstance(mode, ast.Constant) else ("r" if mode is None else "?")
+                    hit = "r" in str(m) and "+" not in str(m)
+                if hit:
+                    out.setdefault((f.name, fn.name), []).append(f"{f.name}:{n.lineno} {ast.unparse(n)[:90]}")
+    return out
+
+
+class NoRawReads(unittest.TestCase):
+    def test_every_read_by_name_is_reviewed(self):
+        new = {k: v for k, v in by_name_reads().items() if k not in REVIEWED}
+        self.assertFalse(new, "a read by name below trees the broker writes follows its links (R11-12): use "
+                              "safefs.read_text / read_bytes / ropen, or add a reviewed reason:\n  "
+                              + "\n  ".join(x for v in new.values() for x in v))
+
+    def test_no_stale_entries(self):
+        reads = by_name_reads()
+        self.assertFalse([k for k in REVIEWED if k not in reads], "REVIEWED names functions that no longer read")
+
+
+if __name__ == "__main__":
+    unittest.main()

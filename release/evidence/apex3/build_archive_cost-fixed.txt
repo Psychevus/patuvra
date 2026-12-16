@@ -1,0 +1,12 @@
+test_build_archive_cost.py run on the R11-15 fix: verdict per test. Each answer is the build's refusal within 10 s
+and 150 MB.
+
+test_a_deep_index_is_the_builds_refusal (test_build_archive_cost.Archive.test_a_deep_index_is_the_builds_refusal) ... ok
+test_a_huge_index_is_refused_before_it_is_parsed (test_build_archive_cost.Archive.test_a_huge_index_is_refused_before_it_is_parsed) ... ok
+test_an_archive_of_endless_entries_is_refused (test_build_archive_cost.Archive.test_an_archive_of_endless_entries_is_refused) ... ok
+test_indexes_naming_indexes_are_not_followed_forever (test_build_archive_cost.Archive.test_indexes_naming_indexes_are_not_followed_forever) ... ok
+test_a_monitor_line_that_never_ends_is_refused (test_build_archive_cost.Monitor.test_a_monitor_line_that_never_ends_is_refused) ... ok
+
+
+Ran 5 tests in 5.388s
+OK

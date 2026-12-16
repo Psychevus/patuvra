@@ -5,6 +5,7 @@ The point is honesty: one post-quantum component (the vault) does not make the p
 and a signature is not threatened the way recorded traffic is. Every item says which of these it is."""
 from __future__ import annotations
 
+import contextlib
 import glob
 import os
 import re
@@ -12,6 +13,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from words import plural
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 CLASSES = {
     "pq-hybrid": ("post-quantum hybrid", "confidentiality holds against a future quantum computer (ML-KEM or NTRU Prime) "
@@ -77,21 +79,120 @@ def restic_item(target: dict | None) -> dict:
                 f"{ver[0] if ver else 'restic not found'}; repository: {where}", note)
 
 
-def secrets_item() -> dict:
-    files = [f for f in glob.glob("/etc/paas/**/*.age", recursive=True)]
+HOST_RECORD = "crypto/host.json"      # root's count of /etc/paas's encrypted files and its reading of WireGuard
+
+
+def _in_broker() -> bool:
+    return os.environ.get("PAAS_SANDBOXED") == "1"
+
+
+def _age_files() -> int:
+    return len(glob.glob("/etc/paas/**/*.age", recursive=True))
+
+
+def _wg_facts(iface: str) -> dict:
+    """WireGuard's state as root reads it: `wg show IFACE preshared-keys` needs CAP_NET_ADMIN (a netlink request of
+    the kind only an administrator may send), so without it every peer is missed and the interface reads as unused."""
+    up = iface in _run(["wg", "show", "interfaces"]).split()
+    t = _run(["wg", "show", iface, "preshared-keys"]) if up else ""
+    peers = [ln.split() for ln in t.splitlines() if ln.strip()]
+    return {"up": up, "peers": len(peers), "psk": sum(1 for p in peers if len(p) > 1 and p[1] != "(none)")}
+
+
+def _host_record(state_dir: Path | None) -> dict | None:
+    """In the broker: root's record from the last two hours, or None."""
+    if state_dir is None:
+        return None
+    import json
+    import time
+    try:
+        rec = safefs.load_json(Path(state_dir) / HOST_RECORD, 16384)
+        if isinstance(rec, dict) and isinstance(rec.get("t"), (int, float)) and time.time() - rec["t"] < SSHD_FRESH:
+            return rec
+    except (OSError, ValueError):
+        pass
+    return None
+
+
+def record_host(state_dir: Path, write_atomic, now: float, iface: str = "wg0") -> bool:
+    """Root (metrics collect, at most hourly): what the broker's own user cannot read for the posture (A-BROKER-UID
+    step 3b): how many encrypted files /etc/paas holds (it may not list /etc/paas) and WireGuard's peers (it has no
+    CAP_NET_ADMIN, nor had the broker before as root). Only the counts, never a name."""
+    import json
+    path = Path(state_dir) / HOST_RECORD
+    try:
+        if now - safefs.load_json(path, 16384).get("t", 0) < SSHD_FRESH / 2:
+            return False
+    except (OSError, ValueError, AttributeError):
+        pass
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(path, json.dumps({"t": now, "age_files": _age_files(), "wg": {iface: _wg_facts(iface)}}))
+    return True
+
+
+def secrets_item(state_dir: Path | None = None) -> dict:
+    if _in_broker():
+        rec = _host_record(state_dir)
+        n = rec.get("age_files") if rec else None
+        count = plural(int(n), "encrypted file") if isinstance(n, int) else "not counted by root in the last two hours"
+    else:
+        count = plural(_age_files(), "encrypted file")
     return item("secrets", "Secrets at rest (/etc/paas/*.age)", "app and integration secrets on this host",
                 "age X25519 to the host identity /etc/paas/keys/host.agekey", "local",
-                plural(len(files), "encrypted file"), "protection here is file permissions and disk access, not the cipher")
+                count, "protection here is file permissions and disk access, not the cipher")
 
 
-def ssh_item() -> dict:
-    t = _run(["sshd", "-T"])
+SSHD_RECORD = "crypto/sshd.json"      # below the state directory: root's reading of `sshd -T`, for Bridge
+SSHD_FRESH = 7200
+SSHD_KEEP = ("kexalgorithms ", "hostkey ", "passwordauthentication ")
+
+
+def _sshd_text(state_dir: Path | None) -> str:
+    """`sshd -T` loads the host's private keys and fails without them. The console broker cannot read them (its unit
+    hides them, R11-7): it shows root's reading from the last two hours (record_sshd, from metrics collect)."""
+    if os.environ.get("PAAS_SANDBOXED") != "1" or state_dir is None:
+        return _run(["sshd", "-T"])
+    import json
+    import time
+    import safefs
+    try:
+        rec = safefs.load_json(Path(state_dir) / SSHD_RECORD, 16384)
+        if isinstance(rec, dict) and isinstance(rec.get("t"), (int, float)) and time.time() - rec["t"] < SSHD_FRESH:
+            return str(rec.get("text") or "")[:8192]
+    except (OSError, ValueError):
+        pass
+    return ""
+
+
+def record_sshd(state_dir: Path, write_atomic, now: float) -> bool:
+    """Root (metrics collect, at most hourly): the lines of `sshd -T` the posture reads, for the broker. The broker
+    writes the state directory: what is there is read as a bounded regular file (no FIFO, link target or device
+    stalls root's collect) and only its time is used."""
+    import json
+    import safefs
+    path = Path(state_dir) / SSHD_RECORD
+    try:
+        if now - safefs.load_json(path, 16384).get("t", 0) < SSHD_FRESH / 2:
+            return False
+    except (OSError, ValueError, AttributeError):
+        pass
+    text = "".join(f"{ln}\n" for ln in _run(["sshd", "-T"]).splitlines() if ln.startswith(SSHD_KEEP))
+    if not text:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(path, json.dumps({"t": now, "text": text}))
+    return True
+
+
+def ssh_item(state_dir: Path | None = None) -> dict:
+    t = _sshd_text(state_dir)
     kex = re.search(r"^kexalgorithms (\S+)", t, re.M)
     hk = re.findall(r"^hostkey (\S+)", t, re.M)
     pw = re.search(r"^passwordauthentication (\S+)", t, re.M)
     ver = _run(["ssh", "-V"]).strip()
     if not kex:
-        return item("ssh", "SSH (administration)", "your sessions and everything typed in them", "unknown (sshd -T needs root)",
+        return item("ssh", "SSH (administration)", "your sessions and everything typed in them",
+                    "unknown (sshd -T needs root, and root has not read it in the last two hours)",
                     "harvest-risk", ver or "sshd not readable")
     first = kex.group(1).split(",")[0]
     pq = first.startswith(("sntrup761x25519", "mlkem768x25519"))
@@ -104,20 +205,27 @@ def ssh_item() -> dict:
                 "OpenSSH 9.0+ offers sntrup761x25519 by default; this sshd does not prefer it")
 
 
-def wg_item(wgaccess) -> dict:
+def wg_item(wgaccess, state_dir: Path | None = None) -> dict:
     iface = wgaccess.IFACE
-    up = iface in _run(["wg", "show", "interfaces"]).split()
-    t = _run(["wg", "show", iface, "preshared-keys"]) if up else ""
-    if not up:
+    where = f"wg show {iface} preshared-keys"
+    if _in_broker():                     # up to 0.23 the broker read it itself and, without CAP_NET_ADMIN, saw no peer
+        rec = _host_record(state_dir)
+        f = ((rec or {}).get("wg") or {}).get(iface) if rec else None
+        if not isinstance(f, dict):
+            return item("wireguard", "WireGuard (Bridge access)", "the way your devices reach Bridge",
+                        "unknown (root has not read it in the last two hours)", "harvest-risk", where)
+        where += " (root's reading)"
+    else:
+        f = _wg_facts(iface)
+    if not f.get("up"):
         return item("wireguard", "WireGuard (Bridge access)", "the way your devices reach Bridge", "interface down",
-                    "inactive", f"wg show {iface}")
-    peers = [ln.split() for ln in t.splitlines() if ln.strip()]
-    psk = sum(1 for p in peers if len(p) > 1 and p[1] != "(none)")
-    cls = "inactive" if not peers else ("symmetric" if psk == len(peers) else "harvest-risk")
+                    "inactive", where)
+    peers, psk = int(f.get("peers") or 0), int(f.get("psk") or 0)
+    cls = "inactive" if not peers else ("symmetric" if psk == peers else "harvest-risk")
     return item("wireguard", "WireGuard (Bridge access)", "the way your devices reach Bridge",
                 "Noise IK: Curve25519, ChaCha20-Poly1305, BLAKE2s; "
-                + (f"{psk} of {plural(len(peers), 'device')} with a preshared key" if peers else "up, no device registered yet"), cls,
-                f"wg show {iface} preshared-keys",
+                + (f"{psk} of {plural(peers, 'device')} with a preshared key" if peers else "up, no device registered yet"), cls,
+                where,
                 "a per-device preshared key mixes a symmetric secret into every handshake, which WireGuard's design gives as "
                 "its post-quantum option; the key must reach the device over a channel that is itself post-quantum (SSH here)")
 
@@ -157,15 +265,26 @@ def gitops_item(ctx) -> dict:
     path = Path(ctx.p["allowed_signers"]) if hasattr(ctx, "p") else Path("/etc/paas/allowed_signers")
     keys = []
     if path.is_file():
-        for ln in path.read_text().splitlines():
+        for ln in safefs.read_text(path).splitlines():
             if ln.strip() and not ln.startswith("#"):
                 keys += [t for t in ln.split() if t.startswith(("ssh-", "ecdsa-", "sk-"))][:1]
     return item("gitops", "GitOps commit signatures", "that a desired-state change comes from an allowed signer",
                 f"SSH signatures: {', '.join(sorted(set(keys))) or 'no signer'}", "signature" if keys else "inactive", str(path))
 
 
+def _process_named(name: str, proc: str = "/proc") -> bool:
+    """A process of that name runs, from /proc/PID/comm (anyone may read it). `pgrep -a` resolved every process's
+    terminal through /proc/PID/fd, which the broker's own user is refused for root's (release gate 0.23.0 r2)."""
+    for pid in os.listdir(proc):
+        if pid.isdigit():
+            with contextlib.suppress(OSError, ValueError):
+                if safefs.read_text(Path(f"{proc}/{pid}/comm")).strip() == name:
+                    return True
+    return False
+
+
 def tunnel_item() -> dict:
-    running = bool(_run(["pgrep", "-a", "cloudflared"]).strip())
+    running = _process_named("cloudflared")
     if not running:
         return item("tunnel", "Cloudflare Tunnel (public sites)", "visitors' traffic between Cloudflare and this host",
                     "not running", "inactive", "no cloudflared process")
@@ -185,8 +304,8 @@ def outbound_item() -> dict:
 
 def posture(ctx, vault, vr, wgaccess, backup_target: dict | None = None) -> dict:
     items = []
-    for f in (lambda: vault_items(vault, vr), lambda: [restic_item(backup_target)], lambda: [secrets_item()], lambda: [ssh_item()],
-              lambda: [wg_item(wgaccess)], lambda: [bridge_tls_item(wgaccess)], lambda: [gitops_item(ctx)],
+    for f in (lambda: vault_items(vault, vr), lambda: [restic_item(backup_target)], lambda: [secrets_item(getattr(ctx, "state", None))],
+              lambda: [ssh_item(getattr(ctx, "state", None))], lambda: [wg_item(wgaccess, getattr(ctx, "state", None))], lambda: [bridge_tls_item(wgaccess)], lambda: [gitops_item(ctx)],
               lambda: [tunnel_item()], lambda: [outbound_item()]):
         try:
             items += f()

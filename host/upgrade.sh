@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Upgrade an installation to a newer release of this repository, from the checkout it was installed from.
-# Run through the installer:   sudo ./install.sh --upgrade [--to TAG] [--yes] [--unsigned]
+# Run through the installer:   sudo ./install.sh --upgrade [--to TAG] [--yes] [--unsigned] [--allow-older]
 #
 #   1. checks: an installation exists, this is a clean git checkout
 #   2. fetches tags from origin (when there is one) and picks the newest release tag v<major>.<minor>.<patch>
@@ -33,13 +33,14 @@ say()  { printf '%s\n' "$*"; }
 step() { printf '\n==> %s\n' "$*"; }
 die()  { printf 'upgrade: %s\n' "$*" >&2; exit 1; }
 
-PHASE=plan; TO=""; YES=0; UNSIGNED=0; FROMREF=""
+PHASE=plan; TO=""; YES=0; UNSIGNED=0; FROMREF=""; OLDER=0
 while (($#)); do
   case $1 in
     --to) [[ $# -ge 2 ]] || die "--to needs a tag"; TO=$2; shift ;;
     --to=*) TO=${1#*=} ;;
     --yes|-y) YES=1 ;;
     --unsigned) UNSIGNED=1 ;;
+    --allow-older) OLDER=1 ;;
     --from) [[ $# -ge 2 ]] || die "--from needs a commit"; FROMREF=$2; shift ;;
     --from=*) FROMREF=${1#*=} ;;
     --continue) PHASE=continue ;;
@@ -80,6 +81,10 @@ pctl.Ctx().event(sys.argv[1], **dict(a.split("=", 1) for a in sys.argv[2:]))
 PY
 }
 has_keys() { [[ -f $1 ]] && grep -qvE '^[[:space:]]*(#|$)' "$1"; }
+semver() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
+older() {        # older A B: release A comes before release B
+  [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1) == "$1" ]]
+}
 front_door() { [[ $(curl -s -o /dev/null -m 5 -w '%{http_code}' "$FRONT/__paas/health") == 200 ]]; }
 console_code() {   # what Bridge's front answers on loopback; nothing when its socket is not enabled here
   systemctl is-enabled -q paas-console.socket 2>/dev/null || return 0
@@ -144,7 +149,20 @@ print(d.get("commit", ""))' "$RECORD" 2>/dev/null || true)
          add the maintainers' key there (docs/upgrade.md), or pass --unsigned to install $TO without verification"
     git -C "$HERE" -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen -c "gpg.ssh.allowedSignersFile=$SIGNERS" verify-tag "$TO" >/dev/null 2>&1 \
       || die "the signature of $TO does not verify against $SIGNERS: refusing it (nothing was changed)"
+    # a signed tag names itself, and the release names its version: a tag name moved onto another release's
+    # signed tag (a mirror, or a repository someone else controls) is not that release (B-INSTALL)
+    named=$(git -C "$HERE" cat-file tag "$TO" 2>/dev/null | sed -n 's/^tag //p' | head -1)
+    [[ $named == "$TO" ]] || die "$TO points at the signed tag of ${named:-something else}, not its own: refusing it (nothing was changed)"
+    if [[ $TO =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ && $to_version != "${TO#v}" ]]; then
+      die "$TO holds version ${to_version:-unknown}, not ${TO#v}: refusing it (nothing was changed)"
+    fi
     say "  ok    $TO is signed by a release key this server trusts"
+  fi
+  # an older release only on purpose: one that was removed from the repository, or a tag moved onto an older one,
+  # must not take a server back to the bugs a newer release fixed (B-INSTALL)
+  if semver "$now_version" && semver "$to_version" && older "$to_version" "$now_version"; then
+    ((OLDER)) || die "$TO ($to_version) is older than what runs now ($now_version): pass --allow-older to go back on purpose"
+    say "  warn  --allow-older: going back from $now_version to $to_version"
   fi
   ahead=$(git -C "$HERE" rev-list --count "$from..$target" 2>/dev/null || echo 0)
   behind=$(git -C "$HERE" rev-list --count "$target..$from" 2>/dev/null || echo 0)

@@ -1,0 +1,44 @@
+R11-13: one planted 63 MiB file in a scratch state tree, the reader called once: records returned, seconds and peak memory added (ru_maxrss), Python 3.13.18, no memory limit. 80a9321 = the tree before the fix.
+history = Ctx.history on 63 MiB of '{}\n'; events = read_events(ctx, 200) on the same; read_json = read_json on '[{},{},...]' of 60 MiB.
+80a9321 {"kind": "history", "file_mb": 63, "records": 22020096, "seconds": 25.89, "peak_mb_before": 24, "peak_mb_after": 2722, "added_mb": 2698}
+80a9321 {"kind": "events", "file_mb": 63, "records": 200, "seconds": 1.16, "peak_mb_before": 24, "peak_mb_after": 1268, "added_mb": 1244}
+80a9321 read_json {"items": 20971521, "seconds": 1.51, "added_mb": 1386}
+fixed {"kind": "history", "file_mb": 63, "records": 20000, "seconds": 0.03, "peak_mb_before": 24, "peak_mb_after": 33, "added_mb": 8}
+fixed {"kind": "events", "file_mb": 63, "records": 200, "seconds": 0.01, "peak_mb_before": 24, "peak_mb_after": 45, "added_mb": 20}
+fixed read_json {"items": null, "seconds": 0.21, "added_mb": 0}
+
+--- probe for history and events (argv: scratch dir, pctl dir, history|events)
+import sys, os, json, resource, time
+sys.path.insert(0, sys.argv[2])
+import pctl
+from pathlib import Path
+t = Path(sys.argv[1]); kind = sys.argv[3]
+conf = t / "platform.toml"
+conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\nrepo_dir = "{t}/repo"\ndomain = "poc.test"\nage_identity = "{t}/keys/host.agekey"\n')
+ctx = pctl.Ctx(conf)
+env = ctx.env_dir("shop", "production"); env.mkdir(parents=True, exist_ok=True)
+target = {"history": env / "history.jsonl", "events": ctx.state / "events.jsonl"}[kind]
+unit = b"{}\n"
+with open(target, "wb") as f:
+    chunk = unit * (1 << 20)
+    while f.tell() < 64 * 1024 * 1024 - len(chunk):
+        f.write(chunk)
+del chunk
+b = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+t0 = time.time()
+r = ctx.history("shop", "production") if kind == "history" else pctl.read_events(ctx, 200)
+dt = time.time() - t0
+a = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+print(json.dumps({"kind": kind, "file_mb": target.stat().st_size >> 20, "records": len(r), "seconds": round(dt, 2), "peak_mb_before": b // 1024, "peak_mb_after": a // 1024, "added_mb": (a - b) // 1024}))
+--- probe for read_json (argv: scratch dir, pctl dir)
+import sys, json, resource, time
+sys.path.insert(0, sys.argv[2])
+import pctl
+from pathlib import Path
+f = Path(sys.argv[1]) / "active.json"
+body = b"[" + b"{}," * ((60 << 20) // 3) + b"{}]"
+f.write_bytes(body); del body
+b = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+t0 = time.time(); r = pctl.read_json(f); dt = time.time() - t0
+a = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+print(json.dumps({"items": len(r) if isinstance(r, list) else None, "seconds": round(dt, 2), "added_mb": (a - b) // 1024}))

@@ -1,0 +1,26 @@
+# tests/unit/test_backup_facts.py run against the 0.22.0 tree (7b8d70a, git archive), 2026-12-15T02:48:59Z
+test_a_snapshot_with_other_paths_is_foreign (tests.unit.test_backup_facts.ARestoreOfOnlyThePlatformsPaths.test_a_snapshot_with_other_paths_is_foreign) ... ERROR
+test_the_kit_never_restores_a_whole_snapshot_onto_the_root (tests.unit.test_backup_facts.ARestoreOfOnlyThePlatformsPaths.test_the_kit_never_restores_a_whole_snapshot_onto_the_root) ... FAIL
+test_moves_them_and_nothing_else (tests.unit.test_backup_facts.Bootstrap.test_moves_them_and_nothing_else) ... ERROR
+test_after_a_note_with_no_credential_in_it (tests.unit.test_backup_facts.RootWritesTheRecord.test_after_a_note_with_no_credential_in_it) ... ERROR
+test_bridge_shows_roots_record_instead (tests.unit.test_backup_facts.TheBrokerCannotReadThem.test_bridge_shows_roots_record_instead) ... FAIL
+test_its_unit_hides_the_password_the_credentials_and_roots_copies (tests.unit.test_backup_facts.TheBrokerCannotReadThem.test_its_unit_hides_the_password_the_credentials_and_roots_copies) ... FAIL
+test_the_broker_writes_no_record (tests.unit.test_backup_facts.TheBrokerCannotReadThem.test_the_broker_writes_no_record) ... ERROR
+test_without_a_record_it_says_nothing_it_cannot_know (tests.unit.test_backup_facts.TheBrokerCannotReadThem.test_without_a_record_it_says_nothing_it_cannot_know) ... FAIL
+AttributeError: module 'pctl' has no attribute 'foreign_backup_paths'
+ValueError: substring not found
+FileNotFoundError: [Errno 2] No such file or directory: '/tmp/tmp5zdeqql2/state/backup/facts.json'
+AttributeError: module 'pctl' has no attribute 'record_backup_facts'
+AssertionError: 'restore latest --tag paas --target /' unexpectedly found in '# Patuvra recovery kit - instance Patuvra\ncreated: 2026-12-15T02:48:59Z\npctl: 0.22.0\nhost: vm\nbackup target: Cloudflare R2 at acc.r2.cloudflarestorage.com (off-server)\n\nKeep this file offline (password manager or enc
+AssertionError: the broker read /tmp/tmp8dk75wa2/backup.env
+AssertionError: {'/etc/paas/backup.env', '/var/lib/paas-upgrades', '/etc/paas/keys/restic.pass', '/var/lib/systemd/coredump'} not less than or equal to {'/var/lib/containerd', '/run/docker', '/run/dbus/system_bus_socket', '/run/containerd', '/run/systemd/private'}
+AssertionError: the broker read /tmp/tmpwxsr2rqd/backup.env
+Ran 8 tests in 0.023s
+FAILED (failures=4, errors=4)
+rc=1
+
+# tests/unit/test_backup_manifest.py RestoreTest.test_a_snapshot_holding_paths_the_backup_never_takes_is_not_proof on the same 0.22.0 tree
+test_a_snapshot_holding_paths_the_backup_never_takes_is_not_proof (tests.unit.test_backup_manifest.RestoreTest.test_a_snapshot_holding_paths_the_backup_never_takes_is_not_proof) ... FAIL
+AssertionError: Tuples differ: (True, True, None) != (False, False, ['/etc/cron.d'])
+Ran 1 test in 0.005s
+FAILED (failures=1)

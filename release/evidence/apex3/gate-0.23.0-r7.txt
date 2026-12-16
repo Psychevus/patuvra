@@ -1,0 +1,25 @@
+# Release gate 0.23.0, round 7: candidate b823c0c (tree cdd7f51fd18b, evidence digest 2cec0c109e23...)
+# Unit paas-release-gate-0230-r7 on the VPS, 2026-12-16 12:30:46 to 14:28:52 UTC: PASSED and sealed
+# ("every required suite and realistic test passed on this tree"). Evidence commit 0d5e2c9 "Release evidence
+# 0.23.0" (release/evidence/0.23.0.json, sha256 e100557906338a458acc8bd75ed8e2ed8ddb8b9732c5fa07f11090c9b5e5d4b3),
+# kept in the history of apex-0.23 and dev.
+
+Suites
+  install-ubuntu 85/0, acceptance-ubuntu 41/0, faults-ubuntu 12/0, reboot-ubuntu 1/0, realistic-ubuntu 16/0
+  (browser 97 of 97, the wizard's launch, switch_test.py 88.8 s, timers_live.sh 4 of 4, vault.sh, private_access.sh),
+  install-debian 85/0, acceptance-debian 41/0, upgrade 9/9 (0.22.0 to 0.23.0)
+
+Memory (median MB, measure/footprint-*.json in the sealed evidence)
+  Ubuntu 24.04 at rest 287.5 (engine 156.3, proxy 51.6, platform 79.6); with Bridge open 324.7 (platform 123.1)
+  Debian 12 at rest 303.1 (engine 160.7, proxy 57.0, platform 85.3); with Bridge open 354.5 (platform 127.9)
+
+Why it was not released
+  The public commit of this tree (main 4c9d0be, "Patuvra 0.23.0", unsigned) ran the repository's checks: 6 of 7
+  passed; "unit tests" failed 8 of 1,648 (5 failures, 3 errors). The job runs the suite as root through sudo
+  (.github/workflows/tests.yml), where pctl takes the caller's role from SUDO_UID: the runner's user has no
+  platform group, so the tests that ran pctl as that caller were refused (77) before what they checked
+  (test_backup_unconfigured 3, test_rootcall RootSide 3, test_broker_keys rekey 1); the host-control test had
+  uid 65534 import hostctl from /home/runner, which it cannot enter (test_broker_user 1). The installed host and
+  the gate run the suite as root itself, so they passed there. Reproduced in a sandbox with SUDO_UID set to a user
+  without a group and the tree in a 0750 home: the same 5 failures and 3 errors on b823c0c, none after the fix.
+  A release whose own public checks fail is not released: the tests were fixed and the gate run again (round 8).

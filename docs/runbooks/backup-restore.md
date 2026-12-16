@@ -17,14 +17,17 @@ pctl backup restore-test   # restore the newest snapshot to a temp dir, compare 
 The restore test compares the restored volumes with the manifest **inside that snapshot**, and only when the
 manifest's SHA-256 equals the `manifest-sha256-…` tag root put on the snapshot when it wrote the manifest; its
 entries must lie in the snapshot's volume paths. A snapshot made before this version has no such tag and is
-reported as not verified (`"why"` says so) until the next `pctl backup run`. Before, the test read the manifest in
+reported as not verified (`"why"` says so) until the next `pctl backup run`. A snapshot holding any path the backup
+never takes (anything but the state directory, `/etc/paas`, a local origin of the desired state, Docker volumes'
+`_data` and granted host directories) is not verified either (`foreign_paths`): whoever holds the repository's
+password can write such a snapshot, and until 0.23 the console broker could read it (R10-5). Do not restore it. Before, the test read the manifest in
 the live state tree, which the console broker can write: an emptied or rewritten manifest made it report a proven
 restore that checked nothing (R9-2, docs/threat-model.md).
 Restore one volume after data loss (verified in T16):
 ```bash
 mp=$(docker volume inspect paas-<app>-<env>-<vol> -f '{{.Mountpoint}}')
 (set -a; . /etc/paas/backup.env; restic snapshots --tag paas)
-(set -a; . /etc/paas/backup.env; restic restore latest --tag paas --include "$mp" --target /)
+(set -a; . /etc/paas/backup.env; restic restore <id> --include "$mp" --target /)   # <id>: a snapshot the restore test proved
 ```
 Restore is safe to run while the app is up for additive data; stop the app first
 (`docker stop <container>`) for databases or files that are rewritten in place.
@@ -55,7 +58,9 @@ rotation.
 If the server and its local repository are gone, the vault (docs/vault.md) holds the repository and the
 recovery kit, encrypted to the owner's key. On any computer:
 1. `python3 vault_restore.py fetch --chat <id> --identity vault.key --signer <fingerprint> --out restore --check`.
-   Or use `folder <Telegram Desktop export>`, which needs no bot.
+   Or use `folder <Telegram Desktop export>`, which needs no bot. The fingerprint is the manifest signer you
+   wrote down (Bridge > Recovery, `pctl vault status`, the recovery kit's `RECOVERY.md`); the restore refuses to
+   start without it, because the kit it writes is what the new machine trusts (R10-8).
 2. Continue below with `RESTIC_REPOSITORY=restore/repo` and `RESTIC_PASSWORD_FILE=restore/kit/keys/restic.pass`.
 
 ## Restore drill on a clean machine (poc/backup-drill.sh)

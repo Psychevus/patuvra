@@ -1,0 +1,59 @@
+# Release gate 0.23.0, round 3: candidate 3b14e82 (tree 2db5f231, evidence digest 73e74ff552ba...)
+# Unit paas-release-gate-0230-r3 on the VPS, started 2026-12-16 01:51 UTC, failed 04:02:59 UTC (2 h 13 min). Not sealed;
+# nothing committed from it. Logs: /root/release-gate-0.23.0-r3.log, /var/log/paas-release-gate/0.23.0-73e74ff552ba/
+# (read-only extracts by the operator's session; the per-VM archives keep per-step logs, no guest journal except the
+# upgrade VM's journal-paas.txt, and no failure screenshots).
+
+Suites
+  install-ubuntu      85 passed, 0 failed
+  acceptance-ubuntu   41 passed, 0 failed
+  faults-ubuntu       12 passed, 0 failed
+  reboot-ubuntu        1 passed
+  acceptance-debian   41 passed, 0 failed
+  upgrade              9 of 9
+  install-debian      79 passed, 6 failed (15, 16, 17, 51, 59, 84)
+  realistic-ubuntu     8 passed, 10 failed (the browser journeys 76 of 84 checks; private_access.sh 5 of 9)
+  Guest Python: Debian 3.11.2, Ubuntu 3.12.3.
+
+install-debian
+  15, 16, 17 (footprint at rest, with Bridge open, startup cost): "jq: command not found" at install-test-guest.sh
+      lines 142, 152, 157 (the harness; a fresh Debian 12 has no jq). The measurements themselves were written.
+  51 "notify: a serious finding is told once, then resolved": two findings told, not one:
+      03:27:47 doctor.finding critical "Edge proxy is down" (the step's own)
+      03:27:47 doctor.finding high "Background job 'backup' failed": paas-backup.service result=exit-code, last run
+               2026-12-16T03:27:35Z (the timer, 03:15 + up to 20 min, fired during the run; no backup target is set
+               on this install) -> R11-33
+      03:27:53 doctor.resolved "Edge proxy is down"
+  59 audit_journal_e2e.py: auditlog.export -> journal() -> RuntimeError: journalctl failed: Failed to parse
+      timestamp: 2026-12-16T03:28:06Z (systemd 252 refuses an ISO time) -> R11-32
+  84 doctor after everything: [high] Background job 'backup' failed (the same run); [medium] No successful backup
+      recorded; [low] exposed socket 5355 x4 (blocked by ufw); [medium] full-size IPv6 packets do not pass -> R11-33
+
+realistic-ubuntu (acceptance VM)
+  browser journeys (realistic-browser.log), FAIL lines:
+    5  overview - Locator.inner_text: Node is not an HTMLElement (the stream rate is an SVG <text>: the check)
+    9  request path and stories - Locator.scroll_into_view_if_needed: Element is not attached to the DOM (the page
+       re-rendered when its data arrived: the check)
+    11 every service tells its recovery as a three-step proof chain - Running | Backed up | Restore proven | Any
+       second recoverable (PostgreSQL's fourth step since 0.20: the check)
+    26 doctor / activity / platform - wait_for_selector h1 timeout ("g a" opened Ask: R11-34)
+    41 a11y getting started - nested-interactive(1: ['.fl-svg'])    (R11-34)
+    44 a11y overview-dark - nested-interactive(1: ['.fl-svg'])       (R11-34)
+    48 integration center lists the capability map and eight providers - 13 features, 9 providers (the check)
+    71 launch an app - wait_for_selector timeout (the address field is "Repository address" since 0.22: the check)
+    summary "=== 76/84 UI checks passed ==="
+  private_access.sh, 9 checks, 49.6 s, 4 failed -> R11-31:
+    registered-device   false  (line cut in the log: "...rified (0)")
+    unregistered-key    true   http 000, handshake 0
+    bound-to-interface  true   same address outside the tunnel: http 000
+    no-forwarding       true   container 172.30.13.3: http 000; dropped 3 packets at the paas_wg forward hook
+    device-bound-tokens false  SSH session token through WireGuard: 403 (want 401)
+    live-sync           false  phone added without restarting paas-wg; laptop meanwhile 421; phone 421
+    revocation          false  downgraded role null (rollback 403); removed: 0 session(s) revoked, connection 000
+    ssh-recovery-path   true   127.0.0.1:7070 with a CLI token: 200
+  host-ubuntu.jsonl: no ok=false line.
+
+Causes (reproduced in the sandbox; release/evidence/apex3/round3_fixes-3b14e82.txt, bridge_ui-r11-34.txt)
+  R11-31 high: /etc/paas/access and wireguard.json, made by `pctl access enable` after bootstrap, carry no entry for
+         the broker's own user (and platform.toml after any rewrite, weblogin.json likewise).
+  R11-32 low, R11-33 low, R11-34 low as above; four stale browser checks and jq in the harness.

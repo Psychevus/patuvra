@@ -1,0 +1,86 @@
+FFF..FEEEE
+======================================================================
+ERROR: test_a_file_that_is_there (tests.unit.test_boot_recovery.TmpfsLost.test_a_file_that_is_there)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_boot_recovery.py", line 161, in test_a_file_that_is_there
+    self.assertFalse(pctl.tmpfs_lost(self.ctx, self.mounts(str(self.secret))))
+                     ^^^^^^^^^^^^^^^
+  File "<0.22.0 tree, 7b8d70a>/pctl/pctl.py", line 6361, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'tmpfs_lost'
+
+======================================================================
+ERROR: test_a_missing_file_below_the_run_tree (tests.unit.test_boot_recovery.TmpfsLost.test_a_missing_file_below_the_run_tree)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_boot_recovery.py", line 156, in test_a_missing_file_below_the_run_tree
+    self.assertTrue(pctl.tmpfs_lost(self.ctx, self.mounts(str(self.secret))))
+                    ^^^^^^^^^^^^^^^
+  File "<0.22.0 tree, 7b8d70a>/pctl/pctl.py", line 6361, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'tmpfs_lost'
+
+======================================================================
+ERROR: test_a_missing_path_elsewhere_is_not_the_run_trees (tests.unit.test_boot_recovery.TmpfsLost.test_a_missing_path_elsewhere_is_not_the_run_trees)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_boot_recovery.py", line 164, in test_a_missing_path_elsewhere_is_not_the_run_trees
+    self.assertFalse(pctl.tmpfs_lost(self.ctx, self.mounts("/srv/data/missing", str(self.ctx.run) + "-exec/x")))
+                     ^^^^^^^^^^^^^^^
+  File "<0.22.0 tree, 7b8d70a>/pctl/pctl.py", line 6361, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'tmpfs_lost'
+
+======================================================================
+ERROR: test_volumes_and_no_mounts (tests.unit.test_boot_recovery.TmpfsLost.test_volumes_and_no_mounts)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_boot_recovery.py", line 167, in test_volumes_and_no_mounts
+    self.assertFalse(pctl.tmpfs_lost(self.ctx, {"HostConfig": {"Mounts": [{"Type": "volume", "Source": ""}]}}))
+                     ^^^^^^^^^^^^^^^
+  File "<0.22.0 tree, 7b8d70a>/pctl/pctl.py", line 6361, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'tmpfs_lost'
+
+======================================================================
+FAIL: test_a_route_write_the_dead_proxy_refuses_does_not_hide_the_edge_failure (tests.unit.test_boot_recovery.ABootWhoseEdgeFails.test_a_route_write_the_dead_proxy_refuses_does_not_hide_the_edge_failure)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_boot_recovery.py", line 102, in test_a_route_write_the_dead_proxy_refuses_does_not_hide_the_edge_failure
+    self.assertIn("edge proxy did not start", str(cm.exception))
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'edge proxy did not start' not found in 'docker compose up failed (exit 1): paas-edge-caddy-1 is unhealthy'
+
+======================================================================
+FAIL: test_paas_boot_runs_again_a_bounded_number_of_times (tests.unit.test_boot_recovery.ABootWhoseEdgeFails.test_paas_boot_runs_again_a_bounded_number_of_times)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_boot_recovery.py", line 108, in test_paas_boot_runs_again_a_bounded_number_of_times
+    self.assertIn("Restart=on-failure", service)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'Restart=on-failure' not found in '\nType=oneshot\nRemainAfterExit=yes\nExecStart=/usr/local/sbin/pctl boot\nTimeoutStartSec=15min\nUMask=0077\nNoNewPrivileges=yes\nProtectSystem=full\nProtectHome=yes\nPrivateTmp=yes\nProtectKernelTunables=yes\nProtectKernelModules=yes\nRestrictSUIDSGID=yes\nEnvironment=DOCKER_CONFIG=/etc/paas/docker\nEnvironment=HOME=/var/lib/paas\nEnvironment="GIT_SSH_COMMAND=ssh -i /etc/paas/keys/deploy_key -o IdentitiesOnly=yes -o UserKnownHostsFile=/etc/paas/ssh_known_hosts -o StrictHostKeyChecking=yes"\n\n[Install]\nWantedBy=multi-user.target\n'
+
+======================================================================
+FAIL: test_starts_the_apps_anyway_and_fails_so_that_systemd_runs_it_again (tests.unit.test_boot_recovery.ABootWhoseEdgeFails.test_starts_the_apps_anyway_and_fails_so_that_systemd_runs_it_again)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_boot_recovery.py", line 90, in test_starts_the_apps_anyway_and_fails_so_that_systemd_runs_it_again
+    self.assertEqual(len(self.compose_ups()), 1, "no app was started: everything waited for the edge")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 0 != 1 : no app was started: everything waited for the edge
+
+======================================================================
+FAIL: test_starts_a_release_whose_secret_files_went_with_the_hosts_memory (tests.unit.test_boot_recovery.TheWatchdog.test_starts_a_release_whose_secret_files_went_with_the_hosts_memory)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_boot_recovery.py", line 137, in test_starts_a_release_whose_secret_files_went_with_the_hosts_memory
+    self.assertEqual(len(self.compose_ups()), 1, "restarted with docker restart, which cannot work")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 0 != 1 : restarted with docker restart, which cannot work
+
+----------------------------------------------------------------------
+Ran 10 tests in 0.026s
+
+FAILED (failures=4, errors=4)
+exit 1

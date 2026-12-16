@@ -41,6 +41,27 @@ install_file() {
   if [[ -f $dst ]] && cmp -s "$src" "$dst" && [[ $(stat -c %a "$dst") == "${mode#0}" ]]; then return 1; fi
   install -D -m "$mode" "$src" "$dst"; bump "$dst"; return 0
 }
+# dir_mode DIR MODE: make DIR (MODE) where it is missing, then set MODE on the directory opened without following a
+# link, and only when it differs. Where the directory carries an ACL its group bits are the ACL's mask, which
+# `pctl broker-access apply` sets for the broker's group (pctl/brokeraccess.py): they are kept. A plain chmod set the
+# mask to MODE's group bits on every run, so the broker lost its access to these trees until apply, last, gave it back,
+# and a second run was never "changed=0" (release gate 0.23.0 r1, T01).
+dir_mode() {
+  [[ -d $1 ]] || install -d -m "$2" "$1"
+  python3 -I -c 'import os, sys
+fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+try:
+    cur, want = os.fstat(fd).st_mode & 0o7777, int(sys.argv[2], 8)
+    try:
+        os.getxattr(fd, "system.posix_acl_access")
+        want = (want & ~0o070) | (cur & 0o070)
+    except OSError:
+        pass
+    if cur != want:
+        os.fchmod(fd, want)
+finally:
+    os.close(fd)' "$1" "$2"
+}
 
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
 . /etc/os-release
@@ -149,22 +170,37 @@ if install_file "$REPO_DIR/host/files/journald-paas.conf" /etc/systemd/journald.
 fi
 
 # ------------------------------------------------------------ dirs, keys, conf
-for d in /etc/paas /etc/paas/keys /etc/paas/docker /var/lib/paas/backup /var/lib/paas-git; do   # paas-git: root's own repositories (R8-11)
+# paas-git: root's own repositories (R8-11); paas-home: the home of root's units, which up to 0.22.0 was the state
+# tree, where the broker could leave settings the tools root runs read from $HOME (R11-14)
+for d in /etc/paas /etc/paas/keys /etc/paas/docker /var/lib/paas/backup /var/lib/paas-git /var/lib/paas-home; do
   [[ -d $d ]] || { install -d -m 0700 "$d"; bump "dir $d"; }
 done
+# 0.21.0 and older kept copies of /etc/paas, the backups' password and credentials with it, in the broker's tree:
+# moved beside root's own copies, which the broker cannot read (R10-5); nothing is deleted
+if [[ -d /var/lib/paas/upgrades && ! -L /var/lib/paas/upgrades ]]; then
+  while IFS= read -r -d '' f; do
+    install -d -m 0700 /var/lib/paas-upgrades /var/lib/paas-upgrades/legacy
+    [[ -e /var/lib/paas-upgrades/legacy/${f##*/} ]] && continue        # never over a copy already there
+    mv -- "$f" /var/lib/paas-upgrades/legacy/ && bump "moved ${f##*/} out of the broker's tree (/var/lib/paas-upgrades/legacy)"
+  done < <(find /var/lib/paas/upgrades -maxdepth 1 -type f -name '*.etc-paas.tgz' -print0)
+fi
 for d in /var/lib/paas /var/lib/paas/caddy; do   # traverse-only for the proxy uid (www: see pctl edge up)
   # the broker can write /var/lib/paas: a link in place of caddy/ is removed, and the mode is set on the directory
   # opened without following a link (0.21.0 ran chmod through it: any path got mode 0711, R9-4)
   [[ -L $d ]] && { rm -f "$d"; bump "removed the link $d (made again as a directory)"; }
-  [[ -d $d ]] || install -d -m 0711 "$d"
-  python3 -I -c 'import os, sys
-fd = os.open(sys.argv[1], os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-os.fchmod(fd, 0o711)' "$d"
+  dir_mode "$d" 0711
 done
 if [[ ! -f /etc/paas/keys/host.agekey ]]; then
   umask 077; age-keygen -o /etc/paas/keys/host.agekey 2>/dev/null; chmod 0400 /etc/paas/keys/host.agekey
   age-keygen -y /etc/paas/keys/host.agekey > /etc/paas/keys/host.recipient
   bump "host age identity (public: $(cat /etc/paas/keys/host.recipient))"
+fi
+# The integration store's own identity: Bridge decrypts its credentials, and must not hold the host's, which opens every
+# app's secrets (the broker's unit hides host.agekey; A-BROKER-UID). pctl integrations rekey moves an older store to it.
+if [[ ! -f /etc/paas/keys/integrations.agekey ]]; then
+  ( umask 077; age-keygen -o /etc/paas/keys/integrations.agekey 2>/dev/null ); chmod 0400 /etc/paas/keys/integrations.agekey
+  age-keygen -y /etc/paas/keys/integrations.agekey > /etc/paas/keys/integrations.recipient
+  bump "integration store identity (public: $(cat /etc/paas/keys/integrations.recipient))"
 fi
 CONF_TEMPLATE=${PAAS_CONF_TEMPLATE:-$REPO_DIR/host/files/platform.$MODE.toml}
 if [[ ! -f /etc/paas/platform.toml ]]; then   # never overwrites operator edits
@@ -177,17 +213,27 @@ for m in "$REPO_DIR"/pctl/*.ps1; do install_file "$m" "$LIB/$(basename "$m")" 06
 for f in "$REPO_DIR"/console/*; do install_file "$f" "$SHARE/console/$(basename "$f")" 0644 || true; done
 while IFS= read -r f; do install_file "$f" "$SHARE/templates/${f#"$REPO_DIR"/templates/}" 0644 || true; done \
   < <(find "$REPO_DIR/templates" -type f)
-if [[ $(readlink /usr/local/sbin/pctl 2>/dev/null) != $LIB/pctl.py ]]; then
-  rm -f /usr/local/sbin/pctl; ln -s $LIB/pctl.py /usr/local/sbin/pctl; bump "pctl -> $LIB"
-fi
-for link in paas-console-front:console.py paas-routewatch:routewatch.py paas-intake:intake.py paas-metrics-export:openmetrics.py; do   # unprivileged console front; route watcher; image intake
-  if [[ $(readlink "/usr/local/sbin/${link%%:*}" 2>/dev/null) != $LIB/${link#*:} ]]; then
-    rm -f "/usr/local/sbin/${link%%:*}"; ln -s "$LIB/${link#*:}" "/usr/local/sbin/${link%%:*}"; bump "${link%%:*} -> $LIB"
+# Every command starts from pctl/entry.py, which loads the module it names from cached bytecode (docs/footprint.md):
+# the CLI and timers; the unprivileged console front; the route watcher; the image intake; the metrics export
+for link in pctl paas-console-front paas-routewatch paas-intake paas-metrics-export; do
+  if [[ $(readlink "/usr/local/sbin/$link" 2>/dev/null) != $LIB/entry.py ]]; then
+    rm -f "/usr/local/sbin/$link"; ln -s "$LIB/entry.py" "/usr/local/sbin/$link"; bump "$link -> $LIB/entry.py"
   fi
 done
+# The modules' bytecode, root's, readable by the unprivileged commands; checked-hash: Python compares each cached file
+# with its source's hash before using it, so a changed module is never run from stale bytecode (whatever the mtimes)
+( umask 022; python3 -I -m compileall -q -l --invalidation-mode checked-hash "$LIB" >/dev/null ) \
+  || echo "[bootstrap] the modules' bytecode was not written: every start compiles them (more memory and CPU)" >&2
+chmod 0755 "$LIB/__pycache__" 2>/dev/null || true
+# before the broker starts with this version's unit (which hides the host's identity): the store opens with its own
+rk=$(/usr/local/sbin/pctl integrations rekey 2>&1) || echo "[bootstrap] the integration store was not re-encrypted: $rk" >&2
+[[ $rk == *" 0 re-encrypted"* || $rk == no\ * ]] || bump "$rk"
 getent group paas-tunnel >/dev/null || { groupadd --system paas-tunnel; bump "group paas-tunnel (may open the console's tunnel socket)"; }
 id paas-console >/dev/null 2>&1 || { useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin paas-console
   bump "user paas-console (console front: no groups, no privileges)"; }
+# the console broker's own user (A-BROKER-UID step 3): what it may reach of root's files is given by ACLs below
+id paas-broker >/dev/null 2>&1 || { useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin paas-broker
+  bump "user paas-broker (console broker: reaches root's files only where pctl broker-access gives it)"; }
 # push-to-deploy image intake: unprivileged, reads only what root publishes for it (docs/autodeploy.md)
 id paas-intake >/dev/null 2>&1 || { useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin paas-intake
   bump "user paas-intake (image intake: no groups, no privileges)"; }
@@ -208,7 +254,9 @@ if [[ ${PAAS_AGENT_USER:-1} == 1 ]] && ! id $AGENT_USER >/dev/null 2>&1; then
   passwd -l $AGENT_USER >/dev/null; bump "user $AGENT_USER (paas-ops)"
 fi
 install_file "$REPO_DIR/host/maintenance.sh" $LIB/maintenance.sh 0755 || true
-install -d -m 0700 /etc/paas/integrations /etc/paas/keys/tunnel /etc/paas/keys/deploy /etc/paas/keys/users /etc/paas/services   # console ReadWritePaths (must exist)
+for d in /etc/paas/integrations /etc/paas/keys/tunnel /etc/paas/keys/deploy /etc/paas/keys/users /etc/paas/services; do
+  dir_mode "$d" 0700                       # console ReadWritePaths (must exist); the broker's ACL mask is kept
+done
 for f in "$REPO_DIR"/docs/{operating-model,architecture,product,roadmap,report,baseline,interfaces}.md "$REPO_DIR"/docs/runbooks/*.md; do
   [[ -f $f ]] || continue
   install_file "$f" "$SHARE/docs/${f#"$REPO_DIR"/docs/}" 0644 || true   # readable context for operators
@@ -228,8 +276,9 @@ printf 'd /run/paas-edge 0710 %s %s -\nd /var/log/paas-edge 0750 %s %s -\n' "$ED
 install_file "$tmpd/paas-edge.conf" /etc/tmpfiles.d/paas-edge.conf 0644 && systemd-tmpfiles --create /etc/tmpfiles.d/paas-edge.conf
 rm -rf "$tmpd"
 units_changed=0
+changed_units=" "
 for u in "$REPO_DIR"/host/systemd/paas-*; do
-  install_file "$u" "/etc/systemd/system/$(basename "$u")" 0644 && units_changed=1
+  install_file "$u" "/etc/systemd/system/$(basename "$u")" 0644 && { units_changed=1; changed_units+="$(basename "$u") "; }
 done
 # Ask Bridge's on-server model (0.14.0 only) is gone: its units, the runtime and model (about 5 GB) and its key
 if [[ -e /etc/systemd/system/paas-ask.service || -d /var/lib/paas-ask ]]; then
@@ -249,6 +298,12 @@ systemctl restart paas-registry-fence.service 2>/dev/null \
 # the Docker guard (policy proxy in front of dockerd) and the broker's host-control helper: socket-activated; pctl
 # switches to the guard as soon as its socket exists (docs/docker-guard.md)
 for u in paas-docker-guard.socket paas-hostctl.socket; do
+  # a socket keeps the owner and mode it was made with: since 0.23 the broker's own group opens both (A-BROKER-UID
+  # step 3b), so a changed unit makes them again (its service first: it holds the old socket)
+  if [[ $changed_units == *" $u "* ]] && systemctl is-active -q "$u"; then
+    systemctl stop "${u%.socket}.service" 2>/dev/null || true
+    systemctl restart "$u" && bump "restart $u (owner or mode changed)"
+  fi
   systemctl is-enabled -q "$u" 2>/dev/null && systemctl is-active -q "$u" || { systemctl enable -q --now "$u"; bump "enable $u"; }
 done
 systemctl is-enabled -q paas-routes.service 2>/dev/null || { systemctl enable -q --now paas-routes.service; bump "enable paas-routes"; }
@@ -266,8 +321,9 @@ for u in paas-intake.socket paas-autodeploy.timer paas-autodeploy.path; do
 done
 # long-running parts of the control plane keep old code loaded: restart them when code or units changed
 # (the console front and broker are socket-activated, so the next request starts the new code)
+# (the broker: after its access is set, below)
 if ((units_changed || code_changed)); then
-  systemctl try-restart paas-routes.service paas-console.service paas-console-broker.service 2>/dev/null || true
+  systemctl try-restart paas-routes.service paas-console.service 2>/dev/null || true
 fi
 if [[ ${PAAS_ENABLE_CONSOLE:-0} == 1 ]] || systemctl is-enabled -q paas-console.socket 2>/dev/null; then   # loopback-only, socket-activated
   systemctl is-enabled -q paas-console-broker.socket 2>/dev/null && systemctl is-active -q paas-console-broker.socket \
@@ -312,5 +368,16 @@ if ! docker inspect -f '{{.State.Health.Status}}' paas-edge-caddy-1 2>/dev/null 
 fi
 systemctl is-enabled -q paas-edge.socket 2>/dev/null && systemctl is-active -q paas-edge.socket \
   || { systemctl enable -q --now paas-edge.socket; bump "enable paas-edge.socket"; }
+
+# what the broker's user may reach of root's files, last: after every chmod above (pctl/brokeraccess.py)
+ba=$(/usr/local/sbin/pctl broker-access apply 2>&1) || echo "[bootstrap] the broker's access was not set: $ba" >&2
+[[ $ba == "broker-access: 0 entries set" ]] || bump "$ba"
+# the broker runs as that user (A-BROKER-UID step 3b): one started meanwhile by a request starts again with its entries
+if ((units_changed || code_changed)); then
+  systemctl try-restart paas-console-broker.service 2>/dev/null || true
+fi
+
+# what Bridge shows about the backups is root's record (the broker cannot read their credentials, R10-5)
+timeout 180 /usr/local/sbin/pctl backup facts >/dev/null 2>&1 || echo "[bootstrap] the backups' record was not written: pctl backup facts" >&2
 
 log "done: mode=$MODE docker=$(docker version -f '{{.Server.Version}}') changed=$CHANGED"

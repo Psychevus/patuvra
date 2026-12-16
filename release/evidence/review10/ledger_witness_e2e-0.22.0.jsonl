@@ -1,0 +1,8 @@
+{"check": "deleted", "ok": false, "decision": "run", "why": "first run", "expected": "skip", "witness": false}
+{"check": "rewritten", "ok": false, "decision": "run", "why": "its last run failed", "expected": "skip", "witness": false}
+{"check": "appended", "ok": false, "decision": "run", "why": "a person asked for it to run again", "expected": "skip", "witness": false}
+{"check": "cut_off", "ok": false, "decision": "run", "why": "first run", "expected": "hold", "witness": false}
+{"check": "agree", "ok": true, "decision": "run", "why": "its last run failed", "expected": "run", "witness": false}
+{"check": "broker_deleted", "ok": false, "decision": "run", "why": "first run", "expected": "skip", "witness": false}
+{"check": "broker_rewritten", "ok": false, "decision": "run", "why": "its last run failed", "expected": "skip", "witness": false}
+{"check": "source", "ok": false, "records": [], "me": 25795}

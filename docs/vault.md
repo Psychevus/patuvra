@@ -120,8 +120,13 @@ chat is refused.
   - the restore tool checks every file's size and SHA-256, and can run `restic check --read-data`.
 - **Authenticity.** age does not authenticate the sender. Anyone who knows the owner's public key can
   produce a valid age file. The manifest signature closes that gap. A volume counts only if its
-  ciphertext hash is listed in a signed manifest. `--signer SHA256:...` makes the restore refuse any
-  other signer. The index carries the manifest's SHA-256, and the restore compares it.
+  ciphertext hash is listed in a signed manifest. Every restore names the server's signer
+  (`--signer SHA256:...`) and refuses a manifest signed by any other key; an unsigned manifest is
+  refused whatever the flags. The index carries the manifest's SHA-256, and the restore compares it.
+- **Who holds the signing key.** `/etc/paas/keys/vault_sign` is root's: the push runs in root's unit,
+  and the console broker's unit hides the key (R10-8), so a broker taken over cannot sign a generation
+  of its own, although it can decrypt the bot token and post to the channel. Bridge shows the public
+  half. A process running as root can sign; see the threat model below.
 - **Idempotent and resumable:**
   - the state (`/var/lib/paas/vault/state.json`) is written after every volume;
   - a sequence number is reserved before each upload;
@@ -269,7 +274,8 @@ deleted automatically; remove old ones from `/root/paas-recovery` when you no lo
    pctl vault connect                   # token typed without echo; channel found automatically
    pctl vault connect --chat -100...    # only if it lists several channels: confirm one
    ```
-   The first copy starts by itself. Note the "manifest signer" fingerprint in `pctl vault status`.
+   The first copy starts by itself. Write down the "manifest signer" fingerprint (`pctl vault status`,
+   Bridge > Recovery; the recovery kit's `RECOVERY.md` records it too): every restore asks for it.
 6. **Pin the index** once: in the channel, pin the message that starts with "Vault index".
 7. **Prove it once** from your computer (below), then paste the proof line into Bridge.
 
@@ -293,6 +299,13 @@ restic -r restore/repo --password-file restore/kit/keys/restic.pass restore late
 `restore/kit/` contains the recovery kit: the restic password, the host's age identity and the
 backup configuration. Treat it like the kit you keep offline. `docs/runbooks/disaster-recovery.md`
 continues from there.
+
+`--signer` is required: the kit is what the next machine trusts, and the channel's members, Telegram
+and whoever holds the bot token can all post files encrypted to your public key. Without the
+fingerprint, `--any-signer` takes a manifest signed by any key (never an unsigned one) and prints that
+key before anything else: compare it with every record you have (Bridge, the kit, the package's
+`README.txt`) before you use what it rebuilds. `Restore-Vault.ps1` has the same pair, `-Signer` and
+`-AnySigner`.
 
 **If the bot, its token or the index is lost:**
 - *Token lost or leaked:* in @BotFather, `/revoke` gives a new token for the same bot. File ids stay
@@ -324,9 +337,10 @@ script.
 |---|---|
 | Telegram, or someone with access to the channel, reads it | Sees only age ciphertext with opaque names (`pv-g1-000012.age`): no hostnames, paths or sizes beyond the volume size. |
 | Someone records the channel today and later has a quantum computer | With `age1pq1` recipients: still cannot decrypt (ML-KEM-768). With classical recipients: could decrypt. |
-| Someone with the owner's public key posts forged volumes or manifests | Rejected: volumes must match a manifest signed by the vault key; `--signer` pins it. |
+| Someone with the owner's public key posts forged volumes or manifests | Rejected: volumes must match a manifest signed by the vault key, and every restore names that key (`--signer`); an unsigned manifest is refused whatever the flags. Up to e6f8a59 a restore without `--signer` took any signer or none (R10-8). |
 | The bot token leaks | The holder can post to the channel and delete the bot's own messages younger than 48 hours. Older copies survive. Revoke in @BotFather. |
-| The server is compromised | The attacker can stop pushes and delete the bot's fresh messages (48 hours), but cannot decrypt the vault or delete older generations. |
+| The console broker is taken over | It can decrypt the bot token, stop pushes, post to the channel and delete the bot's fresh messages (48 hours). It cannot decrypt the vault, delete older generations or sign a manifest: its unit hides the signing key (R10-8; up to e6f8a59 it could read it and hand the next machine a vault of its own, kit included: `tests/realistic/vault_plant_e2e.py`). |
+| Root on the server is compromised | As above, and it can sign: a generation written after the compromise is the attacker's. Restore one written before it: `--manifest-message ID` (fetch) or the older manifest files of an export (folder), whose generation and time the restore prints first. |
 | The owner's age key is lost | The vault cannot be opened, by anyone. Keep two recipients of the same mode (for example a laptop key and a paper key). |
 | Telegram deletes the channel or bans the bot | The copy is gone. That is why the vault is secondary, and why the mirror and the offline package exist. |
 

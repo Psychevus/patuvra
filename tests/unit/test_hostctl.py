@@ -40,7 +40,7 @@ class Allowed(unittest.TestCase):
              "--description=scheduled job shop/prod/report", "--property=After=docker.service",
              "--property=Requires=docker.service", "--property=RuntimeMaxSec=720", "--property=NoNewPrivileges=yes",
              "--property=ProtectHome=yes", "--property=PrivateTmp=yes", "--property=UMask=0077",
-             "--setenv=DOCKER_CONFIG=/etc/paas/docker", "--setenv=HOME=/var/lib/paas",
+             "--setenv=DOCKER_CONFIG=/etc/paas/docker", "--setenv=HOME=/var/lib/paas-home", "--setenv=PYTHONNOUSERSITE=1",
              PCTL, "jobs", "exec", "shop", "prod", "report", "--slot", "29447340", "--trigger", "manual:owner"],
             ["systemd-run", "--wait", "--pipe", "--quiet", "--collect", "--service-type=exec", "-p", "User=65534",
              "-p", "Group=65534", "-p", "NoNewPrivileges=yes", "-p", "PrivateNetwork=yes", "-p", "PrivateTmp=yes",
@@ -129,10 +129,14 @@ class Wire(unittest.TestCase):
 
         with mock.patch.object(h.subprocess, "run", side_effect=fake_run):
             threading.Thread(target=h.serve, kwargs={"path": path, "idle": 0}, daemon=True).start()
-            for _ in range(50):
-                if os.path.exists(path):
+            import socket
+            for _ in range(100):             # listening, not only bound (the path exists between bind and listen)
+                try:
+                    with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as probe:
+                        probe.connect(path)
                     break
-                time.sleep(0.05)
+                except OSError:
+                    time.sleep(0.05)
             r = h.call(["systemctl", "is-active", "paas-tunnel.service"], path=path, env={"TZ": "UTC"})
             self.assertEqual((r.returncode, r.stdout), (0, "active\n"))
             self.assertEqual(ran[-1][1], {"PATH": h.SAFE_PATH, "LANG": "C.UTF-8", "TZ": "UTC"})   # no caller env

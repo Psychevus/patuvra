@@ -18,6 +18,7 @@ import subprocess
 from pathlib import Path
 
 from words import actor_text, rollback_how, stage_text
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 STANDALONE_KEY = "/etc/paas/keys/state-signing"   # = standalone.SIGN_KEY
 
@@ -221,16 +222,26 @@ def slow_count(buckets: list, ms: float) -> int:
 def traffic(store: dict, routes: dict[str, set[str]], now_ts: float, minutes: int = 30) -> dict:
     """Requests per minute for each routed app environment over the last `minutes` complete minutes, from the
     per-minute store fold_requests keeps: the live picture in Bridge. `routes` maps "app/env" to its hosts.
-    Requests to hosts no route owns count as "other" so the total is everything the front door served."""
+    Requests to hosts no route owns count as "other" so the total is everything the front door served.
+
+    per_second is the last 60 seconds, the minute in progress included: what it has so far, plus the share of the
+    minute before that it does not cover yet. Up to 0.23 it was the last complete minute alone, so a visit showed
+    in Bridge only once its minute had ended, up to a minute later (release gate 0.23.0 r5: "the stream of the app
+    that just had visitors shows them" read 0/min right after 60 requests). The series stay complete minutes."""
     last = int(now_ts // 60) - 1
     first = last - max(1, minutes) + 1
+    into = min(1.0, max(0.0, (now_ts - (last + 1) * 60) / 60))    # how far into the minute in progress
     owner = {h: key for key, hosts in routes.items() for h in hosts}
     width = 3 + len(LAT_EDGES)
-    per = {key: {"req": [0] * (last - first + 1), "err": [0] * (last - first + 1), "acc": [0] * width}
+    per = {key: {"req": [0] * (last - first + 1), "err": [0] * (last - first + 1), "acc": [0] * width, "now": 0}
            for key in list(routes) + ["other"]}
     total = [0] * width
     for minute, row in store.get("m", {}).items():
         m = int(minute)
+        if m == last + 1:                                          # the minute in progress: counted for the rate
+            for k, v in row.items():
+                per[owner.get(k.split("|", 1)[0], "other")]["now"] += v[0]
+            continue
         if m < first or m > last:
             continue
         for k, v in row.items():
@@ -240,17 +251,21 @@ def traffic(store: dict, routes: dict[str, set[str]], now_ts: float, minutes: in
             for i, x in enumerate(v):
                 d["acc"][i] += x
                 total[i] += x
+    def last_60s(now: int, before: int) -> float:
+        return round((now + before * (1 - into)) / 60, 2)
+
     apps = []
     for key, d in per.items():
-        if key == "other" and not any(d["req"]):
+        if key == "other" and not any(d["req"]) and not d["now"]:
             continue
         app, _, env = key.partition("/")
         apps.append({"key": key, "app": app if key != "other" else None, "env": env or None,
-                     "requests": d["req"], "errors": d["err"], "per_second": round(d["req"][-1] / 60, 2),
+                     "requests": d["req"], "errors": d["err"], "per_second": last_60s(d["now"], d["req"][-1]),
                      "window": hist_summary(d["acc"])})
     series = [sum(a["requests"][i] for a in apps) for i in range(last - first + 1)]
+    now_all = sum(d["now"] for d in per.values())
     return {"minutes": last - first + 1, "until": (last + 1) * 60, "apps": apps,
-            "total": {"requests": series, "per_second": round(series[-1] / 60, 2), "window": hist_summary(total)}}
+            "total": {"requests": series, "per_second": last_60s(now_all, series[-1]), "window": hist_summary(total)}}
 
 
 def fold_journal(store: dict, tag: str, cursor: str | None, since: str, limit: int = 2_000_000) -> str | None:
@@ -301,7 +316,7 @@ def fold_files(store: dict, path: str, cursor: dict | None, since_ts: float, max
 
     def lines(fp: str, pos: int):
         nonlocal budget
-        with open(fp, "rb") as f:
+        with safefs.ropen(fp, "rb") as f:
             f.seek(pos)
             for raw in f:
                 if not raw.endswith(b"\n") or budget <= 0:
@@ -550,7 +565,14 @@ def doctor(st: dict, audit: dict, drift: dict, cap: dict, history: dict[str, lis
                                [{"text": "A trend is an extrapolation: a one-off import or log burst can look like growth",
                                  "confidence": conf}],
                                [act("pctl capacity")]))
-    if backup_age_h is None:
+    if backup_age_h is None and (backup or {}).get("configured") is False:
+        out.append(finding("medium", "Backups are not configured",
+                           ["no backup target (backup_env, /etc/paas/backup.env by default): the nightly backup "
+                            "skips itself until one is set"],
+                           actions=[act("connect Cloudflare R2 in Bridge > Integrations", "changes-state", "owner"),
+                                    act("write /etc/paas/backup.env (docs/runbooks/backup-restore.md), then "
+                                        "pctl backup run", "changes-state", "owner")]))
+    elif backup_age_h is None:
         out.append(finding("medium", "No successful backup recorded", ["no backup.succeeded event"],
                            actions=[act("pctl backup run", "changes-state")]))
     elif backup_age_h > 30:
@@ -668,15 +690,15 @@ def detect_framework(root: Path) -> dict:
     """Inspect a source tree and propose how to run it on the platform (deterministic)."""
     ev, pkg = [], {}
     if (root / "package.json").is_file():
-        pkg = json.loads((root / "package.json").read_text() or "{}")
+        pkg = json.loads(safefs.read_text(root / "package.json") or "{}")
     deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
-    pyproj = (root / "pyproject.toml").read_text() if (root / "pyproject.toml").is_file() else ""
-    reqs = (root / "requirements.txt").read_text() if (root / "requirements.txt").is_file() else ""
+    pyproj = safefs.read_text(root / "pyproject.toml") if (root / "pyproject.toml").is_file() else ""
+    reqs = safefs.read_text(root / "requirements.txt") if (root / "requirements.txt").is_file() else ""
     py = pyproj + "\n" + reqs
     cfg = next((root / n for n in ("next.config.js", "next.config.mjs", "next.config.ts") if (root / n).is_file()), None)
     if "next" in deps:
         ev.append(f"package.json depends on next {deps['next']}")
-        standalone = bool(cfg and re.search(r"output\s*:\s*['\"]standalone['\"]", cfg.read_text()))
+        standalone = bool(cfg and re.search(r"output\s*:\s*['\"]standalone['\"]", safefs.read_text(cfg)))
         ev.append(f"{cfg.name if cfg else 'next.config.*'}: output 'standalone' {'found' if standalone else 'MISSING'}")
         return {"framework": "nextjs", "port": 3000, "memory": "384m", "health_path": "/", "evidence": ev,
                 "warnings": [] if standalone else ["Add `output: 'standalone'` to next.config to get a small runtime image"]}
@@ -830,9 +852,21 @@ def stories(events: list[dict], limit: int = 12) -> list[dict]:
                                       "The container stopped or left its network; routing by name until it returns, "
                                       "so its old address can never reach another container."))
             continue
+        elif ev == "watchdog.revived" and e.get("tmpfs_lost"):
+            s = _story(e, "heal", "info", subj, f"Revived {subj}",
+                       "Its secret files were gone with the host's memory (a power loss or a boot that stopped early), "
+                       "so Docker could not start it; they were written again and the release started.")
         elif ev == "watchdog.revived":
             s = _story(e, "heal", "info", subj, f"Revived {subj}",
                        f"{e.get('had', '?')} running where {e.get('expected', '?')} should be; the missing ones were started again.")
+        elif ev == "routes.converged":
+            s = _story(e, "heal", "warn", "platform", "Put routes back on the active releases",
+                       "A route named another release than the one active (a recovery while the proxy was down, or a "
+                       "failed write); the routes were applied again: " + "; ".join(map(str, (e.get("changes") or [])[:3])))
+        elif ev == "boot.edge_failed":
+            s = _story(e, "heal", "bad", "platform", "The edge proxy did not start after a reboot",
+                       "The apps and data services were started anyway; boot runs again in a minute. "
+                       f"{str(e.get('error') or '')[:160]}".strip())
         elif ev == "watchdog.giveup":
             s = _story(e, "heal", "bad", subj, f"Stopped restarting {subj}",
                        f"{e.get('container', 'A container')} restarted {e.get('restarts', 'several')} times within the hour; "

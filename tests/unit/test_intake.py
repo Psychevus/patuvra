@@ -418,6 +418,63 @@ class TestHttp(Base):
         c.close()
         self.assertTrue(out.startswith(b"HTTP/1.0 401") or out.startswith(b"HTTP/1.1 401"), out[:80])
 
+    def raw(self, method, path, body, tok, *, send=None, pause=0.0):
+        """One request on a raw socket: the headers, then (after pause) the first `send` bytes of body (all of it by
+        default). Returns (status, answer) or the OSError the client met."""
+        c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        c.connect(self.sock_path)
+        try:
+            c.sendall(f"{method} {intake.PREFIX}{path} HTTP/1.1\r\nHost: intake\r\nConnection: close\r\n"
+                      f"Authorization: Bearer {tok}\r\nContent-Type: application/octet-stream\r\n"
+                      f"Content-Length: {len(body)}\r\n\r\n".encode())
+            time.sleep(pause)
+            c.sendall(body[:send] if send is not None else body)
+            if send is not None:
+                return None
+            out = b""
+            while chunk := c.recv(65536):
+                out += chunk
+        except OSError as e:
+            return e
+        finally:
+            c.close()
+        head, _, rest = out.partition(b"\r\n\r\n")
+        return int(head.split()[1]), json.loads(rest)
+
+    def test_a_part_at_the_wrong_offset_is_answered_with_where_to_carry_on(self):
+        # R11-41: the answer to a part sent at the wrong offset was lost to a broken pipe (the body went unread)
+        text, blobs = image()
+        code, s = self.req("POST", "/begin", json.dumps({"manifest": text}).encode(), tok=token())
+        d = s["missing"][0]
+        got = self.raw("PUT", f"/sessions/{s['session']}/blobs/{d}?offset=5", b"zz", token(), pause=0.3)
+        self.assertEqual(got[0] if isinstance(got, tuple) else got, 409)
+        self.assertEqual(got[1]["offset"], 0)
+
+    def test_an_upload_carries_on_after_a_dropped_connection(self):
+        # R11-41: a part cut off half-way leaves part of it on the server; the client sends it again from where it
+        # was and must be told where to carry on (409 + offset), not lose the answer to a reset
+        big = os.urandom(3 * 1024 * 1024)
+        text, blobs = image(layers=(big,))
+        code, s = self.req("POST", "/begin", json.dumps({"manifest": text}).encode(), tok=token())
+        d = blob(big)[0]
+        self.assertIn(d, s["missing"])
+        path = f"/sessions/{s['session']}/blobs/{d}"
+        self.raw("PUT", f"{path}?offset=0", big, token(), send=1024 * 1024)     # the connection drops
+        time.sleep(0.5)                                                         # the server writes what came
+        got = self.raw("PUT", f"{path}?offset=0", big, token())                # the client tries the part again
+        self.assertIsInstance(got, tuple, f"the client met {got!r} instead of an answer")
+        code, r = got
+        self.assertEqual(code, 409)
+        off = r["offset"]
+        self.assertTrue(0 < off <= 1024 * 1024, off)
+        self.assertEqual(self.raw("PUT", f"{path}?offset={off}", big[off:], token())[0], 200)
+        for other in s["missing"]:
+            if other != d:
+                self.assertEqual(self.raw("PUT", f"/sessions/{s['session']}/blobs/{other}?offset=0", blobs[other],
+                                          token())[0], 200)
+        code, out = self.req("POST", f"/sessions/{s['session']}/commit", b"{}", tok=token())
+        self.assertEqual((code, out.get("tree")), (200, TREE))
+
     def test_http_flow(self):
         self.assertEqual(self.req("GET", "/health")[0], 200)
         self.assertEqual(self.req("POST", "/begin", b"{}")[0], 401)

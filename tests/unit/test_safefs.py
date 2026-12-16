@@ -89,7 +89,8 @@ class Links(Base):
 
 
 class BuildTree(Base):
-    """The console broker may write /var/lib/paas-build; the build worker (root) writes there all the time."""
+    """Others write /var/lib/paas-build (the build VM's user; the console broker up to 0.23); the build worker (root)
+    writes there all the time."""
 
     def setUp(self):
         super().setUp()

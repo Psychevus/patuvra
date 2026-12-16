@@ -23,6 +23,7 @@ import shlex
 from pathlib import Path
 
 import yamlsub
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 LIMIT = 256 * 1024
 SOURCES = (("fly.toml", "fly", "Fly.io"), ("render.yaml", "render", "Render"), ("render.yml", "render", "Render"),
@@ -59,7 +60,7 @@ def _read(root: Path, rel: str) -> str | None:
         return None
     if p.stat().st_size > LIMIT:
         raise MigrateError(f"{rel}: larger than {LIMIT // 1024} KB")
-    return p.read_text(errors="replace")
+    return safefs.read_text(p, errors="replace")
 
 
 def argv(cmd) -> list[str] | None:

@@ -1,0 +1,18 @@
+test_root_home.py run on the R11-14 fix: verdict per test. The harness check (a planted home with no defence fires
+all four probes) passes, so the other results are not vacuous.
+
+test_every_curl_root_runs_reads_no_curlrc (test_root_home.Curl.test_every_curl_root_runs_reads_no_curlrc) ... ok
+test_no_root_unit_runs_a_tool_on_settings_the_broker_left (test_root_home.HostileHome.test_no_root_unit_runs_a_tool_on_settings_the_broker_left) ... ok
+test_planted_anyway_ufw_and_curl_still_read_nothing (test_root_home.HostileHome.test_planted_anyway_ufw_and_curl_still_read_nothing) ... ok
+test_the_harness_sees_a_planted_home (test_root_home.HostileHome.test_the_harness_sees_a_planted_home) ... ok
+test_settings_left_in_the_state_tree_are_reported (test_root_home.TheDoctor.test_settings_left_in_the_state_tree_are_reported) ... ok
+test_a_python_program_root_runs_loads_no_user_site (test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site) ... ok
+test_every_root_unit_with_a_home_has_roots_own (test_root_home.TheUnits.test_every_root_unit_with_a_home_has_roots_own) ... ok
+test_the_home_is_made_root_only_by_each_unit_and_by_bootstrap (test_root_home.TheUnits.test_the_home_is_made_root_only_by_each_unit_and_by_bootstrap) ... ok
+test_bridges_root_commands (test_root_home.TransientUnits.test_bridges_root_commands) ... ok
+test_host_control_refuses_the_old_home_and_any_other (test_root_home.TransientUnits.test_host_control_refuses_the_old_home_and_any_other) ... ok
+test_scheduled_jobs (test_root_home.TransientUnits.test_scheduled_jobs) ... ok
+
+
+Ran 11 tests in 2.063s
+OK

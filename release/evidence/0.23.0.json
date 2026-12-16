@@ -1,0 +1,1548 @@
+{
+ "version": "0.23.0",
+ "digest": "f0e71ec2b2822b3be1d36c5e096af6c32752658cf9c4379c058266e021f3a11c",
+ "host": {
+  "kernel": "6.8.0-155-generic",
+  "machine": "x86_64",
+  "cpus": 8,
+  "memory_mb": 11959,
+  "kvm": true
+ },
+ "sealed": "2026-12-16T17:10:50Z",
+ "suites": {
+  "acceptance-debian": {
+   "suite": "acceptance-debian",
+   "exit": 0,
+   "passed": 41,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-16T17:08:18Z"
+  },
+  "acceptance-ubuntu": {
+   "suite": "acceptance-ubuntu",
+   "exit": 0,
+   "passed": 41,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-16T16:09:55Z"
+  },
+  "faults-ubuntu": {
+   "suite": "faults-ubuntu",
+   "exit": 0,
+   "passed": 12,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-16T16:09:55Z"
+  },
+  "install-debian": {
+   "suite": "install-debian",
+   "exit": 0,
+   "passed": 85,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-16T17:08:18Z"
+  },
+  "install-ubuntu": {
+   "suite": "install-ubuntu",
+   "exit": 0,
+   "passed": 85,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-16T16:09:55Z"
+  },
+  "realistic-ubuntu": {
+   "suite": "realistic-ubuntu",
+   "exit": 0,
+   "passed": 16,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-16T16:09:55Z"
+  },
+  "reboot-ubuntu": {
+   "suite": "reboot-ubuntu",
+   "exit": 0,
+   "passed": 1,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-16T16:09:55Z"
+  },
+  "upgrade": {
+   "suite": "upgrade",
+   "exit": 0,
+   "passed": 9,
+   "failed": 0,
+   "failures": [],
+   "ok": true,
+   "ts": "2026-12-16T17:10:50Z"
+  }
+ },
+ "measurements": [
+  {
+   "label": "fresh install, one app, Bridge open, debian 12",
+   "state": "bridge-open",
+   "ts": "2026-12-16T16:14:29Z",
+   "method": "PSS, smaps_rollup; platform = every resident paas-* unit (from 0.23)",
+   "samples": 6,
+   "every_s": 10.0,
+   "host": {
+    "kernel": "6.1.0-58-amd64",
+    "memory_mb": 3915,
+    "cpus": 2,
+    "python": "3.11.2"
+   },
+   "components": {
+    "engine": {
+     "median_mb": 164.1,
+     "max_mb": 164.1
+    },
+    "proxy": {
+     "median_mb": 58.9,
+     "max_mb": 59.1
+    },
+    "platform": {
+     "median_mb": 131.8,
+     "max_mb": 133.3
+    }
+   },
+   "units": {
+    "paas-console": 11.0,
+    "paas-console-broker": 20.6,
+    "paas-docker-guard": 14.6,
+    "paas-edge-relay": 1.3,
+    "paas-hostctl": 14.3,
+    "paas-routes": 11.4
+   },
+   "bridge_mb": 45.9,
+   "containers": {
+    "paas-registry": 58.6
+   },
+   "legacy_platform": {
+    "median_mb": 102.8,
+    "units": [
+     "paas-routes",
+     "paas-intake",
+     "paas-edge-relay",
+     "paas-console",
+     "paas-console-broker",
+     "paas-tunnel",
+     "paas-ingress"
+    ]
+   },
+   "platform_total": {
+    "median_mb": 354.7,
+    "max_mb": 356.1
+   },
+   "without_engine": {
+    "median_mb": 190.8
+   },
+   "apps": {
+    "containers": 1,
+    "median_mb": 30.5
+   },
+   "timers_peak_mb": {
+    "paas-reconcile": {
+     "last_mb": 28.9,
+     "max_mb": 28.9,
+     "ts": "2026-12-16T16:13:28Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-watchdog": {
+     "last_mb": 31.5,
+     "max_mb": 31.7,
+     "ts": "2026-12-16T16:14:13Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-metrics": {
+     "last_mb": 33.3,
+     "max_mb": 35.2,
+     "ts": "2026-12-16T16:14:00Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-audit": null,
+    "paas-backup": null,
+    "paas-autodeploy": {
+     "last_mb": 15.0,
+     "max_mb": 15.1,
+     "ts": "2026-12-16T16:14:13Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-jobs": {
+     "last_mb": 13.7,
+     "max_mb": 13.9,
+     "ts": "2026-12-16T16:14:00Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-maintenance": null,
+    "paas-vault": null,
+    "paas-standby-ship": null,
+    "paas-standby-warm": null
+   },
+   "budget": {
+    "file": "/opt/platform/release/footprint-budget.json",
+    "state": "bridge-open",
+    "checks": [
+     {
+      "figure": "bridge",
+      "limit_mb": 60,
+      "measured_mb": 45.9,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-autodeploy",
+      "limit_mb": 64,
+      "measured_mb": 15.0,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-jobs",
+      "limit_mb": 64,
+      "measured_mb": 13.7,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-metrics",
+      "limit_mb": 64,
+      "measured_mb": 33.3,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-reconcile",
+      "limit_mb": 64,
+      "measured_mb": 28.9,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-watchdog",
+      "limit_mb": 64,
+      "measured_mb": 31.5,
+      "ok": true
+     }
+    ],
+    "ok": true,
+    "over": [],
+    "unmeasured": []
+   }
+  },
+  {
+   "label": "fresh install, one app, Bridge open, ubuntu 24.04",
+   "state": "bridge-open",
+   "ts": "2026-12-16T15:09:14Z",
+   "method": "PSS, smaps_rollup; platform = every resident paas-* unit (from 0.23)",
+   "samples": 6,
+   "every_s": 10.0,
+   "host": {
+    "kernel": "6.8.0-147-generic",
+    "memory_mb": 3915,
+    "cpus": 2,
+    "python": "3.12.3"
+   },
+   "components": {
+    "engine": {
+     "median_mb": 149.2,
+     "max_mb": 149.7
+    },
+    "proxy": {
+     "median_mb": 52.6,
+     "max_mb": 52.7
+    },
+    "platform": {
+     "median_mb": 123.7,
+     "max_mb": 123.7
+    }
+   },
+   "units": {
+    "paas-console": 11.1,
+    "paas-console-broker": 19.2,
+    "paas-docker-guard": 14.8,
+    "paas-edge-relay": 1.3,
+    "paas-hostctl": 14.4,
+    "paas-routes": 9.7
+   },
+   "bridge_mb": 44.7,
+   "containers": {
+    "paas-registry": 53.3
+   },
+   "legacy_platform": {
+    "median_mb": 94.5,
+    "units": [
+     "paas-routes",
+     "paas-intake",
+     "paas-edge-relay",
+     "paas-console",
+     "paas-console-broker",
+     "paas-tunnel",
+     "paas-ingress"
+    ]
+   },
+   "platform_total": {
+    "median_mb": 325.5,
+    "max_mb": 325.9
+   },
+   "without_engine": {
+    "median_mb": 176.2
+   },
+   "apps": {
+    "containers": 1,
+    "median_mb": 27.3
+   },
+   "timers_peak_mb": {
+    "paas-reconcile": {
+     "last_mb": 23.6,
+     "max_mb": 23.6,
+     "ts": "2026-12-16T15:08:15Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-watchdog": {
+     "last_mb": 24.0,
+     "max_mb": 24.2,
+     "ts": "2026-12-16T15:09:07Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-metrics": {
+     "last_mb": 24.7,
+     "max_mb": 28.4,
+     "ts": "2026-12-16T15:09:01Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-audit": null,
+    "paas-backup": null,
+    "paas-autodeploy": {
+     "last_mb": 15.2,
+     "max_mb": 15.2,
+     "ts": "2026-12-16T15:09:08Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-jobs": {
+     "last_mb": 13.7,
+     "max_mb": 13.7,
+     "ts": "2026-12-16T15:09:00Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-maintenance": null,
+    "paas-vault": null,
+    "paas-standby-ship": null,
+    "paas-standby-warm": null
+   },
+   "budget": {
+    "file": "/opt/platform/release/footprint-budget.json",
+    "state": "bridge-open",
+    "checks": [
+     {
+      "figure": "bridge",
+      "limit_mb": 60,
+      "measured_mb": 44.7,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-autodeploy",
+      "limit_mb": 64,
+      "measured_mb": 15.2,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-jobs",
+      "limit_mb": 64,
+      "measured_mb": 13.7,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-metrics",
+      "limit_mb": 64,
+      "measured_mb": 24.7,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-reconcile",
+      "limit_mb": 64,
+      "measured_mb": 23.6,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-watchdog",
+      "limit_mb": 64,
+      "measured_mb": 24.0,
+      "ok": true
+     }
+    ],
+    "ok": true,
+    "over": [],
+    "unmeasured": []
+   }
+  },
+  {
+   "label": "fresh install, one app, at rest, debian 12",
+   "state": "at-rest",
+   "ts": "2026-12-16T16:13:30Z",
+   "method": "PSS, smaps_rollup; platform = every resident paas-* unit (from 0.23)",
+   "samples": 6,
+   "every_s": 10.0,
+   "host": {
+    "kernel": "6.1.0-58-amd64",
+    "memory_mb": 3915,
+    "cpus": 2,
+    "python": "3.11.2"
+   },
+   "components": {
+    "engine": {
+     "median_mb": 161.2,
+     "max_mb": 162.6
+    },
+    "proxy": {
+     "median_mb": 58.8,
+     "max_mb": 59.2
+    },
+    "platform": {
+     "median_mb": 87.2,
+     "max_mb": 87.2
+    }
+   },
+   "units": {
+    "paas-docker-guard": 15.4,
+    "paas-edge-relay": 1.4,
+    "paas-routes": 11.9
+   },
+   "bridge_mb": 0,
+   "containers": {
+    "paas-registry": 58.5
+   },
+   "legacy_platform": {
+    "median_mb": 71.8,
+    "units": [
+     "paas-routes",
+     "paas-intake",
+     "paas-edge-relay",
+     "paas-console",
+     "paas-console-broker",
+     "paas-tunnel",
+     "paas-ingress"
+    ]
+   },
+   "platform_total": {
+    "median_mb": 307.4,
+    "max_mb": 308.6
+   },
+   "without_engine": {
+    "median_mb": 146.0
+   },
+   "apps": {
+    "containers": 1,
+    "median_mb": 30.8
+   },
+   "timers_peak_mb": {
+    "paas-reconcile": {
+     "last_mb": 28.9,
+     "max_mb": 28.9,
+     "ts": "2026-12-16T16:13:28Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-watchdog": {
+     "last_mb": 31.7,
+     "max_mb": 31.7,
+     "ts": "2026-12-16T16:13:08Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-metrics": {
+     "last_mb": 35.2,
+     "max_mb": 35.2,
+     "ts": "2026-12-16T16:13:05Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-audit": null,
+    "paas-backup": null,
+    "paas-autodeploy": {
+     "last_mb": 15.1,
+     "max_mb": 15.1,
+     "ts": "2026-12-16T16:13:08Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-jobs": {
+     "last_mb": 13.9,
+     "max_mb": 13.9,
+     "ts": "2026-12-16T16:13:01Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-maintenance": null,
+    "paas-vault": null,
+    "paas-standby-ship": null,
+    "paas-standby-warm": null
+   },
+   "budget": {
+    "file": "/opt/platform/release/footprint-budget.json",
+    "state": "at-rest",
+    "checks": [
+     {
+      "figure": "platform",
+      "limit_mb": 100,
+      "measured_mb": 87.2,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-autodeploy",
+      "limit_mb": 64,
+      "measured_mb": 15.1,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-jobs",
+      "limit_mb": 64,
+      "measured_mb": 13.9,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-metrics",
+      "limit_mb": 64,
+      "measured_mb": 35.2,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-reconcile",
+      "limit_mb": 64,
+      "measured_mb": 28.9,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-watchdog",
+      "limit_mb": 64,
+      "measured_mb": 31.7,
+      "ok": true
+     },
+     {
+      "figure": "unit:paas-docker-guard",
+      "limit_mb": 30,
+      "measured_mb": 15.4,
+      "ok": true
+     },
+     {
+      "figure": "unit:paas-routes",
+      "limit_mb": 25,
+      "measured_mb": 11.9,
+      "ok": true
+     },
+     {
+      "figure": "without_engine",
+      "limit_mb": 165,
+      "measured_mb": 146.0,
+      "ok": true
+     }
+    ],
+    "ok": true,
+    "over": [],
+    "unmeasured": []
+   }
+  },
+  {
+   "label": "fresh install, one app, at rest, ubuntu 24.04",
+   "state": "at-rest",
+   "ts": "2026-12-16T15:08:15Z",
+   "method": "PSS, smaps_rollup; platform = every resident paas-* unit (from 0.23)",
+   "samples": 6,
+   "every_s": 10.0,
+   "host": {
+    "kernel": "6.8.0-147-generic",
+    "memory_mb": 3915,
+    "cpus": 2,
+    "python": "3.12.3"
+   },
+   "components": {
+    "engine": {
+     "median_mb": 149.2,
+     "max_mb": 150.0
+    },
+    "proxy": {
+     "median_mb": 52.4,
+     "max_mb": 52.5
+    },
+    "platform": {
+     "median_mb": 80.2,
+     "max_mb": 80.3
+    }
+   },
+   "units": {
+    "paas-docker-guard": 15.5,
+    "paas-edge-relay": 1.3,
+    "paas-routes": 10.2
+   },
+   "bridge_mb": 0,
+   "containers": {
+    "paas-registry": 53.2
+   },
+   "legacy_platform": {
+    "median_mb": 64.7,
+    "units": [
+     "paas-routes",
+     "paas-intake",
+     "paas-edge-relay",
+     "paas-console",
+     "paas-console-broker",
+     "paas-tunnel",
+     "paas-ingress"
+    ]
+   },
+   "platform_total": {
+    "median_mb": 281.8,
+    "max_mb": 282.4
+   },
+   "without_engine": {
+    "median_mb": 132.5
+   },
+   "apps": {
+    "containers": 1,
+    "median_mb": 27.2
+   },
+   "timers_peak_mb": {
+    "paas-reconcile": {
+     "last_mb": 23.4,
+     "max_mb": 23.4,
+     "ts": "2026-12-16T15:07:11Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-watchdog": {
+     "last_mb": 24.2,
+     "max_mb": 24.2,
+     "ts": "2026-12-16T15:08:03Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-metrics": {
+     "last_mb": 28.4,
+     "max_mb": 28.4,
+     "ts": "2026-12-16T15:08:05Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-audit": null,
+    "paas-backup": null,
+    "paas-autodeploy": {
+     "last_mb": 15.1,
+     "max_mb": 15.1,
+     "ts": "2026-12-16T15:08:02Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-jobs": {
+     "last_mb": 13.5,
+     "max_mb": 13.5,
+     "ts": "2026-12-16T15:08:00Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-maintenance": null,
+    "paas-vault": null,
+    "paas-standby-ship": null,
+    "paas-standby-warm": null
+   },
+   "budget": {
+    "file": "/opt/platform/release/footprint-budget.json",
+    "state": "at-rest",
+    "checks": [
+     {
+      "figure": "platform",
+      "limit_mb": 100,
+      "measured_mb": 80.2,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-autodeploy",
+      "limit_mb": 64,
+      "measured_mb": 15.1,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-jobs",
+      "limit_mb": 64,
+      "measured_mb": 13.5,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-metrics",
+      "limit_mb": 64,
+      "measured_mb": 28.4,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-reconcile",
+      "limit_mb": 64,
+      "measured_mb": 23.4,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-watchdog",
+      "limit_mb": 64,
+      "measured_mb": 24.2,
+      "ok": true
+     },
+     {
+      "figure": "unit:paas-docker-guard",
+      "limit_mb": 30,
+      "measured_mb": 15.5,
+      "ok": true
+     },
+     {
+      "figure": "unit:paas-routes",
+      "limit_mb": 25,
+      "measured_mb": 10.2,
+      "ok": true
+     },
+     {
+      "figure": "without_engine",
+      "limit_mb": 165,
+      "measured_mb": 132.5,
+      "ok": true
+     }
+    ],
+    "ok": true,
+    "over": [],
+    "unmeasured": []
+   }
+  },
+  {
+   "label": "debian 12",
+   "ts": "2026-12-16T16:14:29Z",
+   "tool": "tools/bench/startup.py",
+   "host": {
+    "python": "3.11.2",
+    "kernel": "6.1.0-58-amd64",
+    "cpus": 2
+   },
+   "runs": 5,
+   "trees": [
+    {
+     "tree": "/opt/platform",
+     "links": {
+      "pctl": "entry.py",
+      "paas-console-front": "entry.py",
+      "paas-routewatch": "entry.py",
+      "paas-intake": "entry.py",
+      "paas-metrics-export": "entry.py"
+     },
+     "commit": null,
+     "uncommitted_changes": false,
+     "pctl": {
+      "version": {
+       "rc": [
+        0
+       ],
+       "peak_rss_mb": 23.2,
+       "cpu_s": 0.051,
+       "wall_s": 0.051
+      },
+      "--help": {
+       "rc": [
+        0
+       ],
+       "peak_rss_mb": 22.7,
+       "cpu_s": 0.051,
+       "wall_s": 0.051
+      }
+     },
+     "resident": {
+      "get_status": 200,
+      "docker-guard": {
+       "rss_mb": 23.5,
+       "pss_mb": 13.8,
+       "anonymous_mb": 13.0
+      },
+      "hostctl": {
+       "rss_mb": 23.4,
+       "pss_mb": 13.8,
+       "anonymous_mb": 13.1
+      },
+      "broker": {
+       "rss_mb": 25.9,
+       "pss_mb": 15.9,
+       "anonymous_mb": 15.1
+      },
+      "front": {
+       "rss_mb": 20.1,
+       "pss_mb": 10.9,
+       "anonymous_mb": 10.3
+      },
+      "bridge_pss_mb": 26.8,
+      "helpers_pss_mb": 27.6
+     }
+    }
+   ]
+  },
+  {
+   "label": "ubuntu 24.04",
+   "ts": "2026-12-16T15:09:14Z",
+   "tool": "tools/bench/startup.py",
+   "host": {
+    "python": "3.12.3",
+    "kernel": "6.8.0-147-generic",
+    "cpus": 2
+   },
+   "runs": 5,
+   "trees": [
+    {
+     "tree": "/opt/platform",
+     "links": {
+      "pctl": "entry.py",
+      "paas-console-front": "entry.py",
+      "paas-routewatch": "entry.py",
+      "paas-intake": "entry.py",
+      "paas-metrics-export": "entry.py"
+     },
+     "commit": null,
+     "uncommitted_changes": false,
+     "pctl": {
+      "version": {
+       "rc": [
+        0
+       ],
+       "peak_rss_mb": 24.8,
+       "cpu_s": 0.058,
+       "wall_s": 0.059
+      },
+      "--help": {
+       "rc": [
+        0
+       ],
+       "peak_rss_mb": 24.3,
+       "cpu_s": 0.057,
+       "wall_s": 0.058
+      }
+     },
+     "resident": {
+      "get_status": 200,
+      "docker-guard": {
+       "rss_mb": 24.6,
+       "pss_mb": 13.8,
+       "anonymous_mb": 13.1
+      },
+      "hostctl": {
+       "rss_mb": 24.7,
+       "pss_mb": 13.9,
+       "anonymous_mb": 13.1
+      },
+      "broker": {
+       "rss_mb": 28.4,
+       "pss_mb": 16.6,
+       "anonymous_mb": 15.6
+      },
+      "front": {
+       "rss_mb": 21.3,
+       "pss_mb": 11.0,
+       "anonymous_mb": 10.3
+      },
+      "bridge_pss_mb": 27.6,
+      "helpers_pss_mb": 27.7
+     }
+    }
+   ]
+  }
+ ],
+ "realistic": {
+  "host-debian": [
+   {
+    "test": "apex_boundary_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 5,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 7.3,
+    "ts": "2026-12-16T16:34:02Z"
+   },
+   {
+    "test": "applied_floor_probe.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 1,
+    "checks": 1,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.1,
+    "ts": "2026-12-16T16:34:02Z"
+   },
+   {
+    "test": "audit_journal_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 7,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 4.9,
+    "ts": "2026-12-16T16:34:07Z"
+   },
+   {
+    "test": "backup_manifest_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 7,
+    "checks": 5,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 30.3,
+    "ts": "2026-12-16T16:34:37Z"
+   },
+   {
+    "test": "backup_plant_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 6,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 28.2,
+    "ts": "2026-12-16T16:35:05Z"
+   },
+   {
+    "test": "broker_tamper_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 4,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 4.3,
+    "ts": "2026-12-16T16:35:09Z"
+   },
+   {
+    "test": "broker_user_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 12,
+    "checks": 8,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 6.4,
+    "ts": "2026-12-16T16:35:16Z"
+   },
+   {
+    "test": "build_tree_links_probe.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 1,
+    "checks": 1,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.0,
+    "ts": "2026-12-16T16:35:16Z"
+   },
+   {
+    "test": "canary_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 9,
+    "checks": 9,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 12.6,
+    "ts": "2026-12-16T16:35:29Z"
+   },
+   {
+    "test": "clone_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 7,
+    "checks": 6,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 8.7,
+    "ts": "2026-12-16T16:35:37Z"
+   },
+   {
+    "test": "binding_owner_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 6,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 4.0,
+    "ts": "2026-12-16T16:35:41Z"
+   },
+   {
+    "test": "docker_guard_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 32,
+    "checks": 32,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 8.4,
+    "ts": "2026-12-16T16:35:50Z"
+   },
+   {
+    "test": "edge_log_mode_probe.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 4,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.8,
+    "ts": "2026-12-16T16:35:51Z"
+   },
+   {
+    "test": "export_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 6,
+    "checks": 6,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 17.1,
+    "ts": "2026-12-16T16:36:08Z"
+   },
+   {
+    "test": "git_trust_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 5,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.3,
+    "ts": "2026-12-16T16:36:08Z"
+   },
+   {
+    "test": "jobs_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 13,
+    "checks": 12,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 40.4,
+    "ts": "2026-12-16T16:36:49Z"
+   },
+   {
+    "test": "ledger_witness_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 9,
+    "checks": 8,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 8.8,
+    "ts": "2026-12-16T16:36:58Z"
+   },
+   {
+    "test": "parse_swap_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 1,
+    "checks": 1,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 1.3,
+    "ts": "2026-12-16T16:36:59Z"
+   },
+   {
+    "test": "pitr_base_busy_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 3,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 54.7,
+    "ts": "2026-12-16T16:37:54Z"
+   },
+   {
+    "test": "pitr_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 12,
+    "checks": 11,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 44.3,
+    "ts": "2026-12-16T16:38:38Z"
+   },
+   {
+    "test": "pq_tls_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 3,
+    "checks": 0,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 98.1,
+    "ts": "2026-12-16T16:40:16Z"
+   },
+   {
+    "test": "registry_fence_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 13,
+    "checks": 9,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 14.6,
+    "ts": "2026-12-16T16:40:31Z"
+   },
+   {
+    "test": "replicas_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 8,
+    "checks": 7,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 25.4,
+    "ts": "2026-12-16T16:40:56Z"
+   },
+   {
+    "test": "vault_plant_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 8,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 17.1,
+    "ts": "2026-12-16T16:41:13Z"
+   },
+   {
+    "test": "vault_ps1_signer.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 5,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 6.8,
+    "ts": "2026-12-16T16:41:20Z"
+   }
+  ],
+  "host-ubuntu": [
+   {
+    "test": "apex_boundary_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 5,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 5.9,
+    "ts": "2026-12-16T15:18:23Z"
+   },
+   {
+    "test": "applied_floor_probe.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 1,
+    "checks": 1,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.1,
+    "ts": "2026-12-16T15:18:23Z"
+   },
+   {
+    "test": "audit_journal_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 7,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 4.9,
+    "ts": "2026-12-16T15:18:28Z"
+   },
+   {
+    "test": "backup_manifest_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 7,
+    "checks": 5,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 30.4,
+    "ts": "2026-12-16T15:18:59Z"
+   },
+   {
+    "test": "backup_plant_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 6,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 27.2,
+    "ts": "2026-12-16T15:19:26Z"
+   },
+   {
+    "test": "broker_tamper_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 4,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 3.4,
+    "ts": "2026-12-16T15:19:29Z"
+   },
+   {
+    "test": "broker_user_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 12,
+    "checks": 8,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 6.4,
+    "ts": "2026-12-16T15:19:36Z"
+   },
+   {
+    "test": "build_tree_links_probe.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 1,
+    "checks": 1,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.0,
+    "ts": "2026-12-16T15:19:36Z"
+   },
+   {
+    "test": "canary_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 9,
+    "checks": 9,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 12.0,
+    "ts": "2026-12-16T15:19:48Z"
+   },
+   {
+    "test": "clone_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 7,
+    "checks": 6,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 8.9,
+    "ts": "2026-12-16T15:19:57Z"
+   },
+   {
+    "test": "binding_owner_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 6,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 4.5,
+    "ts": "2026-12-16T15:20:01Z"
+   },
+   {
+    "test": "docker_guard_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 32,
+    "checks": 32,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 6.8,
+    "ts": "2026-12-16T15:20:08Z"
+   },
+   {
+    "test": "edge_log_mode_probe.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 4,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.6,
+    "ts": "2026-12-16T15:20:09Z"
+   },
+   {
+    "test": "export_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 6,
+    "checks": 6,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 17.1,
+    "ts": "2026-12-16T15:20:26Z"
+   },
+   {
+    "test": "git_trust_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 5,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.4,
+    "ts": "2026-12-16T15:20:26Z"
+   },
+   {
+    "test": "jobs_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 13,
+    "checks": 12,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 37.0,
+    "ts": "2026-12-16T15:21:03Z"
+   },
+   {
+    "test": "ledger_witness_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 9,
+    "checks": 8,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 8.8,
+    "ts": "2026-12-16T15:21:12Z"
+   },
+   {
+    "test": "parse_swap_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 1,
+    "checks": 1,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 1.3,
+    "ts": "2026-12-16T15:21:14Z"
+   },
+   {
+    "test": "pitr_base_busy_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 3,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 55.4,
+    "ts": "2026-12-16T15:22:09Z"
+   },
+   {
+    "test": "pitr_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 12,
+    "checks": 11,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 44.6,
+    "ts": "2026-12-16T15:22:54Z"
+   },
+   {
+    "test": "pq_tls_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 3,
+    "checks": 0,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 36.9,
+    "ts": "2026-12-16T15:23:31Z"
+   },
+   {
+    "test": "registry_fence_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 13,
+    "checks": 9,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 13.2,
+    "ts": "2026-12-16T15:23:44Z"
+   },
+   {
+    "test": "replicas_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 8,
+    "checks": 7,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 22.6,
+    "ts": "2026-12-16T15:24:07Z"
+   },
+   {
+    "test": "vault_plant_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 8,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 16.9,
+    "ts": "2026-12-16T15:24:23Z"
+   },
+   {
+    "test": "vault_ps1_signer.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 5,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 7.0,
+    "ts": "2026-12-16T15:24:30Z"
+   }
+  ],
+  "poc-ubuntu": [
+   {
+    "test": "switch_test.py",
+    "where": "poc",
+    "ok": true,
+    "rc": 0,
+    "lines": 1,
+    "checks": 1,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 88.7,
+    "ts": "2026-12-16T16:04:52Z"
+   },
+   {
+    "test": "timers_live.sh",
+    "where": "poc",
+    "ok": true,
+    "rc": 0,
+    "lines": 5,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 189.4,
+    "ts": "2026-12-16T16:08:02Z"
+   },
+   {
+    "test": "vault.sh",
+    "where": "poc",
+    "ok": true,
+    "rc": 0,
+    "lines": 22,
+    "checks": 12,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 82.4,
+    "ts": "2026-12-16T16:09:25Z"
+   },
+   {
+    "test": "private_access.sh",
+    "where": "poc",
+    "ok": true,
+    "rc": 0,
+    "lines": 19,
+    "checks": 9,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 30.0,
+    "ts": "2026-12-16T16:09:55Z"
+   }
+  ]
+ }
+}

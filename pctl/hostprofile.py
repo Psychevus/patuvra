@@ -23,6 +23,7 @@ import statistics
 import tempfile
 import threading
 import time
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 PAGE = 4096
 
@@ -36,7 +37,7 @@ def _pct(vals: list[float], p: float) -> float:
 
 
 def _cpu_times() -> tuple[int, int]:
-    with open("/proc/stat") as f:
+    with safefs.ropen("/proc/stat") as f:
         x = [int(v) for v in f.readline().split()[1:9]]
     return sum(x), x[7]
 
@@ -160,7 +161,7 @@ def backing_disk(directory: str) -> str | None:
 def facts(directory: str = "/var/lib/paas") -> dict:
     def read(p, default=""):
         try:
-            with open(p) as f:
+            with safefs.ropen(p) as f:
                 return f.read().strip()
         except OSError:
             return default

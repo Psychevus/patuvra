@@ -1,0 +1,9 @@
+# sudo python3 tests/realistic/vault_ps1_signer.py <tree> <age v1.4.0>, PowerShell 7.7.1 on Linux (sandbox), 2026-12-15T11:05:27Z; not Windows PowerShell 5.1
+## 0.22.0 tree (git archive 7b8d70a)
+{"run": "-Signer <server's>", "rc": 0, "kit": "the server's", "said": "skipping manifest pv-g9999999-manifest-00001.age: manifest signed by nobody, expected SHA256:fGEetvFvBsWVchaj3IkxFd2wxO87cilURmXTalgjQ8w"}
+{"run": "neither flag", "rc": 0, "kit": "the forger's", "said": ""}
+{"run": "-AnySigner", "rc": 1, "kit": "none", "said": ""}
+## fixed tree
+{"run": "-Signer <server's>", "rc": 0, "kit": "the server's", "said": "manifest signed by SHA256:8VtPBAtl883xC8ikyswS7cWh3kRWHzAIhZ1FBxtCH6M"}
+{"run": "neither flag", "rc": 1, "kit": "none", "said": "ERROR: pass -Signer SHA256:... (the manifest signer in README.txt, Bridge > Recovery or your recovery kit), or -AnySigner to see which key signed"}
+{"run": "-AnySigner", "rc": 0, "kit": "the server's", "said": "WARNING: --any-signer: this manifest is signed by SHA256:8VtPBAtl883xC8ikyswS7cWh3kRWHzAIhZ1FBxtCH6M, which nothing here checked. Compare it with the manifest signer you wrote down, Bridge > Recovery "}

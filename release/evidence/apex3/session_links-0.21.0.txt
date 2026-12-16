@@ -1,0 +1,28 @@
+tests/unit/test_session_links.py run on 0.21.0 (R11-9; the live server runs 0.21.0). The test file copied into a checkout of 0.21.0
+and run there with python3 -m unittest tests.unit.test_session_links, as root. Generated 2026-12-15T19:09:40Z in the
+development sandbox. What fails: root's mint_token and revoke_tokens follow the link (no error is raised: the session
+file is written in the link's target, whose mode becomes 0700).
+
+FF.
+======================================================================
+FAIL: test_minting_a_session_does_not_chmod_what_the_link_points_at (tests.unit.test_session_links.ALinkInTheRunTree.test_minting_a_session_does_not_chmod_what_the_link_points_at)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_session_links.py", line 43, in test_minting_a_session_does_not_chmod_what_the_link_points_at
+    with self.assertRaises(OSError):
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^
+AssertionError: OSError not raised
+
+======================================================================
+FAIL: test_revoking_does_not_write_through_it (tests.unit.test_session_links.ALinkInTheRunTree.test_revoking_does_not_write_through_it)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_session_links.py", line 51, in test_revoking_does_not_write_through_it
+    with self.assertRaises(OSError):
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^
+AssertionError: OSError not raised
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.008s
+
+FAILED (failures=2)

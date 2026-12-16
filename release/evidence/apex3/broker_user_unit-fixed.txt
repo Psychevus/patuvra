@@ -1,0 +1,48 @@
+test_a_peer_not_allowed_is_refused_before_its_request (test_broker_user.HostControl.test_a_peer_not_allowed_is_refused_before_its_request) ... ok
+test_another_user_reaches_it_only_when_it_is_the_brokers (test_broker_user.HostControl.test_another_user_reaches_it_only_when_it_is_the_brokers) ... hostctl: 
+hostctl: refused a peer with uid 65533
+ok
+test_logs_leave_root_redacted (test_broker_user.HostControl.test_logs_leave_root_redacted) ... hostctl: 
+ok
+test_only_an_apps_container_logs_in_one_shape (test_broker_user.HostControl.test_only_an_apps_container_logs_in_one_shape) ... ok
+test_pctl_hostctl_serve_hands_it_roots_redaction (test_broker_user.HostControl.test_pctl_hostctl_serve_hands_it_roots_redaction) ... ok
+test_the_brokers_uid_is_a_peer_and_no_other (test_broker_user.HostControl.test_the_brokers_uid_is_a_peer_and_no_other) ... ok
+test_without_redaction_no_logs_and_a_failing_one_shows_none (test_broker_user.HostControl.test_without_redaction_no_logs_and_a_failing_one_shows_none) ... hostctl: 
+hostctl: refused journalctl --no-pager -o short-iso -n 50 CONTAINER_TAG=paas/shop/production/web: journalctl: this helper has no redaction, so it shows no logs
+hostctl: 
+hostctl: no logs for shop/production: redaction failed (OSError)
+ok
+test_only_root_asks_ss_for_processes (test_broker_user.Ingress.test_only_root_asks_ss_for_processes) ... ok
+test_the_broker_reads_the_sign_in_host_itself (test_broker_user.Ingress.test_the_broker_reads_the_sign_in_host_itself) ... ok
+test_the_ingress_is_known_by_its_user_where_its_process_is_not_visible (test_broker_user.Ingress.test_the_ingress_is_known_by_its_user_where_its_process_is_not_visible) ... ok
+test_a_refusal_is_said_not_shown_as_no_logs (test_broker_user.Logs.test_a_refusal_is_said_not_shown_as_no_logs) ... ok
+test_in_the_broker_logs_come_from_host_control_and_no_secret_file_is_read (test_broker_user.Logs.test_in_the_broker_logs_come_from_host_control_and_no_secret_file_is_read) ... ok
+test_load_redactions_reads_nothing_in_the_broker (test_broker_user.Logs.test_load_redactions_reads_nothing_in_the_broker) ... ok
+test_mcp_logs_go_the_same_way (test_broker_user.Logs.test_mcp_logs_go_the_same_way) ... ok
+test_roots_redactor_takes_the_running_values_out (test_broker_user.Logs.test_roots_redactor_takes_the_running_values_out) ... ok
+test_the_broker_shows_roots_copy_of_the_add_ons_status (test_broker_user.Offsite.test_the_broker_shows_roots_copy_of_the_add_ons_status) ... ok
+test_the_broker_reads_drift_it_does_not_compute_it (test_broker_user.Parser.test_the_broker_reads_drift_it_does_not_compute_it) ... ok
+test_the_broker_renders_as_nobody_in_pid1s_unit_never_as_its_own_user (test_broker_user.Parser.test_the_broker_renders_as_nobody_in_pid1s_unit_never_as_its_own_user) ... ok
+test_the_broker_reads_the_proxys_log_directory (test_broker_user.ProxyLog.test_the_broker_reads_the_proxys_log_directory) ... ok
+test_the_proxy_makes_its_log_0640 (test_broker_user.ProxyLog.test_the_proxy_makes_its_log_0640) ... ok
+test_the_brokers_user_runs_the_broker_and_nothing_else (test_broker_user.Roles.test_the_brokers_user_runs_the_broker_and_nothing_else) ... ok
+test_the_cli_lets_it_through (test_broker_user.Roles.test_the_cli_lets_it_through) ... ok
+test_metrics_collect_writes_the_record (test_broker_user.RootsRecords.test_metrics_collect_writes_the_record) ... ok
+test_root_still_measures_itself (test_broker_user.RootsRecords.test_root_still_measures_itself) ... ok
+test_the_posture_counts_come_from_root_in_the_broker (test_broker_user.RootsRecords.test_the_posture_counts_come_from_root_in_the_broker) ... ok
+test_without_a_fresh_record_the_broker_says_so (test_broker_user.RootsRecords.test_without_a_fresh_record_the_broker_says_so) ... ok
+test_a_link_at_the_record_is_not_followed (test_broker_user.TheDoctor.test_a_link_at_the_record_is_not_followed) ... ok
+test_an_entry_that_must_not_be_there_is_high_a_missing_one_medium (test_broker_user.TheDoctor.test_an_entry_that_must_not_be_there_is_high_a_missing_one_medium) ... ok
+test_an_old_or_missing_record_claims_nothing (test_broker_user.TheDoctor.test_an_old_or_missing_record_claims_nothing) ... ok
+test_metrics_records_it_as_root_and_the_doctor_reads_it (test_broker_user.TheDoctor.test_metrics_records_it_as_root_and_the_doctor_reads_it) ... ok
+test_no_user_is_high_nothing_found_is_nothing (test_broker_user.TheDoctor.test_no_user_is_high_nothing_found_is_nothing) ... ok
+test_root_records_what_check_finds_at_most_hourly (test_broker_user.TheDoctor.test_root_records_what_check_finds_at_most_hourly) ... ok
+test_bootstrap_makes_changed_sockets_again_and_starts_the_broker_after_its_access (test_broker_user.TheUnits.test_bootstrap_makes_changed_sockets_again_and_starts_the_broker_after_its_access) ... ok
+test_its_sockets_to_docker_and_systemd_open_for_its_group_only (test_broker_user.TheUnits.test_its_sockets_to_docker_and_systemd_open_for_its_group_only) ... ok
+test_the_broker_runs_as_its_own_user_with_no_capability (test_broker_user.TheUnits.test_the_broker_runs_as_its_own_user_with_no_capability) ... ok
+
+----------------------------------------------------------------------
+Ran 35 tests in 0.356s
+
+OK
+exit 0

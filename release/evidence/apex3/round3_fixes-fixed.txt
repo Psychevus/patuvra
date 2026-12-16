@@ -1,0 +1,13 @@
+# the same tests on the fixed tree; 2026-12-16T04:47:02Z
+## test_auditlog
+Ran 10 tests in 0.005s
+OK
+## test_backup_unconfigured
+Ran 5 tests in 0.034s
+OK
+## test_broker_etc_rewrite
+Ran 7 tests in 0.064s
+OK
+## test_console_ui_regressions
+Ran 4 tests in 0.004s
+OK

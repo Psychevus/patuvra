@@ -33,6 +33,7 @@ import json
 import pwd
 import subprocess
 from pathlib import Path
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 TABLE = "paas_registry"
 PORT = 5000
@@ -47,7 +48,7 @@ class FenceError(Exception):
 def bridge_name(daemon_json: Path = DAEMON_JSON) -> str:
     """The default bridge's interface: docker0, or the one daemon.json names with "bridge"."""
     try:
-        name = str(json.loads(daemon_json.read_text()).get("bridge") or "")
+        name = str(safefs.load_json(daemon_json).get("bridge") or "")
     except (OSError, ValueError, AttributeError):
         name = ""
     if name and name != "none" and all(c.isalnum() or c in "-_." for c in name) and len(name) <= 15:

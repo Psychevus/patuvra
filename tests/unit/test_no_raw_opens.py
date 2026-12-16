@@ -7,6 +7,7 @@ link the broker left there, and waits for ever on a FIFO. This test lists every 
 must be in REVIEWED with the reason it is safe. A new one fails the test until someone has looked at it.
 Run: python3 -m unittest discover -s tests/unit -v"""
 import ast
+import re
 import unittest
 from pathlib import Path
 
@@ -34,13 +35,9 @@ REVIEWED = {
     ("composeimport.py", "write_out"): OUT,
     ("console.py", "_keep_analysis"): BROKER,
     ("console.py", "ig_github_start"): BROKER,
-    ("console.py", "mint_token"): RANDOM + " (.tokens.<random>.tmp), under dir_lock",
-    ("console.py", "revoke_tokens"): RANDOM + " (.tokens.<random>.tmp), under dir_lock",
-    ("console.py", "revoke_others"): RANDOM + " (.tokens.<random>.tmp), under dir_lock",
-    ("domains.py", "_write_secret"): ROOT_ONLY + " (/etc/paas/keys)",
     ("envclone.py", "_spec_with"): TMP,
-    ("gitrepo.py", "_write"): ROOT_ONLY + " (deploy_key_dir, /etc/paas/keys/deploy)",
     ("images.py", "copy"): TMP,
+    ("integrations.py", "rekey"): ROOT_ONLY + " (/etc/paas/keys/integrations.moved)",
     ("intake.py", "_refresh"): INTAKE,
     ("intake.py", "_write"): INTAKE,
     ("intake.py", "upload"): INTAKE,
@@ -55,12 +52,11 @@ REVIEWED = {
     ("standby.py", "observe"): ROOT_ONLY + " (/var/lib/paas-standby)",
     ("standby.py", "pair"): ROOT_ONLY + " (/var/lib/paas-standby)",
     ("supabase.py", "write_object"): RANDOM + " (open 'xb')",
-    ("users.py", "edit"): ROOT_ONLY + " (/etc/paas/keys/users)",
     ("vault.py", "challenge_create"): OUT,
-    ("vault.py", "save_conf"): ROOT_ONLY + " (/etc/paas)",
+    ("vault.py", "save_conf"): ROOT_ONLY + " (/etc/paas/vault.json)",
     ("vault_restore.py", "cmd_mirror"): OUT,
     ("vault_restore.py", "write_kit"): OUT,
-    ("wgaccess.py", "_write"): ROOT_ONLY + " (/etc/paas, /root/paas-access)",
+    ("wgaccess.py", "_write"): ROOT_ONLY + " (/etc/paas/access, /etc/paas/keys/wg, /root/paas-access, /etc/systemd/system)",
 }
 
 WRITE = set("wax+")
@@ -122,6 +118,25 @@ class NoRawOpens(unittest.TestCase):
                                   "add the function to REVIEWED with the reason it is safe")
         stale = sorted(set(REVIEWED) - set(found))
         self.assertEqual(stale, [], "REVIEWED names functions that no longer write by name: remove them")
+
+    def test_no_root_only_reason_names_a_directory_the_broker_writes(self):
+        """"Root-only" was the reason given for three writes in directories the broker's unit lets it write
+        (/etc/paas/keys/deploy, keys/tunnel, keys/users), and one of them gave root code execution (R11-4). Every path
+        a ROOT_ONLY reason names is checked against the unit's ReadWritePaths."""
+        unit = (ROOT / "host" / "systemd" / "paas-console-broker.service").read_text()
+        rw = [p.lstrip("-") for ln in unit.splitlines() if ln.startswith("ReadWritePaths=")
+              for p in ln.split("=", 1)[1].split()]
+        self.assertIn("/var/lib/paas", rw)
+        bad = []
+        for key, why in REVIEWED.items():
+            if not why.startswith(ROOT_ONLY):
+                continue
+            for path in re.findall(r"/[\w./-]+", why[len(ROOT_ONLY):]):
+                path = path.rstrip(".,)")
+                if any(path == d or path.startswith(d.rstrip("/") + "/") or d.startswith(path.rstrip("/") + "/")
+                       for d in rw):
+                    bad.append((key, path))
+        self.assertEqual(bad, [])
 
     def test_the_scan_sees_what_it_should(self):
         src = 'import os\ndef a(p):\n    open(p, "w")\n    p.write_text("x")\n' \

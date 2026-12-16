@@ -1,0 +1,24 @@
+test_build_archive_cost.py run on 3fe9371 (before R11-15's fix), each case in a child limited to 1 GiB of address
+space: verdict per test, then each failure's assertion (cut at 300 characters). The archive of 100,001 entries is
+imported on the old code (no limit, and its cost here was small): that limit is defence in depth, not a measured
+cost; the other four ran the child out of memory or out of stack.
+
+test_a_deep_index_is_the_builds_refusal (test_build_archive_cost.Archive.test_a_deep_index_is_the_builds_refusal) ... FAIL
+test_a_huge_index_is_refused_before_it_is_parsed (test_build_archive_cost.Archive.test_a_huge_index_is_refused_before_it_is_parsed) ... FAIL
+test_an_archive_of_endless_entries_is_refused (test_build_archive_cost.Archive.test_an_archive_of_endless_entries_is_refused) ... FAIL
+test_indexes_naming_indexes_are_not_followed_forever (test_build_archive_cost.Archive.test_indexes_naming_indexes_are_not_followed_forever) ... FAIL
+test_a_monitor_line_that_never_ends_is_refused (test_build_archive_cost.Monitor.test_a_monitor_line_that_never_ends_is_refused) ... FAIL
+
+FAIL: test_a_deep_index_is_the_builds_refusal (test_build_archive_cost.Archive.test_a_deep_index_is_the_builds_refusal)
+  AssertionError: False is not true : {'seconds': 0.04, 'error': 'RecursionError: maximum recursion depth exceeded while decoding a JSON array from a unicode string', 'added_mb': 7}
+FAIL: test_a_huge_index_is_refused_before_it_is_parsed (test_build_archive_cost.Archive.test_a_huge_index_is_refused_before_it_is_parsed)
+  AssertionError: 907 not less than 150 : {'seconds': 0.99, 'error': 'MemoryError: ', 'added_mb': 907}
+FAIL: test_an_archive_of_endless_entries_is_refused (test_build_archive_cost.Archive.test_an_archive_of_endless_entries_is_refused)
+  AssertionError: 'more than 100000 entries' not found in "BuildError: no linux/amd64 image in the build's archive"
+FAIL: test_indexes_naming_indexes_are_not_followed_forever (test_build_archive_cost.Archive.test_indexes_naming_indexes_are_not_followed_forever)
+  AssertionError: 967 not less than 150 : {'seconds': 2.8, 'error': 'MemoryError: ', 'added_mb': 967}
+FAIL: test_a_monitor_line_that_never_ends_is_refused (test_build_archive_cost.Monitor.test_a_monitor_line_that_never_ends_is_refused)
+  AssertionError: 907 not less than 150 : {'seconds': 1.62, 'error': 'MemoryError: ', 'added_mb': 907}
+
+Ran 5 tests in 10.866s
+FAILED (failures=5)

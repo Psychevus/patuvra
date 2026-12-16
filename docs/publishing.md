@@ -33,6 +33,8 @@ selectively without rewriting every commit. A fresh history has none of it by co
 5. Sign the first release tag with the release key (docs/upgrade.md).
 6. Serve `get.sh` of that tag at `https://psychevus.com/patuvra/get.sh` (the address README.md and docs/install.md
    give), byte for byte, and check it: `curl -fsSL .../get.sh | diff - get.sh`.
+   Serve it again at every release: its `FLOOR` is the release it comes from (`tests/unit/test_release_rollback.py`
+   keeps it equal to `pctl/pctl.py`'s VERSION), and an older copy accepts releases down to an older floor.
 7. Dress the repository (Settings):
    - About: "Your own server, run like a platform: deploys from Git, health-gated releases, encrypted backups and
      a console that explains itself.", website `https://psychevus.com/patuvra`, topics `self-hosted paas

@@ -1,0 +1,49 @@
+# Release gate 0.23.0, round 4: candidate 13415b9 (tree 241084f652fd, evidence digest 0f03f4482cdf...)
+# Unit paas-release-gate-0230-r4 on the VPS, started 2026-12-16 04:58 UTC, failed 06:39:21 UTC. Not sealed; nothing
+# committed from it. Logs: /root/release-gate-0.23.0-r4.log, /var/log/paas-release-gate/0.23.0-0f03f4482cdf/
+# (read-only extracts by the operator's session; the archives keep per-step logs and realistic-browser.log, no
+# failure screenshots and no journey tracebacks).
+
+Suites
+  install-ubuntu      84 passed, 1 failed (83)
+  acceptance-ubuntu   41 passed, 0 failed
+  faults-ubuntu       12 passed, 0 failed
+  reboot-ubuntu        1 passed
+  install-debian      85 passed, 0 failed
+  acceptance-debian   41 passed, 0 failed
+  upgrade              9 of 9
+  realistic-ubuntu     8 passed, 6 failed (the browser journeys 76 of 81 checks; the wizard's launch counted as failed
+                       with them, so switch_test.py and timers_live.sh did not run); vault.sh 12 checks and
+                       private_access.sh 9 of 9 passed (R11-31's fix on an installed server)
+
+install-ubuntu
+  83 unit tests on the installed host: test_intake.TestHttp.test_http_flow, BrokenPipeError on the PUT of b"zz" at the
+      wrong offset. The handler marked the body read before intake.upload ran, upload refused (409, expected offset)
+      before reading it, and the refusal closed the connection with the body unread: the client's send met a closed
+      socket before it could read the answer -> R11-41 (a 64 MiB part of a dropped upload, sent again, met the same,
+      so an interrupted upload could never carry on)
+
+realistic-ubuntu (acceptance VM), browser journeys (realistic-browser.log), FAIL lines:
+  4  live traffic draws a stream for every public app environment - (no stream at that instant)
+  5  the stream of the app that just had visitors shows them - no hello/production stream
+      The overview drew the streams again when traffic data arrived (and every 10 s) in a new panel that stayed empty
+      until the resize observer measured it, a frame later; the check looked in that frame -> R11-42
+  7  static assets < 120 KB - 123.9 KB transferred
+      (KiB.) The overview transfers 127,360 bytes as Bridge serves it (app.js 71,838 gzip, app.css 28,187, font 23,652,
+      flows.js 2,689, page and icon 994), over its 120,000-byte budget; the check summed what had finished loading
+      when it looked: round 3 summed before the font arrived (passed), round 4 after -> R11-43. Fixed: 115,790
+  83 launch a ready-made app - TimeoutError: Page.click: Timeout 30000ms exceeded.
+  84 import a Docker Compose file - TimeoutError: Page.click: Timeout 30000ms exceeded.
+      Both journeys opened #/launch in the same page right after "launch an app" went live (passed for the first time
+      in this round: in round 3 it stopped at its first selector), and the wizard keeps a finished launch on its page
+      (it offers "Launch another"): no source buttons to click. The journeys now start a new launch (the check)
+  summary "=== 76/81 UI checks passed ==="
+
+Memory at rest, Ubuntu (footprint.json): units paas-docker-guard 15.5 MB, paas-edge-relay 1.3 MB, paas-routes
+10.2 MB; components engine 151.5 MB, proxy 51.7 MB, platform 78.9 MB; timer peaks paas-reconcile 23.7 MB,
+paas-metrics 27.6 MB, paas-jobs 13.5 MB, the rest not run during the measure.
+
+Causes (reproduced in the sandbox; release/evidence/apex3/intake_resume-r11-41.txt, bridge_ui-r11-42-43.txt)
+  R11-41 low, R11-42 low, R11-43 low as above; two browser journeys that started from a finished launch. The realistic
+  suite now runs the switch and the timers whenever the wizard's launch went live, and a failed journey step prints
+  where the page was, what it showed and its traceback into the log the gate keeps.

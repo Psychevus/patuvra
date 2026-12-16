@@ -666,7 +666,7 @@ def validate(pctl, ctx, pl: dict) -> dict:
 
 def jobs_dir(ctx) -> Path:
     d = ctx.state / "imports"
-    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    d.mkdir(parents=True, exist_ok=True, mode=safefs.shared_mode(d, 0o700, True, acl_of=d.parent, default=True))
     return d
 
 
@@ -675,7 +675,7 @@ def status(ctx, name: str) -> dict:
         raise ImportError_("invalid app name")
     f = jobs_dir(ctx) / f"{name}.status.json"
     try:
-        return json.loads(f.read_text())
+        return safefs.load_json(f)
     except (OSError, ValueError):
         return {"app": name, "state": "none"}
 
@@ -685,7 +685,7 @@ def _status(ctx, name: str, **rec) -> dict:
     f = jobs_dir(ctx) / f"{name}.status.json"
     cur = {}
     try:                                   # the state tree: bounded, no FIFO, no link followed on write (R9-5)
-        cur = json.loads(safefs.read_bounded(f, 1 << 20))
+        cur = safefs.load_json(f, 1 << 20)
         cur = cur if isinstance(cur, dict) else {}
     except (OSError, ValueError, RecursionError):
         pass
@@ -777,7 +777,7 @@ def finish(pctl, ctx, name: str) -> dict:
     import base64
     jf = jobs_dir(ctx) / f"{name}.job.json"
     try:
-        job = json.loads(jf.read_text())
+        job = safefs.load_json(jf)
     except (OSError, ValueError) as e:
         raise ImportError_(f"no import job for {name}") from e
     rows = {r["service"]: r for r in status(ctx, name).get("images") or []}

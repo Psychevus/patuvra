@@ -1,0 +1,6 @@
+{"restic": "restic 0.16.4 compiled with go1.22.2 on linux/amd64", "tree": "0.22.0", "kit": "restores latest onto /"}
+{"check": "broker_view", "ok": false, "hidden": [], "attacker_rc": 0, "attacker": "   1 new,     0 changed,     0 unmodified\nDirs:            2 new,     0 changed,     0 unmodified\nAdded to the repository: 883 B (860 B stored)\n\nprocessed 1 files, 18 B in 0:00\nsnapshot 7291b8f8 saved", "latest_paths": ["/etc/cron.d/planted"]}
+{"check": "kit_steps", "ok": false, "command": "restic restore latest --tag paas --target /", "restore_rc": 0, "restored": ["etc/cron.d/planted"]}
+{"check": "forged_proof", "ok": false, "result": {"snapshot": "db707644", "checked": 1, "mismatched": 0, "manifest_restored": true, "manifest_verified": true, "ok": true}}
+{"check": "honest_proof", "ok": true, "result": {"snapshot": "9d575a9c", "checked": 1, "mismatched": 0, "manifest_restored": true, "manifest_verified": true, "ok": true}}
+{"passed": 1, "of": 4, "failed": ["broker_view", "kit_steps", "forged_proof"]}

@@ -1,0 +1,61 @@
+Release gate 0.23.0, round 1: tree of 004c876 ("Version 0.23.0"), tree 7779b783, evidence digest ba74407fedb6...
+Run on the project's VPS as unit paas-release-gate-0230-r1 (clone /root/patuvra-gate-0.23.0, log
+/root/release-gate-0.23.0-r1.log, previous release /root/patuvra-0.22.0.tgz), 2026-12-15 from about 23:3x UTC.
+Stopped at 00:29 UTC on 2026-12-16 after the failures below (systemctl stop), while the acceptance VM ran its
+realistic tests; nothing was sealed. What follows is what the gate's logs and the VMs showed, as read back from
+the host; nothing here was measured anywhere else unless it says so.
+
+Suites as far as they ran
+  install-ubuntu      77 of 82 steps (the install VM was gone when the gate stopped: per-step logs only, no journal)
+  acceptance-ubuntu   all but 2 (T01, T39)
+  faults              12 of 12
+  reboot              passed
+  realistic (acceptance VM, poc place)   stopped part way
+
+Install steps that failed
+  16  footprint with Bridge open: the session was made (console.session role=read), then curl: (22) ... error: 500.
+      footprint.json at rest just before it: platform_total 281.3 MB, bridge_mb 0 (Bridge not running).
+  56  realistic apex_boundary_e2e.py: teardown-hooks {"execs":1,"left":0} (one exec_create in the teardown window);
+      job-override, release-override and guard-pin passed.
+  62  realistic broker_user_e2e.py: "/etc/paas exists on this machine: this test only runs where it does not", rc 2.
+  70  realistic jobs_e2e.py: output FAIL {"seconds":7.71} (a 20 s job), failure FAIL {"exit":1} (wanted 3), retire
+      FAIL (events of the job "long": job.skipped, job.failed, job.interrupted); the others passed.
+  77  realistic replicas_e2e.py: readdress FAIL {"moved":true,"hits":{}} after 605 s; scale, address, spread, label,
+      failover and memory passed.
+
+Acceptance
+  T01  "[bootstrap] done: mode=poc docker=29.10.2 changed=1" (the test kept only the last line).
+  T39  sh: 1: cannot create /var/lib/paas/caddy/live/.t39: Permission denied
+       missing=1 events=read append=yes active=read lock=opened toml=read routes=read routewrite= agekey=no
+       secret=no proxyadmin=no git=no
+
+Read on the acceptance VM afterwards (00:3x UTC, inside the VM only; it was then stopped)
+  /var/lib/paas/broker-access.json (root's hourly record, 00:10):
+    {"problems": [{"path": "/var/lib/paas/metrics.db", "needs": "rw", "why": "4 where 6 is needed"}]}
+    (by then the file was 0660 with the entry: set by a later apply)
+  bootstrap run twice more: each printed only "[bootstrap] changed: broker-access: 7 entries set" and changed=1.
+  step 16 done again: GET / 200, /api/overview 500 {"error": "internal error (see journal)"}; the broker's journal:
+    "console request failed" path /api/overview (and /api/deployments) error PermissionError, every request, and
+    "console warm-up failed" error PermissionError; /api/actions and /api/catalog 200. `pctl broker-access check`:
+    nothing missing (the path it failed on is outside the broker's plan).
+  /var/lib/paas drwxrwx--x+, /var/lib/paas/caddy drwxrwx--x+, the five /etc/paas directories 770.
+  events.jsonl had no gc.removed (the acceptance VM's own realistic tests use the platform's apps).
+
+Causes, each reproduced here before it was fixed (release/evidence/apex3/):
+  step 16      R11-20: the broker's own user cannot open root's state repository below the 0700 git home; the
+               broker-user test with root's trees laid out as an installer does: 5 of 8 on 004c876, the same four
+               pages 500 with the same log line (broker_user_e2e_installed-004c876.jsonl), 8 of 8 fixed.
+  T01          R11-21: bootstrap chmods 2 + 5 directories on every run, which sets their ACL mask; apply sets the
+               same 7 entries again (installed_layout-004c876.txt, BootstrapModes).
+  T39 missing  R11-22: metrics.db made by sqlite 0644 under the state tree's default ACL (MetricsDatabase).
+  T39 empty    dash ends sh when a redirection on `:` fails, before `|| echo no` (AcceptanceShell).
+  steps 70, 77 the installed host's watchdog (every 30 s) removes containers labelled as the platform's that belong
+               to no release of its own (pctl gc): a loop calling gc for an empty platform beside jobs_e2e here
+               removed the job and web containers within seconds (output, timeout and retire failed), and beside
+               replicas_e2e all four of its containers right after "address"; alone both pass (12 of 12, 7 of 7).
+               realistic_beside_host_gc.txt.
+  step 56      the fixture's healthcheck (every 5 s) is an exec too: Docker reports it as
+               "exec_create: wget -q -O- http://127.0.0.1:8080/"; the pre_stop hook would be "exec_create: sh -c grep
+               CapEff /proc/self/status". The check now counts every exec but that healthcheck.
+  step 62      the test refused hosts with an /etc/paas; it binds its scratch trees in a mount namespace of its own,
+               so it now runs there too (8 of 8 here with a dummy /etc/paas, its marker file untouched).

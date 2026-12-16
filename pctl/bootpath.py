@@ -15,6 +15,7 @@ import os
 import struct
 import subprocess
 import time
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 BIOS_BOOT = "21686148-6449-6E6F-744E-656564454649"
 ESP = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
@@ -65,7 +66,7 @@ def facts(disk: str | None = None) -> dict:
         return {**f, "readable": False}
     try:
         table = json.loads(_run(["sfdisk", "-J", disk]) or "{}").get("partitiontable", {})
-        with open(disk, "rb") as fh:
+        with safefs.ropen(disk, "rb") as fh:
             mbr = fh.read(512)
     except (OSError, ValueError):
         return {**f, "readable": False}
@@ -78,7 +79,7 @@ def facts(disk: str | None = None) -> dict:
     boot_mod, pkg_mod = "/boot/grub/i386-pc/normal.mod", "/usr/lib/grub/i386-pc/normal.mod"
     match = None
     if os.path.exists(boot_mod) and os.path.exists(pkg_mod):
-        with open(boot_mod, "rb") as a, open(pkg_mod, "rb") as b:
+        with safefs.ropen(boot_mod, "rb") as a, safefs.ropen(pkg_mod, "rb") as b:
             match = a.read() == b.read()
     return {**f, "readable": True, "table": table["label"], "partitions": len(parts),
             "bios_boot_partition": any(p["type"].upper() == BIOS_BOOT for p in parts),

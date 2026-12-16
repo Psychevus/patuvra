@@ -35,10 +35,12 @@ import time
 import tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 FRONT = "127.0.0.1:8080"                      # paas-edge.socket
 ASK_PATH = "/__paas/tls-ask"
 UNIT = "paas-ingress.service"
+UNIT_USER = "paas-ingress"                    # its DynamicUser (User= in the unit): the owner of its sockets
 CONF = Path("/etc/paas/ingress/caddy.json")
 BIN = Path("/usr/local/lib/paas/caddy")
 STORE = "/var/lib/paas-ingress"               # the unit's StateDirectory: certificates and the ACME account key
@@ -214,9 +216,25 @@ def edit_conf(text: str, on: bool, email: str | None = None, ca: str | None = No
     return (out if changed else text), changed
 
 
-def listeners(ss_out: str) -> list[dict]:
-    """Who listens on 80 and 443, from `ss -Htlnp`: port, address ("*" for every interface) and process name,
-    for sockets that are not loopback-only."""
+def ss_argv() -> list[str]:
+    """`ss -Htlne`, with -p for root: another user cannot see whose process a socket is (/proc/PID/fd is the owner's)
+    and would only be refused it for every process on the host."""
+    return ["ss", "-Htlnpe" if os.geteuid() == 0 else "-Htlne"]
+
+
+def _user_of(uid: str) -> str | None:
+    import pwd
+    try:
+        return pwd.getpwuid(int(uid)).pw_name      # the ingress's DynamicUser too (nss-systemd)
+    except (KeyError, ValueError, OverflowError):
+        return None
+
+
+def listeners(ss_out: str, user_of=_user_of) -> list[dict]:
+    """Who listens on 80 and 443, from `ss -Htlnpe`: port, address ("*" for every interface), process name and the
+    socket's user, for sockets that are not loopback-only. The process shows only to a caller that may look into
+    the owner's /proc (root with CAP_SYS_PTRACE); the user comes with the socket itself (-e), so the console broker,
+    which is neither, still tells the ingress (user paas-ingress) from something else."""
     out = []
     for line in ss_out.splitlines():
         parts = line.split()
@@ -226,7 +244,13 @@ def listeners(ss_out: str) -> list[dict]:
         a = addr.strip("[]").split("%")[0]
         if port.isdigit() and int(port) in PORTS and not (a.startswith("127.") or a == "::1"):
             m = re.search(r'users:\(\("([^"]+)"', line)
-            out.append({"port": int(port), "addr": "*" if a in ("0.0.0.0", "*", "::") else a, "proc": m.group(1) if m else "?"})
+            u = re.search(r"\buid:(\d+)", line)
+            l = {"port": int(port), "addr": "*" if a in ("0.0.0.0", "*", "::") else a, "proc": m.group(1) if m else "?"}
+            if u or re.search(r"\bino:\d+", line):          # -e leaves uid out for root's sockets
+                l["user"] = (user_of(u.group(1)) or f"uid {u.group(1)}") if u else "root"
+                if l["proc"] == "?":
+                    l["proc"] = l["user"]
+            out.append(l)
     return out
 
 
@@ -234,7 +258,7 @@ def in_the_way(found: list[dict], bind, service: str) -> list[dict]:
     """Listeners the ingress cannot share a port with: anything that is not the running ingress itself and
     claims an address the ingress wants (every address, unless direct_https_bind names some)."""
     mine = set(bind or [])
-    return [l for l in found if not (l["proc"] == "caddy" and service == "active")
+    return [l for l in found if not (service == "active" and (l["proc"] == "caddy" or l.get("user") == UNIT_USER))
             and (not mine or l["addr"] == "*" or l["addr"] in mine)]
 
 
@@ -262,7 +286,7 @@ def firewall(pctl, ctx) -> dict:
             pass
         return f
     try:
-        c = json.loads(cache.read_text())
+        c = safefs.load_json(cache)
         if time.time() - float(c["ts"]) < UFW_CACHE_AGE:
             return {"active": bool(c["active"]), "open": list(c["open"]), "recorded": c["ts"]}
     except (OSError, ValueError, KeyError, TypeError):
@@ -271,16 +295,23 @@ def firewall(pctl, ctx) -> dict:
 
 
 # ------------------------------------------------------------------------------------------------- facts
+def _reads_signin() -> bool:
+    """Root and the console broker read the web sign-in's settings (the broker's own user since A-BROKER-UID step 3b:
+    its plan gives it weblogin.json, read only); any other caller sees what the running configuration carries."""
+    return os.geteuid() == 0 or os.environ.get("PAAS_SANDBOXED") == "1"
+
+
 def console_host(p: dict, conf_path: Path = CONF) -> str | None:
     """The name Bridge is published at: the web sign-in host, while the owner asked for it (direct_https_console).
-    The sign-in settings are root's; another caller sees the name the running configuration already carries."""
+    The sign-in settings are root's and the broker's; another caller sees the name the running configuration already
+    carries."""
     if not p.get("direct_https_console"):
         return None
-    if os.geteuid() == 0:
+    if _reads_signin():
         import weblogin
         return weblogin.host(weblogin.load())
     try:
-        subjects = [s for pol in json.loads(conf_path.read_text())["apps"]["tls"]["automation"]["policies"]
+        subjects = [s for pol in safefs.load_json(conf_path)["apps"]["tls"]["automation"]["policies"]
                     for s in pol.get("subjects") or []]
     except (OSError, ValueError, KeyError, TypeError):
         return None
@@ -295,11 +326,11 @@ def intake_host(p: dict, conf_path: Path = CONF) -> str | None:
         return None
     if p.get("intake_audience"):
         return urlsplit(str(p["intake_audience"])).hostname or None
-    if os.geteuid() == 0:
+    if _reads_signin():
         import weblogin
         return weblogin.host(weblogin.load())
     try:
-        routes = json.loads(conf_path.read_text())["apps"]["http"]["servers"]["https"]["routes"]
+        routes = safefs.load_json(conf_path)["apps"]["http"]["servers"]["https"]["routes"]
         return next(m["host"][0] for r in routes for m in r.get("match") or [] if INTAKE_PATH in (m.get("path") or []))
     except (OSError, ValueError, KeyError, TypeError, IndexError, StopIteration):
         return None
@@ -322,7 +353,7 @@ def routed_hosts(pctl, ctx) -> list[str]:
 def facts(pctl, ctx, conf_path: Path = CONF) -> dict:
     p = ctx.p
     want = render_for(pctl, p, conf_path)
-    have = conf_path.read_text() if conf_path.is_file() else None
+    have = safefs.read_text(conf_path) if conf_path.is_file() else None
     hosts = routed_hosts(pctl, ctx)
     names = cert_hosts(hosts)
     unit = lambda u: pctl.run(["systemctl", "is-active", u], check=False).stdout.strip() or "unknown"   # noqa: E731
@@ -331,7 +362,7 @@ def facts(pctl, ctx, conf_path: Path = CONF) -> dict:
         "service": unit(UNIT),
         "tunnel": unit("paas-tunnel.service"),
         "config": "missing" if have is None else "current" if have == want else "stale",
-        "listeners": listeners(pctl.run(["ss", "-Htlnp"], check=False).stdout),
+        "listeners": listeners(pctl.run(ss_argv(), check=False).stdout),
         "ufw": firewall(pctl, ctx),
         "hosts": names,
         "skipped": sorted(set(hosts) - set(names)),      # wildcard routes: no certificate, they need the tunnel
@@ -399,17 +430,17 @@ def apply(pctl, ctx, platform_toml: Path, who: str, email: str | None = None, ca
         raise IngressError("; ".join(s["detail"] for s in before["steps"] if s.get("blocked")) +
                            ": the ingress needs both ports. Stop that service, or " + before["steps"][0]["hint"])
     done = []
-    text, changed = edit_conf(platform_toml.read_text(), True, email, ca, console, intake, audience)
+    text, changed = edit_conf(safefs.read_text(platform_toml), True, email, ca, console, intake, audience)
     if changed:
         pctl.write_atomic(platform_toml, text, mode=platform_toml.stat().st_mode & 0o777)
         ctx.p.update(tomllib.loads(text)["platform"])
         done.append("conf")
     pctl.apply_routes(ctx, pctl.routes_table(ctx))       # the permission routes (render_caddy)
     body = render_for(pctl, ctx.p, conf_path)
-    restart = not conf_path.is_file() or conf_path.read_text() != body
+    restart = not conf_path.is_file() or safefs.read_text(conf_path) != body
     # the sockets' group only while Bridge or the intake is published
     publish = bool(console_host(ctx.p, conf_path) or intake_host(ctx.p, conf_path))
-    if publish != dropin.is_file() or (publish and dropin.read_text() != DROPIN_TEXT):
+    if publish != dropin.is_file() or (publish and safefs.read_text(dropin) != DROPIN_TEXT):
         if publish:
             dropin.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
             pctl.write_atomic(dropin, DROPIN_TEXT, mode=0o644)
@@ -450,7 +481,7 @@ def off(pctl, ctx, platform_toml: Path, who: str) -> dict:
     for port in fw["open"] if fw["active"] else []:
         pctl.run(["ufw", "delete", "allow", f"{port}/tcp"], check=False)
         done.append(f"ufw {port}/tcp")
-    text, changed = edit_conf(platform_toml.read_text(), False)
+    text, changed = edit_conf(safefs.read_text(platform_toml), False)
     if changed:
         pctl.write_atomic(platform_toml, text, mode=platform_toml.stat().st_mode & 0o777)
         ctx.p.update(tomllib.loads(text)["platform"])

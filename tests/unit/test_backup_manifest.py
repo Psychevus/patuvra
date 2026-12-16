@@ -32,7 +32,8 @@ class Case(unittest.TestCase):
         self.state = Path(tmp.name) / "state"
         (self.state / "backup").mkdir(parents=True)
         self.events = []
-        self.ctx = SimpleNamespace(state=self.state, event=lambda k, **kw: self.events.append((k, kw)))
+        self.ctx = SimpleNamespace(state=self.state, event=lambda k, **kw: self.events.append((k, kw)), conf={},
+                                   p={"repo_url": ""})
 
     def snapshot(self, manifest_bytes: bytes, files: dict, tags=None, paths=(VOL,)):
         """A fake restic whose newest snapshot restores these files and this manifest."""
@@ -40,6 +41,8 @@ class Case(unittest.TestCase):
         mrel = str(self.state / "backup" / "manifest.json")
 
         def run(cmd, **kw):
+            if cmd[:2] == ["docker", "info"]:                     # Docker's data directory (foreign paths, R10-5)
+                return done("/var/lib/docker\n")
             if cmd[1] == "snapshots":
                 return done(json.dumps([{"id": "f" * 64, "short_id": "ffffffff", "time": "2026-12-14T03:00:00Z",
                                          "tags": tags, "paths": [str(self.state), *paths]}]))
@@ -87,6 +90,14 @@ class RestoreTest(Case):
         (self.state / "backup" / "manifest.json").write_text("{}")            # what a broker leaves behind
         r = self.restore_test(self.snapshot(man, {f"{VOL}/orders.csv": data}))
         self.assertEqual((r["ok"], r["checked"], r["manifest_verified"]), (True, 1, True), r)
+
+    def test_a_snapshot_holding_paths_the_backup_never_takes_is_not_proof(self):
+        # R10-5: whoever has the repository's password can write one (fails on 0.22.0, which proves it)
+        data = b"rows\n"
+        man = json.dumps({f"{VOL}/orders.csv": hashlib.sha256(data).hexdigest()}).encode()
+        r = self.restore_test(self.snapshot(man, {f"{VOL}/orders.csv": data, "/etc/cron.d/planted": b"* * * * * root id\n"},
+                                            paths=(VOL, "/etc/cron.d")))
+        self.assertEqual((r["ok"], r["manifest_verified"], r.get("foreign_paths")), (False, False, ["/etc/cron.d"]), r)
 
     def test_a_restored_file_that_differs_fails(self):
         man = json.dumps({f"{VOL}/orders.csv": hashlib.sha256(b"rows\n").hexdigest()}).encode()

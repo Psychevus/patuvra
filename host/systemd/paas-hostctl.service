@@ -4,8 +4,9 @@ Requires=paas-hostctl.socket
 After=paas-hostctl.socket
 
 [Service]
-# Root with D-Bus access by design: it starts the platform's own units. It accepts root peers only (the broker) and an
-# argv from a short list (pctl/hostctl.py); everything else is refused and logged.
+# Root with D-Bus access by design: it starts the platform's own units. It accepts root and the console broker's
+# user (paas-broker) only, and an argv from a short list (pctl/hostctl.py); everything else is refused and logged. It
+# reads an app's container logs for the broker and redacts them with the app's values before they leave.
 Type=simple
 ExecStart=/usr/local/sbin/pctl hostctl serve --idle 600
 UMask=0077

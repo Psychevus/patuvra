@@ -4,9 +4,10 @@ Description=Docker guard socket (policy proxy in front of the Docker socket)
 [Socket]
 ListenStream=/run/paas-guard/docker.sock
 SocketUser=root
-SocketGroup=root
-SocketMode=0600
-DirectoryMode=0700
+# root and the console broker's own user (A-BROKER-UID step 3b); the guard checks each request, whoever asks
+SocketGroup=paas-broker
+SocketMode=0660
+DirectoryMode=0711
 Accept=no
 
 [Install]

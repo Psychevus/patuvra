@@ -1,0 +1,17 @@
+test_release_rollback.py run on the R11-16 fix: verdict per test.
+
+test_the_floor_is_this_release (test_release_rollback.Floor.test_the_floor_is_this_release) ... ok
+test_a_mirror_that_moves_a_newer_name_onto_an_older_signed_tag (test_release_rollback.GetSh.test_a_mirror_that_moves_a_newer_name_onto_an_older_signed_tag) ... ok
+test_a_mirror_without_the_newest_tag (test_release_rollback.GetSh.test_a_mirror_without_the_newest_tag) ... ok
+test_a_signed_tag_whose_release_states_another_version (test_release_rollback.GetSh.test_a_signed_tag_whose_release_states_another_version) ... ok
+test_an_older_release_asked_for_by_name (test_release_rollback.GetSh.test_an_older_release_asked_for_by_name) ... ok
+test_the_newest_release_with_the_options_passed_on (test_release_rollback.GetSh.test_the_newest_release_with_the_options_passed_on) ... ok
+test_a_mirror_that_moves_a_known_name (test_release_rollback.Upgrade.test_a_mirror_that_moves_a_known_name) ... ok
+test_a_mirror_that_moves_the_newest_name_onto_an_older_signed_tag (test_release_rollback.Upgrade.test_a_mirror_that_moves_the_newest_name_onto_an_older_signed_tag) ... ok
+test_a_newer_release_and_the_same_one_still_go_through (test_release_rollback.Upgrade.test_a_newer_release_and_the_same_one_still_go_through) ... ok
+test_a_signed_tag_whose_release_states_another_version (test_release_rollback.Upgrade.test_a_signed_tag_whose_release_states_another_version) ... ok
+test_an_older_release_only_on_purpose (test_release_rollback.Upgrade.test_an_older_release_only_on_purpose) ... ok
+
+
+Ran 11 tests in 16.953s
+OK

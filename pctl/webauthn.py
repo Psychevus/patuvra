@@ -129,8 +129,7 @@ def _store(run_dir: Path) -> Path:
 def _locked(run_dir: Path):
     import fcntl
     p = _store(run_dir)
-    p.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(p.parent, 0o700)
+    safefs.ensure_dir(p.parent, 0o700)     # a descriptor, not the name: the run tree is the broker's too (R11-11)
     lk = os.fdopen(safefs.open_file(p.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600, {p.parent}), "r+b")
     fcntl.flock(lk, fcntl.LOCK_EX)                 # no link, no FIFO (R9-5)
     return lk
@@ -138,7 +137,7 @@ def _locked(run_dir: Path):
 
 def _load(run_dir: Path, now: float) -> dict:
     with contextlib.suppress(OSError, ValueError):
-        d = json.loads(_store(run_dir).read_text())
+        d = safefs.load_json(_store(run_dir))
         return {k: v for k, v in d.items() if v.get("exp", 0) > now}
     return {}
 

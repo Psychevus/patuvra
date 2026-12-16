@@ -1,0 +1,6 @@
+{"restic": "restic 0.16.4 compiled with go1.22.2 on linux/amd64", "tree": "0.22.0", "kit": "restores the snapshot's platform paths"}
+{"check": "broker_view", "ok": true, "hidden": ["/etc/paas/backup.env", "/etc/paas/keys/restic.pass"], "attacker_rc": 3, "attacker": "no repository in the file it can read", "latest_paths": ["/tmp/paas-plant-e2e-v1o43y4s/broker_view/var/lib/docker/volumes/appdata/_data", "/tmp/paas-plant-e2e-v1o43y4s/broker_view/var/lib/paas"]}
+{"check": "kit_steps", "ok": true, "command": "restic restore <id> --include /var/lib/paas --include /etc/paas --target /", "restore_rc": 0, "restored": []}
+{"check": "forged_proof", "ok": true, "result": {"snapshot": "96444378", "checked": 1, "mismatched": 0, "manifest_restored": true, "manifest_verified": false, "ok": false, "foreign_paths": ["/tmp/paas-plant-e2e-v1o43y4s/forged_proof/etc/cron.d"], "why": "the snapshot holds paths pctl backup run does not back up (/tmp/paas-plant-e2e-v1o43y4s/forged_proof/etc/cron.d): it was not made by this platform's backup; do not restore it"}}
+{"check": "honest_proof", "ok": true, "result": {"snapshot": "69b309f3", "checked": 1, "mismatched": 0, "manifest_restored": true, "manifest_verified": true, "ok": true}}
+{"passed": 4, "of": 4, "failed": []}

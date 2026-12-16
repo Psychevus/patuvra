@@ -12,9 +12,14 @@ come second. Code: `pctl/integrations.py` (stdlib only), API in `pctl/console.py
 * **Probe before storing.** A credential is tested with read-only calls; if its identity probe fails,
   nothing is stored. Capabilities show as verified, "read works" (write proven on first use),
   missing or error. Protection claims (R2 deletion protection) need proof: "read works" never counts.
-* **Encrypted, write-only.** Credentials are age-encrypted to the host key in
-  `/etc/paas/integrations/<id>.age` (backed up encrypted; the recovery kit unlocks them), decrypted
-  only in memory, never returned by the API (fingerprints only), never on a command line (auditd
+* **Encrypted, write-only.** Credentials are age-encrypted to the store's own key
+  (`/etc/paas/keys/integrations.agekey`, since 0.23; the host's key before) in
+  `/etc/paas/integrations/<id>.age` (backed up encrypted; the recovery kit carries the key), decrypted
+  only in memory. The store has its own key because Bridge needs these credentials and must not hold
+  the host's, which decrypts every app's secrets: the console broker's unit hides the host's key.
+  Bootstrap moves an older store to the new key once (`pctl integrations rekey`) and records it; after
+  that the host's key never opens anything in the store, root's reads included (the console writes
+  that directory). Root writes and reads the files there without following a link (R11-2). Credentials are never returned by the API (fingerprints only), never on a command line (auditd
   records argv; the CLI reads JSON on stdin) and added to pctl's redaction set before any call.
 * **No external change without approval.** Probes only read (the R2 lock probe writes one tiny
   object). Creating tunnels, DNS records, Access apps or database branches are separate, confirmed

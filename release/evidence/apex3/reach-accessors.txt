@@ -1,0 +1,30 @@
+tools/arch/reach.py before and after it follows a module that a method hands back (A-BROKER-UID step 2).
+Old = reach.py at 50de180; new = this tree's. Same trees, same command (python3 reach.py --tree TREE).
+Generated 2026-12-15T18:43:08Z in the development sandbox.
+
+0.22.0     old  together                             697 functions  11642 lines (of 1926 functions, 33335 lines in pctl/)
+0.22.0     new  together                             718 functions  11871 lines (of 1926 functions, 33335 lines in pctl/)
+aa89ac7    old  together                             280 functions   4214 lines (of 1976 functions, 34067 lines in pctl/)
+aa89ac7    new  together                             301 functions   4443 lines (of 1976 functions, 34067 lines in pctl/)
+this-tree  old  together                             290 functions   4296 lines (of 1997 functions, 34325 lines in pctl/)
+this-tree  new  together                             314 functions   4534 lines (of 1997 functions, 34325 lines in pctl/)
+
+Routes that changed on this tree (old, then new):
+< /api/integrations/check                3 functions      7 lines
+< /api/integrations/connect              3 functions      7 lines
+< /api/integrations/disconnect           3 functions      9 lines
+< /api/integrations/github/finish        3 functions     17 lines
+< /api/integrations/github/start        11 functions     84 lines
+< /api/integrations/verify-lock          3 functions      7 lines
+> /api/integrations/check               28 functions    252 lines
+> /api/integrations/connect             46 functions    441 lines
+> /api/integrations/disconnect          31 functions    317 lines
+> /api/integrations/github/finish       50 functions    495 lines
+> /api/integrations/github/start        12 functions     93 lines
+> /api/integrations/verify-lock         43 functions    454 lines
+< together                             290 functions   4296 lines (of 1997 functions, 34325 lines in pctl/)
+> together                             314 functions   4534 lines (of 1997 functions, 34325 lines in pctl/)
+
+Every POST route but /api/onboarding/analyze (the figure BUDGET bounds): 0.22.0 9,854 -> 10,083; aa89ac7 2,354 -> 2,583;
+this tree 2,436 -> 2,674. The comparisons between trees made with one version stand; the absolute figures
+recorded before this were low by about 230 lines (Bridge's integration routes).

@@ -1,0 +1,19 @@
+tools/model/deploy_model.py of the commit that adds this file, rendered from its --json output.
+
+$ python3 tools/model/deploy_model.py --json --tree <0.22.0 tree, 7b8d70a>
+10808 runs, nested cut-offs: True
+VIOLATION I1: the edge answers 502 labelled aaaa from no container, active.json names aaaa (114 runs), first: strategy=rolling -> N=good -> cut off before effect 1 (write state/apps/shop/production/deploy.json) -> power -> proxy fails-once, restore-failed -> boot -> watchdog x2
+VIOLATION I1: the edge answers 502 labelled aaaa from no container, active.json names bbbb (219 runs), first: strategy=rolling -> N=good -> cut off before effect 1 (write state/apps/shop/production/deploy.json) -> kill -> proxy down-clean -> reconcile cut off before effect 7 (write state/caddy/live/shop.production.rel) -> reconcile -> watchdog x2
+VIOLATION I1: the edge answers 502 labelled bbbb from no container, active.json names aaaa (80 runs), first: strategy=rolling -> N=good -> cut off before effect 8 (write state/caddy/live/shop.production.up) -> power -> proxy fails-once -> boot -> watchdog x2
+VIOLATION I1: the edge answers 502 labelled bbbb from no container, active.json names bbbb (16 runs), first: strategy=rolling -> N=good -> cut off before effect 13 (write state/apps/shop/production/deploy.json) -> power -> proxy fails-once, restore-failed -> boot -> watchdog x2
+VIOLATION I2: active.json names bbbb, which answers http500 (1650 runs), first: strategy=rolling -> N=http500 -> cut off before effect 1 (write state/apps/shop/production/deploy.json) -> kill -> proxy up -> reconcile cut off before effect 7 (write state/caddy/live/shop.production.rel) -> reconcile
+exit 1
+
+$ python3 tools/model/deploy_model.py --no-nested --tree <0.22.0 tree, 7b8d70a>
+1050 runs, nested cut-offs: False
+VIOLATION I1: the edge answers 502 labelled aaaa from no container, active.json names aaaa (57 runs), first: strategy=rolling -> N=good -> cut off before effect 1 (write state/apps/shop/production/deploy.json) -> power -> proxy fails-once, restore-failed -> boot -> watchdog x2
+VIOLATION I1: the edge answers 502 labelled aaaa from no container, active.json names bbbb (8 runs), first: strategy=rolling -> N=good -> cut off before effect 7 (write state/caddy/live/shop.production.rel) -> kill -> proxy down-clean -> watchdog -> watchdog x2
+VIOLATION I1: the edge answers 502 labelled bbbb from no container, active.json names aaaa (40 runs), first: strategy=rolling -> N=good -> cut off before effect 8 (write state/caddy/live/shop.production.up) -> power -> proxy fails-once -> boot -> watchdog x2
+VIOLATION I1: the edge answers 502 labelled bbbb from no container, active.json names bbbb (8 runs), first: strategy=rolling -> N=good -> cut off before effect 13 (write state/apps/shop/production/deploy.json) -> power -> proxy fails-once, restore-failed -> boot -> watchdog x2
+VIOLATION I2: active.json names bbbb, which answers http500 (132 runs), first: strategy=rolling -> N=http500 -> cut off before effect 7 (write state/caddy/live/shop.production.rel) -> kill -> proxy up -> watchdog
+exit 1

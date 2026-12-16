@@ -1,0 +1,5 @@
+{"check": "mode", "ok": true, "mode": "0o640", "owner": 110100, "writer": {"output": "file", "filename": "/var/log/edge/access.log", "mode": "0640", "roll_size_mb": 16, "roll_keep": 4, "roll_local_time": false}, "caddy": "v2.11.9", "applied": {"applied": true, "changed": 1, "unsupported": [], "left_alone": []}}
+{"check": "read", "ok": true, "acl": 4, "error": ""}
+{"check": "write", "ok": true, "error": "sh: 1: cannot create /var/tmp/paas-edgelog-hm7dfw2m/logs/access.log: Permission denied"}
+{"summary": "3/3 passed", "failed": []}
+exit 0

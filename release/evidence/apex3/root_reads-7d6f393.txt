@@ -1,0 +1,60 @@
+tests/unit/test_root_reads.py run on 7d6f393 (R11-12; the 0.23 branch before this fix). The test file copied into a checkout of 7d6f393 and
+run there with python3 -m unittest -v test_root_reads from tests/unit, as root. Generated 2026-12-15T20:30:32Z in the development sandbox.
+What fails: root's state reads (pctl.read_json, pctl.read_text) follow a link left at the file or above it, and the
+autodeploy timer, after an app's check failed, merged the file a link at state/autodeploy/web.json pointed to (a
+stand-in for /etc/paas/docker/config.json, the registry token, which the broker's unit hides) into the record it
+wrote there, replacing the link: the token is then in the state tree, where the broker reads.
+
+test_outside_the_trees_a_link_is_read_as_before (test_root_reads.Planted.test_outside_the_trees_a_link_is_read_as_before) ... ok
+test_read_json_refuses_a_link_above_the_file (test_root_reads.Planted.test_read_json_refuses_a_link_above_the_file) ... FAIL
+test_read_json_refuses_a_link_at_the_file (test_root_reads.Planted.test_read_json_refuses_a_link_at_the_file) ... FAIL
+test_read_text_refuses_a_link (test_root_reads.Planted.test_read_text_refuses_a_link) ... FAIL
+test_the_autodeploy_timer_does_not_copy_a_linked_file_into_the_state_tree (test_root_reads.Planted.test_the_autodeploy_timer_does_not_copy_a_linked_file_into_the_state_tree) ... FAIL
+
+======================================================================
+FAIL: test_read_json_refuses_a_link_above_the_file (test_root_reads.Planted.test_read_json_refuses_a_link_above_the_file)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-7d6f/tests/unit/test_root_reads.py", line 75, in test_read_json_refuses_a_link_above_the_file
+    self.assertNotIn(TOKEN, json.dumps(pctl.read_json(self.state / "apps" / "config.json", {})))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'Z2hjci1yZWFkOmdocF9zZWNyZXQ=' unexpectedly found in '{"auths": {"ghcr.io": {"auth": "Z2hjci1yZWFkOmdocF9zZWNyZXQ="}}}'
+
+======================================================================
+FAIL: test_read_json_refuses_a_link_at_the_file (test_root_reads.Planted.test_read_json_refuses_a_link_at_the_file)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-7d6f/tests/unit/test_root_reads.py", line 71, in test_read_json_refuses_a_link_at_the_file
+    self.assertNotIn(TOKEN, json.dumps(pctl.read_json(self.state / "active.json", {})))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'Z2hjci1yZWFkOmdocF9zZWNyZXQ=' unexpectedly found in '{"auths": {"ghcr.io": {"auth": "Z2hjci1yZWFkOmdocF9zZWNyZXQ="}}}'
+
+======================================================================
+FAIL: test_read_text_refuses_a_link (test_root_reads.Planted.test_read_text_refuses_a_link)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-7d6f/tests/unit/test_root_reads.py", line 79, in test_read_text_refuses_a_link
+    self.assertNotIn(TOKEN, str(pctl.read_text(self.state / "last_commit")))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'Z2hjci1yZWFkOmdocF9zZWNyZXQ=' unexpectedly found in '{"auths": {"ghcr.io": {"auth": "Z2hjci1yZWFkOmdocF9zZWNyZXQ="}}}'
+
+======================================================================
+FAIL: test_the_autodeploy_timer_does_not_copy_a_linked_file_into_the_state_tree (test_root_reads.Planted.test_the_autodeploy_timer_does_not_copy_a_linked_file_into_the_state_tree)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-7d6f/tests/unit/test_root_reads.py", line 67, in test_the_autodeploy_timer_does_not_copy_a_linked_file_into_the_state_tree
+    self.assertEqual(self.leaked(), [], "root copied the link's target into the state tree")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: ['state/autodeploy/web.json'] != []
+
+First list contains 1 additional elements.
+First extra element 0:
+'state/autodeploy/web.json'
+
+- ['state/autodeploy/web.json']
++ [] : root copied the link's target into the state tree
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.031s
+
+FAILED (failures=4)

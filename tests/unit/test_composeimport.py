@@ -14,6 +14,7 @@ import unittest
 import urllib.error
 from email.message import Message
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
@@ -468,6 +469,40 @@ class ConsoleSchema(unittest.TestCase):
         self.assertIsNone(console.check_body("/api/import/propose", {"text": "x" * 60000, "options": {}}))
         self.assertIsNotNone(console.check_body("/api/import/propose", {"text": "x" * 70000}))
         self.assertIsNotNone(console.check_body("/api/app/settings/propose", {"app": "x" * 5000}))
+
+    def test_the_front_and_the_broker_take_a_body_as_long_as_its_fields_may_be(self):
+        """R11-1: the schema took a 64 KB Compose file, but the front and the broker refused any body over 4 KB
+        (BODY_DEFAULT) on the import routes, so a Compose file of more than about 4 KB pasted in Bridge got 413
+        "body too large" (fails on 0.22.0)."""
+        import console
+        for (path, field), limit in console.LONG_FIELDS.items():
+            worst = json.dumps({field: "\n" * (limit // 2) + "x" * (limit - limit // 2), "options": {}})
+            self.assertLessEqual(len(worst.encode()), console.BODY_MAX.get(path, console.BODY_DEFAULT), path)
+
+    def test_a_long_compose_file_reaches_the_import_review(self):
+        import console
+        t = tempfile.TemporaryDirectory()
+        self.addCleanup(t.cleanup)
+        conf = Path(t.name) / "platform.toml"
+        conf.write_text(f'[platform]\nstate_dir = "{t.name}/state"\nrun_dir = "{t.name}/run"\nrepo_dir = "{t.name}/repo"\n'
+                        'memory_budget = "1g"\ndomain = "poc.test"\n')
+        (Path(t.name) / "state").mkdir()
+        real = pctl.Ctx
+        pctl.Ctx = lambda path=None: real(conf)
+        self.addCleanup(setattr, pctl, "Ctx", real)
+        seen = []
+        with mock.patch.dict(os.environ, {"PAAS_CONFIG": str(conf), "PAAS_DOCKER_DAEMON_JSON": f"{t.name}/none.json"}), \
+                mock.patch.object(console.Api, "import_propose", lambda api, body, who: seen.append(body) or {"ok": 1}):
+            b = console.Broker(pctl, None, set())
+            tok = console.mint_token(b.run_dir, "admin", 600)
+            text = "services:\n  web:\n    image: nginx:1.27\n" + "".join(f"    # line {i} of a long file\n" for i in range(400))
+            self.assertGreater(len(text.encode()), 8192)
+            code, out = b.handle({"method": "POST", "path": "/api/import/propose", "query": {}, "body":
+                                  json.dumps({"text": text, "options": {}}), "via": "loopback",
+                                  "headers": {"Host": "127.0.0.1:7070", "Authorization": f"Bearer {tok}",
+                                              "Content-Type": "application/json"}})
+        self.assertEqual(code, 200, out)
+        self.assertEqual(seen[0]["text"], text)
 
 
 if __name__ == "__main__":

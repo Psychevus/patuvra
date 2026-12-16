@@ -1,0 +1,22 @@
+The realistic tests beside an installed platform's clean-up (release gate 0.23.0 r1, install steps 70 and 77).
+Measured in the cloud sandbox, 2026-12-16 00:43-00:56 UTC, Docker 29.9 (userns-remap), on the round-2 candidate.
+
+A host's platform runs pctl gc from its watchdog every 30 s: it removes every container labelled paas.managed=true
+whose (app, env, release) is not active in its own state tree. Stood in for it: a loop calling pctl.gc every 5 s for
+a platform with an empty state tree (/tmp/gcsim/host), beside the test.
+
+jobs_e2e.py beside the loop: argv, secret+readonly+caps, hardening, counts, overlap ok; output FAIL, timeout FAIL,
+retire FAIL; failure, tick, release-step, release-step-failure ok. The loop printed:
+  00:43:40 gc removed ['paas-job-shop-production-long-8595682d', 'shop-production-b1210bebb3a3-web-1']
+  00:43:45 gc removed ['paas-job-shop-production-slow-6462aca6']
+replicas_e2e.py beside the loop: scale ok, address ok, then
+  00:44:06 gc removed ['shop-production-38754224aa9f-worker-1', 'shop-production-38754224aa9f-web-3',
+                       'shop-production-38754224aa9f-web-2', 'shop-production-38754224aa9f-web-1']
+  (stopped by hand once its requests started timing out)
+Alone, the same trees: jobs_e2e 12 of 12, replicas_e2e 7 of 7 (scale, address, spread, label, failover, readdress,
+memory).
+
+On the gate's install VM the timing differed (its watchdog every 30 s, the job ended at 7.71 s, the replicas' check
+after the re-address saw no answer at all), and its journal was not kept, so which run of the watchdog removed what
+there is inferred, not seen. The install test now pauses the host's timers for the realistic steps and starts them
+again after them, as the acceptance run does for its tests.

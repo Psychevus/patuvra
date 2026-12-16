@@ -1,0 +1,10 @@
+# tests/unit/test_rootcall.py TheBrokerAsksRoot run against the 0.22.0 tree (7b8d70a, git archive), 2026-12-15T02:02:00Z
+test_a_confirmed_request (tests.unit.test_rootcall.TheBrokerAsksRoot.test_a_confirmed_request) ... FAIL
+test_canary_promote_and_abort (tests.unit.test_rootcall.TheBrokerAsksRoot.test_canary_promote_and_abort) ... FAIL
+test_rollback (tests.unit.test_rootcall.TheBrokerAsksRoot.test_rollback) ... FAIL
+AssertionError: the broker ran a change to what runs in its own process
+AssertionError: the broker ran a change to what runs in its own process
+AssertionError: the broker ran a change to what runs in its own process
+Ran 3 tests in 0.009s
+FAILED (failures=3)
+rc=1

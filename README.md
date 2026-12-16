@@ -23,9 +23,10 @@
 
 Patuvra turns one Linux server into a private platform for your apps. You describe what should run in a Git
 repository; the server builds it, proves it healthy, switches visitors over without dropping a connection, and
-keeps it running. It has no database of its own and no third-party code in its control plane. Its own memory,
-measured by the release gate on a fresh Ubuntu 24.04 install with one app, is 267 MB including the Docker engine and
-115 MB without it ([release/evidence](release/evidence/), [how it is measured](docs/footprint.md)).
+keeps it running. It has no database of its own and no third-party code in its control plane. Its own memory at
+rest, measured by the 0.21.0 release gate on a fresh Ubuntu 24.04 install with one app, is 264 MB including the Docker
+engine and 117 MB without it; with Bridge open (its console front and broker running), as the 0.22.0 gate measured
+it, 325 MB and 176 MB ([release/evidence](release/evidence/), [how it is measured](docs/footprint.md)).
 
 **Bridge**, its web console, answers "is everything fine?" in one sentence and shows the evidence behind every
 claim. **Ask Bridge** answers questions about your server in plain language (English or Persian) with the AI
@@ -100,8 +101,9 @@ and nothing is clicked into existence. More in [docs/architecture.md](docs/archi
 `pctl` runs as root and controls every workload, so the rules are strict and tested: policy is an allow-list; no
 container gets the Docker socket; secrets exist in plaintext only on tmpfs; desired state is accepted only from
 signed commits; releases and upgrades are verified against signed tags; roles are enforced by the operating
-system, not by the console. Two adversarial reviews found issues that are all fixed and covered by regression
-tests. Read [SECURITY.md](SECURITY.md) and the [threat model](docs/threat-model.md); report vulnerabilities
+system, not by the console. Ten adversarial reviews, done inside the project, found issues; each is fixed and covered
+by a regression test (from Review #8 on, each test is also shown to fail on the code before the fix), and what each
+fix leaves is written next to it. No independent audit has been done yet. Read [SECURITY.md](SECURITY.md) and the [threat model](docs/threat-model.md); report vulnerabilities
 privately as described there.
 
 ## Documentation
@@ -121,6 +123,7 @@ privately as described there.
 | Commands, files and their stability | [interfaces](docs/interfaces.md), [HTTP API](docs/api.md) |
 | Why it is built this way | [architecture](docs/architecture.md), [decisions](docs/adr/) |
 | What the platform itself costs | [footprint](docs/footprint.md), [benchmarks](docs/benchmarks.md) |
+| How far it is from 1.0, item by item | [assessment](docs/assessment.md), [engineering register](docs/register.md) |
 
 ## Limits today
 

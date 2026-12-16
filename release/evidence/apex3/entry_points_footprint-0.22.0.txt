@@ -1,0 +1,29 @@
+# tests/unit/test_entry_points.py and test_footprint.py (P-MEM-1) run on the 0.22.0 tree (450cfdf, public 2932d8a)
+# with release/footprint-budget.json copied in; nothing else changed. 2026-12-15T16:44:36Z, Python 3.13.18
+# count, outcome (lines cut at 160 characters)
+      5 AttributeError: module 'footprint_under_test' has no attribute 'judge'
+      4 AttributeError: module 'footprint_under_test' has no attribute 'CGROUP'
+      3 FileNotFoundError: [Errno 2] No such file or directory: '/tmp/wt-0220/pctl/entry.py'
+      3 AttributeError: module 'pctl' has no attribute 'bytecode_stale'
+      2 AssertionError: the loop that links the commands is no longer in host/bootstrap.sh
+      1 Ran 17 tests in 0.881s
+      1 FAILED (failures=2, errors=16)
+      1 FAIL: test_uninstall_removes_every_link (test_entry_points.Links.test_uninstall_removes_every_link)
+      1 FAIL: test_the_gate_judges_both_states (test_footprint.Budget.test_the_gate_judges_both_states)
+      1 ERROR: test_within_and_over (test_footprint.Budget.test_within_and_over)
+      1 ERROR: test_top_level_imports_are_the_standard_library (test_entry_points.Links.test_top_level_imports_are_the_standard_library)
+      1 ERROR: test_the_release_budget_names_known_figures_only (test_footprint.Budget.test_the_release_budget_names_known_figures_only)
+      1 ERROR: test_the_legacy_figure_is_the_old_list (test_footprint.Counting.test_the_legacy_figure_is_the_old_list)
+      1 ERROR: test_the_launcher_leaves_sys_path_alone (test_entry_points.Links.test_the_launcher_leaves_sys_path_alone)
+      1 ERROR: test_the_docker_guard_is_part_of_the_platform (test_footprint.Counting.test_the_docker_guard_is_part_of_the_platform)
+      1 ERROR: test_summary_breaks_down_and_names_bridge (test_footprint.Counting.test_summary_breaks_down_and_names_bridge)
+      1 ERROR: test_missing_and_changed_modules_are_named (test_entry_points.Doctor.test_missing_and_changed_modules_are_named)
+      1 ERROR: test_every_resident_unit_is_counted_and_named (test_footprint.Counting.test_every_resident_unit_is_counted_and_named)
+      1 ERROR: test_every_link_is_a_command_of_the_launcher (test_entry_points.Links.test_every_link_is_a_command_of_the_launcher)
+      1 ERROR: test_an_unknown_figure_fails (test_footprint.Budget.test_an_unknown_figure_fails)
+      1 ERROR: test_a_state_the_budget_does_not_name_is_not_passed (test_footprint.Budget.test_a_state_the_budget_does_not_name_is_not_passed)
+      1 ERROR: test_a_root_run_s_timestamp_bytecode_counts (test_entry_points.Doctor.test_a_root_run_s_timestamp_bytecode_counts)
+      1 ERROR: test_a_figure_not_measured_is_never_within_budget (test_footprint.Budget.test_a_figure_not_measured_is_never_within_budget)
+      1 ERROR: test_a_checkout_is_not_checked (test_entry_points.Doctor.test_a_checkout_is_not_checked)
+      1 ERROR: setUpClass (test_entry_points.Runs)
+      1 AssertionError: '--state at-rest' not found in '#!/usr/bin/env bash\n# The stranger\'s path, inside a fresh Ubuntu 24.04 or Debian 12 VM (poc/install-test.sh co

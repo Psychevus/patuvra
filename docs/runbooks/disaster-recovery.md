@@ -9,11 +9,20 @@ credentials (age-encrypted in Git), state-repo deploy key.
 3. Re-encrypt: add the new host's recipient (`/etc/paas/keys/host.recipient`) to
    `keys/recipients.txt` in the state repo and re-encrypt secrets with the recovery identity
    (`age -d -i recovery.agekey f.age | pctl secrets encrypt --recipients ... --out f.age`).
-4. Put `/etc/paas/backup.env` back; `restic restore latest --tag paas --include /var/lib/paas
-   --target /` (release history + routes), then restore volumes (backup-restore.md).
-5. `pctl reconcile` (deploys everything from Git), `pctl audit`, `pctl status`.
-6. Start cloudflared with the same tunnel credentials: traffic moves, no DNS change.
-7. Stop the tunnel connector on the old host if it is still alive.
+4. Put `/etc/paas/backup.env` back; `restic snapshots --tag paas` and pick the newest snapshot whose paths are only
+   the platform's (the state directory, `/etc/paas`, Docker volumes' `_data`, granted host directories); one with any
+   other path was not written by `pctl backup run` (R10-5) and is never restored. Then
+   `restic restore <id> --include /var/lib/paas --target /` (release history + routes), then restore volumes
+   (backup-restore.md). Never restore a whole snapshot onto `/`.
+5. The integrations (Cloudflare, GitHub, R2, notifications): restore `/etc/paas/integrations` from the same snapshot
+   and install the kit's `keys/integrations.agekey`, `integrations.recipient` and `integrations.moved` to
+   `/etc/paas/keys` (0400), replacing the ones bootstrap made. A kit from before 0.23 has none of them: the store
+   was encrypted to the old host's key, which that kit holds; with it installed as `host.agekey` (the kit's own
+   step 4), delete `integrations.moved` and run `pctl integrations rekey` once. Without either, connect them again
+   in Bridge > Integrations.
+6. `pctl reconcile` (deploys everything from Git), `pctl audit`, `pctl status`.
+7. Start cloudflared with the same tunnel credentials: traffic moves, no DNS change.
+8. Stop the tunnel connector on the old host if it is still alive.
 Drill: quarterly on an hourly-billed VPS; write down the measured time to recovery next to this runbook.
 `poc/backup-drill.sh` proves the restore half (a copy of the backups and the recovery kit, on a machine that
 has never seen this host) and Bridge's readiness check shows when it last passed.

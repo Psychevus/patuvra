@@ -1,0 +1,47 @@
+# Release gate 0.23.0, round 5: candidate 8577b32 (tree ab1e618565bc, evidence digest b8ece0b4fd21...)
+# Unit paas-release-gate-0230-r5 on the VPS, started 2026-12-16 08:06:18 UTC, failed 10:00:07 UTC. Not sealed;
+# nothing committed from it. Logs: /root/release-gate-0.23.0-r5.log and the gate's archive (read-only extracts by
+# the operator's session, 35 files; no failure screenshots, no unit-memory files).
+
+Suites
+  install-ubuntu      85 passed, 0 failed (R11-41's fix: the unit suite on the installed host passes)
+  acceptance-ubuntu   41 passed, 0 failed
+  faults-ubuntu       12 passed, 0 failed
+  reboot-ubuntu        1 passed
+  install-debian      85 passed, 0 failed
+  acceptance-debian   41 passed, 0 failed
+  upgrade              9 of 9
+  realistic-ubuntu    12 passed, 5 failed: two browser checks, switch_test.py and two timers_live.sh scenarios;
+                      the static assets check passed at 112.6 KB (R11-43's fix)
+
+realistic-ubuntu, browser journeys, FAIL lines:
+  the stream of the app that just had visitors shows them - 0/min
+      Bridge's rate was the last complete minute alone; the journey looked within the minute its requests came
+      -> R11-45 (reproduced in tests/unit/test_pctl.py; release/evidence/apex3/traffic_rate-r11-45.txt)
+  import a Docker Compose file - TimeoutError: Page.click: the button stayed disabled
+      Bridge showed that the import needs 512 MB and only 96 MB of the budget was free (1.4 of the test VM's 1.5 GB
+      in use): the ready-made app the journey before had launched (Uptime Kuma, 384 MB) and the wizard's Next.js app
+      were still running. Bridge was right to refuse; the gate's journeys left no room.
+
+realistic-ubuntu, after the browser:
+  switch_test.py        not ok: every request stayed on v1; the switch command returned after 0.9 s
+  timers_live.sh        "reconcile timer applies a commit" failed after 150 s; "manual ops during timers": manual
+                        errors=6, failed units=1
+      Inferred, not read from their logs (switch_test.py kept no output of the switch command, timers_live.sh no
+      reason): the same full budget, which leaves no room for a release's second copy during a switch or a deploy,
+      and refuses the rollback and reconcile the timers test runs. Round 6 tests this: each browser launch is taken
+      off again after its journey, the realistic suite removes any one left before the switch and prints the
+      budget, the switch test fails when the switch command fails or no request reached the new release and keeps
+      what the command said, and the timers test says why a reconcile did not apply and which manual command failed
+      first.
+
+Memory (footprint.json, measured in this round; not sealed)
+  Ubuntu 24.04 at rest: engine 149.4, proxy 52.3, platform 79.2 MB, total 280.8 MB
+  Ubuntu with Bridge open: platform 122.7, Bridge 44.7 MB, total 324.8 MB
+  Debian 12 at rest: total 300.9 MB; with Bridge open: total 345.3 MB
+  Timer peaks, Ubuntu: reconcile 23.5, watchdog 24.1, metrics 27.7, autodeploy 15.0, jobs 13.7 MB
+
+Causes
+  R11-45 low as above (fixed). The rest: the gate's own launches left running in the test VM's 1.5 GB budget
+  (fixed in the harness, as above). timers_live.sh scenario 4 also counts only the paas units that failed during its
+  own manual operations (from apex-0.24, 579977a), so a unit an earlier suite left failed no longer counts against it.

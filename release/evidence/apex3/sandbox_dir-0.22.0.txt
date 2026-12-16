@@ -1,0 +1,88 @@
+tests/unit/test_sandbox_dir.py run on 0.22.0 (R11-10; the last release). The test file copied into a checkout of 0.22.0
+and run there with python3 -m unittest tests.unit.test_sandbox_dir, as root. Generated 2026-12-15T19:39:37Z in the
+development sandbox. What fails: root parses below /run/paas-sandbox, which the broker's unit lets it write; root writes
+the Compose file through a link left in the parse directory and chmods the links' targets 0644; the unit has no parse
+directory of the broker's own; root makes temporary directories in the broker's trees (the Supabase key in the run
+tree, the Supabase drill's files below the state tree's tmp/). The remaining error: the tree has no pctl.SANDBOX_ROOT.
+
+FFE.FFF
+======================================================================
+ERROR: test_roots_directory_is_a_real_directory_of_roots (tests.unit.test_sandbox_dir.RootsParseDirectory.test_roots_directory_is_a_real_directory_of_roots)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_sandbox_dir.py", line 119, in test_roots_directory_is_a_real_directory_of_roots
+    with mock.patch.object(pctl, "SANDBOX_ROOT", link), mock.patch.object(pctl, "run", fake_run):
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1503, in __enter__
+    original, local = self.get_original()
+                      ~~~~~~~~~~~~~~~~~^^
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1473, in get_original
+    raise AttributeError(
+        "%s does not have the attribute %r" % (target, name)
+    )
+AttributeError: <module 'pctl' from '<tree>/pctl/pctl.py'> does not have the attribute 'SANDBOX_ROOT'
+
+======================================================================
+FAIL: test_a_link_in_the_parse_directory_is_neither_written_nor_chmodded_through (tests.unit.test_sandbox_dir.RootsParseDirectory.test_a_link_in_the_parse_directory_is_neither_written_nor_chmodded_through)
+What a broker could leave there up to 0.22: links where root copies the file and in what it chmods.
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_sandbox_dir.py", line 112, in test_a_link_in_the_parse_directory_is_neither_written_nor_chmodded_through
+    self.assertFalse(bad, "; ".join(bad))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^
+AssertionError: ['root wrote the Compose file through the link', "root chmodded the links' targets (644, 644)"] is not false : root wrote the Compose file through the link; root chmodded the links' targets (644, 644)
+
+======================================================================
+FAIL: test_root_does_not_parse_where_the_broker_writes (tests.unit.test_sandbox_dir.RootsParseDirectory.test_root_does_not_parse_where_the_broker_writes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_sandbox_dir.py", line 81, in test_root_does_not_parse_where_the_broker_writes
+    self.assertFalse(base == w or w in base.parents,
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                     f"root parses in {base}, which the broker's unit lets it write ({w})")
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false : root parses in /run/paas-sandbox, which the broker's unit lets it write (/run/paas-sandbox)
+
+======================================================================
+FAIL: test_every_named_place_has_been_reviewed (tests.unit.test_sandbox_dir.RootsTemporaryDirectories.test_every_named_place_has_been_reviewed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_sandbox_dir.py", line 201, in test_every_named_place_has_been_reviewed
+    self.assertFalse(bad, "a temporary directory in a place pctl names, not reviewed as computed: is it one the "
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                          "broker writes (the state or run tree, its unit's paths)?\n  " + "\n  ".join(bad))
+                          ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: ["pctl.py sandboxed: base; base = Path(os.environ.get('PAAS_SANDBOX_DIR') or '/run/paas-sandbox')", "supabase.py drill: str(base); base = Path(ctx.state) / 'tmp'", 'supabase.py keygen: str(ctx.run)'] is not false : a temporary directory in a place pctl names, not reviewed as computed: is it one the broker writes (the state or run tree, its unit's paths)?
+  pctl.py sandboxed: base; base = Path(os.environ.get('PAAS_SANDBOX_DIR') or '/run/paas-sandbox')
+  supabase.py drill: str(base); base = Path(ctx.state) / 'tmp'
+  supabase.py keygen: str(ctx.run)
+
+======================================================================
+FAIL: test_none_is_stale (tests.unit.test_sandbox_dir.RootsTemporaryDirectories.test_none_is_stale)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_sandbox_dir.py", line 206, in test_none_is_stale
+    self.assertEqual(sorted(k for k in TMP_REVIEWED if k not in got), [])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: [('builder.py', '_fresh'), ('pctl.py', '_sandbox_work')] != []
+
+First list contains 2 additional elements.
+First extra element 0:
+('builder.py', '_fresh')
+
+- [('builder.py', '_fresh'), ('pctl.py', '_sandbox_work')]
++ []
+
+======================================================================
+FAIL: test_the_broker_unit_has_its_own_and_hostctl_runs_parsers_only_there (tests.unit.test_sandbox_dir.TheBrokersDirectory.test_the_broker_unit_has_its_own_and_hostctl_runs_parsers_only_there)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_sandbox_dir.py", line 212, in test_the_broker_unit_has_its_own_and_hostctl_runs_parsers_only_there
+    self.assertTrue("RuntimeDirectory=paas-sandbox" in u, "the broker's unit has no parse directory of its own")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true : the broker's unit has no parse directory of its own
+
+----------------------------------------------------------------------
+Ran 7 tests in 2.500s
+
+FAILED (failures=5, errors=1)

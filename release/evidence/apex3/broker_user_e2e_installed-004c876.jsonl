@@ -1,0 +1,13 @@
+{"check": "setup", "ok": true, "applied": {"applied": true, "changed": 0, "unsupported": [], "left_alone": []}, "secrets": 1}
+{"check": "access", "ok": true, "missing": []}
+{"check": "starts", "ok": true, "init": "ok"}
+{"check": "answers", "ok": false, "differ": ["GET /api/overview", "GET /api/deployments", "GET /api/doctor", "GET /api/app/settings"]}
+{"check": "content", "ok": false, "differ": ["GET /api/overview", "GET /api/deployments", "GET /api/doctor", "GET /api/app/settings"]}
+{"check": "refused", "ok": false, "unexpected": ["stat /var/tmp/paas-broker-user-9chukhlv/git/repo EACCES", "stat /var/tmp/paas-broker-user-9chukhlv/git/repo/apps EACCES", "stat /var/tmp/paas-broker-user-9chukhlv/git/repo/apps/shop/paas.toml EACCES"], "total": 70}
+{"check": "hidden", "ok": true, "probes": {"host-key": "Permission denied", "registry-login": "Permission denied", "backup-env": "Permission denied", "app-secret": "Permission denied", "proxy-admin": "Permission denied", "store-key": "opened", "events": "opened"}}
+{"check": "writes", "ok": true, "tokens": 1, "owner": 996, "last_events": ["integration.disconnected", "console.revoked", "integration.disconnected"], "disconnect": 200, "credential_left": false}
+{"summary": "5/8 passed", "failed": ["answers", "content", "refused"], "report": "/tmp/bue-rep-004c"}
+{"diff": "GET /api/overview", "root": 200, "broker": 500, "logs": ["error: console request failed {\"path\": \"/api/overview\", \"error\": \"PermissionError\"}"], "trace_tail": ["PermissionError: [Errno 13] Permission denied: '/var/tmp/paas-broker-user-9chukhlv/git/repo'"]}
+{"diff": "GET /api/deployments", "root": 200, "broker": 500, "logs": ["error: console request failed {\"path\": \"/api/deployments\", \"error\": \"PermissionError\"}"], "trace_tail": ["PermissionError: [Errno 13] Permission denied: '/var/tmp/paas-broker-user-9chukhlv/git/repo/apps'"]}
+{"diff": "GET /api/doctor", "root": 200, "broker": 500, "logs": ["error: console request failed {\"path\": \"/api/doctor\", \"error\": \"PermissionError\"}"], "trace_tail": ["PermissionError: [Errno 13] Permission denied: '/var/tmp/paas-broker-user-9chukhlv/git/repo'"]}
+{"diff": "GET /api/app/settings", "root": 200, "broker": 500, "logs": ["error: console request failed {\"path\": \"/api/app/settings\", \"error\": \"PermissionError\"}"], "trace_tail": ["PermissionError: [Errno 13] Permission denied: '/var/tmp/paas-broker-user-9chukhlv/git/repo/apps/shop/paas.toml'"]}

@@ -613,7 +613,7 @@ def keygen(p, ctx) -> dict:
            "x": b64u(x), "y": b64u(y)}
     oct_key = {"kty": "oct", "k": b64u(jwt_secret.encode()), "alg": "HS256"}
     jwt_keys = [{**pub, "key_ops": ["sign", "verify"], "d": b64u(d)}, oct_key]
-    tmp = Path(tempfile.mkdtemp(dir=str(ctx.run), prefix=".sbkey-"))
+    tmp = Path(tempfile.mkdtemp(prefix="paas-sbkey-"))  # root's own /tmp: the run tree is the broker's too (R11-10)
     try:
         os.chmod(tmp, 0o700)
         kf = tmp / "k.pem"
@@ -706,24 +706,22 @@ def materialize(S, p, ctx, svc: dict) -> dict:
         files["functions"] = {"index.ts": _fx.ROUTER_TS, "functions.json": json.dumps(functions_conf(svc)),
                               "env.json": json.dumps(functions_env(S, p, ctx, svc, keys)), "jwks.json": keys["jwks"]}
     write_engine_certs(ctx, svc)
+    # a service's runtime files are not the broker's (A-BROKER-UID step 3: excluded, so private: no ACL). Every
+    # directory on a descriptor: up to 0.23 they were chmodded (and the components' chowned, after an is_symlink
+    # check) by name in the run tree, which the broker writes, so a link it left there gave its target a 0711 or the
+    # component's group (R11-11)
     base = runtime_dir(ctx, svc)
-    base.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(base.parent, 0o711)
-    base.mkdir(exist_ok=True)
-    os.chmod(base, 0o711)
+    p.ensure_dir(base.parent, 0o711, private=True)
+    p.ensure_dir(base, 0o711, private=True, expect_uid=0)
     written = {}
     for comp, items in files.items():
         if comp not in svc.get("components", []):
             continue
         d = base / comp
-        d.mkdir(exist_ok=True)
-        if d.is_symlink() or os.lstat(d).st_uid != 0:
-            raise SupabaseError(f"{d} has unexpected ownership; refusing")
         owner = ctx.host_uid(COMPONENTS[comp]["uid"])
         # root-owned, group = the component: it may list (Envoy watches its config directory) and read its
         # files, never replace them; nobody else can even list them
-        os.chown(d, 0, owner)
-        os.chmod(d, 0o750)
+        p.ensure_dir(d, 0o750, uid=0, gid=owner, private=True, expect_uid=0)
         for fname, val in items.items():
             p.write_atomic(d / fname, val, mode=0o400, uid=owner)
         if comp == "auth" and "GOTRUE_SMTP_PASS" not in items:
@@ -770,7 +768,7 @@ def write_engine_certs(ctx, svc: dict) -> str | None:
         finally:
             os.close(fd)
     ca = Path(ctx.state / "services" / svc["name"] / "ca.crt")
-    body = Path(HOST_CA_BUNDLE).read_text() + ("\n" + safefs.read_bounded(ca, 1 << 20).decode() if ca.exists() else "")
+    body = safefs.read_text(Path(HOST_CA_BUNDLE)) + ("\n" + safefs.read_bounded(ca, 1 << 20).decode() if ca.exists() else "")
     safefs.write_atomic(d / "ca-certificates.crt", body, trees, mode=0o644)
     return str(d)
 
@@ -819,7 +817,7 @@ def bound_hosts(svc: dict) -> list[str]:
 
 def ca_cert(S, ctx, svc: dict) -> str:
     f = S.state_dir(ctx) / svc["name"] / "ca.crt"
-    return f.read_text() if f.exists() else ""
+    return safefs.read_text(f) if f.exists() else ""
 
 
 # --------------------------------------------------------------------------- containers
@@ -998,7 +996,7 @@ def record_ca(S, p, ctx, svc: dict) -> str:
         if r.returncode == 0 and "BEGIN CERTIFICATE" in r.stdout:
             pem = r.stdout.strip() + "\n"
             f = S.state_dir(ctx) / svc["name"] / "ca.crt"
-            if not f.exists() or f.read_text() != pem:
+            if not f.exists() or safefs.read_text(f) != pem:
                 p.write_atomic(f, pem, mode=0o644)
             return pem
         time.sleep(1)
@@ -1109,7 +1107,7 @@ def migration_plan(files: list, applied: dict) -> tuple[list, list]:
         if not MIGRATION_NAME_RE.match(f.name):
             problems.append(f"{f.name}: unexpected file name")
             continue
-        sha = hashlib.sha256(f.read_bytes()).hexdigest()
+        sha = hashlib.sha256(safefs.read_bytes(f)).hexdigest()
         if f.name in applied:
             if applied[f.name] != sha:
                 problems.append(f"{f.name}: changed after it was applied (ledger {applied[f.name][:12]}, file {sha[:12]})")
@@ -1140,7 +1138,7 @@ def migrate(p, svc: dict, files: list, dry_run: bool = False, baseline: bool = F
     for f, sha in pending:
         t0 = time.time()
         if not baseline:
-            sql = f.read_text()
+            sql = safefs.read_text(f)
             args = [] if TXN_CONTROL_RE.search(sql) else ["--single-transaction"]
             r = psql(p, cn, sql, args=args, user="postgres", check=False, timeout=1800)
             if r.returncode != 0:
@@ -1616,9 +1614,9 @@ def drill(S, p, ctx, svc: dict, item: dict, tag: str) -> dict:
         files = {"objects": len(objects), "complete": False, "problems": ["no files snapshot"]}
         snap = (item.get("files") or {}).get("snapshot")
         if snap:
-            base = Path(ctx.state) / "tmp"           # on disk, root-only: restored files can be large
-            base.mkdir(mode=0o700, exist_ok=True)
-            tmp = Path(tempfile.mkdtemp(dir=str(base), prefix="drill-files-"))
+            # on disk (restored files can be large) and root's own: up to 0.22 below the state tree, where a link the
+            # broker left at tmp/ took the restore wherever it pointed (R11-10)
+            tmp = Path(tempfile.mkdtemp(dir=os.environ.get("PAAS_DRILL_TMP", "/var/tmp"), prefix="paas-drill-files-"))
             try:
                 rr = p.run(["restic", "restore", snap, "--target", str(tmp)], env=env, timeout=7200, check=False)
                 files = check_files(tmp / item["files"]["path"].lstrip("/"), objects) if rr.returncode == 0 else \
@@ -1888,7 +1886,9 @@ def source_api_url(conn: dict) -> str | None:
     return f"https://{m.group(1)}.supabase.co" if m else None
 
 
-IMPORT_LOGIN_DIR = Path("/run/paas/import")       # tmpfs: a temporary login's URL never reaches a disk
+# tmpfs: a temporary login's URL never reaches a disk. Root's own: up to 0.23 it was /run/paas/import, in the run
+# tree the broker writes, chmodded by name (R11-11)
+IMPORT_LOGIN_DIR = Path("/run/paas-import")
 
 
 def scram_verifier(password: str, salt: bytes | None = None, iterations: int = 4096) -> str:
@@ -1948,18 +1948,14 @@ def import_login(p, ctx, name: str, source_host: str, ref: str, hours: int = 6, 
     password = secrets.token_urlsafe(32)
     until = (_dt.datetime.now(_dt.timezone.utc) + _dt.timedelta(hours=int(hours))).strftime("%Y-%m-%dT%H:%M:%SZ")
     out_dir = out_dir or IMPORT_LOGIN_DIR
-    out_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
-    os.chmod(out_dir, 0o700)
-    url_file = out_dir / f"{name}.url"
-    url = f"postgresql://{role}.{ref}:{quote(password, safe='')}@{source_host}:5432/postgres?sslmode=require\n"
-    fd, tmp = tempfile.mkstemp(dir=out_dir, prefix=".url-")
+    import safefs
     try:
-        os.write(fd, url.encode())
-        os.fsync(fd)
-    finally:
-        os.close(fd)
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, url_file)
+        safefs.ensure_dir(out_dir, 0o700)
+        url_file = out_dir / f"{name}.url"
+        url = f"postgresql://{role}.{ref}:{quote(password, safe='')}@{source_host}:5432/postgres?sslmode=require\n"
+        safefs.write_atomic(url_file, url, {out_dir}, mode=0o600)
+    except safefs.LinkRefused as e:
+        raise SupabaseError(e.strerror) from e
     sql = import_login_sql(role, scram_verifier(password), until)
     ctx.event("service.import_login", service=name, role=role, source_ref=ref, valid_until=until, by=ctx.actor or "cli")
     return {"service": name, "role": role, "source_ref": ref, "valid_until": until, "url_file": str(url_file), **sql,

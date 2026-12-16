@@ -1,0 +1,154 @@
+tests/unit/test_root_chmods.py run on 0.22.0 (R11-11; the released version). The test file copied into a checkout of 0.22.0 and
+run there with python3 -m unittest -v test_root_chmods from tests/unit, as root. Generated 2026-12-15T20:07:19Z in the development sandbox.
+What fails: in each case root followed a link planted where it makes a directory in a tree the console broker writes
+and chmodded the link's target (the proxy's directories also chowned to the proxy's uid, 10100 here); some cases also
+wrote a file into it (a service's sealed password, the import login's URL, on 0.21.0 the stores' lock files). The
+TheTool tests are skipped: the tree has no safefs.ensure_dir. The victim directory stands for /usr, /etc or /root
+(mode 0755, root's).
+
+test_a_service_password (test_root_chmods.Planted.test_a_service_password) ... FAIL
+test_a_temporary_import_login (test_root_chmods.Planted.test_a_temporary_import_login) ... FAIL
+test_the_autodeploy_timer_every_minute (test_root_chmods.Planted.test_the_autodeploy_timer_every_minute) ... FAIL
+test_the_import_login_is_not_below_the_run_tree (test_root_chmods.Planted.test_the_import_login_is_not_below_the_run_tree) ... FAIL
+test_the_passkey_store (test_root_chmods.Planted.test_the_passkey_store) ... FAIL
+test_the_proxy_directories_at_each_boot (test_root_chmods.Planted.test_the_proxy_directories_at_each_boot) ... 
+  test_the_proxy_directories_at_each_boot (test_root_chmods.Planted.test_the_proxy_directories_at_each_boot) [www] ... FAIL
+  test_the_proxy_directories_at_each_boot (test_root_chmods.Planted.test_the_proxy_directories_at_each_boot) [caddy/live] ... FAIL
+  test_the_proxy_directories_at_each_boot (test_root_chmods.Planted.test_the_proxy_directories_at_each_boot) [caddy-admin] ... FAIL
+test_the_vault_state (test_root_chmods.Planted.test_the_vault_state) ... FAIL
+test_the_web_sign_in_store (test_root_chmods.Planted.test_the_web_sign_in_store) ... FAIL
+test_a_file_through_a_link_or_with_two_names_is_refused (test_root_chmods.TheTool.test_a_file_through_a_link_or_with_two_names_is_refused) ... skipped 'this tree has no safefs.ensure_dir'
+test_a_link_above_is_refused_too (test_root_chmods.TheTool.test_a_link_above_is_refused_too) ... skipped 'this tree has no safefs.ensure_dir'
+test_a_path_outside_every_tree_given_to_prepare_dir_is_a_mistake (test_root_chmods.TheTool.test_a_path_outside_every_tree_given_to_prepare_dir_is_a_mistake) ... skipped 'this tree has no safefs.ensure_dir'
+test_ctx_registers_the_broker_writable_etc_directories (test_root_chmods.TheTool.test_ctx_registers_the_broker_writable_etc_directories) ... skipped 'this tree has no safefs.ensure_dir'
+test_it_makes_and_sets_what_is_missing (test_root_chmods.TheTool.test_it_makes_and_sets_what_is_missing) ... skipped 'this tree has no safefs.ensure_dir'
+test_outside_the_trees_the_last_component_is_not_followed (test_root_chmods.TheTool.test_outside_the_trees_the_last_component_is_not_followed) ... skipped 'this tree has no safefs.ensure_dir'
+test_someone_elses_directory_is_refused_where_root_expects_its_own (test_root_chmods.TheTool.test_someone_elses_directory_is_refused_where_root_expects_its_own) ... skipped 'this tree has no safefs.ensure_dir'
+
+======================================================================
+FAIL: test_a_service_password (test_root_chmods.Planted.test_a_service_password)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 106, in test_a_service_password
+    self.assertUntouched(lambda: services._seal(pctl, self.ctx, self.etc / "services" / "db1" / "admin.age", "pw"))
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 76, in assertUntouched
+    self.assertFalse(changed, "root changed the link's target: " + "; ".join(changed))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: ['mode 755 -> 700', "root wrote ['admin.age'] into it"] is not false : root changed the link's target: mode 755 -> 700; root wrote ['admin.age'] into it
+
+======================================================================
+FAIL: test_a_temporary_import_login (test_root_chmods.Planted.test_a_temporary_import_login)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 111, in test_a_temporary_import_login
+    self.assertUntouched(lambda: supabase.import_login(None, self.ctx, "mx", "aws-1-eu-central-1.pooler.supabase.com",
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                                                       "abcdefghij0123456789", out_dir=self.state / "import"))
+                                                       ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 76, in assertUntouched
+    self.assertFalse(changed, "root changed the link's target: " + "; ".join(changed))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: ['mode 755 -> 700', "root wrote ['mx.url'] into it"] is not false : root changed the link's target: mode 755 -> 700; root wrote ['mx.url'] into it
+
+======================================================================
+FAIL: test_the_autodeploy_timer_every_minute (test_root_chmods.Planted.test_the_autodeploy_timer_every_minute)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 84, in test_the_autodeploy_timer_every_minute
+    self.assertUntouched(lambda: autodeploy._dir(self.ctx))
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 76, in assertUntouched
+    self.assertFalse(changed, "root changed the link's target: " + "; ".join(changed))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: ['mode 755 -> 700'] is not false : root changed the link's target: mode 755 -> 700
+
+======================================================================
+FAIL: test_the_import_login_is_not_below_the_run_tree (test_root_chmods.Planted.test_the_import_login_is_not_below_the_run_tree)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 116, in test_the_import_login_is_not_below_the_run_tree
+    self.assertFalse(Path("/run/paas") in supabase.IMPORT_LOGIN_DIR.parents
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                     or supabase.IMPORT_LOGIN_DIR == Path("/run/paas"),
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+                     f"{supabase.IMPORT_LOGIN_DIR} is in the run tree the broker writes")
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false : /run/paas/import is in the run tree the broker writes
+
+======================================================================
+FAIL: test_the_passkey_store (test_root_chmods.Planted.test_the_passkey_store)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 94, in test_the_passkey_store
+    self.assertUntouched(lambda: webauthn._locked(self.run_dir))
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 76, in assertUntouched
+    self.assertFalse(changed, "root changed the link's target: " + "; ".join(changed))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: ['mode 755 -> 700'] is not false : root changed the link's target: mode 755 -> 700
+
+======================================================================
+FAIL: test_the_proxy_directories_at_each_boot (test_root_chmods.Planted.test_the_proxy_directories_at_each_boot) [www]
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 127, in test_the_proxy_directories_at_each_boot
+    self.assertUntouched(call)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 76, in assertUntouched
+    self.assertFalse(changed, "root changed the link's target: " + "; ".join(changed))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: ['mode 755 -> 700', 'owner 0:0 -> 10100:10100'] is not false : root changed the link's target: mode 755 -> 700; owner 0:0 -> 10100:10100
+
+======================================================================
+FAIL: test_the_proxy_directories_at_each_boot (test_root_chmods.Planted.test_the_proxy_directories_at_each_boot) [caddy/live]
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 127, in test_the_proxy_directories_at_each_boot
+    self.assertUntouched(call)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 76, in assertUntouched
+    self.assertFalse(changed, "root changed the link's target: " + "; ".join(changed))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: ['mode 755 -> 700', 'owner 0:0 -> 10100:10100'] is not false : root changed the link's target: mode 755 -> 700; owner 0:0 -> 10100:10100
+
+======================================================================
+FAIL: test_the_proxy_directories_at_each_boot (test_root_chmods.Planted.test_the_proxy_directories_at_each_boot) [caddy-admin]
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 127, in test_the_proxy_directories_at_each_boot
+    self.assertUntouched(call)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 76, in assertUntouched
+    self.assertFalse(changed, "root changed the link's target: " + "; ".join(changed))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: ['mode 755 -> 700', 'owner 0:0 -> 10100:10100'] is not false : root changed the link's target: mode 755 -> 700; owner 0:0 -> 10100:10100
+
+======================================================================
+FAIL: test_the_vault_state (test_root_chmods.Planted.test_the_vault_state)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 89, in test_the_vault_state
+    self.assertUntouched(lambda: vault.state_path(self.ctx))
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 76, in assertUntouched
+    self.assertFalse(changed, "root changed the link's target: " + "; ".join(changed))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: ['mode 755 -> 700'] is not false : root changed the link's target: mode 755 -> 700
+
+======================================================================
+FAIL: test_the_web_sign_in_store (test_root_chmods.Planted.test_the_web_sign_in_store)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 99, in test_the_web_sign_in_store
+    self.assertUntouched(lambda: weblogin._locked(self.run_dir))
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/tmp/wt-0220/tests/unit/test_root_chmods.py", line 76, in assertUntouched
+    self.assertFalse(changed, "root changed the link's target: " + "; ".join(changed))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: ['mode 755 -> 700'] is not false : root changed the link's target: mode 755 -> 700
+
+----------------------------------------------------------------------
+Ran 15 tests in 0.046s
+
+FAILED (failures=10, skipped=7)

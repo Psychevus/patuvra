@@ -1086,6 +1086,9 @@ function focusFlow(key) {
   for (const g of document.querySelectorAll(".fl-route")) g.classList.toggle("dim", !!key && g.dataset.key !== key);
 }
 const flowRO = typeof ResizeObserver === "function" ? new ResizeObserver((entries) => { for (const e of entries) drawFlow(e.target); }) : null;
+// the width the streams were last drawn at: a panel drawn again (new data, the 10 s refresh) starts from it, so the
+// picture is never empty until the resize observer measures the new box (it was, for a frame, at every refresh)
+let flowWidth = 0;
 function trafficPanel(d) {
   const tr = TR.data, total = tr?.total, w = total?.window || {};
   const by = new Map((tr?.apps || []).map((a) => [a.key, a]));
@@ -1093,7 +1096,7 @@ function trafficPanel(d) {
   const fig = (k, v, sub) => h("div", { class: "fl-fig" }, h("span", null, k), h("b", null, v), h("small", null, sub));
   const box = h("div", { class: "fl-box" });
   box._model = { d, by, total };
-  if (flowRO) flowRO.observe(box); else drawFlow(box, 900);
+  if (flowRO) { if (flowWidth) drawFlow(box, flowWidth); flowRO.observe(box); } else drawFlow(box, 900);
   return h("section", { class: "flow edge", "data-flow": "", "aria-labelledby": "fl-h" },
     h("div", { class: "fl-head" },
       h("div", { class: "fl-title" }, h("h2", { id: "fl-h" }, "Live traffic"),
@@ -1110,6 +1113,7 @@ function drawFlow(box, width) {
   if (W < 10) { flowRO?.unobserve(box); return; }
   if (box._w === W) return;
   box._w = W;
+  if (!width) flowWidth = W;
   const { d, by, total } = m;
   const envOf = new Map(d.apps.flatMap((a) => a.envs.map((e) => [a.name + "/" + e.env, e])));
   const routes = (d.path?.routes || []).filter((r) => (r.hosts || []).length && envOf.has(r.key));
@@ -1131,7 +1135,7 @@ function drawFlow(box, width) {
   const x0 = (hx.at(-1) || 150) + 22;
   const ys = routes.map((_, i) => Math.round((H - n * ROW) / 2 + ROW / 2 + i * ROW));
   const thick = (ps) => (1.4 + Math.min(11, Math.sqrt(ps) * 2.4)).toFixed(1);
-  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, class: "fl-svg", role: "img",
+  const svg = svgEl("svg", { viewBox: `0 0 ${W} ${H}`, width: W, height: H, class: "fl-svg", role: "group",
     "aria-label": `Live traffic: ${rateText(total?.per_second)} from visitors through ${hops.map((x) => x.label).join(", ")} to ${plural(n, "app environment")}` });
   const defs = svgEl("defs");
   for (const t of ["ok", "warn", "bad", "run"]) {
@@ -1923,58 +1927,6 @@ const ACTIVITY_GROUPS = {
   access: ["Access", (e) => /^(?:console|action)\./.test(e.event)],
 };
 
-// the last 24 hours as one strip of hourly columns, each split by what happened, so a busy or a bad hour stands out
-const DENSITY = [["failures", "Failures", "bad"], ["rollbacks", "Rollbacks", "warn"], ["deploys", "Deployments", "ok"], ["other", "Other", "idle"]];
-function activityDensity(entries) {
-  const now = Date.now(), hour = 3600e3, start = now - 24 * hour;
-  const kind = (e) => ACTIVITY_GROUPS.failures[1](e) ? "failures" : ACTIVITY_GROUPS.rollbacks[1](e) ? "rollbacks"
-    : ACTIVITY_GROUPS.deploys[1](e) ? "deploys" : "other";
-  const cols = Array.from({ length: 24 }, () => ({ failures: 0, rollbacks: 0, deploys: 0, other: 0 }));
-  const totals = { failures: 0, rollbacks: 0, deploys: 0, other: 0 };
-  for (const e of entries) {
-    const t = Date.parse(e.ts);
-    if (!(t >= start) || ACCESS.has(e.event)) continue;
-    const k = kind(e), i = Math.min(23, Math.floor((t - start) / hour));
-    cols[i][k]++; totals[k]++;
-  }
-  const max = Math.max(1, ...cols.map((c) => c.failures + c.rollbacks + c.deploys + c.other));
-  if (!Object.values(totals).some(Boolean)) return null;
-  return h("section", { class: "panel density", "aria-label": "Events in the last 24 hours" },
-    h("div", { class: "density-head" }, h("b", null, "Last 24 hours"),
-      h("div", { class: "density-key" }, DENSITY.map(([k, label, tone]) => h("span", { class: totals[k] ? "" : "zero" },
-        h("i", { class: `dk ${tone}`, "aria-hidden": "true" }), `${label} `, h("b", null, totals[k]))))),
-    h("div", { class: "density-cols" }, cols.map((c, i) => {
-      const at = new Date(start + i * hour), sum = c.failures + c.rollbacks + c.deploys + c.other;
-      return h("div", { class: "dcol", title: `${String(at.getHours()).padStart(2, "0")}:00 · ${plural(sum, "event")}` },
-        DENSITY.map(([k, , tone]) => c[k] ? h("i", { class: tone, style: `height:${(100 * c[k] / max).toFixed(1)}%` }) : null));
-    })),
-    h("div", { class: "density-axis", "aria-hidden": "true" }, h("span", null, "24 h ago"), h("span", null, "12 h ago"), h("span", null, "now")));
-}
-function viewActivity() {
-  const d = S.activity || S.data;
-  if (!d) return [viewHeading("Activity"), snapshotMessage(S.pageError ? "Activity could not be loaded." : "Loading activity…", !!S.pageError)];
-  const entries = d.events || [];
-  const group = S.filter;
-  const list = h("div", { class: "panel activity-results" });
-  const result = h("output", { class: "results-count", "aria-live": "polite" });
-  const search = h("input", { type: "search", class: "input", value: S.activityQuery, placeholder: "App, environment or event",
-    "aria-label": "Search activity", oninput: () => { S.activityQuery = search.value; draw(); } });
-  function draw() {
-    const needle = S.activityQuery.trim().toLowerCase();
-    const matches = entries.filter(ACTIVITY_GROUPS[group][1])
-      .filter((e) => !needle || [e.event, e.app, e.env, e.reason, evText(e)].join(" ").toLowerCase().includes(needle));
-    result.textContent = plural(matches.filter((e) => group === "access" || !ACCESS.has(e.event)).length, "event");
-    list.replaceChildren(timeline(matches, 200, group === "access"));
-  }
-  draw();
-  const chips = h("div", { class: "chips", role: "group", "aria-label": "Filter activity" },
-    Object.entries(ACTIVITY_GROUPS).map(([key, [label]]) => h("button", { "aria-pressed": String(group === key),
-      onclick: () => go(key === "all" ? "#/activity" : `#/activity/${key}`) }, label)));
-  return [viewHeading("Activity", "Latest deployment, backup and access events"), activityDensity(entries), chips,
-    h("div", { class: "filter-bar" }, h("div", { class: "filter-search" }, icon("search"), search), result),
-    S.pageError ? h("p", { class: "banner bad", role: "status" }, "Showing previously loaded events. " + errText(S.pageError)) : null,
-    list];
-}
 // ------------------------------------------------------------------ deployments (push-to-deploy)
 const DSTATE = {
   "waiting-for-build": ["Waiting for build", "idle", "Waiting for a build artifact"], "waiting-for-ci": ["Waiting for CI", "run", "The image is here; CI has to pass first"],
@@ -1998,7 +1950,6 @@ const firstBuild = (a) => a.state === "waiting-for-build" && a.source !== "serve
 // changed in the state repository): the code delivered is what serves, so this is not drift to act on
 const matchesRelease = (env) => env.active !== null &&
   (!env.release || env.active === undefined || env.active.release === env.release || !!env.config_only);
-const configOnlyEnv = (a) => (a.envs_order || Object.keys(a.envs || {})).find((env) => a.envs?.[env]?.config_only && a.envs[env].active);
 const liveChanged = (a) => a.state === "live" &&
   Object.values(a.envs || {}).some((env) => env.state === "live" && !matchesRelease(env));
 function pill(state, a) {
@@ -2038,138 +1989,9 @@ function ghLink(row, path, text, cls) {
   return h("a", { href, target: "_blank", rel: "noopener noreferrer", class: cls || "" }, text);
 }
 
-function pipeline(a) {
-  const st = a.state, order = a.envs_order || Object.keys(a.envs || {});
-  const built = ["waiting-for-ci", "ci-failed", "deploying", "awaiting-approval", "live", "failed"].includes(st);
-  const ciOk = built && st !== "waiting-for-ci" && st !== "ci-failed";
-  const where = a.source === "server" ? (a.build_isolation === "container" ? "VPS builder, container" : "VPS builder") : "External build";
-  const steps = [{ name: "Build", sub: built ? (a.digest ? short(a.digest.replace("sha256:", "")) : "Image verified") : st === "build-failed" ? "Failed" : where,
-    state: built ? "done" : ["waiting-for-build", "building"].includes(st) && !firstBuild(a) ? "active" : st === "build-failed" ? "fail" : "idle" }];
-  if (a.require_ci) steps.push({ name: "GitHub checks", sub: ciOk ? "Passed" : st === "ci-failed" ? "Failed" : built ? "Waiting" : "Pending build",
-    state: ciOk ? "done" : st === "ci-failed" ? "fail" : built ? "active" : "idle" });
-  for (const env of order) {
-    const row = (a.envs || {})[env] || {}, state = row.state || "queued";
-    const candidateLive = state === "live" && ciOk && !row.pending && matchesRelease(row);
-    const url = candidateLive ? safeWebHref(row.url) : null;
-    const label = row.pending ? "Needs approval" : candidateLive ? url ? new URL(url).hostname : "Live"
-      : state === "live" ? row.active === null ? "No active release" : "Different release serving" : dstate(state, a)[0];
-    const serving = !candidateLive && row.active?.release ? `${short(row.active.release)} serving` : "";
-    steps.push({ name: env, sub: label, url, serving,
-      state: row.pending || state === "awaiting-approval" ? "wait" : candidateLive ? "done" : state === "deploying" ? "active" : state === "failed" ? "fail" : "idle" });
-  }
-  return h("ol", { class: "pipe", "aria-label": `Pipeline of ${a.app}` }, steps.map((step) => h("li", { class: `step ${step.state}` },
-    h("span", { class: "node", "aria-hidden": "true" }, step.state === "done" ? icon("check") : step.state === "fail" ? icon("x") : step.state === "wait" ? icon("alert") : null),
-    h("b", null, step.name), step.url ? h("a", { href: step.url, target: "_blank", rel: "noopener noreferrer", class: "muted" }, step.sub)
-      : h("small", { class: "muted" }, step.sub), step.serving ? h("small", { class: "serving" }, step.serving) : null)));
-}
-
-function approvalBox(a, env, e) {
-  const canApprove = S.role === "admin" || S.role === "deploy";
-  const target = a.app + "/" + env;
-  const release = e.pending.release;
-  const details = (e.pending.reasons || []).join(" · ") || "Held by the deployment risk gate.";
-  const approve = h("button", { class: "btn primary", onclick: () =>
-    confirmTyped("Approve release", `Release ${short(release)} for ${target}. ${details}`, target, "Approve release", async () => {
-      const current = S.deploys?.apps.find((app) => app.app === a.app)?.envs?.[env]?.pending?.release;
-      if (current !== release) { toast("bad", "The pending release changed", "Refresh deployments and review the current release."); return; }
-      approve.disabled = true;
-      try {
-        await api("/api/approve", { method: "POST", body: JSON.stringify({ app: a.app, env, release }) });
-        toast("ok", `Approved ${target}`, "The delivery job will continue on its next run.");
-        S.deploysAt = 0;
-        refresh();
-      } catch (error) {
-        approve.disabled = false;
-        toast("bad", "Approval failed", error.hint || error.message);
-      }
-    }) }, icon("check"), "Review approval");
-  return h("div", { class: "approve" }, icon("shield"),
-    h("div", { class: "grow" }, h("b", null, `${env} needs approval`), h("p", null, details), h("small", { class: "muted mono" }, `Release ${short(release)}`)),
-    canApprove ? approve : h("span", { class: "muted" }, "Deploy or admin access required"));
-}
-
-function deployHistory(a) {
-  const rows = [];
-  for (const env of a.envs_order || Object.keys(a.envs || {})) for (const x of a.envs?.[env]?.history || []) rows.push({ env, ...x });
-  rows.sort((p, q) => (q.ts || "").localeCompare(p.ts || ""));
-  if (!rows.length) return h("p", { class: "muted" }, "No deploys yet.");
-  return h("table", { class: "dtable" }, h("thead", null, h("tr", null, ["When", "Env", "Result", "Source", "Time", "Risk"].map((c) => h("th", null, c)))),
-    h("tbody", null, rows.slice(0, 10).map((x) => {
-      const src = (x.source || "").startsWith("git:") ? x.source.slice(4) : null, sha = appCommit(x.source);
-      const k = x.result === "active" ? "ok" : x.result === "failed" ? "bad" : x.result === "blocked" ? "warn" : "idle";
-      return h("tr", null, h("td", { title: x.ts }, ago(x.ts)), h("td", null, x.env), h("td", null, h("span", { class: `dpill ${k}` }, x.result === "active" ? "live" : x.result || "–")),
-        h("td", { class: "mono" }, sha ? ghLink(a, `/commit/${sha}`, `${a.branch || "commit"} ${short(sha)}`)
-          : src ? h("span", null, "state ", short(src)) : (x.source || "").startsWith("rollback:") ? "rollback" : x.source || "–"), h("td", null, x.seconds != null ? secs(x.seconds) : "–"), h("td", null, x.risk || "–"));
-    })));
-}
 // The log of the app's latest build on this server, fetched when opened and followed while the build runs.
 const buildLogViews = new Map();
 
-function buildLog(app) {
-  const existing = buildLogViews.get(app.app);
-  if (existing) { existing.update(app); return existing.details; }
-
-  let state = app, timer, reading = false;
-  const box = h("pre", { class: "code blog", tabindex: "0", "aria-label": "Build log" }, "Waiting for log…");
-  const meta = h("p", { class: "muted build-meta", role: "status" });
-  const queued = (a) => ["building", "waiting-for-build", "queued"].includes(a.state);
-  const identity = (a) => [a.state, a.commit, a.last_build?.sha].join("/");
-  async function load() {
-    clearTimeout(timer);
-    if (!details.isConnected || !details.open || reading) return;
-    if (document.visibilityState !== "visible") { timer = setTimeout(load, 3000); return; }
-    reading = true;
-    const snapshot = state;
-    const sha = queued(snapshot) ? "" : snapshot.last_build?.sha || "";
-    let keepFollowing = queued(snapshot);
-    try {
-      const res = await api(`/api/build-log?app=${encodeURIComponent(snapshot.app)}${sha ? "&sha=" + encodeURIComponent(sha) : ""}`);
-      if (!details.isConnected || !details.open || !S.token) return;
-      const build = res.build;
-      keepFollowing ||= !!res.running;
-      meta.textContent = res.running ? "Build running · following log" : build
-        ? `${queued(state) ? "Latest available log · " : ""}${short(build.sha)} · ${build.state}${build.seconds == null ? "" : " · " + secs(build.seconds)}${build.isolation === "container" ? " · in a container" : ""}${build.recipe ? ` · ${build.recipe.label} recipe` : ""}`
-        : queued(state) ? "Waiting for the build to start" : "No build recorded";
-      const log = res.log || "No log lines available.";
-      if (box.textContent !== log) {
-        const scroll = box.scrollTop;
-        const stick = scroll + box.clientHeight >= box.scrollHeight - 24;
-        box.textContent = log;
-        box.scrollTop = stick ? box.scrollHeight : scroll;
-      }
-    } catch (error) {
-      if (details.open && details.isConnected) meta.textContent = "Log unavailable · " + (error.hint || error.message);
-    } finally {
-      reading = false;
-      if (details.open && details.isConnected && S.token && (keepFollowing || identity(snapshot) !== identity(state))) timer = setTimeout(load, 3000);
-    }
-  }
-  const details = h("details", { class: "dmore", ontoggle: () => { if (details.open) load(); else clearTimeout(timer); } },
-    h("summary", null, "Build log"), meta, box);
-  if (app.state === "build-failed") details.open = true;
-  buildLogViews.set(app.app, { details, update(next) {
-    const changed = identity(state) !== identity(next);
-    const attached = details.isConnected;
-    const scroll = box.scrollTop;
-    state = next;
-    if (!details.open) return;
-    // Moving the open log to the refreshed card can reset its scroll position.
-    queueMicrotask(() => {
-      if (attached) box.scrollTop = scroll;
-      if (changed || !attached) load();
-    });
-  } });
-  return details;
-}
-
-// Pull request previews: each open pull request's own private copy of the app, which the edge serves only to a browser
-// holding that preview's pass. Open asks the server for the preview's link (deploy access), then loads it in a new
-// tab that cannot reach back into Bridge (no opener).
-const PSTATE = {
-  live: ["Live", "ok"], deploying: ["Deploying", "run"], building: ["Building", "run"], "waiting-for-build": ["Queued", "run"],
-  new: ["Queued", "run"], "build-failed": ["Build failed", "bad"], failed: ["Failed", "bad"], error: ["Error", "bad"],
-  expired: ["Expired", "idle"], waiting: ["Waiting", "idle"], removing: ["Removing", "warn"],
-};
 async function openPreview(a, p, button) {
   const tab = window.open("", "_blank");               // opened in the click itself, so no pop-up blocker stops it
   if (tab) tab.opener = null;
@@ -2185,191 +2007,8 @@ async function openPreview(a, p, button) {
     toast("bad", "Not opened", error.hint || error.message);
   } finally { button.disabled = false; }
 }
-function previewList(a) {
-  const list = a.previews || [];
-  if (!a.previews_on && !list.length) return null;
-  const live = list.filter((p) => p.state === "live").length;
-  const rows = list.map((p) => {
-    const [label, kind] = PSTATE[p.state] || [p.state || "Unknown", "idle"];
-    const pr = safeWebHref(p.url);
-    return h("li", { class: "preview-row" },
-      h("div", { class: "grow" },
-        h("div", { class: "preview-title" },
-          pr ? h("a", { href: pr, target: "_blank", rel: "noopener noreferrer", class: "mono" }, "#" + p.pr) : h("span", { class: "mono" }, "#" + p.pr),
-          h("span", { class: "subject" }, p.subject || "Pull request")),
-        h("div", { class: "muted preview-meta" },
-          h("span", { class: `dpill ${kind}` }, h("i", { class: `dot ${kind === "run" ? "pulse" : ""}` }), label),
-          p.commit ? ghLink(a, `/commit/${encodeURIComponent(p.commit)}`, short(p.commit), "mono sha") : null,
-          p.state === "live" && Number.isFinite(Date.parse(p.expires))
-            ? h("time", { datetime: p.expires, title: fullTime(p.expires) }, "ends " + until(p.expires)) : null),
-        p.state !== "live" && p.detail ? h("p", { class: "muted dwhy" }, p.detail) : null),
-      p.state === "live" ? (canDeploy()
-        ? h("button", { class: "btn", "aria-label": `Open preview of pull request ${p.pr}`, onclick: (ev) => openPreview(a, p, ev.currentTarget) }, "Open")
-        : h("span", { class: "muted" }, "Deploy access required")) : null);
-  });
-  return h("details", { class: "dmore previews", "data-disclosure": "previews-" + a.app, open: live > 0 },
-    h("summary", null, "Previews", list.length ? ` · ${live} live of ${list.length}` : ""),
-    list.length ? h("ul", { class: "preview-list" }, rows)
-      : h("p", { class: "muted dwhy" }, "No open pull requests. Each pull request from a branch of this repository gets its own private preview, with its own copy of the data."));
-}
 
-// A failed build or delivery can be tried again from here (deploy access): the request is a file the next delivery
-// run takes, within a minute, so the console never runs a build itself.
-const RETRYABLE = { "build-failed": "Retry build", failed: "Retry delivery", error: "Retry delivery" };
-async function retryDelivery(a, button) {
-  button.disabled = true;
-  try {
-    await api("/api/autodeploy/retry", { method: "POST", body: JSON.stringify({ app: a.app }) });
-    button.replaceChildren(icon("check"), "Retry requested");
-    toast("ok", `Retry of ${a.app} requested`, "The next delivery run starts it, within a minute. Follow it here.");
-    S.deploysAt = 0;
-    setTimeout(() => refresh(true), 1500);
-  } catch (e) {
-    button.disabled = false;
-    toast("bad", "Retry not requested", e.hint || e.message);
-  }
-}
-function retryBox(a) {
-  const label = RETRYABLE[a.state];
-  if (!label) return null;
-  if (!canDeploy()) return h("p", { class: "muted dwhy" }, "Deploy access is needed to retry.");
-  return h("div", { class: "row retry-row" },
-    h("button", { class: "btn primary", onclick: (ev) => retryDelivery(a, ev.currentTarget) }, icon("refresh"), label),
-    h("span", { class: "muted" }, `The same commit${a.commit ? ` (${short(a.commit)})` : ""} again, on the next run within a minute.`));
-}
-
-function deploymentCard(a) {
-  const [, , reason] = dstate(a.state, a);
-  const waits = (a.envs_order || Object.keys(a.envs || {})).filter((env) => a.envs?.[env]?.pending);
-  const target = (a.envs_order || Object.keys(a.envs || {}))[0];
-  const run = safeWebHref(a.run_url);
-  const source = a.source === "server" ? "VPS builder" : a.source === "intake" ? "Artifact intake" : "Registry image";
-  return h("section", { class: "panel dcard", "aria-label": a.app },
-    h("div", { class: "dhead" },
-      h("div", { class: "grow" }, h("h2", null, target ? h("a", { href: appHref(a.app, target) }, a.app) : a.app),
-        h("div", { class: "muted deploy-source" }, icon("git"), ghLink(a, `/tree/${encodeURIComponent(a.branch || "")}`, [a.repo, a.branch].filter(Boolean).join(" · ")),
-          h("span", { class: "source-name" }, source))),
-      pill(a.state, a)),
-    a.commit ? h("div", { class: "dcommit" },
-      ghLink(a, `/commit/${encodeURIComponent(a.commit)}`, short(a.commit), "mono sha"),
-      h("span", { class: "grow subject" }, a.subject || "Commit received"),
-      a.since ? h("span", { class: "muted" }, timeTag(a.since)) : null,
-      run ? h("a", { href: run, target: "_blank", rel: "noopener noreferrer", class: "btn ghost" }, "View run") : null) : null,
-    pipeline(a),
-    configOnlyEnv(a) ? h("p", { class: "muted dwhy" }, `Live on ${configOnlyEnv(a)}. Its configuration changed `, timeTag(a.envs[configOnlyEnv(a)].active.since),
-      ` (release ${short(a.envs[configOnlyEnv(a)].active.release)}); the code is the same as this delivery.`) :
-      liveChanged(a) ? h("p", { class: "muted dwhy" }, "Another release serves than the one this delivery made: a rollback or a change by hand. The next change merged replaces it.") :
-      a.detail || reason ? h("p", { class: "muted dwhy" }, a.detail || reason) : null,
-    retryBox(a),
-    a.warning ? h("p", { class: "panel-note delivery-warning" }, icon("alert"), a.warning) : null,
-    ...waits.map((env) => approvalBox(a, env, a.envs[env])),
-    a.error ? h("div", { class: "banner bad" }, icon("alert"), h("span", null, a.error)) : null,
-    a.source === "server" ? buildLog(a) : null,
-    previewList(a),
-    h("details", { class: "dmore", "data-disclosure": "deploy-history-" + a.app }, h("summary", null, "Recent deploys"), deployHistory(a)));
-}
-
-function viewDeployments() {
-  const d = S.deploys, focused = S.route[1];
-  const head = viewHeading("Deployments", focused || "Builds, approvals and releases from Git",
-    focused ? h("a", { class: "btn", href: "#/deployments" }, "All deployments") : null);
-  if (!d) return [head, snapshotMessage(S.pageError?.status === 404 ? "This installation has no deployment feed." :
-    S.pageError ? "Deployments could not be loaded." : "Loading deployment status…", !!S.pageError && S.pageError.status !== 404)];
-
-  const all = (d.apps || []).filter((a) => !focused || a.app === focused);
-  const facts = h("div", { class: "dfacts" },
-    d.paused ? h("span", { class: "dpill warn" }, "Automatic delivery paused") : null,
-    d.apps.some((a) => a.source === "server") ? h("span", null, icon("shield"), "Isolated builds on the VPS") : null,
-    d.apps.some((a) => a.source === "intake") ? h("span", null, icon("git"), d.intake_ready ? "Artifact intake ready" : "Artifact intake unavailable") : null,
-    typeof d.last_run === "string" ? h("span", { title: fullTime(d.last_run) }, "Checked " + ago(d.last_run)) : null);
-  if (!all.length) return [head, facts, focused ? snapshotMessage("No deployment source for this app.")
-    : h("div", { class: "panel empty" }, icon("git", "glyph"), h("h3", null, "Nothing deploys by itself yet"),
-      h("p", null, "Connect an app to a Git repository and every push to its branch is built, checked and deployed, with a way back."),
-      S.role === "admin" ? h("a", { class: "btn primary", href: "#/launch" }, icon("plus"), "Launch from a repository") : null)];
-
-  const groups = [["all", "All states"], ["attention", "Needs attention"], ["progress", "In progress"], ["live", "Live"], ["queued", "Waiting"]];
-  const list = h("div", { class: "deployment-list" });
-  const matches = h("output", { class: "results-count", "aria-live": "polite" });
-  const search = focused ? null : h("input", { type: "search", class: "input", value: S.deployQuery, placeholder: "App, repository or branch",
-    "aria-label": "Search deployments", oninput: () => { S.deployQuery = search.value; draw(); } });
-  const states = focused ? null : filterField("Deployment state", S.deployFilter,
-    groups.map(([key, title]) => [key, `${title} (${key === "all" ? all.length : all.filter((a) => deployCategory(a) === key).length})`]),
-    (value) => { S.deployFilter = value; draw(); });
-  function draw() {
-    const needle = focused ? "" : S.deployQuery.trim().toLowerCase();
-    const rows = all.filter((a) => focused || S.deployFilter === "all" || deployCategory(a) === S.deployFilter)
-      .filter((a) => !needle || [a.app, a.repo, a.branch, a.commit, a.subject].join(" ").toLowerCase().includes(needle))
-      .sort((a, b) => deployPriority(a) - deployPriority(b) || (b.since || "").localeCompare(a.since || "") || a.app.localeCompare(b.app));
-    matches.textContent = rows.length + " of " + plural(all.length, "app");
-    const opened = new Set([...list.querySelectorAll("details[open][data-disclosure]")].map((node) => node.dataset.disclosure));
-    list.replaceChildren(...(rows.length ? rows.map(deploymentCard) : [snapshotMessage("No deployments match these filters.")]));
-    for (const node of list.querySelectorAll("details[data-disclosure]")) if (opened.has(node.dataset.disclosure)) node.open = true;
-  }
-  draw();
-  const toolbar = focused ? null : h("div", { class: "filter-bar" }, h("div", { class: "filter-search" }, icon("search"), search), states, matches);
-  return [head, facts, toolbar, S.pageError ? h("p", { class: "banner bad", role: "status" }, "Showing previously loaded deployments. " + S.pageError.message) : null, list];
-}
-
-const SEV = ["critical", "high", "medium", "low", "info"];
 const sevTone = (s) => s === "medium" ? "warn" : serious({ severity: s }) ? "bad" : "";
-// Findings grouped by what they are about: the server first, then each app environment, worst first inside each.
-function viewDoctor() {
-  const d = S.data; if (!d) return [h("h1", null, "Doctor")];
-  const groups = new Map();
-  for (const f of d.findings.slice().sort((a, b) => SEV.indexOf(a.severity) - SEV.indexOf(b.severity))) {
-    if (!groups.has(f.subject)) groups.set(f.subject, []); groups.get(f.subject).push(f);
-  }
-  const order = [...groups.keys()].sort((a, b) => (b === "platform") - (a === "platform") || a.localeCompare(b));
-  let n = 0;
-  return [viewHeading("Doctor", "Each finding comes from a check, never a guess: what was observed, the likely cause, and the next steps."),
-    doctorTriage(d, order, groups),
-    d.findings.length ? order.map((k) => h("section", { class: "doc-group" },
-      h("h2", null, k === "platform" ? "This server" : d.apps.some((a) => a.envs.some((e) => a.name + "/" + e.env === k)) ? h("a", { href: "#/apps/" + k }, k) : k, h("small", null, plural(groups.get(k).length, "finding"))),
-      h("div", { class: "list" }, groups.get(k).map((f) => { const row = findingRow(f, true); row.dataset.finding = n++; return row; }))))
-      : null];
-}
-// Opens a finding in the list below and brings it into view.
-function openFinding(i) {
-  const row = document.querySelector(`[data-finding="${i}"]`); if (!row) return;
-  row.setAttribute("open", ""); const b = row.querySelector("button"); b?.setAttribute("aria-expanded", "true");
-  row.scrollIntoView({ block: "center", behavior: matchMedia("(prefers-reduced-motion: reduce)").matches ? "auto" : "smooth" });
-  b?.focus({ preventScroll: true });
-}
-// The page opens on what to do: one sentence, every finding as a mark on one tape (by subject, worst first,
-// the same order as the list), and the first step of the most pressing finding.
-function doctorTriage(d, order, groups) {
-  const all = order.flatMap((k) => groups.get(k));
-  const urgent = all.filter((f) => ["critical", "high"].includes(f.severity)).length;
-  const server = groups.get("platform")?.length || 0, envs = order.filter((k) => k !== "platform").length;
-  const where = [server ? `${server} on this server` : null, all.length - server ? `${all.length - server} in ${plural(envs, "app environment")}` : null].filter(Boolean).join(" and ");
-  const rerun = h("button", { class: "btn", onclick: () => { refresh(); toast("info", "Re-running checks"); } }, icon("refresh"), "Run checks again");
-  const foot = h("div", { class: "triage-foot" }, h("span", { class: "muted" }, "Checked ", timeTag(d.ts)), rerun);
-  if (!all.length) return h("section", { class: "panel triage clear edge" }, h("div", { class: "triage-main" },
-    h("div", { class: "triage-ok" }, icon("check")), h("h2", null, "Every check passed"),
-    h("p", { class: "muted" }, "Nothing on this server or in its apps needs work right now."), foot));
-  const top = all.reduce((a, f) => SEV.indexOf(f.severity) < SEV.indexOf(a.severity) ? f : a, all[0]), ti = all.indexOf(top);
-  const tape = h("div", { class: "tape", role: "list", "aria-label": "Findings by subject, worst first" }, order.map((k, gi) => {
-    const start = order.slice(0, gi).reduce((m, x) => m + groups.get(x).length, 0);
-    return h("div", { class: "tape-group", role: "listitem", style: `flex-grow: ${groups.get(k).length}` },
-      h("div", { class: "tape-marks" }, groups.get(k).map((f, j) => h("button", { class: `tape-mark ${f.severity}`, title: `${f.title} (${f.severity})`,
-        "aria-label": `${cap(f.severity)}: ${f.title}`, onclick: () => openFinding(start + j) }))),
-      h("small", { title: k === "platform" ? "This server" : k }, k === "platform" ? "This server" : k));
-  }));
-  const counts = SEV.map((s) => [s, all.filter((f) => f.severity === s).length]).filter(([, c]) => c);
-  const act = top.actions[0];
-  const copy = (c) => h("button", { class: "btn ghost icon-btn", "aria-label": "Copy command", onclick: () => { navigator.clipboard && navigator.clipboard.writeText(c); toast("ok", "Copied", c); } }, icon("copy"));
-  return h("section", { class: "panel triage edge", "aria-label": "Summary" },
-    h("div", { class: "triage-main" },
-      h("h2", null, urgent ? `${plural(urgent, "finding")} ${urgent === 1 ? "needs" : "need"} attention now` : "Nothing urgent"),
-      h("p", { class: "muted" }, `${plural(all.length, "finding")}: ${where}.`),
-      tape,
-      h("div", { class: "tape-key" }, counts.map(([s, c]) => h("span", null, h("i", { class: `tape-dot ${s}`, "aria-hidden": "true" }), `${c} ${s}`))),
-      foot),
-    h("div", { class: "triage-next" }, h("span", { class: "triage-label" }, "Start here"),
-      h("b", null, top.title), h("p", null, top.observations[0] || ""),
-      act ? h("div", { class: "cmd" }, h("code", null, act.command), copy(act.command)) : null,
-      h("button", { class: "btn ghost", onclick: () => openFinding(ti) }, "Show evidence", icon("chev"))));
-}
 function svgEl(tag, attrs, ...kids) {
   const el = document.createElementNS("http://www.w3.org/2000/svg", tag);
   for (const [k, v] of Object.entries(attrs || {})) { if (k === "style") setStyle(el, v); else el.setAttribute(k, v); }
@@ -2456,7 +2095,8 @@ const JOBS = { reconcile: ["Reconcile", "Applies signed Git changes", "every 60 
   audit: ["Security audit", "Exposure, privileges, plaintext secrets", "hourly"],
   maintenance: ["Maintenance window", "Docker upgrade with verification", "Sun 04:30 UTC"],
   vault: ["Vault copy", "Encrypted copy to your Telegram channel (experimental)", "after each backup, 05:40/17:40"],
-  autodeploy: ["Automatic deploys", "Builds and ships new commits of connected repositories", "every 60 s"] };
+  autodeploy: ["Automatic deploys", "Builds and ships new commits of connected repositories", "every 60 s"],
+  jobs: ["Scheduled jobs", "Starts the jobs each live release declares, when they are due", "every minute"] };
 function automationPanel(au) {
   if (!au || !au.jobs || !au.jobs.length) return h("div", { class: "panel empty" }, "Background job state is unavailable on this host.");
   const state = (j) => j.failed ? ["bad", "failed"] : j.running ? ["accent", "running"] : j.paused ? ["warn", "paused"] : j.active ? ["ok", "on"] : ["warn", "off"];
@@ -2595,15 +2235,7 @@ function serverSettingsEditor() {
 
 // ------------------------------------------------------------------ access: sessions and sign-ins
 const ROLE_NAME = { admin: "Admin", deploy: "Deploy", read: "Read-only" };
-const VIA_NAME = { web: "Web sign-in", ssh: "Link made over SSH", wireguard: "WireGuard device", access: "Cloudflare Access" };
 const isoOf = (sec) => new Date(sec * 1000).toISOString();
-async function endSessions(id, label) {
-  try {
-    const res = await api("/api/sessions/revoke", { method: "POST", body: JSON.stringify({ id }) });
-    toast("ok", res.ended ? `Ended ${plural(res.ended, "session")}` : "Nothing to end", label);
-  } catch (e) { toast("bad", "Could not end the session", e.hint || e.message); }
-  refresh();
-}
 function confirmPlain(title, text, label, onOk) {
   const ok = h("button", { class: "btn primary" }, label);
   const close = overlay(h("div", { class: "modal", role: "dialog", "aria-label": title }, h("h3", null, title), h("p", null, text),
@@ -2611,177 +2243,8 @@ function confirmPlain(title, text, label, onOk) {
   ok.focus();
   ok.addEventListener("click", () => { close(); onOk(); });
 }
-function viewAccess() {
-  const head = viewHeading("Access", "Who can use this console now, and how sign-in is protected");
-  const mine = h("section", { class: "panel pad session-card", "aria-label": "This session" },
-    h("div", { class: "row" }, icon("key"), h("b", null, `${ROLE_NAME[S.role] || "Read-only"} session`),
-      h("span", { class: "muted" }, VIA_NAME[S.session?.via] || ""), h("span", { class: "grow" }),
-      sessionClock(), S.web ? h("button", { class: "btn", onclick: signOut }, "Sign out") : null),
-    h("p", { class: "muted" }, "This browser keeps the session only in this tab, never on disk. ",
-      S.role === "admin" ? "An admin session can change integrations and launch apps; deploy sessions can roll back and approve; read-only sessions only look."
-        : "Only an admin session can see and end other sessions."));
-  const team = peopleReady() ? teamPanels() : [h("div", { class: "panel pad" }, h("div", { class: "skeleton", style: "width:60%" }))];
-  if (S.role !== "admin") return [head, mine, ...team, agentsPanel()];
-  const d = S.sessions;
-  if (!d) return [head, mine, snapshotMessage(S.pageError ? "Sessions could not be loaded." : "Loading sessions…", !!S.pageError)];
-  const others = d.sessions.filter((s) => !s.current);
-  const who = (s) => s.via === "wireguard" ? `${VIA_NAME.wireguard} · ${s.device}` : s.via === "access" ? `${VIA_NAME.access} · ${s.email}`
-    : s.via === "web" && s.person ? `${s.person} · ${VIA_NAME.web}` : VIA_NAME[s.via] || s.via;
-  const table = h("section", { class: "panel" },
-    h("div", { class: "row panel-head" }, h("b", null, "Open sessions"), h("span", { class: "muted" }, plural(d.sessions.length, "session")), h("span", { class: "grow" }),
-      h("button", { class: "btn", disabled: !others.length, onclick: () => confirmPlain("End all other sessions?",
-        `${plural(others.length, "other session")} will stop working at their next request. This session stays signed in.`, "End other sessions",
-        () => endSessions("others", "Every other session must sign in again.")) }, "End all other sessions")),
-    h("div", { class: "table-scroll", role: "region", tabindex: "0", "aria-label": "Open sessions" }, h("table", { class: "table" },
-      h("thead", null, h("tr", null, ["Role", "How", "Started", "Ends", ""].map((c) => h("th", null, c)))),
-      h("tbody", null, d.sessions.map((s) => h("tr", null,
-        h("td", null, h("b", null, ROLE_NAME[s.role] || s.role), s.current ? h("span", { class: "pill accent", style: "margin-left:8px" }, "this session") : null),
-        h("td", null, who(s)),
-        h("td", null, s.created ? timeTag(isoOf(s.created)) : h("span", { class: "muted" }, "–")),
-        h("td", null, h("time", { datetime: isoOf(s.expires), title: fullTime(s.expires * 1000) }, until(isoOf(s.expires)))),
-        h("td", { class: "cell-action" }, s.current ? null : h("button", { class: "btn ghost", "aria-label": `End the ${ROLE_NAME[s.role] || s.role} session opened by ${who(s)}`,
-          onclick: () => endSessions(s.id, "It stops working at its next request.") }, "End")))))))) ;
-  const w = d.web || {};
-  const closed = w.closed_for_seconds > 0;
-  const protection = h("section", { class: "panel" }, h("div", { class: "row panel-head" }, h("b", null, "How sign-in is protected")),
-    h("dl", { class: "kv" },
-      h("dt", null, "Web sign-in"), h("dd", null, w.on ? [`On at ${w.host}, as ${(ROLE_NAME[w.role] || w.role || "admin").toLowerCase()}`] : "Off: the console opens only with a link made over SSH or from a WireGuard device"),
-      w.on ? [h("dt", null, "Ways in"), h("dd", null, "A passkey (the device checks a PIN, fingerprint or face), or a password with a 6-digit code from an authenticator app, both on every sign-in, each code once",
-        S.people?.sso?.enabled ? `, or ${S.people.sso.label} single sign-on` : "")] : null,
-      w.on ? [h("dt", null, "Session length"), h("dd", null, `${w.session_minutes} minutes, then sign in again`)] : null,
-      w.on ? [h("dt", null, "Lockout"), h("dd", null, "5 failures from one address in 15 minutes block that address for an hour; 20 failures in an hour close web sign-in for an hour. SSH is never locked out.")] : null,
-      w.on ? [h("dt", null, "Right now"), h("dd", null,
-        h("span", { class: `pill ${closed ? "bad" : w.failures_last_hour ? "warn" : "ok"}` }, closed ? `closed for ${Math.ceil(w.closed_for_seconds / 60)} min` : "open"),
-        ` ${plural(w.failures_last_hour || 0, "failed sign-in")} in the last hour · ${w.blocked_addresses || 0} ${w.blocked_addresses === 1 ? "address" : "addresses"} blocked`)] : null,
-      h("dt", null, "The server side"), h("dd", null, "Sessions live in server memory only and are checked on every request; the API answers nothing without one. Ending a session here takes effect at once.")));
-  const recent = h("section", { class: "panel" }, h("div", { class: "row panel-head" }, h("b", null, "Recent sign-ins"),
-    h("span", { class: "muted" }, "and refused attempts")), timeline((d.events || []).slice().reverse(), 30, true));
-  return [head, mine, ...team, agentsPanel(), table, protection, recent];
-}
 
 // ------------------------------------------------------------------ AI clients over remote MCP (docs/mcp.md)
-const SCOPE_TEXT = { read: "Look at everything Bridge shows, with secrets removed", deploy: "Also prepare a rollback, which waits for you to confirm" };
-function agentsPanel() {
-  const m = S.mcp;
-  const headRow = h("div", { class: "row panel-head" }, h("b", null, "AI clients"),
-    h("span", { class: "muted" }, m?.enabled ? plural(m.grants.length, "connected client") : "Claude, ChatGPT, Cursor and others, over MCP"),
-    h("span", { class: "grow" }),
-    m?.enabled && S.role === "admin" ? h("button", { class: "btn", onclick: newMcpKey }, icon("key"), "Connection key") : null,
-    m?.enabled && S.role === "admin" ? h("button", { class: "btn ghost", onclick: () => confirmPlain("Turn off AI clients?",
-      `Every connected client is disconnected at once and ${m.host} stops answering.`, "Turn off", () => mcpRemote({ enabled: false })) }, "Turn off") : null);
-  if (!m) return h("section", { class: "panel" }, headRow, h("p", { class: "muted pad-x" }, "Loading…"));
-  if (!m.enabled) return h("section", { class: "panel agents" }, headRow,
-    h("div", { class: "agents-off" },
-      h("p", null, "AI clients can read this server and prepare rollbacks for you to confirm, after you approve each one here. It is off."),
-      S.role === "admin" ? agentsOn(m) : h("p", { class: "muted" }, "An admin turns it on here, or over SSH with sudo pctl mcp remote on.")));
-  const urlBox = h("div", { class: "agents-url" }, h("span", { class: "muted" }, "Server address"), h("code", null, m.url),
-    h("button", { class: "btn ghost icon-only", "aria-label": "Copy the server address", onclick: () => navigator.clipboard?.writeText(m.url).then(() => toast("ok", "Copied", m.url)) }, icon("copy")));
-  const rows = m.grants.map((g) => h("li", { class: "agent" },
-    h("span", { class: `agent-mark ${g.role}` }, icon(g.kind === "key" ? "key" : "spark")),
-    h("div", { class: "agent-main" }, h("b", null, g.client),
-      h("span", { class: "muted" }, `${g.role === "deploy" ? "Reads and proposes" : "Reads only"} · ${g.kind === "key" ? "connection key" : "signed in through Bridge"}`)),
-    h("div", { class: "agent-when" }, h("span", null, g.last_used ? ["Used ", timeTag(isoOf(g.last_used))] : "Not used yet"),
-      h("span", { class: "muted" }, g.calls ? plural(g.calls, "call") : "")),
-    S.role === "read" ? null : h("button", { class: "btn ghost", "aria-label": `Disconnect ${g.client}`,
-      onclick: () => confirmPlain(`Disconnect ${g.client}?`, "Its tokens stop working at once. It can connect again only after someone approves it here.", "Disconnect",
-        () => mcpRevoke(g.id)) }, "Disconnect")));
-  return h("section", { class: "panel agents" }, headRow, urlBox,
-    rows.length ? h("ul", { class: "agent-list" }, rows)
-      : h("p", { class: "muted pad-x" }, "No client is connected. Add the address above in your AI client; it opens this console to ask you."));
-}
-// Turning it on needs a name of its own; people sign in on the Bridge address this page was opened on.
-function agentsOn(m) {
-  const parts = location.hostname.split(".");
-  const guess = /^[\d.]+$|^localhost$/.test(location.hostname) ? "" : "mcp." + (parts.length > 2 ? parts.slice(1) : parts).join(".");
-  const host = h("input", { class: "input", type: "text", value: m.host || guess, placeholder: "mcp.example.org", spellcheck: "false", "aria-label": "Its host name" });
-  const role = h("select", { class: "input", "aria-label": "The most a client may do" }, h("option", { value: "deploy" }, "Read and propose rollbacks"),
-    h("option", { value: "read", selected: m.role === "read" ? "" : null }, "Read only"));
-  const go = h("button", { class: "btn primary" }, "Turn on");
-  go.addEventListener("click", async () => { go.disabled = true; await mcpRemote({ enabled: true, host: host.value.trim(), role: role.value }); go.disabled = false; });
-  return h("div", { class: "agents-on" },
-    h("label", { class: "field grow" }, h("span", null, "Host name"), host),
-    h("label", { class: "field" }, h("span", null, "At most"), role), go,
-    h("p", { class: "muted agents-note" }, "When Cloudflare is connected, the name is added to your tunnel for you. Sign-in happens here, on ",
-      h("code", null, location.host), "."));
-}
-async function mcpRemote(body) {
-  try {
-    const r = await api("/api/mcp/remote", { method: "POST", body: JSON.stringify({ ...body, bridge: location.origin }) });
-    if (!body.enabled) toast("ok", "AI clients are off", "Every client was disconnected.");
-    else if (r.route?.ok) toast("ok", `On at ${r.url}`, "Added to your tunnel. It answers within a minute.");
-    else toast("warn", `On at ${r.url}`, (r.route?.error ? r.route.error + ". " : "") + (r.manual ? cap(r.manual) + "." : ""));
-  } catch (e) { toast("bad", body.enabled ? "Could not turn it on" : "Could not turn it off", e.hint || e.message); }
-  refresh();
-}
-async function mcpRevoke(id) {
-  try { await api("/api/mcp/revoke", { method: "POST", body: JSON.stringify({ id }) }); toast("ok", "Disconnected", "Its tokens no longer work."); }
-  catch (e) { toast("bad", "Could not disconnect", e.hint || e.message); }
-  refresh();
-}
-function newMcpKey() {
-  const name = h("input", { class: "input", type: "text", maxlength: "80", placeholder: "for example Claude Code on my laptop", "aria-label": "Name" });
-  const role = h("select", { class: "input", "aria-label": "What it may do" }, h("option", { value: "read" }, "Read only"),
-    (S.mcp?.role || "deploy") === "deploy" ? h("option", { value: "deploy" }, "Read and propose rollbacks") : null);
-  const days = h("select", { class: "input", "aria-label": "Works for" }, [30, 90, 365].map((d) => h("option", { value: d, selected: d === 90 ? "" : null }, `${d} days`)));
-  const body = h("div", { class: "stack" },
-    h("p", { class: "muted" }, "For clients that take a header instead of signing in. The key is shown once."),
-    h("label", { class: "field" }, h("span", null, "Name"), name),
-    h("div", { class: "row gap" }, h("label", { class: "field grow" }, h("span", null, "May"), role), h("label", { class: "field" }, h("span", null, "Works for"), days)));
-  const make = h("button", { class: "btn primary" }, "Create key");
-  const close = overlay(h("div", { class: "modal", role: "dialog", "aria-label": "New connection key" }, h("h3", null, "New connection key"), body,
-    h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => close() }, "Cancel"), make)));
-  name.focus();
-  make.addEventListener("click", async () => {
-    make.disabled = true;
-    try {
-      const r = await api("/api/mcp/key", { method: "POST", body: JSON.stringify({ name: name.value, role: role.value, days: Number(days.value) }) });
-      body.replaceChildren(h("p", null, "Copy it now. It will not be shown again."),
-        h("pre", { class: "agents-cmd secret" }, r.key),
-        h("p", { class: "muted" }, `Send it as Authorization: Bearer <key> to ${r.url}. It works for ${r.expires_in_days} days.`));
-      make.replaceWith(h("button", { class: "btn primary", onclick: () => navigator.clipboard?.writeText(r.key).then(() => toast("ok", "Key copied", "Store it in your client now.")) }, icon("copy"), "Copy key"));
-      refresh();
-    } catch (e) { make.disabled = false; toast("bad", "Could not create the key", e.hint || e.message); }
-  });
-}
-
-// the screen an AI client sends you to: who asks, what it may do, where it goes back to
-function viewAuthorize() {
-  const r = S.mcpReq;
-  const head = h("h1", { class: "sr-only" }, "Connect an AI client");
-  if (S.mcpDone) return [head, h("section", { class: "panel pad consent done" }, icon(S.mcpDone === "allow" ? "check" : "x"),
-    h("h2", null, S.mcpDone === "allow" ? "Connected. You can return to your AI client." : "Declined. Nothing was shared."))];
-  if (!r) return [head, snapshotMessage(S.mcpReqError ? errText(S.mcpReqError) : "Loading the request…", false)];
-  const pick = { role: r.may.includes("deploy") && r.scope.includes("propose") ? "deploy" : "read" };
-  const choice = (role) => h("label", { class: "consent-choice" },
-    h("input", { type: "radio", name: "consent-role", value: role, checked: pick.role === role ? "" : null, onchange: () => { pick.role = role; } }),
-    h("span", null, h("b", null, role === "deploy" ? "Read and propose" : "Read only"), h("small", null, SCOPE_TEXT[role])));
-  const decide = async (allow) => {
-    for (const b of document.querySelectorAll(".consent button")) b.disabled = true;
-    try {
-      const res = await api("/api/mcp/decide", { method: "POST", body: JSON.stringify({ id: r.id, allow, role: pick.role }) });
-      S.mcpDone = allow ? "allow" : "deny";
-      render();
-      location.assign(res.redirect);
-    } catch (e) {
-      for (const b of document.querySelectorAll(".consent button")) b.disabled = false;
-      toast("bad", "Could not finish", e.hint || e.message);
-    }
-  };
-  return [head, h("section", { class: "panel consent", "aria-label": "Sign-in request" },
-    h("div", { class: "consent-who" }, h("span", { class: "consent-mark" }, icon("spark")),
-      h("div", null, h("span", { class: "consent-kicker" }, "Sign-in request"), h("h2", null, r.client), h("p", { class: "muted" },
-        r.verified_host ? ["Identity published by ", h("b", null, r.verified_host)] : "Named itself; this name is not verified"))),
-    h("p", { class: "consent-ask" }, `wants to use this server through `, h("code", null, r.server)),
-    r.needs ? h("p", { class: "note warn" }, icon("alert"), `Approving needs ${r.needs}. This session is read-only.`)
-      : h("fieldset", { class: "consent-choices" }, h("legend", null, "It may"), r.may.map(choice)),
-    h("ul", { class: "consent-facts" },
-      h("li", null, icon("shield"), h("span", null, "Never changes anything by itself. Rollbacks it prepares wait for you here.")),
-      h("li", null, icon("lock"), h("span", null, "Never sees secrets. You can disconnect it any time under Access.")),
-      h("li", null, icon("undo"), h("span", null, "Afterwards your browser returns to ", h("b", null, r.redirect_host), "."))),
-    h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => decide(false) }, "Decline"),
-      r.needs ? null : h("button", { class: "btn primary", onclick: () => decide(true) }, "Allow")),
-    h("p", { class: "muted small" }, `This request expires in ${Math.max(1, Math.round(r.expires_in / 60))} min.`))];
-}
 
 // ------------------------------------------------------------------ connect + render
 // the screens before a session: a night-ink side that says where you are, a paper side that says how to get in
@@ -2908,12 +2371,13 @@ async function signOut() {
   S.notice = "You signed out. The session is ended on the server too.";
   clearSession();
 }
+// the overview's own pages are in this file; the rest come with pages.js (the overview loads in about 115 KB)
 const PAGES = {
-  "": ["Overview", viewOverview], apps: ["Applications", viewFleet], deployments: ["Deployments", viewDeployments],
-  activity: ["Activity", viewActivity], platform: ["Platform", viewPlatform], data: ["Data", later("Data", () => viewData())],
-  doctor: ["Doctor", viewDoctor], recovery: ["Recovery", later("Recovery", () => viewRecovery())], situation: ["Situation", later("Situation", () => viewSituation())],
-  integrations: ["Integrations", later("Integrations", () => viewIntegrations())], launch: ["Launch", later("Launch an app", () => viewLaunch())], access: ["Access", viewAccess],
-  authorize: ["Connect an AI client", viewAuthorize],
+  "": ["Overview", viewOverview], apps: ["Applications", viewFleet], deployments: ["Deployments", later("Deployments", () => viewDeployments())],
+  activity: ["Activity", later("Activity", () => viewActivity())], platform: ["Platform", viewPlatform], data: ["Data", later("Data", () => viewData())],
+  doctor: ["Doctor", later("Doctor", () => viewDoctor())], recovery: ["Recovery", later("Recovery", () => viewRecovery())], situation: ["Situation", later("Situation", () => viewSituation())],
+  integrations: ["Integrations", later("Integrations", () => viewIntegrations())], launch: ["Launch", later("Launch an app", () => viewLaunch())], access: ["Access", later("Access", () => viewAccess())],
+  authorize: ["Connect an AI client", later("Connect an AI client", () => viewAuthorize())],
 };
 
 function render() {
@@ -3011,11 +2475,12 @@ document.addEventListener("keydown", (e) => {
     return;
   }
   if (!S.token || typing || $(".scrim") || e.metaKey || e.ctrlKey || e.altKey) return;
+  // the second key of "g x" first: "g a" is Activity, which the single key "a" (Ask) used to take
+  if (pending === "g") { pending = ""; const m = { o: "#/", f: "#/apps", b: "#/deployments", w: "#/situation", a: "#/activity", d: "#/doctor", p: "#/platform", i: "#/integrations", l: "#/launch", r: "#/recovery", s: "#/data", k: "#/access" }[e.key]; if (m) go(m); return; }
   if (e.key === "/") { e.preventDefault(); palette(); return; }
   if (e.key === "?") return shortcuts();
   if (e.key === "t") return toggleTheme();
   if (e.key === "a") return openAsk();
-  if (pending === "g") { pending = ""; const m = { o: "#/", f: "#/apps", b: "#/deployments", w: "#/situation", a: "#/activity", d: "#/doctor", p: "#/platform", i: "#/integrations", l: "#/launch", r: "#/recovery", s: "#/data", k: "#/access" }[e.key]; if (m) go(m); return; }
   if (e.key === "n") return go("#/launch");
   if (e.key === "g") { pending = "g"; setTimeout(() => (pending = ""), 900); return; }
   if (appTarget(S.route) && S.app) {

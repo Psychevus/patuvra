@@ -32,6 +32,7 @@ import os
 import subprocess
 import time
 from pathlib import Path
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 LEASE_MIN, LEASE_MAX = 300, 86400
 LEASE_MARGIN = 180       # the primary's timer (60 s) + killing its containers + the standby's own observation (60 s)
@@ -45,7 +46,7 @@ class FenceError(Exception):
 
 def _boot_id() -> str:
     with contextlib.suppress(OSError):
-        return Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+        return safefs.read_text(Path("/proc/sys/kernel/random/boot_id")).strip()
     return ""
 
 
@@ -76,7 +77,7 @@ def _write(p, path: Path, obj: dict) -> None:
 
 def _read(path: Path) -> dict | None:
     with contextlib.suppress(OSError, ValueError):
-        v = json.loads(path.read_text())
+        v = safefs.load_json(path)
         return v if isinstance(v, dict) else None
     return None
 

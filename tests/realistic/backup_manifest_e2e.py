@@ -62,7 +62,13 @@ class World:
         self.env = {**os.environ, "RESTIC_REPOSITORY": str(self.repo), "RESTIC_PASSWORD": "e2e-password-not-secret",
                     "RESTIC_CACHE_DIR": str(base / "cache")}
         self.events: list[tuple] = []
-        self.ctx = SimpleNamespace(state=self.state, event=lambda kind, **kw: self.events.append((kind, kw)))
+        # The volume lives below this test's root, not Docker's: granted as a host directory, so the snapshot holds
+        # nothing `pctl backup run` would not back up (R10-5's check, which backup_plant_e2e.py tests, passes it).
+        self.ctx = SimpleNamespace(state=self.state, event=lambda kind, **kw: self.events.append((kind, kw)),
+                                   conf={"host_dirs": {"appdata": {"path": str(self.vol)}}},
+                                   p={"repo_url": "", "backup_env": str(base / "backup.env"),
+                                      "age_identity": str(base / "keys" / "host.agekey")},
+                                   conf_path=base / "platform.toml")
         subprocess.run(["restic", "init"], env=self.env, capture_output=True, check=True)
 
     def patches(self):

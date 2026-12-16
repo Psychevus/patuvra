@@ -1,0 +1,28 @@
+{
+ "version": 1,
+ "about": "The platform's memory budget (PSS medians, MB), judged by tools/bench/footprint.py --budget in the release gate on a fresh install with one app (poc/install-test-guest.sh). A figure over its limit fails the gate. docs/footprint.md explains each figure.",
+ "basis": {
+  "at-rest platform": "0.21.0 gate: legacy platform 63.7 (Ubuntu 24.04) / 71.4 (Debian 12), which never counted the Docker guard; the guard from bytecode 14.1 (release/evidence/apex3/startup-sandbox.json, Python 3.13). Limit: about 15 % over the worst sum.",
+  "at-rest without_engine": "0.21.0 gate: 116.7 / 127.9 (the proxy included, the Docker guard not); plus the guard. Limit: about 15 % over.",
+  "bridge-open bridge": "console front + broker + hostctl from bytecode: 12.2 + 18.4 + 14.1 = 44.7 (release/evidence/apex3/startup-sandbox.json, an empty state); a server's warm-up reads its own logs. 0.22.0, compiled: 18.2 + 38.4 + 34.2 = 90.8.",
+  "timers": "0.22.0 gate r2 (compiled from source): reconcile 43.8 / 47.3, watchdog 52.1, metrics 52.1 / 60.0, jobs 33.7 / 34.1, autodeploy 41.2; each includes its children (docker compose, restic). Limit: over the largest measured, so it catches a regression, not noise."
+ },
+ "states": {
+  "at-rest": {
+   "platform": 100,
+   "without_engine": 165,
+   "unit:paas-docker-guard": 30,
+   "unit:paas-routes": 25
+  },
+  "bridge-open": {
+   "bridge": 60
+  }
+ },
+ "any": {
+  "timer:paas-reconcile": 64,
+  "timer:paas-watchdog": 64,
+  "timer:paas-metrics": 64,
+  "timer:paas-jobs": 64,
+  "timer:paas-autodeploy": 64
+ }
+}

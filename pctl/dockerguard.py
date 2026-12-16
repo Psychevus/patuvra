@@ -495,7 +495,7 @@ class Policy:
 def _platform_conf() -> dict:
     path = Path(os.environ.get("PAAS_CONF", "/etc/paas/platform.toml"))
     try:
-        return tomllib.loads(path.read_text())
+        return tomllib.loads(safefs.read_text(path))
     except (OSError, tomllib.TOMLDecodeError):
         return {}
 
@@ -886,7 +886,7 @@ def recorder(state_dir: Path):
     def record(method, path_, reason):
         with lock:
             try:                                   # the state tree: bounded, no FIFO (R9-5)
-                data = json.loads(safefs.read_bounded(path, 1 << 20))
+                data = safefs.load_json(path, 1 << 20)
                 data = data if isinstance(data, dict) else {}
             except (OSError, ValueError, RecursionError):
                 data = {}
@@ -902,7 +902,7 @@ def recorder(state_dir: Path):
 
 def stats(state_dir: Path) -> dict:
     try:
-        return json.loads((Path(state_dir) / STATS).read_text())
+        return safefs.load_json((Path(state_dir) / STATS))
     except (OSError, ValueError):
         return {"refused_total": 0, "recent": []}
 

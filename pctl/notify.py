@@ -34,6 +34,7 @@ EVENTS = {
     "deploy.schema_changed": ("A failed release changed the database", "urgent"),
     "deploy.canary_started": ("Canary started", "low"), "deploy.canary_aborted": ("Canary retreated", "high"),
     "deploy.canary_promoted": ("Canary promoted", "low"),
+    "boot.edge_failed": ("The edge proxy did not start after a reboot", "urgent"),
 }
 TAGS = {"urgent": "rotating_light", "high": "warning", "default": "bell", "low": "white_check_mark"}
 

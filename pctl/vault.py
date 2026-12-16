@@ -34,6 +34,7 @@ request URLs, which are never logged; notifications sent to the channel are gene
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
 import hmac
 import json
@@ -69,7 +70,7 @@ class VaultError(vr.VaultError):
 # ----------------------------------------------------------------------------- config
 def load_conf() -> dict:
     try:
-        c = json.loads(CONF.read_text())
+        c = safefs.load_json(CONF)
     except (OSError, ValueError):
         c = {}
     return {**json.loads(json.dumps(DEFAULTS)), **c}        # a fresh copy: DEFAULTS holds a list
@@ -81,11 +82,15 @@ def save_conf(c: dict) -> None:
     tmp.write_text(json.dumps({k: c[k] for k in DEFAULTS if k in c}, indent=1) + "\n")
     os.chmod(tmp, 0o644)               # public keys and settings only
     os.replace(tmp, CONF)
+    if os.geteuid() == 0:              # what the broker's plan gives it (R11-31); 0644 reads anyway
+        import brokeraccess
+        with contextlib.suppress(OSError):
+            brokeraccess.share(CONF)
 
 
 def read_recipient_file(path: str) -> str:
     """A public key kept in a file (one key; comment lines such as age-keygen's '# public key:' are skipped)."""
-    lines = [l.strip() for l in Path(path).read_text().splitlines() if l.strip() and not l.lstrip().startswith("#")]
+    lines = [l.strip() for l in safefs.read_text(Path(path)).splitlines() if l.strip() and not l.lstrip().startswith("#")]
     if len(lines) != 1:
         raise VaultError(f"{path}: expected exactly one public key line, found {len(lines)}")
     return lines[0]
@@ -170,14 +175,19 @@ def recipients_digest(c: dict) -> str:
 # ---------------------------------------------------------------------------- signing
 def signer(create: bool = False) -> dict | None:
     pub = SIGN_KEY.with_suffix(".pub")
-    if not SIGN_KEY.exists():
+    # the console broker sees only the public half (its unit lists what it sees of /etc/paas/keys): it shows the signer
+    # from that and never makes one (the vault's push and connect run in root's units)
+    if os.environ.get("PAAS_SANDBOXED") == "1" and not create:
+        if not pub.is_file():
+            return None
+    elif not SIGN_KEY.exists():
         if not create:
             return None
         SIGN_KEY.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", "vault manifest signing key",
                         "-f", str(SIGN_KEY)], check=True, capture_output=True, timeout=30)
         os.chmod(SIGN_KEY, 0o400)
-    line = pub.read_text().strip()
+    line = safefs.read_text(pub).strip()
     return {"public_key": " ".join(line.split()[:2]), "fingerprint": vr.fingerprint_of(line)}
 
 
@@ -258,7 +268,7 @@ class DirSource(Source):
         return out + [("config", (self.root / "config").stat().st_size)]
 
     def read(self, path: str) -> bytes:
-        return vr.repo_path(self.root, path).read_bytes()
+        return safefs.read_bytes(vr.repo_path(self.root, path), limit=1 << 30)     # restic packs: 128 MiB at most
 
 
 def read_verified(src: Source, path: str, size: int) -> tuple[bytes, str]:
@@ -294,14 +304,15 @@ def plan_volumes(files: list[tuple[str, int]], chunk: int) -> list[list[tuple[st
 # ------------------------------------------------------------------------------ state
 def state_path(ctx) -> Path:
     d = ctx.state / "vault"
-    d.mkdir(parents=True, exist_ok=True)
-    os.chmod(d, 0o700)
+    # on a descriptor, 0770 where the broker shares the tree: a chmod 0700 by name followed a link left here and
+    # shut the broker's own user out (R11-11)
+    safefs.ensure_dir(d, 0o700)
     return d / "state.json"
 
 
 def load_state(ctx) -> dict:
     try:
-        st = json.loads(state_path(ctx).read_text())
+        st = safefs.load_json(state_path(ctx))
     except (OSError, ValueError):
         st = {}
     st.setdefault("vault", secrets.token_hex(8))
@@ -795,8 +806,8 @@ def package(pctl, ctx, out_dir: Path, now=time.time) -> dict:
         z.writestr(f"vault/pv-p{pn}-manifest.age", mc)
         sums.append(f"{hashlib.sha256(mc).hexdigest()}  vault/pv-p{pn}-manifest.age")
         here = Path(__file__).resolve().parent
-        tool = (here / "vault_restore.py").read_bytes()
-        ps1 = (here / "Restore-Vault.ps1").read_bytes()
+        tool = safefs.read_bytes(here / "vault_restore.py")
+        ps1 = safefs.read_bytes(here / "Restore-Vault.ps1")
         z.writestr("vault_restore.py", tool)
         z.writestr("Restore-Vault.ps1", ps1)
         sums += [f"{hashlib.sha256(tool).hexdigest()}  vault_restore.py", f"{hashlib.sha256(ps1).hexdigest()}  Restore-Vault.ps1"]
@@ -804,7 +815,7 @@ def package(pctl, ctx, out_dir: Path, now=time.time) -> dict:
         z.writestr("README.txt", readme)
         sums.append(f"{hashlib.sha256(readme).hexdigest()}  README.txt")
         z.writestr("SHA256SUMS", "\n".join(sums) + "\n")
-    with open(tmp, "rb") as fh:            # the owner compares this with Get-FileHash before trusting the scripts inside
+    with safefs.ropen(tmp, "rb") as fh:            # the owner compares this with Get-FileHash before trusting the scripts inside
         zsha = hashlib.file_digest(fh, "sha256").hexdigest()
     os.chmod(tmp, 0o600)
     os.replace(tmp, final)
@@ -872,7 +883,7 @@ def status(ctx, ig=None) -> dict:
     st = load_state(ctx) if state_path(ctx).exists() else {}
     meta = {}
     try:
-        meta = json.loads((ig.state_dir(ctx) / "telegram.json").read_text())
+        meta = safefs.load_json((ig.state_dir(ctx) / "telegram.json"))
     except (OSError, ValueError):
         pass
     g = st.get("gen") or {}

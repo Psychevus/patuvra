@@ -48,7 +48,8 @@ pctl rollback shop production --schema-changed-ok  # you checked: the older code
 ```
 
 In Bridge, the rollback dialog shows the changes and a box to confirm the same thing. Every check is an event
-(`rollback.schema`, with what changed and whether it was accepted).
+(`rollback.schema`, with what changed and whether it was accepted). A rollback started in Bridge runs as its own root
+unit (`paas-bridge-rollback-<id>.service`), outside the console's sandbox, with the same checks as `pctl rollback`.
 
 What a change looks like:
 

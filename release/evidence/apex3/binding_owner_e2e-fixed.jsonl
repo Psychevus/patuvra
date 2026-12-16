@@ -1,0 +1,6 @@
+{"check": "own", "ok": true, "error": null, "owner": "shop_production", "public_connect": "f", "as_shop": [0, "500"]}
+{"ts": "2026-12-16T00:17:46Z", "level": "info", "msg": "database seeded", "service": "bindowne2e", "database": "shop_pr_8", "source": "shop_production", "bytes": 5790, "seconds": 0.2}
+{"check": "seed-own", "ok": true, "error": null, "as_preview": [0, "500"]}
+{"check": "connect", "ok": true, "error": "database shop_production in bindowne2e belongs to shop_production, not to blog_production: an app binds only databases of its own (give this binding another `database` in paas.toml)", "blog_into_shop": [2, "psql: error: connection to server at \"127.0.0.1\", port 5432 failed: FATAL:  permission denied for database \"shop_production\"\nDETAIL:  User does not have CONNECT privilege."], "recorded_role": "shop_production"}
+{"check": "seed-other", "ok": true, "error": "seed: shop_production in bindowne2e belongs to shop_production, another app (or not to an environment of this one): blog_pr_9 starts only from its own app's databases", "shop_pr_9_owner": null, "as_blog": [null, "no database"]}
+{"summary": "4/4 passed", "failed": []}

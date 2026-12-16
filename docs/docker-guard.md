@@ -13,7 +13,8 @@ Two small services sit between the platform and the two root-equivalent interfac
 
 ## The Docker guard
 
-`paas-docker-guard.socket` listens on `/run/paas-guard/docker.sock` (root only). Once it exists, every `pctl`
+`paas-docker-guard.socket` listens on `/run/paas-guard/docker.sock` (`root:paas-broker 0660`: root and the console
+broker's own user; the guard checks every request whoever asks). Once it exists, every `pctl`
 process points `DOCKER_HOST` at it, so reconcile, deploys, rollbacks, scheduled jobs, backups, services and the
 edge all go through it. The Bridge broker cannot reach dockerd at all: its unit mounts the guard's socket over
 `/run/docker.sock`.
@@ -82,20 +83,32 @@ internal networks and one-off runs work through it.
 ## Host control
 
 A root process that can speak to systemd's bus can start any command as root. The broker's unit therefore hides the
-bus and systemd's private socket. Its `systemctl` and `systemd-run` calls go to `paas-hostctl.socket`, which accepts
-root peers only and runs an argv only if it is on this list:
+bus and systemd's private socket. Its `systemctl` and `systemd-run` calls go to `paas-hostctl.socket`
+(`root:paas-broker 0660`), which accepts root and the broker's own user (`paas-broker`, since 0.23; each peer's uid
+checked again) and runs an argv only if it is on this list:
 
 * `systemctl` with a known verb on the platform's own units (`paas-*`), plus dockerd's state (read only). The guard
   and host control themselves cannot be stopped or disabled through it.
-* `systemd-run` either for an unprivileged command or for one of the pctl commands Bridge starts in the background.
+* `journalctl` in one shape only, for Bridge's log view: `--no-pager -o short-iso|cat -n N` (1 to 2,000) and one app
+  container's tag (`CONTAINER_TAG=paas/APP/ENV/SERVICE`). Root redacts the running release's secret values from the
+  output before it leaves; without a redactor, or if it fails, nothing is shown.
+* `systemd-run` either for an unprivileged command or for one of the pctl commands Bridge starts as root.
   - An unprivileged command needs `User=` nobody or the build user, `NoNewPrivileges=yes`, no group that opens
     Docker or the disks, no ambient or bounding capability, and narrowing properties only.
-  - The pctl commands are: reconcile, a catalog fetch, finishing an import, `config set`, and one scheduled-job run.
-    They get no environment, working directory or property chosen by the caller.
+  - The pctl commands are: reconcile, a catalog fetch, finishing an import, `config set`, one scheduled-job run, and
+    Bridge's changes to what runs, to the data and to the desired state, which it waits for: `pctl --json bridge
+    rollback|canary-promote|canary-abort|confirm|backup-run|backup-verify|service-create|service-backup|service-drill|vault-push`
+    and `settings-propose|settings-apply|clone-propose|clone-apply|import-propose|import-apply|onboard-propose|onboard-apply`,
+    with its arguments in a fixed order, each checked against its pattern (`pctl/rootcall.py` holds the shapes, the
+    command the broker builds and what root does with it, so the three cannot drift apart). The second group reads
+    its request on standard input, which root checks for its shape and then treats as a request: it proposes again
+    and writes the files itself. They get no environment, working directory or property chosen by the caller.
 
-Proof: `tests/unit/test_hostctl.py`. Every call shape the broker's code really sends passes, and the escapes are
-refused: another unit, a shell as root, `PYTHONPATH` or `PAAS_CONF` injection, the docker group, ambient
-capabilities, `--scope` as root, and stopping the guard.
+Proof: `tests/unit/test_hostctl.py` and `tests/unit/test_rootcall.py`. Every call shape the broker's code really
+sends passes, and the escapes are refused: another unit, a shell as root, `PYTHONPATH` or `PAAS_CONF` injection, the
+docker group, ambient capabilities, `--scope` as root, stopping the guard, and every near miss of Bridge's root
+actions (another action, an extra flag, flags out of order, a path for a release id, a caller that is not a Bridge
+session).
 
 ## The broker's sandbox
 

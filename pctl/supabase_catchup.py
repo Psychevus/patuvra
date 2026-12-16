@@ -22,6 +22,7 @@ import subprocess
 from pathlib import Path
 
 import supabase as _sb
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 # run history is each plane's own: the source's runs after the switch are not the plane's
 CATCHUP_SKIP = ("cron.job_run_details",)
@@ -148,7 +149,7 @@ def diff(p, ctx, svc: dict, source_url: str, network: str = "bridge") -> tuple:
     path = baseline_path(ctx, svc["name"])
     if not path.exists():
         raise CatchupError(f"no catch-up baseline for {svc['name']}: it is recorded by a successful import (and removed by a reset)")
-    b = json.loads(path.read_text())
+    b = safefs.load_json(path)
     tables, storage = b["tables"], b["storage"]
     conn, prefix = _source(source_url, network)
     src_sess = _sb.Session(prefix + ["psql", "-X", "-q", "-At"], env=conn)
@@ -249,7 +250,8 @@ def catch_up(p, ctx, svc: dict, source_url: str, network: str = "bridge", apply:
     if not apply:
         out["ok"] = True
         return out
-    base = json.loads(baseline_path(ctx, svc["name"]).read_text())["rows"]
+    # a fingerprint per row: a large database's baseline is legitimately many values (within the 64 MiB read bound)
+    base = safefs.load_json(baseline_path(ctx, svc["name"]), values=12_000_000)["rows"]
     for name, r in report.items():
         if r["report_only"] or name.replace('"', "") in exclude:
             continue

@@ -53,4 +53,7 @@ shred -u /run/poc/hello.env
 git add -A
 git commit -q -m "seed: hello v1 (production+staging), other v1"
 git push -q origin main
+# what `pctl setup --apply` does when it makes the state repository: the broker's read entries on it (R11-26), so the
+# acceptance suite's second bootstrap run (T01) has nothing to set
+/usr/local/sbin/pctl broker-access apply >/dev/null
 echo "seeded: $(git log --oneline -1) | images: v1 ${V1##*@sha256:} v2 ${V2##*@sha256:} v3 ${V3##*@sha256:}" | cut -c1-200

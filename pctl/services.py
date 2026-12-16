@@ -31,6 +31,7 @@ import sys
 import tempfile
 import time
 from pathlib import Path
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 CATALOG = {   # pinned engines: (image by digest, version string); minor updates change only this table
     "postgres": {"image": "docker.io/library/postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73",
@@ -275,6 +276,52 @@ def pg_findings(h: dict) -> list[dict]:
     return out
 
 
+VK_INFO = "valkey-info.json"          # root's reading of a Valkey service, for Bridge (state_dir/NAME/)
+VK_FRESH = 300
+
+
+def valkey_numbers(p, ctx, svc) -> dict:
+    """INFO and DBSIZE as the service's admin user: root only (it opens the admin password)."""
+    info = {}
+    for line in _vk(p, ctx, svc, "INFO").splitlines():
+        if ":" in line and not line.startswith("#"):
+            k, v = line.strip().split(":", 1)
+            info[k] = v
+    return {"used_memory": int(info.get("used_memory", 0)), "maxmemory": int(info.get("maxmemory", 0)),
+            "keys": int((_vk(p, ctx, svc, "DBSIZE").strip() or "0")), "evicted_keys": int(info.get("evicted_keys", 0)),
+            "clients": int(info.get("connected_clients", 0)), "rdb_last_bgsave_status": info.get("rdb_last_bgsave_status"),
+            "aof_last_write_status": info.get("aof_last_write_status"), "version": info.get("valkey_version")}
+
+
+def valkey_info(p, ctx, svc) -> dict:
+    """What a Valkey service's health shows of its memory, keys and persistence. The broker cannot open the admin
+    password (its unit hides the host's age identity, A-BROKER-UID), so it shows root's reading, taken every minute
+    by `pctl metrics collect`, with its time; none fresh: the numbers are unknown, and say so."""
+    if p.in_broker():
+        rec = p.read_json(state_dir(ctx) / svc["name"] / VK_INFO, {}) or {}
+        nums = rec.get("numbers") if isinstance(rec, dict) else None
+        if isinstance(nums, dict) and isinstance(rec.get("t"), (int, float)) and 0 <= p.now() - rec["t"] < VK_FRESH:
+            return {**{k: nums.get(k) for k in ("used_memory", "maxmemory", "keys", "evicted_keys", "clients",
+                                                 "rdb_last_bgsave_status", "aof_last_write_status", "version")},
+                    "measured": rec.get("ts")}
+        return {"used_memory": 0, "maxmemory": 0, "measured": None}
+    return {**valkey_numbers(p, ctx, svc), "measured": p.iso()}
+
+
+def record_valkey_info(p, ctx) -> int:
+    """Root, every minute (metrics collect): the reading of each running Valkey service, for Bridge."""
+    n = 0
+    for svc in all_services(ctx):
+        if svc.get("kind") != "valkey" or svc.get("stopped"):
+            continue
+        with contextlib.suppress(Exception):            # one service down must not stop the others' readings
+            nums = valkey_numbers(p, ctx, svc)
+            p.write_atomic(state_dir(ctx) / svc["name"] / VK_INFO,
+                           json.dumps({"ts": p.iso(), "t": p.now(), "numbers": nums}))
+            n += 1
+    return n
+
+
 def valkey_findings(h: dict) -> list[dict]:
     out = []
     used, maxm = h.get("used_memory", 0), h.get("maxmemory", 0)
@@ -349,7 +396,7 @@ def record_problems(svc, name: str) -> list[str]:
 
 
 def _read(f: Path, name: str) -> dict:
-    svc = json.loads(f.read_text())
+    svc = safefs.load_json(f)
     bad = record_problems(svc, name)
     if bad:
         REFUSED[name] = bad
@@ -387,7 +434,7 @@ def check_records(ctx) -> dict:
         if f.parent.name.startswith("."):
             continue
         try:
-            bad = record_problems(json.loads(f.read_text()), f.parent.name)
+            bad = record_problems(safefs.load_json(f), f.parent.name)
         except (ValueError, OSError) as e:
             bad = [f"unreadable: {e}"]
         rows.append({"service": f.parent.name, "refused": bad})
@@ -398,9 +445,8 @@ def _seal(p, ctx, path: Path, value: str) -> None:
     rcp = Path(ctx.p["age_identity"]).with_suffix(".recipient")
     if not rcp.exists():
         rcp = Path(ctx.p["age_identity"]).parent / "host.recipient"
-    ct = p.run(["age", "-r", rcp.read_text().strip(), "-a"], input=value).stdout
-    path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
+    ct = p.run(["age", "-r", safefs.read_text(rcp).strip(), "-a"], input=value).stdout
+    p.ensure_dir(path.parent, 0o700)       # a directory the broker writes: no link followed (R11-11)
     p.write_atomic(path, ct, mode=0o600)
 
 
@@ -714,7 +760,7 @@ def functions_deploy(p, ctx, name: str, manifest: Path, bundles: Path, who: str 
     if not svc or svc["kind"] != "supabase" or "functions" not in (svc.get("components") or []):
         raise ServiceError("functions: needs a supabase service created with --functions")
     try:
-        man = json.loads(Path(manifest).read_text())
+        man = safefs.load_json(Path(manifest))
     except (OSError, ValueError) as e:
         raise ServiceError(f"functions: manifest unreadable: {e}")
     fns = man.get("functions", man) if isinstance(man, dict) else None
@@ -727,7 +773,7 @@ def functions_deploy(p, ctx, name: str, manifest: Path, bundles: Path, who: str 
         b = Path(bundles) / f"{fn}.eszip"
         if b.is_symlink() or not b.is_file() or b.stat().st_size > FUNCTION_BUNDLE_MAX:
             raise ServiceError(f"functions: {b} missing, a link, or over {FUNCTION_BUNDLE_MAX // 2**20} MiB")
-        data = b.read_bytes()
+        data = safefs.read_bytes(b)
         if not data.startswith(b"ESZIP"):
             raise ServiceError(f"functions: {b} is not an eszip bundle (edge-runtime bundle)")
         sha = hashlib.sha256(data).hexdigest()
@@ -796,7 +842,7 @@ def container_peak(p, container: str) -> int | None:
     for base in (Path("/sys/fs/cgroup/system.slice"), Path("/sys/fs/cgroup/docker")):
         for f in (base / f"docker-{cid}.scope" / "memory.peak", base / cid / "memory.peak"):
             try:
-                return int(f.read_text().strip())
+                return int(safefs.read_text(f).strip())
             except (OSError, ValueError):
                 continue
     return None
@@ -1125,6 +1171,23 @@ def _q(ident: str) -> str:
     return '"' + ident + '"'
 
 
+ROLE_PARTS_RE = re.compile(r"(.+)_(pr_[0-9]{1,6}|[a-z][a-z0-9]{0,15})")     # role_name(app, env): <app>_<env>
+
+
+def role_app(role: str) -> str | None:
+    """The app part of a role role_name() made (`shop_eu` of `shop_eu_production`, `shop` of `shop_pr_7`): app names
+    map '-' to '_', and environment names hold no separator but a preview's `pr-<n>`, so the split is unique."""
+    m = ROLE_PARTS_RE.fullmatch(role or "")
+    return m.group(1) if m else None
+
+
+def database_owner(p, svc: dict, db: str) -> str | None:
+    """Who owns a database, from PostgreSQL's own catalogue (never from the service record, which the broker can
+    write and which a binding used to overwrite); None when there is no such database."""
+    _q(db)
+    return _exec(p, svc, f"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '{db}'").strip() or None
+
+
 def ensure_binding(p, ctx, b: dict, who: str = "deploy") -> dict:
     """Idempotent: database + role for one app environment; credentials generated once, sealed on disk."""
     svc = load(ctx, b["service"])
@@ -1156,6 +1219,18 @@ def ensure_binding(p, ctx, b: dict, who: str = "deploy") -> dict:
     pw = _open(p, ctx, cred).strip()
     if svc["kind"] == "postgres":
         role, db = _q(b["role"]), _q(b["database"])
+        # An app's paas.toml names its databases (`database`), so a name says nothing about whose a database is: an
+        # existing database is bound only by the role that owns it, and a seed comes only from a database one of the
+        # same app's environments owns (R11-19). Asked of PostgreSQL before anything is created or granted.
+        owner = database_owner(p, svc, b["database"])
+        if owner is not None and owner != b["role"]:
+            raise ServiceError(f"database {b['database']} in {svc['name']} belongs to {owner}, not to {b['role']}: an app "
+                               "binds only databases of its own (give this binding another `database` in paas.toml)")
+        if owner is None and b.get("seed"):
+            src = database_owner(p, svc, b["seed"])
+            if src is not None and (role_app(src) is None or role_app(src) != role_app(b["role"])):
+                raise ServiceError(f"seed: {b['seed']} in {svc['name']} belongs to {src}, another app (or not to an "
+                                   f"environment of this one): {b['role']} starts only from its own app's databases")
         conns = max(5, int(pg_settings(mb(p, svc["memory"]))["max_connections"]) // 2)
         _exec(p, svc, f"""
 DO $$ BEGIN
@@ -1724,7 +1799,8 @@ def last_backup_manifest(ctx, name: str) -> dict | None:
     # only its end is read, through safefs (no link, no FIFO); a torn or foreign line is skipped (B-EXHAUST)
     import safefs
     try:
-        lines = safefs.read_tail(f, 4 * 1024 * 1024, {state_dir(ctx)}).decode(errors="replace").splitlines()
+        lines = [b.decode("utf-8", "replace")             # root keeps 500 (R11-13: never every line of 4 MiB)
+                 for b in safefs.last_lines(safefs.read_tail(f, 4 * 1024 * 1024, {state_dir(ctx)}), 1000)]
     except FileNotFoundError:
         return None
     except OSError as e:
@@ -2067,17 +2143,14 @@ def health(p, ctx, name: str) -> dict:
             out.update(h)
             out["findings"] += pg_findings(h)
         else:
-            info = {}
-            for line in _vk(p, ctx, svc, "INFO").splitlines():
-                if ":" in line and not line.startswith("#"):
-                    k, v = line.strip().split(":", 1)
-                    info[k] = v
-            h = {"used_memory": int(info.get("used_memory", 0)), "maxmemory": int(info.get("maxmemory", 0)),
-                 "keys": int((_vk(p, ctx, svc, "DBSIZE").strip() or "0")), "evicted_keys": int(info.get("evicted_keys", 0)),
-                 "clients": int(info.get("connected_clients", 0)), "rdb_last_bgsave_status": info.get("rdb_last_bgsave_status"),
-                 "aof_last_write_status": info.get("aof_last_write_status"), "version": info.get("valkey_version")}
+            h = valkey_info(p, ctx, svc)
             out.update(h)
             out["findings"] += valkey_findings(h)
+            if h.get("measured") is None:
+                out["findings"].append({"severity": "low", "title": f"No recent reading of {name}'s memory and keys",
+                                        "observations": ["root reads them every minute (pctl metrics collect)"],
+                                        "why": "Bridge shows root's reading: it cannot open the service's admin password.",
+                                        "action": "systemctl status paas-metrics.timer"})
     except Exception as e:  # health must explain, never crash the console
         out["findings"].append({"severity": "medium", "title": "Statistics unavailable", "observations": [str(e)[:160]],
                                 "why": "The engine did not answer the statistics query.", "action": f"pctl service show {name}"})

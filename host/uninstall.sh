@@ -2,7 +2,8 @@
 # Roll back the platform foundation. Keeps Docker data unless --purge-data is given.
 #   sudo host/uninstall.sh               # stop platform, remove units/config hooks, keep docker + data
 #   sudo host/uninstall.sh --purge-docker # also remove Docker CE packages and its apt source
-#   sudo host/uninstall.sh --purge-data   # ALSO delete /var/lib/docker and /var/lib/paas (destructive)
+#   sudo host/uninstall.sh --purge-data   # ALSO delete /var/lib/docker, /var/lib/paas and every /var/lib/paas-*
+#                                         # (root's own copies of /etc/paas and the state repository too: destructive)
 set -euo pipefail
 PURGE_DOCKER=0; PURGE_DATA=0
 for a in "$@"; do case $a in --purge-docker) PURGE_DOCKER=1 ;; --purge-data) PURGE_DOCKER=1; PURGE_DATA=1 ;; esac; done
@@ -27,7 +28,8 @@ rm -f /etc/systemd/system/paas-*.service /etc/systemd/system/paas-*.timer
 rm -rf /etc/systemd/system/paas-ingress.service.d
 rm -f /etc/systemd/system/docker.service.d/paas-secrets.conf
 rm -f /etc/systemd/journald.conf.d/paas.conf /etc/apt/apt.conf.d/52paas-unattended-upgrades
-rm -f /usr/local/sbin/pctl /etc/sudoers.d/paas
+rm -f /usr/local/sbin/pctl /usr/local/sbin/paas-console-front /usr/local/sbin/paas-routewatch /usr/local/sbin/paas-intake \
+  /usr/local/sbin/paas-metrics-export /etc/sudoers.d/paas
 systemctl daemon-reload; systemctl restart systemd-journald
 if ((PURGE_DOCKER)); then
   echo "[uninstall] removing Docker CE"
@@ -35,8 +37,12 @@ if ((PURGE_DOCKER)); then
   rm -f /etc/apt/sources.list.d/docker.sources /etc/apt/keyrings/docker.asc /etc/docker/daemon.json
 fi
 if ((PURGE_DATA)); then
-  echo "[uninstall] deleting /var/lib/docker /var/lib/paas /etc/paas (keys included!)"
+  echo "[uninstall] deleting /var/lib/docker /var/lib/paas /var/lib/paas-* /etc/paas (keys included!)"
   rm -rf /var/lib/docker /var/lib/containerd /var/lib/paas /etc/paas /run/paas
-  rm -rf /var/lib/private/paas-ingress /var/lib/paas-ingress    # certificates and the ACME account key
+  # Every directory of the platform's own beside them (R10-1: up to 0.22.0 the purge left root's copies of /etc/paas in
+  # /var/lib/paas-upgrades, keys and secrets included, the state repository in /var/lib/paas-git, the network-change
+  # records and the build worker's tree): certificates and the ACME account key, the intake's, the standby's, the
+  # ledger's mirror; and what is on tmpfs under /run (gone at the next boot anyway).
+  rm -rf /var/lib/paas-* /var/lib/private/paas-* /run/paas-*
 fi
 echo "[uninstall] done. Host config snapshots: /root/backups/"

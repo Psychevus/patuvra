@@ -1,0 +1,47 @@
+Release gate 0.23.0, round 2: tree of 51bf47b, tree 0dac1f35, evidence digest 7d39e7cc3524c298...
+Run on the project's VPS as unit paas-release-gate-0230-r2 (clone /root/patuvra-gate-0.23.0-r2, log
+/root/release-gate-0.23.0-r2.log, previous release /root/patuvra-0.22.0.tgz), started 2026-12-16 01:02 UTC.
+Stopped at 01:22:50 UTC after the failure below, in the Ubuntu install suite; nothing was sealed, committed or
+pushed. What follows is what the gate's log and the install VM showed, read back from the host and from inside the
+VM (read-only) before it was stopped; nothing here was measured anywhere else unless it says so.
+
+Suites as far as they ran
+  install-ubuntu      steps 1 to 62 and 64 to 69 passed; step 63 failed (the gate stopped after the install suite)
+  the other suites    not run
+
+Install step that failed
+  63  realistic broker_user_e2e.py (6 s), 5 of 8:
+       setup    ok   applied: changed 0, unsupported none
+       access   ok   missing none
+       starts   ok
+       answers  FAIL GET /api/deployments (500 as the broker's own user, 200 as root)
+       content  FAIL GET /api/deployments, GET /api/catalog
+       refused  FAIL newfstatat /var/lib/paas-intake-feed/apps.json EACCES; newfstatat /srv/git/state.git/HEAD EACCES;
+                     readlink /proc/883/fd/2 EACCES (76 refusals in all, the rest expected)
+       hidden   ok   host key, registry login, backups' settings, app secret, proxy admin: refused
+       writes   ok
+      The test's report directory was removed with its scratch trees: the per-request diff was not kept.
+
+Read inside the install VM afterwards (root unless said)
+  /srv/git drwx------ root:root; /srv/git/state.git drwx------ root:root; HEAD -rw------- root:root (21 bytes)
+  /var/lib/paas-intake-feed drwxr-s--- root:paas-intake; apps.json not there at that moment
+  pid 883 = agetty (root): its fd 2 is the terminal
+  curl http://127.0.0.1:5000/v2/catalog/uptime-kuma/tags/list as root: 200 (the install suite had fetched it)
+  the same registry as paas-broker (setpriv): "Failed to connect to 127.0.0.1 port 5000" (the registry fence)
+  /var/lib/paas/catalog/uptime-kuma.json: {"state": "ready", ..., "digest": "sha256:095cd15b...", "size": 185634430}
+  procps-ng 4.0.4 (pgrep), Python 3.12.3, git 2.43.0
+  journal of paas-console, paas-console-broker, paas-hostctl in the test's window: no entries (the test drives the
+  broker's code in its own process)
+
+Causes (each reproduced in the cloud sandbox first, on scratch copies of these trees: tests/realistic/
+broker_user_e2e.py now binds them; broker_user_e2e_installed-51bf47b.jsonl 5/8, -fixed.jsonl 8/8)
+  R11-24 (high, availability): autodeploy.status (Bridge's deployments page) asked whether root's feed for the image
+         intake exists; pathlib raises PermissionError for any user outside the group paas-intake: 500 on every
+         installed server. Fixed: the broker reads root's record (every autodeploy run writes it).
+  R11-25 (low): catalog.status asked the registry, which answers root and the intake only: every fetched ready-made
+         app showed as "not fetched". Fixed: the broker reads root's record of its verified fetch.
+  R11-26 (low): the setup guide's standalone facts opened /srv/git/state.git: refused, so the guide counted its parts
+         wrong. Fixed: read entry on it and traverse on /srv/git (brokeraccess), git names it safe in the broker.
+  pgrep -a (the crypto posture's tunnel line) resolves every process's terminal through /proc/PID/fd: refused for
+         root's agetty; harmless. Fixed: the process is found by /proc/PID/comm.
+tests/unit/test_installed_reads.py: 13 cases, 12 fail on 51bf47b (one control).

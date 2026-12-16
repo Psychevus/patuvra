@@ -12,6 +12,7 @@ import json
 import subprocess
 import sys
 import time
+import traceback
 import urllib.error
 import urllib.request
 from pathlib import Path
@@ -60,12 +61,45 @@ def step(page, name, fn):
         except Exception:
             pass
         check(name, False, f"{type(e).__name__}: {str(e).splitlines()[0][:160]} (see {slug}.png)")
+        # the gate keeps this log but not the screenshots: say where the page was and what it showed
+        try:
+            where = page.evaluate("""() => [location.hash, (document.querySelector('h1') || {}).textContent || '',
+              ((document.querySelector('.stage') || document.querySelector('#app') || {}).innerText || '').slice(0, 400)]""")
+            print(f"     at {where[0]} h1={where[1]!r}: " + " | ".join(x.strip() for x in where[2].splitlines() if x.strip()), flush=True)
+        except Exception:
+            pass
+        for line in traceback.format_exc().strip().splitlines()[-6:]:
+            print("     " + line, flush=True)
 
 
 def token(role):
     out = subprocess.run(["pctl", "console", "--role", role], capture_output=True, text=True).stdout
     import re
     return re.search(r"#k=([A-Za-z0-9_-]+)", out).group(1)
+
+
+def remove_launch(app):
+    """Take an app a journey launched off this VM again: out of the state repository (a signed commit, as
+    poc/realistic.sh removes earlier launches), destroyed, reconciled. The VM's memory budget (1.5 GB) holds the
+    seeded apps, the Next.js app the wizard launched and one more launch, not all of them: in round 5 of the 0.23.0
+    gate the ready-made app (384 MB) was still running when the Compose import asked for its own, Bridge rightly
+    refused it for want of memory, and the release switch and the timers' deploys that came after had no room for a
+    second copy either."""
+    script = (f"cd /root/state && git pull -q; if [ -d apps/{app} ]; then git rm -rq apps/{app} && "
+              f"git commit -qm 'remove the test launch {app}' && git push -q; fi; "
+              f"pctl destroy {app} production --yes >/dev/null 2>&1; pctl reconcile >/dev/null 2>&1; "
+              "systemctl reset-failed paas-reconcile.service 2>/dev/null; true")
+    out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=600)
+    # taken off = out of the desired state, no container of it left and no environment of it live. Its directory
+    # under /var/lib/paas/apps stays: destroy keeps an environment's records (round 6 checked for the directory,
+    # and failed although the app was gone)
+    in_state = Path(f"/root/state/apps/{app}").exists()
+    left = subprocess.run(["docker", "ps", "-aq", "--filter", f"label=paas.app={app}"],
+                          capture_output=True, text=True).stdout.split()
+    live = sorted(str(p.parent.name) for p in Path(f"/var/lib/paas/apps/{app}").glob("*/active.json"))
+    ok = not in_state and not left and not live
+    return ok, ("" if ok else f"in the desired state: {in_state}, containers: {len(left)}, live: {live or 'none'}; "
+                + (out.stdout + out.stderr).strip()[-200:].replace("\n", " | "))
 
 
 def live_release(app, env):
@@ -91,6 +125,18 @@ def section_shot(page, loc, name):
     y = page.evaluate("window.scrollY")
     page.screenshot(path=str(OUT / f"{name}.png"), full_page=True,
                     clip={"x": b["x"], "y": b["y"] + y, "width": b["width"], "height": b["height"]})
+
+
+def settled(fn, tries=4):
+    """fn() again when the element it acts on was replaced meanwhile: pages re-render when their data arrives and
+    every 10 s, and Playwright refuses an element that left the DOM during the action."""
+    for i in range(tries):
+        try:
+            return fn()
+        except Exception as e:  # noqa: BLE001 - only "not attached" is retried
+            if "not attached" not in str(e) or i == tries - 1:
+                raise
+            time.sleep(0.3)
 
 
 def shot(page, name):
@@ -158,13 +204,25 @@ with sync_playwright() as pw:
         check("live traffic draws a stream for every public app environment", routes.count() >= 2,
               ", ".join(routes.nth(i).get_attribute("data-key") for i in range(routes.count())))
         hello = page.locator(".fl-route[data-key='hello/production'] .fl-rate")
-        check("the stream of the app that just had visitors shows them", hello.count() == 1 and hello.inner_text() not in ("0/min", "–"),
-              hello.inner_text() if hello.count() else "no hello/production stream")
+        rate = hello.text_content() if hello.count() else None          # an SVG <text>: no innerText
+        check("the stream of the app that just had visitors shows them", rate not in (None, "0/min", "–"),
+              rate if rate is not None else "no hello/production stream")
         nav = json.loads(page.evaluate("JSON.stringify(performance.getEntriesByType('navigation')[0])"))
-        static = sum((r.sizes() or {}).get("responseBodySize", 0) for r in reqs if "/api/" not in r.url)
+        # everything the overview loads, the font included: summed once it has all arrived (round 4 of the 0.23.0
+        # gate counted the font, round 3 summed before it came; tests/unit/test_console_ui_regressions.py too)
+        page.evaluate("document.fonts.ready.then(() => true)")
+        try:
+            page.wait_for_load_state("networkidle", timeout=10000)
+        except Exception:
+            pass
+        page.wait_for_timeout(300)
+        files = {r.url.split("?")[0].rsplit("/", 1)[-1] or "/": (r.sizes() or {}).get("responseBodySize", 0)
+                 for r in reqs if "/api/" not in r.url}
+        static = sum(files.values())
         check("overview interactive < 1500 ms", load_ms < 1500,
               f"{load_ms:.0f} ms (DOMContentLoaded {nav['domContentLoadedEventEnd']:.0f} ms)")
-        check("static assets < 120 KB", static < 120_000, f"{static / 1024:.1f} KB transferred")
+        check("static assets < 120 KB", static < 120_000, f"{static / 1024:.1f} KB transferred ("
+              + ", ".join(f"{k} {v / 1024:.1f}" for k, v in sorted(files.items(), key=lambda x: -x[1])) + ")")
         page.wait_for_timeout(300)
         shot(page, "01-overview-light")
         axe(page, "overview")
@@ -183,8 +241,7 @@ with sync_playwright() as pw:
         lens.locator("details.hop").nth(1).locator("summary").click()          # the front door
         why = lens.locator("details.hop[open] p.why").inner_text()
         check("opening a hop explains why it survives Docker", "systemd" in why, why[:80])
-        lens.scroll_into_view_if_needed()
-        page.screenshot(path=str(OUT / "11-request-path.png"), clip=lens.bounding_box())
+        settled(lambda: lens.screenshot(path=str(OUT / "11-request-path.png")))   # the page re-renders as data arrives
         page.goto(f"{args.base}/#/")
         page.wait_for_selector(".story")
         st = page.locator(".story")
@@ -200,8 +257,11 @@ with sync_playwright() as pw:
         check("data page shows each stateful service as a card", cards.count() >= 1, f"{cards.count()} services")
         if cards.count():
             chain = cards.first.locator(".proof-step")
-            check("every service tells its recovery as a three-step proof chain", chain.count() == 3,
-                  " | ".join(chain.nth(i).inner_text().split("\n")[0] for i in range(chain.count())))
+            steps = [chain.nth(i).inner_text().split("\n")[0] for i in range(chain.count())]
+            # PostgreSQL adds a fourth step since point-in-time recovery (0.20): any second recoverable
+            want = ["Running", "Backed up", "Restore proven"] + (["Any second recoverable"] if len(steps) == 4 else [])
+            check("every service tells its recovery as a proof chain: running, backed up, restore proven",
+                  steps == want, " | ".join(steps))
             proven = page.locator("article.svc .proof-step.done").count()
             check("a proven restore shows rows matched and time taken",
                   page.locator("article.svc .proof-step:nth-child(3).done small").count() >= 1, f"{proven} proven steps")
@@ -276,7 +336,7 @@ with sync_playwright() as pw:
                 names = jobs.locator("td:first-child b").all_inner_texts()
                 core = ["Reconcile", "Watchdog", "Metrics", "Backup", "Security audit", "Maintenance window", "Vault copy"]
                 check("platform lists the background jobs by name, each with its state",
-                      names[:7] == core and set(names[7:]) <= {"Automatic deploys"}
+                      names[:7] == core and set(names[7:]) <= {"Automatic deploys", "Scheduled jobs"}
                       and jobs.locator(".pill").count() == len(names), ", ".join(names))
         page.keyboard.press("?")
         page.wait_for_selector("text=Keyboard shortcuts")
@@ -420,8 +480,9 @@ with sync_playwright() as pw:
         page.goto(f"{args.base}/#/integrations")
         page.wait_for_selector(".features .feature")
         page.wait_for_timeout(300)
-        check("integration center lists the capability map and eight providers",
-              page.locator(".feature").count() == 12 and page.locator(".provider").count() == 8,
+        # pctl/integrations.py FEATURES and PROVIDERS: 13 and 9 since notifications (0.22)
+        check("integration center lists the capability map and nine providers",
+              page.locator(".feature").count() == 13 and page.locator(".provider").count() == 9,
               f"{page.locator('.feature').count()} features, {page.locator('.provider').count()} providers")
         shot(page, "20-integrations")
         axe(page, "integrations")
@@ -494,12 +555,12 @@ with sync_playwright() as pw:
     def launch():
         img = os.environ.get("NEXTJS_IMAGE")
         page.goto(f"{args.base}/#/launch")
-        page.wait_for_selector("input[aria-label='Repository URL']")
+        page.wait_for_selector("input[aria-label='Repository address']")
         shot(page, "22-launch-source")
         if not img:
             check("launch journey (needs NEXTJS_IMAGE)", True, "skipped: no image built")
             return
-        page.fill("input[aria-label='Repository URL']", "/opt/platform/poc/apps/nextjs-realistic")
+        page.fill("input[aria-label='Repository address']", "/opt/platform/poc/apps/nextjs-realistic")
         page.click("button:has-text('Analyse')")
         page.wait_for_selector("h2:has-text(' found')", timeout=60000)
         found = page.locator(".claims").inner_text()
@@ -540,9 +601,17 @@ with sync_playwright() as pw:
         check("launch goes live with a verified HTTP probe", page.locator(".okline").count() >= 1, page.locator(".okline").first.inner_text()[:120])
     step(page, "launch an app", launch)
 
+    def fresh_launch():
+        # the wizard keeps the launch that just finished (its page offers "Launch another"); a new one starts there
+        page.goto(f"{args.base}/#/launch")
+        page.locator(".srcpick").or_(page.locator("button:has-text('Launch another')")).first.wait_for(timeout=30000)
+        if not page.locator(".srcpick").count():
+            page.click("button:has-text('Launch another')")
+            page.wait_for_selector(".srcpick")
+
     def ready_made():
         # a reviewed image, fetched into this server's registry with every part checked, launched private from Bridge
-        page.goto(f"{args.base}/#/launch")
+        fresh_launch()
         page.click("button.src:has-text('Ready-made app')")
         page.wait_for_selector(".catapp", timeout=30000)
         cards = page.locator(".catapp")
@@ -594,11 +663,12 @@ with sync_playwright() as pw:
         page.wait_for_selector("button:has-text('Open private app')", timeout=30000)
         check("the app page opens the private app", True)
     step(page, "launch a ready-made app", ready_made)
+    check("the ready-made app is taken off again (room for the next launch)", *remove_launch("kuma"))
 
     def compose_import():
         # a Docker Compose file: read in the sandbox, every change shown, images copied here and pinned by digest,
         # the password sealed, a signed commit, deployed private
-        page.goto(f"{args.base}/#/launch")
+        fresh_launch()
         page.click("button.src:has-text('Docker Compose file')")
         page.wait_for_selector("#cx-text")
         page.fill("#cx-text", COMPOSE_E2E)
@@ -613,7 +683,7 @@ with sync_playwright() as pw:
         axe(page, "launch-compose")
         page.click("button:has-text('Configure')")
         check("a token in the file becomes a secret", page.locator("input[aria-label='API_TOKEN is a secret']").is_checked())
-        page.select_option("select[aria-label='Memory per service']", "256m")
+        page.select_option("select[aria-label='Memory per service']", "128m")     # nginx and redis: 256 MB in all
         shot(page, "28h-compose-configure")
         page.click("button:has-text('Review')")
         page.wait_for_selector("text=Passes the platform policy", timeout=60000)
@@ -647,6 +717,7 @@ with sync_playwright() as pw:
         page.wait_for_selector("button:has-text('Open private app')", timeout=30000)
         check("the imported app has its own page", True)
     step(page, "import a Docker Compose file", compose_import)
+    check("the imported app is taken off again (room for the release switch)", *remove_launch("notes"))
     ctx.close()
 
     # ---- journey 3: phone

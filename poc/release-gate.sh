@@ -8,8 +8,11 @@
 #   sudo poc/release-gate.sh --previous TREE --only upgrade     one group again: ubuntu, debian or upgrade
 #
 # Groups, each on its own fresh VM (poc/install-test.sh; SSH 127.0.0.1:47222, never the ports of a live build VM):
-#   ubuntu   install test, acceptance suite, fault matrix, reboot          (Ubuntu 24.04)
+#   ubuntu   install test, acceptance suite, fault matrix, reboot, realistic tests on the acceptance VM (Ubuntu 24.04)
 #   debian   install test, acceptance suite                                (Debian 12)
+# The install test runs every realistic test tests/realistic/manifest.json places on the host as a step of its own;
+# their results (realistic.jsonl, from the guest and from the acceptance VM) are sealed with the evidence, and
+# tools/release/evidence.py refuses evidence in which one of them did not pass.
 #   upgrade  the previous release in use, upgraded under load; a failed upgrade goes back
 # Before each group it waits while a build of this host's own apps runs (the build VM needs the memory) and gives
 # up after an hour. Results: /var/log/paas-release-gate/<version>-<digest>/ and release/evidence/<version>.json.
@@ -52,6 +55,9 @@ rec() {   # rec SUITE RC LOGFILE
 part() {  # part LOG FROM-MARKER TO-MARKER: the lines between two section markers of poc/install-test.sh
   awk -v a="$2" -v b="$3" 'index($0, a) == 1 {on = 1; next} b != "" && index($0, b) == 1 {on = 0} on' "$1"
 }
+newest() {   # newest NAME SINCE: the newest copy of NAME in this run's VM logs written after SINCE (no older run's)
+  find "$EV/vm-logs" -name "$1" -newer "$2" -printf '%T@ %p\n' 2>/dev/null | sort -n | tail -1 | cut -d' ' -f2-
+}
 rc_of() { local f=$1; [[ -s $f ]] || { echo 1; return; }; grep -qE '^(FAIL|=== [0-9]+ FAILED)' "$f" && echo 1 || echo 0; }
 
 group() {   # group NAME OS-SUFFIX ARGS...
@@ -59,20 +65,30 @@ group() {   # group NAME OS-SUFFIX ARGS...
   [[ -z $ONLY || $ONLY == "$name" ]] || return 0
   quiet_host
   echo "== $name: poc/install-test.sh $* =="
-  local log="$EV/$name.log" rc
+  local log="$EV/$name.log" rc since="$EV/.started-$name"; : > "$since"
   set +e; PAAS_TEST_LOGS="$EV/vm-logs" "$REPO/poc/install-test.sh" "$@" 2>&1 | tee "$log"; rc=${PIPESTATUS[0]}; set -e
   if [[ $name == upgrade ]]; then rec upgrade "$rc" "$log"; return 0; fi
   awk '/^== acceptance suite/{exit} {print}' "$log" > "$EV/install-$os.log"
   part "$log" "== acceptance suite" "== fault matrix" > "$EV/acceptance-$os.log"
   rec "install-$os" "$(rc_of "$EV/install-$os.log")" "$EV/install-$os.log"
-  local tgz; tgz=$(ls -t "$EV"/vm-logs/*/install-test.tgz 2>/dev/null | head -1)        # the footprint, as measured
+  local tgz; tgz=$(newest install-test.tgz "$since")        # the footprint, as measured
   install -d -m 0700 "$EV/measure"
-  [[ -n $tgz ]] && tar -xzf "$tgz" -O install/footprint.json > "$EV/measure/footprint-$os.json" 2>/dev/null \
-    || rm -f "$EV/measure/footprint-$os.json"
+  local f; for f in footprint footprint-bridge startup; do       # at rest, Bridge open, starting a command (P-MEM-1)
+    [[ -n $tgz ]] && tar -xzf "$tgz" -O "install/$f.json" > "$EV/measure/$f-$os.json" 2>/dev/null \
+      || rm -f "$EV/measure/$f-$os.json"
+  done
+  install -d -m 0700 "$EV/realistic"          # what each realistic test found, on the installed host
+  [[ -n $tgz ]] && tar -xzf "$tgz" -O install/realistic.jsonl > "$EV/realistic/host-$os.jsonl" 2>/dev/null \
+    || rm -f "$EV/realistic/host-$os.jsonl"
   rec "acceptance-$os" "$(rc_of "$EV/acceptance-$os.log")" "$EV/acceptance-$os.log"
   if [[ $name == ubuntu ]]; then
     part "$log" "== fault matrix" "== reboot" > "$EV/faults-$os.log"; rec "faults-$os" "$(rc_of "$EV/faults-$os.log")" "$EV/faults-$os.log"
-    part "$log" "== reboot" "" > "$EV/reboot-$os.log"; rec "reboot-$os" "$(rc_of "$EV/reboot-$os.log")" "$EV/reboot-$os.log"
+    part "$log" "== reboot" "== realistic tests" > "$EV/reboot-$os.log"; rec "reboot-$os" "$(rc_of "$EV/reboot-$os.log")" "$EV/reboot-$os.log"
+    part "$log" "== realistic tests" "" > "$EV/realistic-$os.log"
+    rec "realistic-$os" "$(rc_of "$EV/realistic-$os.log")" "$EV/realistic-$os.log"
+    local rt; rt=$(newest realistic.tgz "$since")         # ... and on the acceptance VM
+    [[ -n $rt ]] && tar -xzf "$rt" -O realistic/realistic.jsonl > "$EV/realistic/poc-$os.jsonl" 2>/dev/null \
+      || rm -f "$EV/realistic/poc-$os.jsonl"
   fi
   # the run's exit code has the last word: when it failed outside any counted step, no record of the group passes
   if [[ $rc != 0 ]]; then
@@ -89,11 +105,14 @@ PY
   fi
 }
 
-group ubuntu ubuntu --faults
+group ubuntu ubuntu --faults --realistic
 PAAS_POC_OS=debian12 group debian debian --acceptance
 group upgrade - --upgrade-from "$PREV"
 
-shopt -s nullglob; recs=("$EV"/*.json); meas=(); for m in "$EV"/measure/*.json; do meas+=(--measure "$m"); done; shopt -u nullglob
+shopt -s nullglob; recs=(); meas=()
+for f in "$EV"/*.json; do [[ ${f##*/} == evidence.json ]] || recs+=("$f"); done      # an earlier seal is not a suite
+for m in "$EV"/measure/*.json; do meas+=(--measure "$m"); done
+for m in "$EV"/realistic/*.jsonl; do meas+=(--realistic "$m"); done; shopt -u nullglob
 install -d "$REPO/release/evidence"
 rc=0; python3 -I "$EVPY" seal --version "$VERSION" --root "$REPO" --out "$REPO/release/evidence/$VERSION.json" "${meas[@]}" "${recs[@]}" || rc=$?
 cp "$REPO/release/evidence/$VERSION.json" "$EV/evidence.json"

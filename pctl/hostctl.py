@@ -11,7 +11,17 @@ against a short list before running it:
   - an unprivileged command: ``User=`` nobody or the build user, ``NoNewPrivileges=yes``, no group that opens
     Docker or the disks, no ambient capability; or
   - one of the pctl commands Bridge starts in the background (reconcile, a catalog fetch, finishing an import,
-    ``config set``, one scheduled-job run), with no environment of the caller's choosing.
+    ``config set``, one scheduled-job run) or waits for (``bridge``: a rollback, a canary's promote or abort, a
+    request a person confirmed, a backup run or check, a service's creation, backup or drill, the vault's push, an
+    app's settings, a clone, an import or a launch and their reviews; the shapes are in rootcall.py), with no
+    environment of the caller's choosing (a request too long for arguments comes on standard input).
+
+* ``journalctl`` for one container tag of the platform's (``CONTAINER_TAG=paas/<app>/<env>/<service>``), a line
+  count and an output format, nothing else; root reads the journal and takes the app's secret values out of what it
+  sends back (the broker's user can neither read the system journal nor the secret files root redacts with).
+
+Since A-BROKER-UID step 3b the broker is not root: its user paas-broker (and root) may connect, nobody else (the socket
+unit gives the group paas-broker 0660, and every connection's peer is checked again here).
 
 pctl itself is trusted code; what a broker taken over could still make it do is limited by pctl's own checks and, for
 anything that reaches Docker, by the Docker guard.
@@ -21,6 +31,7 @@ from __future__ import annotations
 import contextlib
 import json
 import os
+import pwd
 import re
 import socket
 import struct
@@ -52,8 +63,15 @@ NARROWING = frozenset({"NoNewPrivileges", "PrivateNetwork", "PrivateTmp", "Priva
                        "TimeoutStopSec", "UMask", "After", "Requires"})
 ROOT_PROPS = {"After": {"docker.service"}, "Requires": {"docker.service"}, "NoNewPrivileges": {"yes"},
               "ProtectHome": {"yes"}, "PrivateTmp": {"yes"}, "UMask": {"0077"}}
-ROOT_SETENV = {"DOCKER_CONFIG=/etc/paas/docker", "HOME=/var/lib/paas"}
+# root's home is its own (R11-14: the state tree was, and the tools root runs read their settings from $HOME); a
+# Python program root runs (ufw, certbot) loads no user site-packages
+ROOT_HOME = "/var/lib/paas-home"
+ROOT_SETENV = {"DOCKER_CONFIG=/etc/paas/docker", f"HOME={ROOT_HOME}", "PYTHONNOUSERSITE=1"}
 NAME = r"[a-z0-9][a-z0-9-]{0,62}"
+BROKER_USER = "paas-broker"
+# the one journal read the broker may ask for: an app's container logs, which root redacts before sending them
+JOURNAL_TAG = re.compile(r"^CONTAINER_TAG=paas/([a-z][a-z0-9-]{0,62})/([a-z][a-z0-9-]{0,62})/([a-z][a-z0-9_-]{0,30})$")
+JOURNAL_FORMATS = frozenset({"short-iso", "cat"})
 
 
 class Refused(Exception):
@@ -64,6 +82,12 @@ def _pctl_command(rest: list[str]) -> None:
     """The background pctl commands Bridge may start as root."""
     if rest == ["reconcile"]:
         return
+    if rest[:2] == ["--json", "bridge"]:        # Bridge's changes to what runs and to the data (rootcall.py)
+        import rootcall
+        try:
+            return rootcall.check(rest[2:])
+        except rootcall.Refused as e:
+            raise Refused(str(e)) from None
     if len(rest) == 3 and rest[:2] == ["catalog", "fetch"] and re.fullmatch(NAME, rest[2]):
         return
     if len(rest) == 3 and rest[:2] == ["import", "finish"] and re.fullmatch(NAME, rest[2]):
@@ -190,11 +214,25 @@ def check_systemd_run(argv: list[str]) -> None:
     _pctl_command(cmd[1:])
 
 
+def check_journalctl(argv: list[str]) -> tuple[str, str]:
+    """``journalctl --no-pager -o FORMAT -n N CONTAINER_TAG=paas/APP/ENV/SERVICE``, exactly: (app, env) to redact for."""
+    if len(argv) != 7 or argv[1] != "--no-pager" or argv[2] != "-o" or argv[3] not in JOURNAL_FORMATS \
+            or argv[4] != "-n" or not argv[5].isdigit() or not 1 <= int(argv[5]) <= 2000:
+        raise Refused("journalctl: only an app's container logs (--no-pager -o short-iso|cat -n 1..2000 CONTAINER_TAG=...)")
+    m = JOURNAL_TAG.match(argv[6])
+    if not m:
+        raise Refused("journalctl: the tag must be one of an app's containers (paas/<app>/<env>/<service>)")
+    return m.group(1), m.group(2)
+
+
 def check(argv: list[str]) -> None:
     if not isinstance(argv, list) or not argv or not all(isinstance(a, str) and "\x00" not in a for a in argv) \
             or len(argv) > 200:
         raise Refused("malformed command")
     name = os.path.basename(argv[0])
+    if argv[0] in ("journalctl", "/usr/bin/journalctl", "/bin/journalctl"):
+        check_journalctl(argv)
+        return
     if argv[0] not in ("systemctl", "systemd-run", "/usr/bin/systemctl", "/usr/bin/systemd-run", "/bin/systemctl"):
         raise Refused(f"{argv[0][:40]} is not handled here")
     (check_systemctl if name == "systemctl" else check_systemd_run)(argv)
@@ -263,18 +301,34 @@ def install_client() -> None:
     subprocess.run = run
 
 
-def handle(conn: socket.socket, log=None) -> None:
+def peers() -> frozenset[int]:
+    """Who may ask: root and the broker's own user (A-BROKER-UID step 3b), where it exists."""
+    try:
+        return frozenset({0, pwd.getpwnam(BROKER_USER).pw_uid})
+    except KeyError:
+        return frozenset({0})
+
+
+def handle(conn: socket.socket, log=None, *, allowed: frozenset[int] = frozenset({0}), redact=None) -> None:
+    """One request. ``redact(app, env, text)``: root's redaction of an app's container logs; without it a journal
+    read is refused (never sent as it is)."""
     log = log or (lambda m: print(m, file=sys.stderr, flush=True))
     try:
         creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
         _pid, uid, _gid = struct.unpack("3i", creds)
-        if uid != 0:
-            _send(conn, {"rc": 126, "stdout": "", "stderr": "hostctl: only root may ask"})
+        if uid not in allowed:
+            log(f"hostctl: refused a peer with uid {uid}")
+            _send(conn, {"rc": 126, "stdout": "", "stderr": "hostctl: only root and the console broker may ask"})
             return
         req = _recv(conn)
         argv = req.get("argv")
+        journal = None
         try:
             check(argv)
+            if os.path.basename(argv[0]) == "journalctl":
+                if redact is None:
+                    raise Refused("journalctl: this helper has no redaction, so it shows no logs")
+                journal = check_journalctl(argv)
         except Refused as e:
             log(f"hostctl: refused {' '.join(map(str, argv or []))[:200]}: {e}")
             _send(conn, {"rc": 126, "stdout": "", "stderr": f"hostctl: {e}"})
@@ -283,9 +337,18 @@ def handle(conn: socket.socket, log=None) -> None:
         if req.get("tz") == "UTC":
             env["TZ"] = "UTC"
         try:
-            p = subprocess.run(argv, input=req.get("input"), capture_output=True, text=True, env=env,
-                               timeout=max(1, min(int(req.get("timeout") or 900), 3600)))
-            _send(conn, {"rc": p.returncode, "stdout": p.stdout[-MAX_FRAME // 2:], "stderr": p.stderr[-65536:]})
+            p = subprocess.run(argv, input=None if journal else req.get("input"), capture_output=True, text=True,
+                               env=env, timeout=max(1, min(int(req.get("timeout") or 900), 3600)))
+            out = p.stdout[-MAX_FRAME // 2:]
+            if journal:
+                try:
+                    out = redact(journal[0], journal[1], out)
+                except Exception as e:                       # fail closed: unredacted logs never leave root
+                    log(f"hostctl: no logs for {journal[0]}/{journal[1]}: redaction failed ({type(e).__name__})")
+                    _send(conn, {"rc": 1, "stdout": "", "stderr": "hostctl: the logs could not be redacted, so "
+                                                                  "they are not shown"})
+                    return
+            _send(conn, {"rc": p.returncode, "stdout": out, "stderr": p.stderr[-65536:]})
         except subprocess.TimeoutExpired:
             _send(conn, {"rc": 124, "stdout": "", "stderr": "hostctl: timed out"})
     except (OSError, EOFError, ValueError) as e:
@@ -295,7 +358,8 @@ def handle(conn: socket.socket, log=None) -> None:
             conn.close()
 
 
-def serve(*, path: str = SOCKET, idle: int = 600) -> int:
+def serve(*, path: str = SOCKET, idle: int = 600, redact=None, allowed: frozenset[int] | None = None) -> int:
+    allowed = peers() if allowed is None else allowed
     fds = int(os.environ.get("LISTEN_FDS", "0")) if os.environ.get("LISTEN_PID") == str(os.getpid()) else 0
     if fds:
         srv = socket.socket(fileno=3)
@@ -320,4 +384,4 @@ def serve(*, path: str = SOCKET, idle: int = 600) -> int:
                 return 0
             continue
         last[0] = time.time()
-        threading.Thread(target=handle, args=(c,), daemon=True).start()
+        threading.Thread(target=handle, args=(c,), kwargs={"allowed": allowed, "redact": redact}, daemon=True).start()

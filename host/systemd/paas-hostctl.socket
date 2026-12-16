@@ -4,9 +4,10 @@ Description=Host control socket (the Bridge broker's only way to systemd)
 [Socket]
 ListenStream=/run/paas-hostctl/ctl.sock
 SocketUser=root
-SocketGroup=root
-SocketMode=0600
-DirectoryMode=0700
+# root and the console broker's own user (A-BROKER-UID step 3b); the helper checks each peer's uid again
+SocketGroup=paas-broker
+SocketMode=0660
+DirectoryMode=0711
 Accept=no
 
 [Install]

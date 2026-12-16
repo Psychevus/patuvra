@@ -1,0 +1,1 @@
+{"check": "parse-swap", "ok": true, "runs": 20, "signed": 20, "planted": 0, "error": 0, "swapped_dirs": 0, "broker_dirs": ["/run/paas", "/run/paas-sandbox"], "scope": false}

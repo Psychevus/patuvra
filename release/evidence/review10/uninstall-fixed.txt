@@ -1,0 +1,9 @@
+test_every_platform_directory_is_purged (tests.unit.test_uninstall.Purge.test_every_platform_directory_is_purged) ... ok
+test_patterns_stay_inside_the_platforms_names (tests.unit.test_uninstall.Purge.test_patterns_stay_inside_the_platforms_names) ... ok
+test_script_parses (tests.unit.test_uninstall.Purge.test_script_parses) ... ok
+test_the_known_root_only_directories_are_among_them (tests.unit.test_uninstall.Purge.test_the_known_root_only_directories_are_among_them) ... ok
+
+----------------------------------------------------------------------
+Ran 4 tests in 0.016s
+
+OK

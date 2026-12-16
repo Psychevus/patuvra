@@ -1,0 +1,9 @@
+{"check": "setup", "ok": true, "applied": {"applied": true, "changed": 0, "unsupported": [], "left_alone": []}, "secrets": 1}
+{"check": "access", "ok": true, "missing": []}
+{"check": "starts", "ok": true, "init": "ok"}
+{"check": "answers", "ok": true, "differ": []}
+{"check": "content", "ok": true, "differ": []}
+{"check": "refused", "ok": true, "unexpected": [], "total": 17}
+{"check": "hidden", "ok": true, "probes": {"host-key": "Permission denied", "registry-login": "Permission denied", "backup-env": "Permission denied", "app-secret": "Permission denied", "proxy-admin": "Permission denied", "store-key": "opened", "events": "opened"}}
+{"check": "writes", "ok": true, "tokens": 1, "owner": 996, "last_events": ["integration.disconnected", "console.revoked", "integration.disconnected"], "disconnect": 200, "credential_left": false}
+{"summary": "8/8 passed", "failed": [], "report": "/var/tmp/paas-broker-user-nwoyza2n/report"}

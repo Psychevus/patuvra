@@ -1,0 +1,148 @@
+EFFEFFFFEEEEE
+======================================================================
+ERROR: test_is_torn_down_and_the_routes_are_written_with_the_proxy_down (tests.unit.test_deploy_recovery.AStartingDeploy.test_is_torn_down_and_the_routes_are_written_with_the_proxy_down)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_deploy_recovery.py", line 141, in test_is_torn_down_and_the_routes_are_written_with_the_proxy_down
+    self.assertEqual(self.routes()[-1], {f"{APP}/{ENV}": O})
+                     ~~~~~~~~~~~~~^^^^
+IndexError: list index out of range
+
+======================================================================
+ERROR: test_goes_back_to_the_active_release_before_the_new_one_is_torn_down (tests.unit.test_deploy_recovery.AnInterruptedSwitch.test_goes_back_to_the_active_release_before_the_new_one_is_torn_down)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_deploy_recovery.py", line 118, in test_goes_back_to_the_active_release_before_the_new_one_is_torn_down
+    back = next(i for i, c in enumerate(self.calls) if c == ("routes", {f"{APP}/{ENV}": O}))
+StopIteration
+
+======================================================================
+ERROR: test_a_proxy_without_live_files_is_left_to_its_configuration (tests.unit.test_deploy_recovery.TheWatchdogsRoutes.test_a_proxy_without_live_files_is_left_to_its_configuration)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_deploy_recovery.py", line 188, in test_a_proxy_without_live_files_is_left_to_its_configuration
+    self.assertEqual(pctl.converge_routes(self.ctx), [])
+                     ^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0 tree, 7b8d70a>/pctl/pctl.py", line 6361, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'converge_routes'
+
+======================================================================
+ERROR: test_a_route_left_on_a_torn_down_release_goes_back_to_active_json (tests.unit.test_deploy_recovery.TheWatchdogsRoutes.test_a_route_left_on_a_torn_down_release_goes_back_to_active_json)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_deploy_recovery.py", line 163, in test_a_route_left_on_a_torn_down_release_goes_back_to_active_json
+    changed = pctl.converge_routes(self.ctx)
+              ^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0 tree, 7b8d70a>/pctl/pctl.py", line 6361, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'converge_routes'
+
+======================================================================
+ERROR: test_a_route_of_an_environment_that_is_gone_is_removed (tests.unit.test_deploy_recovery.TheWatchdogsRoutes.test_a_route_of_an_environment_that_is_gone_is_removed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_deploy_recovery.py", line 177, in test_a_route_of_an_environment_that_is_gone_is_removed
+    pctl.converge_routes(self.ctx)
+    ^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0 tree, 7b8d70a>/pctl/pctl.py", line 6361, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'converge_routes'
+
+======================================================================
+ERROR: test_a_route_with_no_upstream_file_is_written_again (tests.unit.test_deploy_recovery.TheWatchdogsRoutes.test_a_route_with_no_upstream_file_is_written_again)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_deploy_recovery.py", line 170, in test_a_route_with_no_upstream_file_is_written_again
+    pctl.converge_routes(self.ctx)
+    ^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0 tree, 7b8d70a>/pctl/pctl.py", line 6361, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'converge_routes'
+
+======================================================================
+ERROR: test_routes_that_agree_are_left_alone (tests.unit.test_deploy_recovery.TheWatchdogsRoutes.test_routes_that_agree_are_left_alone)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_deploy_recovery.py", line 182, in test_routes_that_agree_are_left_alone
+    self.assertEqual(pctl.converge_routes(self.ctx), [])
+                     ^^^^^^^^^^^^^^^^^^^^
+  File "<0.22.0 tree, 7b8d70a>/pctl/pctl.py", line 6361, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'converge_routes'
+
+======================================================================
+FAIL: test_a_route_the_proxy_refuses_is_no_evidence_either (tests.unit.test_deploy_recovery.AnInterruptedSwitch.test_a_route_the_proxy_refuses_is_no_evidence_either)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_deploy_recovery.py", line 128, in test_a_route_the_proxy_refuses_is_no_evidence_either
+    self.assertEqual(self.active(), O)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+AssertionError: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' != 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+- bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+
+======================================================================
+FAIL: test_answered_by_another_release_is_no_evidence (tests.unit.test_deploy_recovery.AnInterruptedSwitch.test_answered_by_another_release_is_no_evidence)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_deploy_recovery.py", line 104, in test_answered_by_another_release_is_no_evidence
+    self.assertEqual(self.active(), O)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+AssertionError: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' != 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+- bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+
+
+======================================================================
+FAIL: test_is_committed_when_the_edge_answers_200_from_the_new_release (tests.unit.test_deploy_recovery.AnInterruptedSwitch.test_is_committed_when_the_edge_answers_200_from_the_new_release)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_deploy_recovery.py", line 87, in test_is_committed_when_the_edge_answers_200_from_the_new_release
+    self.assertIn(("probe", HOST, "/up"), self.calls)
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: ('probe', 'shop.x.test', '/up') not found in [('stop', 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'), ('routes', {'shop/production': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb'})]
+
+======================================================================
+FAIL: test_whose_release_answers_500_is_undone_though_docker_calls_it_healthy (tests.unit.test_deploy_recovery.AnInterruptedSwitch.test_whose_release_answers_500_is_undone_though_docker_calls_it_healthy)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_deploy_recovery.py", line 96, in test_whose_release_answers_500_is_undone_though_docker_calls_it_healthy
+    self.assertEqual(self.active(), O, "a release that fails the deploy's own check became active")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' != 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+- bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ : a release that fails the deploy's own check became active
+
+======================================================================
+FAIL: test_with_the_proxy_down_is_undone_and_the_route_is_written_for_when_it_starts (tests.unit.test_deploy_recovery.AnInterruptedSwitch.test_with_the_proxy_down_is_undone_and_the_route_is_written_for_when_it_starts)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_deploy_recovery.py", line 110, in test_with_the_proxy_down_is_undone_and_the_route_is_written_for_when_it_starts
+    self.assertEqual(self.active(), O, "committed with no answer from the edge")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb' != 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'
+- bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb
++ aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+ : committed with no answer from the edge
+
+======================================================================
+FAIL: test_invariants_hold_without_nested_cut_offs (tests.unit.test_deploy_recovery.Model.test_invariants_hold_without_nested_cut_offs)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<0.22.0 tree, 7b8d70a>/tests/unit/test_deploy_recovery.py", line 199, in test_invariants_hold_without_nested_cut_offs
+    self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1 != 0 : 840 runs, nested cut-offs: False
+VIOLATION I1: the edge answers 502 labelled aaaa from no container, active.json names bbbb (8 runs), first: strategy=rolling -> N=good -> cut off before effect 7 (write state/caddy/live/shop.production.rel) -> kill -> proxy down-clean -> watchdog -> watchdog x2
+VIOLATION I1: the edge answers 502 labelled bbbb from no container, active.json names aaaa (20 runs), first: strategy=rolling -> N=good -> cut off before effect 8 (write state/caddy/live/shop.production.up) -> power -> proxy fails-once -> boot -> watchdog x2
+VIOLATION I2: active.json names bbbb, which answers http500 (132 runs), first: strategy=rolling -> N=http500 -> cut off before effect 7 (write state/caddy/live/shop.production.rel) -> kill -> proxy up -> watchdog
+
+
+----------------------------------------------------------------------
+Ran 13 tests in 16.738s
+
+FAILED (failures=6, errors=7)
+exit 1

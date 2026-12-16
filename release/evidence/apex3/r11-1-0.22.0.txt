@@ -1,0 +1,25 @@
+# tests/unit/test_composeimport.py ConsoleSchema at 30c33f0+R11-1, run on 0.22.0 (450cfdf), 2026-12-15T17:03:37Z, Python 3.13.18
+.FF
+======================================================================
+FAIL: test_a_long_compose_file_reaches_the_import_review (test_composeimport.ConsoleSchema.test_a_long_compose_file_reaches_the_import_review)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_composeimport.py", line 504, in test_a_long_compose_file_reaches_the_import_review
+    self.assertEqual(code, 200, out)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+AssertionError: 413 != 200 : b'{"error": "body too large"}'
+
+======================================================================
+FAIL: test_the_front_and_the_broker_take_a_body_as_long_as_its_fields_may_be (test_composeimport.ConsoleSchema.test_the_front_and_the_broker_take_a_body_as_
+R11-1: the schema took a 64 KB Compose file, but the front and the broker refused any body over 4 KB
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_composeimport.py", line 480, in test_the_front_and_the_broker_take_a_body_as_long_as_its_fields_may_be
+    self.assertLessEqual(len(worst.encode()), console.BODY_MAX.get(path, console.BODY_DEFAULT), path)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 98331 not less than or equal to 4096 : /api/import/propose
+
+----------------------------------------------------------------------
+Ran 3 tests in 0.025s
+
+FAILED (failures=2)

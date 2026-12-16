@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 import pctl  # noqa: E402
 
-READ = {"access devices", "access status", "actions", "ask", "audit", "autodeploy status", "automation status",
+READ = {"access devices", "access status", "actions", "ask", "audit", "autodeploy status", "automation status", "broker-access check",
         "build log", "build recipe", "build status", "canary status", "capacity", "catalog list", "config show", "console", "context",
         "crypto", "diff", "docker-guard status", "docker-guard check", "registry-fence status", "service check", "doctor", "domain status", "drift", "events list", "explain", "guide", "ingress",
         "integrations list", "jobs history", "jobs list", "logs", "mcp", "metrics export", "net", "notify", "plan", "readiness", "releases", "release-step status", "repo check", "report", "setup",

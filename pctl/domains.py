@@ -183,14 +183,13 @@ def apply(cfg: dict, pl: dict, team: str, token_path) -> dict:
 
 
 def _write_secret(path, value: str) -> None:
-    import os
+    """The tunnel's token, in a directory the console broker writes (/etc/paas/keys/tunnel): by safefs, not by name
+    (up to 0.23 root wrote token.tmp by name, through any link the broker left there: R11-4)."""
     from pathlib import Path
+    import safefs
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(value)
-    os.chmod(tmp, 0o400)
-    os.replace(tmp, p)
+    safefs.write_atomic(p, value, {p.parent}, mode=0o400)
 
 
 # ------------------------------------------------------------------------- one more host

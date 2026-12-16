@@ -1,0 +1,48 @@
+# PAAS_REACH_TREE=<693ece9> python3 -m unittest test_arch_reach (test at the A-CONSOLIDATE step 3 commit), 2026-12-15T17:09:23Z, Python 3.13.18
+F..F..F.
+======================================================================
+FAIL: test_no_broker_function_proposes_or_commits_the_desired_state (test_arch_reach.Reach.test_no_broker_function_proposes_or_commits_the_desired_state)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_arch_reach.py", line 59, in test_no_broker_function_proposes_or_commits_the_desired_state
+    self.assertEqual([k for k in STATE if k in self.got], [])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: ['appsettings.propose', 'appsettings.apply[161 chars]ply'] != []
+
+First list contains 9 additional elements.
+First extra element 0:
+'appsettings.propose'
+
++ []
+- ['appsettings.propose',
+-  'appsettings.apply',
+-  'appsettings.commit_and_reconcile',
+-  'envclone.propose',
+-  'envclone.apply',
+-  'composeimport.propose',
+-  'composeimport.apply',
+-  'onboarding.propose',
+-  'onboarding.apply']
+
+======================================================================
+FAIL: test_the_eight_routes_that_used_to_commit_stay_small (test_arch_reach.Reach.test_the_eight_routes_that_used_to_commit_stay_small)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_arch_reach.py", line 77, in test_the_eight_routes_that_used_to_commit_stay_small
+    self.assertLess(sum(self.ix.lines[k] for k in got), 400, route)
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 1609 not less than 400 : /api/app/settings/propose
+
+======================================================================
+FAIL: test_the_routes_together_stay_within_the_budget (test_arch_reach.Reach.test_the_routes_together_stay_within_the_budget)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_arch_reach.py", line 69, in test_the_routes_together_stay_within_the_budget
+    self.assertLessEqual(sum(self.ix.lines[k] for k in got), BUDGET)
+    ~~~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 5387 not less than or equal to 3000
+
+----------------------------------------------------------------------
+Ran 8 tests in 1.656s
+
+FAILED (failures=3)

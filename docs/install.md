@@ -19,7 +19,9 @@ curl -fsSL https://psychevus.com/patuvra/get.sh | sudo bash -s -- --domain examp
 `get.sh` installs git if it is missing, clones the repository into `/opt/patuvra` (`--dir` for another place),
 picks the newest release tag, verifies its SSH signature against the release keys written in the script (the same
 keys as `release-signers`) and runs `./install.sh` from that tag with every other option you gave. It refuses a
-release whose signature does not verify; `--version vX.Y.Z` picks a given release. Read it before you run it:
+release whose signature does not verify, a tag name moved onto another release's signed tag, and a release older
+than the one the script comes from (`--allow-older` to install one on purpose); `--version vX.Y.Z` picks a given
+release. Read it before you run it:
 `curl -fsSLO https://psychevus.com/patuvra/get.sh && less get.sh && sudo bash get.sh --domain example.com`.
 
 Or from a checkout of your own:
@@ -104,7 +106,7 @@ was found. Each supported system is tested by `PAAS_POC_OS=ubuntu2404|debian12 p
 ## Remove
 ```bash
 sudo host/uninstall.sh                 # stops the platform and removes its units; keeps Docker and your data
-sudo host/uninstall.sh --purge-data    # also deletes all data and keys (cannot be undone)
+sudo host/uninstall.sh --purge-data    # also deletes all data and keys, /var/lib/paas-* included (cannot be undone)
 ```
 
 ## Limits today

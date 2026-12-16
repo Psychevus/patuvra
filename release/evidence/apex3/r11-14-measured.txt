@@ -1,0 +1,99 @@
+R11-14 measured in the cloud sandbox (Ubuntu userland, as root; not a gate VM): the tools root's units run, with the
+home the units gave them up to 0.22.0 (the state tree, which the console broker writes) and with root's own home.
+Old tree 3fe9371 (apex-0.23 before the fix), fixed tree = the R11-14 commit. Output, then the probe's source.
+
+# 2026-12-15T22:22:44Z, as uid 0; ufw 0.36.2, 8.5.0 curl, rsync 3.2.8, git version 2.43.0
+
+## 1. pctl audit (the hourly paas-audit.service), the real code, with the unit's environment
+before (3fe9371): unit HOME=/var/lib/paas PYTHONNOUSERSITE=(unset); pctl audit exit 2; planted .pth ran: uid=0(root) gid=0(root) groups=0(root)
+fixed: unit HOME=/var/lib/paas-home PYTHONNOUSERSITE=1; pctl audit exit 2; planted .pth ran: no
+
+## 2. curl as the build worker runs it for the cloud image, with ~/.curlrc planted (a local HTTPS server)
+before (3fe9371): curl -fsSL ...: exit 0; file at a path ~/.curlrc chose: '* * * * * root /var/lib/paas/run-me\n'
+fixed: curl -q -fsSL ...: exit 60; file at a path ~/.curlrc chose: none
+
+## 3. rsync as the standby shipper runs it (-a --numeric-ids ... host:dir), with ~/.popt planted
+home in the state tree (before): command from ~/.popt ran: uid=0(root) gid=0(root) groups=0(root)
+root's own home (fixed): command from ~/.popt ran: no
+
+## 4. git run without pctl's scrubbed environment (git status), with ~/.gitconfig planted
+home in the state tree (before): core.fsmonitor from ~/.gitconfig ran: uid=0(root) gid=0(root) groups=0(root)
+root's own home (fixed): core.fsmonitor from ~/.gitconfig ran: no
+
+----- tools/probe source (not in the repository: /home/user/work/probes/r11_14_probe.py in the sandbox)
+"""R11-14 measured: the tools root runs, with a home the console broker can write (as root's units had up to
+0.22.0), and the same with root's own home. Usage: r11_14_probe.py OLD_TREE FIXED_TREE (run as root)."""
+import os, subprocess, sys, tempfile, time, shlex, re
+from pathlib import Path
+OLD, NEW = Path(sys.argv[1]), Path(sys.argv[2])
+PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+def unit_env(tree, unit):
+    env = {}
+    for line in (tree / "host/systemd" / unit).read_text().splitlines():
+        if line.startswith("Environment="):
+            for w in shlex.split(line[12:]):
+                k, _, v = w.partition("="); env[k] = v
+    return env
+def platform(t):
+    for d in ("state", "run", "repo", "keys"): (t / d).mkdir(parents=True, exist_ok=True)
+    (t / "platform.toml").write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\nrepo_dir = "{t}/repo"\n'
+                                     f'domain = "poc.test"\nage_identity = "{t}/keys/host.agekey"\n')
+def plant_pth(home, canary):
+    for minor in range(8, 16):
+        s = home / ".local/lib" / f"python3.{minor}" / "site-packages"; s.mkdir(parents=True, exist_ok=True)
+        (s / "zz.pth").write_text(f"import os; os.system('id > {canary}')\n")
+print(f"# {time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())}, as uid {os.geteuid()}; ufw {subprocess.run(['ufw', 'version'], capture_output=True, text=True).stdout.split()[1]}, "
+      f"{subprocess.run(['curl', '--version'], capture_output=True, text=True).stdout.split()[1]} curl, "
+      f"rsync {subprocess.run(['rsync', '--version'], capture_output=True, text=True).stdout.split()[2]}, "
+      f"{subprocess.run(['git', '--version'], capture_output=True, text=True).stdout.strip()}")
+print("\n## 1. pctl audit (the hourly paas-audit.service), the real code, with the unit's environment")
+for label, tree in (("before (3fe9371)", OLD), ("fixed", NEW)):
+    t = Path(tempfile.mkdtemp(prefix="r1114-")); platform(t)
+    canary = t / "pth-ran"
+    plant_pth(t / "state", canary)                # what the broker can write: the state tree
+    env = unit_env(tree, "paas-audit.service")
+    home = env["HOME"]
+    if home == "/var/lib/paas":
+        env["HOME"] = str(t / "state")              # the unit's HOME is the state tree: the planted one
+    else:
+        rh = t / "roothome"; rh.mkdir(mode=0o700); env["HOME"] = str(rh)   # root's own: nothing the broker wrote
+    r = subprocess.run([sys.executable, "-I", str(tree / "pctl/pctl.py"), "audit"], cwd=str(tree),
+                       env={"PATH": PATH, **env, "PAAS_CONF": str(t / "platform.toml")}, capture_output=True, text=True, timeout=300)
+    print(f"{label}: unit HOME={home} PYTHONNOUSERSITE={env.get('PYTHONNOUSERSITE', '(unset)')}; pctl audit exit {r.returncode}; "
+          f"planted .pth ran: {canary.read_text().strip() if canary.exists() else 'no'}")
+print("\n## 2. curl as the build worker runs it for the cloud image, with ~/.curlrc planted (a local HTTPS server)")
+srv = Path(tempfile.mkdtemp(prefix="r1114-srv-"))
+(srv / "payload").write_text("* * * * * root /var/lib/paas/run-me\n"); (srv / "img").write_text("image\n")
+subprocess.run(["openssl", "req", "-x509", "-newkey", "ed25519", "-nodes", "-keyout", str(srv / "k"), "-out", str(srv / "c"),
+                "-days", "1", "-subj", "/CN=127.0.0.1", "-addext", "subjectAltName=IP:127.0.0.1"], capture_output=True, check=True)
+code = ("import http.server, ssl, functools, sys\nh = functools.partial(http.server.SimpleHTTPRequestHandler, directory=sys.argv[1])\n"
+        "s = http.server.ThreadingHTTPServer(('127.0.0.1', 8444), h)\nc = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)\n"
+        "c.load_cert_chain(sys.argv[1] + '/c', sys.argv[1] + '/k')\ns.socket = c.wrap_socket(s.socket, server_side=True)\ns.serve_forever()\n")
+p = subprocess.Popen([sys.executable, "-c", code, str(srv)], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL); time.sleep(1)
+try:
+    for label, first in (("before (3fe9371): curl -fsSL ...", []), ("fixed: curl -q -fsSL ...", ["-q"])):
+        h = Path(tempfile.mkdtemp(prefix="r1114-home-")); target = h.parent / (h.name + "-chosen-path")
+        (h / ".curlrc").write_text(f'insecure\nurl = "https://127.0.0.1:8444/payload"\noutput = "{target}"\n')
+        r = subprocess.run(["curl", *first, "-fsSL", "--proto", "=https", "-o", str(h / "img"), "https://127.0.0.1:8444/img"],
+                           env={"PATH": PATH, "HOME": str(h)}, capture_output=True, text=True, timeout=60)
+        print(f"{label}: exit {r.returncode}; file at a path ~/.curlrc chose: "
+              f"{repr(target.read_text()) if target.exists() else 'none'}")
+finally:
+    p.terminate()
+print("\n## 3. rsync as the standby shipper runs it (-a --numeric-ids ... host:dir), with ~/.popt planted")
+for label, planted in (("home in the state tree (before)", True), ("root's own home (fixed)", False)):
+    h = Path(tempfile.mkdtemp(prefix="r1114-rs-")); canary = h / "rsh-ran"; (h / "src").mkdir(); (h / "src/f").write_text("x")
+    if planted:
+        (h / ".popt").write_text(f"rsync alias --numeric-ids --numeric-ids --rsh=\"sh -c 'id > {canary}' #\"\n")
+    subprocess.run(["rsync", "-a", "--numeric-ids", f"{h}/src/", "standby:/srv/x/"], env={"PATH": PATH, "HOME": str(h)},
+                   capture_output=True, timeout=60)
+    print(f"{label}: command from ~/.popt ran: {canary.read_text().strip() if canary.exists() else 'no'}")
+print("\n## 4. git run without pctl's scrubbed environment (git status), with ~/.gitconfig planted")
+for label, planted in (("home in the state tree (before)", True), ("root's own home (fixed)", False)):
+    h = Path(tempfile.mkdtemp(prefix="r1114-git-")); canary = h / "fsmonitor-ran"
+    subprocess.run(["git", "init", "-q", str(h / "repo")], env={"PATH": PATH, "HOME": "/nonexistent"}, check=True)
+    if planted:
+        (h / ".gitconfig").write_text(f"[core]\n\tfsmonitor = \"sh -c 'id > {canary}' hook\"\n")
+    subprocess.run(["git", "-C", str(h / "repo"), "status", "--porcelain"], env={"PATH": PATH, "HOME": str(h)},
+                   capture_output=True, timeout=60)
+    print(f"{label}: core.fsmonitor from ~/.gitconfig ran: {canary.read_text().strip() if canary.exists() else 'no'}")

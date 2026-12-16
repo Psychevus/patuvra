@@ -11,12 +11,14 @@
 #   --dir DIR         where the checkout lives (default /opt/patuvra; an existing checkout there is reused)
 #   --version vX.Y.Z  a given release instead of the newest
 #   --unsigned        skip the signature check (only for a release you vouch for yourself)
+#   --allow-older     install a release older than the one this copy of get.sh comes from (on purpose only)
 #   --repo URL        another copy of the repository (a mirror or a fork); its tags must still verify
 #
 # What it does: installs git if missing, clones the repository, picks the newest release tag (vX.Y.Z), verifies
 # the tag's SSH signature against the release keys written below (the same keys as `release-signers` in the
-# repository), checks the tag out and runs `./install.sh` from it. Nothing else is downloaded or run. The whole
-# script is one function called on the last line, so a download cut off half-way runs nothing.
+# repository), checks that the signed tag names itself and its release's version, and that the release is not older
+# than the one this copy comes from, checks the tag out and runs `./install.sh` from it. Nothing else is downloaded
+# or run. The whole script is one function called on the last line, so a download cut off half-way runs nothing.
 set -euo pipefail
 
 main() {
@@ -28,7 +30,10 @@ main() {
 patuvra-release ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIOnsxekh/tWLi66zEto1fW/LUgifiGhLq2EDlREGsv0l
 KEYS
 )
-  local DIR=/opt/patuvra VERSION="" UNSIGNED=0
+  # the release this copy of get.sh comes from: a repository or mirror whose newer tags were removed, or whose tag
+  # names were moved onto older signed tags, cannot hand out an older release with the bugs a newer one fixed
+  local FLOOR="v0.23.0"
+  local DIR=/opt/patuvra VERSION="" UNSIGNED=0 OLDER=0
   local -a PASS=()
   say()  { printf '%s\n' "$*"; }
   step() { printf '\n==> %s\n' "$*"; }
@@ -39,6 +44,7 @@ KEYS
       --dir) [[ $# -ge 2 ]] || die "--dir needs a value"; DIR=$2; shift ;;
       --version) [[ $# -ge 2 ]] || die "--version needs a value"; VERSION=$2; shift ;;
       --unsigned) UNSIGNED=1 ;;
+      --allow-older) OLDER=1 ;;
       --repo) [[ $# -ge 2 ]] || die "--repo needs a value"; REPO=$2; shift ;;
       -h|--help) sed -n '2,20p' "${BASH_SOURCE[0]:-/dev/null}" 2>/dev/null | sed -E 's/^# ?//' || true
                  say "Options of install.sh: docs/install.md"; exit 0 ;;
@@ -65,7 +71,10 @@ KEYS
 
   step "Fetching $REPO"
   if [[ -d $DIR/.git ]]; then
-    [[ -z $(git -C "$DIR" status --porcelain --untracked-files=no) ]] || die "$DIR has local changes: commit or remove them first"
+    # a clone that was never checked out (an earlier run refused its release) has nothing of its own to keep
+    if [[ -n $(git -C "$DIR" ls-files 2>/dev/null | head -1) ]]; then
+      [[ -z $(git -C "$DIR" status --porcelain --untracked-files=no) ]] || die "$DIR has local changes: commit or remove them first"
+    fi
     git -C "$DIR" fetch -q --tags --force "$REPO" || die "could not fetch $REPO"
   else
     [[ ! -e $DIR || -z $(ls -A "$DIR" 2>/dev/null) ]] || die "$DIR exists and is not a checkout: pick another with --dir"
@@ -90,7 +99,17 @@ KEYS
       die "the signature of $VERSION does not verify against the release keys: refusing it (nothing was installed)"
     fi
     rm -f "$keys"
+    local named have
+    named=$(git -C "$DIR" cat-file tag "refs/tags/$VERSION" 2>/dev/null | sed -n 's/^tag //p' | head -1)
+    [[ $named == "$VERSION" ]] || die "$VERSION points at the signed tag of ${named:-something else}, not its own: refusing it (nothing was installed)"
+    have=$(git -C "$DIR" show "refs/tags/$VERSION:pctl/pctl.py" 2>/dev/null | sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' | head -1)
+    [[ $have == "${VERSION#v}" ]] || die "$VERSION holds version ${have:-unknown}, not ${VERSION#v}: refusing it (nothing was installed)"
     say "  ok    $VERSION is signed by a Patuvra release key"
+  fi
+  if [[ $VERSION != "$FLOOR" && $(printf '%s\n%s\n' "${VERSION#v}" "${FLOOR#v}" | sort -V | head -1) == "${VERSION#v}" ]]; then
+    ((OLDER)) || die "$VERSION is older than $FLOOR, the release this get.sh comes from: refusing it (nothing was installed).
+         Pass --allow-older to install an older release on purpose"
+    say "  warn  --allow-older: $VERSION is older than $FLOOR"
   fi
 
   git -C "$DIR" -c advice.detachedHead=false checkout -q "refs/tags/$VERSION"

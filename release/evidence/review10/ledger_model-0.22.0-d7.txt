@@ -1,0 +1,4 @@
+32114 states, 66818 transitions, depth 7, witnesses: False, attacker: True
+VIOLATION I1: deploy->run:ok -> tamper:rewrite_failed -> deploy->run:ok -> I1: ran again after its effect happened (its last run failed)
+VIOLATION I2: deploy->run:killed -> tamper:delete -> deploy->run:ok -> I2: ran again after it was cut off, before a person decided (first run)
+rc=1

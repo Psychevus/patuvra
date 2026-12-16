@@ -33,7 +33,7 @@ describes the platform as it is; [CHANGELOG.md](../CHANGELOG.md) says when each 
 | Backup | restic 0.20.0 (upstream binary, hash-pinned) -> any restic target (R2, B2, S3, SFTP, REST) | Encrypted, deduplicated, restore-tested |
 | Logs | journald (Docker `journald` driver) | One bounded log store with app, env and release fields |
 | Metrics | cgroup v2 + SQLite (`pctl metrics`) | Enough for capacity forecasts without a time-series stack |
-| Console | Bridge: `paas-console.service` (unprivileged front) + `paas-console-broker` (root broker) | The web console, its API and the remote MCP endpoint ([console runbook](runbooks/console.md)) |
+| Console | Bridge: `paas-console.service` (unprivileged front) + `paas-console-broker` (the broker, as its own user `paas-broker` with no capability) | The web console, its API and the remote MCP endpoint ([console runbook](runbooks/console.md)) |
 
 Deliberately not used (see [adr/](adr/)): panels that hold root-equivalent access with state outside Git
 (Coolify, Dokploy, CapRover), Traefik's Docker provider (needs the Docker socket), Podman 4.9 on Ubuntu 24.04
@@ -84,14 +84,27 @@ app repo --CI or a build on this server--> image@sha256 --signed commit--> state
 
 ```
 starting  --compose up healthy-->  switching  --proxy verified-->  committed  --old stopped-->  (done)
-   | killed: tear down new           | killed: commit if new healthy,        | killed: stop old
-                                     |         else tear down and re-route
+   | killed: tear down new           | killed: commit only if new is healthy  | killed: stop old
+                                     |   AND the edge answers 200 from it,
+                                     |   checked again; else re-route, then
+                                     |   tear down new
 ```
 
 `apps/<app>/<env>/deploy.json` (fsync'd) records the phase; `active.json` is written before the previous release
-stops and is the single source of truth. Routes are always derived from the `active.json` files, so a half-applied
-change cannot persist. `recover()` and `gc()` run under the lock at the start of reconcile, watchdog, boot, deploy
-and rollback (acceptance test T27 kills a deploy at each phase).
+stops and is the single source of truth. Routes are always derived from the `active.json` files: `recover()` writes
+them after it finished or undid anything, whether the proxy is running or not (the live files are what it serves when
+it starts), and the watchdog checks every minute that each live route names the release `active.json` names and
+applies them again when one does not (`converge_routes`). An interrupted switch is committed only on the deploy's own
+evidence, a 200 through the edge from the new release; healthy containers are not enough, since a release without a
+health check of its own is healthy to Docker whatever it answers, and no proxy means no evidence: the switch is undone
+and the next reconcile deploys the release again through every check. `recover()` and `gc()` run under the lock at
+the start of reconcile, watchdog, boot, deploy and rollback (acceptance test T27 kills a deploy at each phase, and
+once before its routes with the proxy stopped while it recovers).
+`tools/model/deploy_model.py` cuts a deploy off before each of its effects, with either strategy, a good, unhealthy or
+failing release, a kill or a power loss, the proxy running, stopped or crashed, then the watchdog, a reconcile or boot
+(itself cut off before each of its effects), and checks three invariants on the real code: the edge ends up serving
+`active.json`'s release with a 200, `active.json` never names a release that did not pass the deploy's gate, and no
+journal or other release is left (Review #10 R10-6: on 0.22.0 the first two fail).
 
 | Failure | Class | Behaviour |
 |---|---|---|
@@ -139,7 +152,7 @@ PID limits, journald logging with app, env and release tags, `unless-stopped` an
 | Proxy down | the watchdog restarts the edge project |
 | Container renumbered | `paas-routes` re-addresses the live route within a second |
 | Docker daemon restarted or stopped | containers keep running (`live-restore`) and `paas-routes` reconnects by itself. While the daemon is stopped, an app that writes to stdout blocks once its 64 KB log pipe is full and resumes when the daemon is back ([Docker's live-restore limits](https://docs.docker.com/engine/daemon/live-restore/)) |
-| Host reboot | `docker.service` runs `pctl secrets-restore` before containers come back; `paas-boot` re-applies routes and tells the story of the boot |
+| Host reboot | `docker.service` runs `pctl secrets-restore` before containers come back; `paas-boot` starts the data services and every active release, re-applies routes and tells the story of the boot. A boot whose edge proxy does not start still starts the apps, then fails, and systemd runs it again (every minute, five times in two hours); a container whose secret files are missing (a restore that failed) is started again by the watchdog with its files written anew, never by `docker restart`, which cannot start it |
 | Drift (manual changes) | `pctl drift`; reconcile and the watchdog converge back; `pctl audit` flags unmanaged containers |
 
 ## Who may do what
@@ -150,15 +163,84 @@ runs, which role a command, action or flag needs; anything not listed needs admi
 with the read role and can only request changes that a person confirms (`pctl confirm`, or in Bridge).
 
 Bridge's front runs as `paas-console` without capabilities and cannot open network sockets
-(`RestrictAddressFamilies=AF_UNIX`); it parses HTTP and relays to the root broker, which checks the caller with
+(`RestrictAddressFamilies=AF_UNIX`); it parses HTTP and relays to the broker, which checks the caller with
 `SO_PEERCRED` and learns where a visitor's connection came from from the connection itself (SCM_RIGHTS), never from
 the front's word. Sign-in: team accounts with passkeys, single sign-on or password with a one-time code
 ([team.md](team.md)); over the tunnel with Cloudflare Access, on loopback through SSH, or over WireGuard
 ([access.md](access.md)). [threat-model.md](threat-model.md) has the boundaries and the open risks.
 
+### What the broker does not run
+
+The broker decides who may do what; it does not itself change what runs. A rollback, a canary's promote or abort,
+and a request an agent prepared and a person confirmed run as their own transient root unit,
+`paas-bridge-<action>-<id>.service`, started through host control as `pctl --json bridge ...` and answered with one
+line of JSON (`pctl/rootcall.py`; the run's log lines appear in the broker's journal, and
+`journalctl -u 'paas-bridge-*'` shows when each ran). So the deploy engine (images,
+the release command and its ledger, containers, the route switch, the teardown) runs only outside the broker's
+sandbox, where root's own checks apply to what it reads (R7-1) and the ledger's witnesses are root's (R10-2, R10-4).
+Measured by a static call graph over `pctl/` (`tools/arch/reach.py`; every branch counted, calls it cannot name
+missed, so a measure to compare trees with): the three routes reached 237 functions, 3,351 lines, the deploy and the
+teardown included, on 0.22.0, and reach 23 functions, 204 lines now; every POST route together went from 697
+functions, 11,642 lines to 594 and 9,910 (`release/evidence/review10/reach-0.22.0.txt`). `tests/unit/test_arch_reach.py`
+fails if any function of the modules that run in the broker reaches the deploy engine again.
+
+The same holds for the data: a backup run or check, a stateful service's creation, backup and restore drill, and the
+vault's off-site push run as `paas-bridge-backup-run-<id>`, `paas-bridge-service-drill-<id>` and so on, under the lock
+each took in the broker (`backup`, `services`, `service-<name>`, `vault`) and for as long as host control waits for a
+command (59 minutes). restic, `pg_dump`, the scratch containers of a drill and the service's own containers are
+started by root; the broker keeps the reads (status, health, the snapshot list). The five routes reached 298
+functions, 4,050 lines on the previous commit and reach 96 and 1,099 (what is left is the health refresh after a
+service backup and the vault's other actions: its check, proofs and the deletion of one superseded generation, the
+owner's decision); every POST route together is now 419 functions, 7,175 lines
+(`release/evidence/review10/reach-data-9ecf3c4.txt`). With no backup left to run there, the broker's unit hides the
+backups' password and the repository's credentials (R10-5): what Bridge shows of the backups is root's record of them
+(`pctl backup facts`, `/var/lib/paas/backup/facts.json`).
+
+And for the desired state (A-CONSOLIDATE step 3): an app's settings, an environment's clone, a Compose import and a
+launch from a repository, each with its review, run as `paas-bridge-settings-apply-<id>`,
+`paas-bridge-import-propose-<id>` and so on. Their request (the changes, a Compose file, the analysis of a repository
+and the secrets typed for it) is more than a few names, so the broker sends it as one JSON object on the unit's
+standard input (`systemd-run --pipe`, through host control; at most 1 MB, exactly the keys its action takes, each of
+its type). Root proposes again from that request and the state repository as it is now, refuses what the review would
+refuse (validator, memory, the base the person reviewed), writes the files itself and commits them signed with
+`/etc/paas/keys/state-signing`, which the broker's unit now hides: the broker can ask for the changes Bridge offers a
+person, and can no longer sign a commit of its own. The commits take one lock (`state-commit`); the reviews take none.
+The eight routes reached 3,821 lines on 0.22.0 and reach 206; every POST route together 4,214 (11,642 on 0.22.0),
+2,354 without the analysis of a repository (`release/evidence/apex3/reach-step3.json`). Those figures are about 230
+lines low: the graph did not follow a module a method hands back, which is how the console reaches the integration
+store (R11-8). Counted with it: 4,443 at that commit, 11,871 on 0.22.0, 2,583 without the analysis
+(`release/evidence/apex3/reach-accessors.txt`). That analysis stays in the
+broker on purpose: it reads an untrusted repository (in the parser's sandbox, as nobody), and root must not.
+
+And for keys (A-BROKER-UID step 1): the broker no longer holds the host's age identity, which decrypts every app's
+secrets and every service's admin password. The integration store, which Bridge does need, has its own identity
+beside it (`integrations.agekey`; bootstrap moves an older store to it once and records the move, after which the
+host's identity never opens anything there); Bridge redacts an app's logs with the values root wrote for the running
+release on tmpfs; a Valkey service's health in Bridge is root's reading from the last minute (`pctl metrics collect`
+writes it). The broker's unit hides `host.agekey`, and since 0.23 it no longer writes the build tree either (it reads
+its records and logs; root queues builds). What it sees of `/etc/paas/keys` is a list since step 2 (an empty
+directory with the nine entries Bridge uses bound into it), and the host's own secrets (password hashes, SSH host keys,
+TLS and ACME keys, the registry login, the build VM's key and monitor) are hidden from it (R11-7). What a broker taken
+over still reaches is the values apps run with (through the Docker guard; the files on tmpfs only until step 3b), not
+the keys that open them all.
+
+Step 3a gives the broker a user of its own without switching the unit yet: `paas-broker`, made by bootstrap, reaches
+what Bridge uses of root's state, run and build trees, of `/etc/paas` and of the state repository root applies (read
+only, below root's git home, which it only traverses) through POSIX ACLs root sets and checks (`pctl broker-access
+apply` and `check`, `pctl/brokeraccess.py`). Default ACLs carry them to files root writes later
+with its umask 0077; safefs gives a new file's group bits, which an ACL turns into its mask, only where an ACL is
+there; the proxy's keys and admin socket, the apps' secret values and the services' runtime files are kept out.
+Step 3b runs the unit as that user with an empty capability bounding set (0.22.0: root with five capabilities). Host
+control and the Docker guard listen for its group (`root:paas-broker 0660`), and host control accepts root and that
+user only. An app's logs come through host control, which runs one journalctl shape and has root redact the running
+release's secret values before they leave (the broker cannot read those values any more). The repository parser
+always runs in a transient unit as nobody; drift, the offsite copy's status, the count of encrypted files and
+WireGuard's peers are records root writes; the proxy's access log is 0640 so the broker's ACL entry reads it; the
+doctor shows what root's hourly `pctl broker-access check` finds.
+
 ## Observability and intelligence
 
-journald is the only log store (`pctl logs` redacts known secrets and token patterns). `pctl status`, `capacity`
+journald is the only log store (`pctl logs` redacts known secrets and token patterns; Bridge gets an app's logs from host control, redacted by root). `pctl status`, `capacity`
 (7-day forecast of memory and disk), `signals` (per-release requests, 5xx rate and latency percentiles folded
 incrementally from the proxy's access log), `doctor` (findings with causes and next steps), `explain` (classifies a
 failed deploy), `situation` and the events in `/var/lib/paas/events.jsonl`, with notifications to ntfy, Slack, Mattermost, Discord or any webhook

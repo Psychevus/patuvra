@@ -28,6 +28,7 @@ import subprocess
 from pathlib import Path
 
 from product import PRODUCT
+import safefs  # noqa: E402 - pctl's own module
 
 HOST_RE = re.compile(r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)*[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}"
                      r"[A-Za-z0-9])?$")
@@ -181,11 +182,21 @@ def key_path(ctx, app: str) -> Path:
     return key_dir(ctx) / app
 
 
-def public_key(ctx, app: str) -> str | None:
-    pub = key_path(ctx, app).with_suffix(".pub")
+def _read_small(ctx, path: Path, limit: int = 1 << 20) -> str | None:
+    """A file of the key directory, which the console broker writes: opened without following a link, at most
+    `limit` bytes; None when it is not there or not a regular file."""
     with contextlib.suppress(OSError):
-        return pub.read_text().strip()
+        fd = safefs.open_file(path, os.O_RDONLY, 0, {key_dir(ctx)})
+        try:
+            return os.read(fd, limit).decode(errors="replace")
+        finally:
+            os.close(fd)
     return None
+
+
+def public_key(ctx, app: str) -> str | None:
+    pub = _read_small(ctx, key_path(ctx, app).with_suffix(".pub"), 16384)
+    return pub.strip() if pub is not None else None
 
 
 def ensure_key(ctx, app: str, *, rotate: bool = False) -> dict:
@@ -193,16 +204,20 @@ def ensure_key(ctx, app: str, *, rotate: bool = False) -> dict:
     private half never leaves this server; the public half is what the repository owner adds."""
     k = key_path(ctx, app)
     d = k.parent
-    d.mkdir(parents=True, exist_ok=True)
-    os.chmod(d, 0o700)
+    safefs.ensure_dir(d, 0o700)            # the broker's user manages the deploy keys too: 0770 with its ACL
     made = False
-    if rotate or not k.exists():
-        for f in (k, k.with_suffix(".pub")):
-            f.unlink(missing_ok=True)
+    if rotate or not (k.is_file() and not k.is_symlink()):
+        import tempfile
         host = str(ctx.p.get("domain") or "server")
-        subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{PRODUCT['id']} deploy {app}@{host}",
-                        "-f", str(k)], check=True, capture_output=True, timeout=30)
-        os.chmod(k, 0o400)
+        # made in a directory of its own, then written into the key directory by safefs: the broker writes that
+        # directory, and up to 0.23 a link it left at the key's name (between root's unlink and ssh-keygen) made
+        # root write the key through it (R11-4)
+        with tempfile.TemporaryDirectory(prefix="paas-deploy-key-") as tmp:
+            t = Path(tmp) / "key"
+            subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{PRODUCT['id']} deploy {app}@{host}",
+                            "-f", str(t)], check=True, capture_output=True, timeout=30)
+            safefs.write_atomic(k.with_suffix(".pub"), safefs.read_bytes(t.with_suffix(".pub")), {d}, mode=0o644)
+            safefs.write_atomic(k, safefs.read_bytes(t), {d}, mode=0o400)
         made = True
     pub = public_key(ctx, app) or ""
     return {"app": app, "public_key": pub, "fingerprint": fingerprint(pub), "made": made}
@@ -232,13 +247,18 @@ def known_hosts(ctx) -> Path:
     return key_dir(ctx) / "known_hosts"
 
 
+KH_LINE = re.compile(r"[A-Za-z0-9.,:\[\]-]{1,300} (ssh-ed25519|ssh-rsa|ecdsa-sha2-nistp(256|384|521)|sk-ssh-ed25519@openssh\.com|"
+                     r"sk-ecdsa-sha2-nistp256@openssh\.com) [A-Za-z0-9+/]{4,4000}={0,2}")
+
+
 def _entries(ctx) -> list[tuple[str, str]]:
+    """known_hosts' entries: a host (or [host]:port), a key type and a key. The broker writes this file, so only lines
+    of that shape count, and only they are written back."""
     out = []
-    with contextlib.suppress(OSError):
-        for line in known_hosts(ctx).read_text().splitlines():
-            parts = line.split()
-            if len(parts) >= 3 and not line.startswith("#"):
-                out.append((parts[0], f"{parts[1]} {parts[2]}"))
+    for line in (_read_small(ctx, known_hosts(ctx)) or "").splitlines():
+        parts = line.split()
+        if len(parts) >= 3 and KH_LINE.fullmatch(" ".join(parts[:3])):
+            out.append((parts[0], f"{parts[1]} {parts[2]}"))
     return out
 
 
@@ -264,13 +284,12 @@ def scan(host: str, port: int | None = None, timeout: int = 10) -> list[dict]:
 
 def _write(ctx, host_key: str, keys: list[str]) -> None:
     kh = known_hosts(ctx)
-    kh.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(kh.parent, 0o700)
+    safefs.ensure_dir(kh.parent, 0o700)
     keep = [f"{h} {k}" for h, k in _entries(ctx) if host_key not in h.split(",")]
-    tmp = kh.with_suffix(".tmp")
-    tmp.write_text("".join(f"{line}\n" for line in keep + [f"{host_key} {k}" for k in keys]))
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, kh)
+    # safefs: the broker writes this directory, and up to 0.23 root wrote known_hosts.tmp by name, so a link the
+    # broker left there got the lines it had put in known_hosts, wherever it pointed (R11-4)
+    safefs.write_atomic(kh, "".join(f"{line}\n" for line in keep + [f"{host_key} {k}" for k in keys]),
+                        {kh.parent}, mode=0o644)
 
 
 def trust(ctx, host: str, port: int | None = None, fp: str | None = None, *, scanner=scan) -> dict:
@@ -345,7 +364,7 @@ def explain(err: str, repo: dict | None = None) -> str:
 
 
 def _git_env(ctx, key: Path | None) -> dict:
-    env = {"PATH": "/usr/bin:/bin", "HOME": str(getattr(ctx, "state", "/nonexistent")), "GIT_CONFIG_NOSYSTEM": "1",
+    env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "GIT_CONFIG_NOSYSTEM": "1",
            "GIT_CONFIG_GLOBAL": "/dev/null", "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C",
            "GIT_ALLOW_PROTOCOL": "ssh" if key else "https"}
     if key:

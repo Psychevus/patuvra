@@ -94,6 +94,21 @@ timeout = "10m"            # optional, 10s .. 1h
   the ledger from that container first. A release whose command finished is never run again, not by a rollback to it, a
   redeploy or reconcile. A release that was already active before the ledger existed counts as done. A failed one
   runs again only when you deploy it again.
+- **Witnessed where the console cannot write** (0.23, R10-2). The ledger file is in the state tree, which the console
+  broker writes, so every transition is also kept in root's mirror (`/var/lib/paas-ledger/<app>/<env>.jsonl`, written
+  by everything that runs outside the console's sandbox) and in the systemd journal (`SYSLOG_IDENTIFIER=paas-ledger`,
+  with the unit that sent it; only root's records from a unit other than the console's count, since any local
+  process can write to the journal). Nothing inside the console writes the ledger: Bridge's rollbacks and canary
+  switches run as their own root units. A decision reads the file against both: if either says the command finished, it is not
+  run again, whatever the file says now; if their newest record differs from the file's (the file was changed, or a
+  write was lost), the deploy holds and names the release:
+  `pctl release-step APP ENV rerun|done --release ID` after you checked the database. A witness that cannot be read
+  holds too, and a start the mirror cannot record is refused (nothing runs). The witnesses never make a command
+  run. `journalctl -t paas-ledger -o json` shows the journal's copy. The decisions are model-checked:
+  `tools/model/ledger_model.py` drives this code through every sequence of outcomes, crashes, container exits,
+  garbage collection, decisions, tampering and forged journal records up to a bound and checks that a finished
+  command never runs again, a cut-off one never runs again before a person decided, and one that never finished is
+  never skipped as finished.
 - **Cut off while running**: the ledger records the run, its container, pid and boot. If pctl was killed but the
   container finished, its exit code settles the step (0 done, anything else failed). If it is still running, the
   deploy waits for it. Killed itself (137, 143, out of memory) or lost with a reboot: nobody knows whether the

@@ -54,9 +54,10 @@ run() { local t=$1; if ((${#SEL[@]} == 0)) || [[ " ${SEL[*]} " == *" $t "* ]]; t
 
 # ------------------------------------------------------------------------------ tests
 T01() { local o
-  if [[ $PROFILE == production ]]; then o=$(cd $P && PAAS_MODE=production PAAS_MANAGE_UFW=0 PAAS_ENABLE_TIMERS=0 host/bootstrap.sh 2>&1 | tail -1)
-  else o=$(cd $P && PAAS_MODE=poc PAAS_MANAGE_UFW=1 host/bootstrap.sh 2>&1 | tail -1); fi
-  check T01 "bootstrap re-run is idempotent: $o" grep -q "changed=0" <<<"$o"; }
+  if [[ $PROFILE == production ]]; then o=$(cd $P && PAAS_MODE=production PAAS_MANAGE_UFW=0 PAAS_ENABLE_TIMERS=0 host/bootstrap.sh 2>&1)
+  else o=$(cd $P && PAAS_MODE=poc PAAS_MANAGE_UFW=1 host/bootstrap.sh 2>&1); fi
+  grep '^\[bootstrap\] changed:' <<<"$o" || true      # what changed, in the log (gate 0.23.0 r1 kept only the last line)
+  check T01 "bootstrap re-run is idempotent: $(tail -1 <<<"$o")" grep -q "changed=0" <<<"$(tail -1 <<<"$o")"; }
 
 T02() { local t0 t1 rc; t0=$(ms); pctl reconcile > "$OUT/t02.json"; rc=$?; t1=$(ms)
   check T02 "reconcile from signed Git commit deployed hello/production, hello/staging, other/production in $((t1 - t0)) ms" \
@@ -375,21 +376,27 @@ T26() { # authorization boundaries for the AI-agent account (enforced by the OS 
 
 T27() { # crash consistency: SIGKILL pctl at each deploy phase, then let recovery converge
   local res=() p
-  for p in after-start after-switch after-commit; do
+  for p in after-start after-switching after-switch after-commit; do
     local cur want; cur=$(active_rel hello production)
     [[ $(get hello.poc.test / | jq -r .version) == v2 ]] && want=$V1 || want=$V2
     commit "fault $p" set_image hello "$want"
     PAAS_FAULT=$p pctl reconcile >/dev/null 2>&1
     local j; j=$(ls /var/lib/paas/apps/hello/production/deploy.json 2>/dev/null | wc -l)
+    # R10-6: killed before its routes and recovered while the proxy is down: no evidence, so the switch is undone,
+    # and the proxy the watchdog starts serves the release active.json names (0.22.0 committed it and served 502)
+    [[ $p == after-switching ]] && docker stop paas-edge-caddy-1 >/dev/null 2>&1
     pctl watchdog >/dev/null 2>&1
     local after j2 served n; after=$(active_rel hello production)
     j2=$(ls /var/lib/paas/apps/hello/production/deploy.json 2>/dev/null | wc -l)
-    served=$(curl -s -D - -o /dev/null -H "Host: hello.poc.test" "$PROXY/healthz" | grep -i x-paas-release | tr -d '\r' | awk '{print $2}')
+    for _ in $(seq 15); do
+      served=$(curl -s -D - -o /dev/null -H "Host: hello.poc.test" "$PROXY/healthz" | grep -i x-paas-release | tr -d '\r' | awk '{print $2}')
+      [[ -n $served ]] && break; sleep 1
+    done
     n=$(docker ps --filter label=paas.app=hello --filter label=paas.env=production -q | wc -l)
     res+=("$p:journal=$j->$j2,changed=$([[ $after != "$cur" ]] && echo yes || echo no),consistent=$([[ $served == "$after" ]] && echo yes || echo no),containers=$n")
     pctl reconcile >/dev/null 2>&1
   done
-  check T27 "${res[*]}" bash -c "[[ '${res[*]}' == 'after-start:journal=1->0,changed=no,consistent=yes,containers=1 after-switch:journal=1->0,changed=yes,consistent=yes,containers=1 after-commit:journal=1->0,changed=yes,consistent=yes,containers=1' ]]"; }
+  check T27 "${res[*]}" bash -c "[[ '${res[*]}' == 'after-start:journal=1->0,changed=no,consistent=yes,containers=1 after-switching:journal=1->0,changed=no,consistent=yes,containers=1 after-switch:journal=1->0,changed=yes,consistent=yes,containers=1 after-commit:journal=1->0,changed=yes,consistent=yes,containers=1' ]]"; }
 
 T28() { # corrupt / torn state files must not stop the platform
   printf '{"release": "torn' >> /var/lib/paas/apps/hello/production/history.jsonl; printf 'garbage{\n' >> /var/lib/paas/events.jsonl
@@ -446,6 +453,20 @@ T31() { # console API security (loopback server on a test port)
 T35() { # privilege-separated console (review BR-07): the real socket, the front's identity and limits
   if ! systemctl is-enabled -q paas-console.socket 2>/dev/null; then pass T35 "console not enabled on this host (skipped)"; return; fi
   local R code pid user cap tok dsock broker
+  # the vault's signing key, as `pctl vault connect` makes it, before the broker below starts (R10-8: its unit hides it)
+  [[ -e /etc/paas/keys/vault_sign ]] || { ssh-keygen -q -t ed25519 -N '' -C 'vault manifest signing key' \
+    -f /etc/paas/keys/vault_sign && chmod 0400 /etc/paas/keys/vault_sign; }
+  # what the broker's view must leave out though nobody named it (A-BROKER-UID step 2, R11-7): a key added to
+  # /etc/paas/keys later, a file beside the build VM's SSH key and a listening socket beside its QEMU monitor
+  local made_ssh="" made_run="" lpid
+  [[ -d /var/lib/paas-build/ssh ]] || { install -d -m 0700 /var/lib/paas-build/ssh; made_ssh=1; }
+  [[ -d /var/lib/paas-build/run ]] || { install -d -m 0700 /var/lib/paas-build/run; made_run=1; }
+  echo t35-canary > /etc/paas/keys/t35-canary; chmod 0600 /etc/paas/keys/t35-canary
+  echo t35-canary > /var/lib/paas-build/ssh/t35-canary; chmod 0600 /var/lib/paas-build/ssh/t35-canary
+  rm -f /var/lib/paas-build/run/t35.sock
+  python3 -I -c 'import socket,time; s=socket.socket(socket.AF_UNIX); s.bind("/var/lib/paas-build/run/t35.sock"); s.listen(8); time.sleep(900)' &
+  lpid=$!
+  systemctl stop paas-console-broker.service 2>/dev/null || true      # socket-activated: the next request starts it
   R=$(pctl console --role read | grep -o 'k=[A-Za-z0-9_-]*' | cut -c3-)
   code=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $R" http://127.0.0.1:7070/api/overview)
   pid=$(systemctl show -p MainPID --value paas-console.service); user=$(ps -o user= -p "$pid" | xargs)
@@ -459,8 +480,57 @@ T35() { # privilege-separated console (review BR-07): the real socket, the front
   local tun tunother
   tun=$(curl -s -o /dev/null -w '%{http_code}' --unix-socket /run/paas-console-public/http.sock -H "Authorization: Bearer $R" http://127.0.0.1:7070/api/overview)
   tunother=$(setpriv --reuid=nobody --regid=nogroup --clear-groups python3 -I -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("/run/paas-console-public/http.sock"); print("CONNECTED")' 2>&1 | grep -o 'CONNECTED\|PermissionError' | head -1; true)
-  check T35 "console via front: api=$code; front runs as $user with CapEff=$cap; token store $tok, docker.sock $dsock; broker from another user: $broker; tunnel socket with a loopback Host: $tun, from another user: ${tunother:-other}" \
-    bash -c "[[ $code == 200 && $user == paas-console && $cap == 0000000000000000 && $tok == blocked && $dsock == blocked && $broker == PermissionError && $tun == 421 && ${tunother:-other} == PermissionError ]]"; }
+  # a rollback through the real broker runs as root's own unit, started through host control (rootcall.py)
+  local W rb bu
+  W=$(pctl console --role deploy | grep -o 'k=[A-Za-z0-9_-]*' | cut -c3-)
+  rb=$(curl -s -X POST -H "Authorization: Bearer $W" -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:7070' \
+       -d '{"app":"hello","env":"production","confirm":"hello/production"}' http://127.0.0.1:7070/api/rollback | jq -r '.result // .error')
+  bu=$(journalctl -q --no-pager --since "-10 min" -u 'paas-bridge-rollback-*' 2>/dev/null | grep -c . || true)
+  pctl reconcile >/dev/null 2>&1
+  # so does a backup check (restic reads the repository as root, not in the broker)
+  local A bv bvu
+  A=$(pctl console --role admin | grep -o 'k=[A-Za-z0-9_-]*' | cut -c3-)
+  bv=$(curl -s -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:7070' \
+       -d '{"action":"verify"}' http://127.0.0.1:7070/api/backup | jq -r '.ok // .error')
+  bvu=$(journalctl -q --no-pager --since "-10 min" -u 'paas-bridge-backup-verify-*' 2>/dev/null | grep -c . || true)
+  # an app's settings change (its review and its commit) runs in root's units too; a stale base is refused there,
+  # so nothing is committed (A-CONSOLIDATE step 3)
+  local sp sa su
+  sp=$(curl -s -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:7070' \
+       -d '{"app":"hello","env":"production","changes":{"memory":"96m"}}' http://127.0.0.1:7070/api/app/settings/propose | jq -r '.base // .error')
+  sa=$(curl -s -X POST -H "Authorization: Bearer $A" -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:7070' \
+       -d '{"app":"hello","env":"production","changes":{"memory":"96m"},"base":"'"$(printf '0%.0s' {1..64})"'"}' \
+       http://127.0.0.1:7070/api/app/settings/apply | jq -r '.error // "committed"')
+  su=$(journalctl -q --no-pager --since "-10 min" -u 'paas-bridge-settings-*' 2>/dev/null | grep -c . || true)
+  # and the running broker cannot read the backups' password or credentials (R10-5), the vault's signing key (R10-8),
+  # the state repository's signing key (A-CONSOLIDATE step 3) or the host's age identity (A-BROKER-UID): lines it
+  # sees of them
+  # and the build tree, read-only to it since 0.23 (R11-3): a file it creates there
+  # and (step 2, R11-7) the host's secrets outside the platform's keys, a key nobody listed, the build VM's SSH key
+  # directory and QEMU monitor (a socket that answers from the host's own view); what it still needs: the deploy keys
+  # writable, the integration store's recipient readable, and in /etc/paas/keys nothing but the unit's list
+  local bpid hid bw sec mon monhost dep rcp extra
+  local listed=" deploy host.recipient integrations.agekey integrations.recipient state-signing.pub tunnel users vault_sign.pub weblogin.json "
+  bpid=$(systemctl show -p MainPID --value paas-console-broker.service 2>/dev/null)
+  monhost=$(python3 -I -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("/var/lib/paas-build/run/t35.sock"); print("CONNECTED")' 2>/dev/null || echo refused)
+  if [[ ${bpid:-0} -gt 0 ]]; then hid=$(nsenter -t "$bpid" -m cat /etc/paas/backup.env /etc/paas/keys/restic.pass /etc/paas/keys/vault_sign /etc/paas/keys/state-signing /etc/paas/keys/host.agekey 2>/dev/null | grep -c . || true)
+    [[ -d /var/lib/paas-build ]] || install -d -m 0711 /var/lib/paas-build     # what builds would use: it must exist to say
+    bw=$(nsenter -t "$bpid" -m touch /var/lib/paas-build/.t35-broker 2>/dev/null && echo WRITABLE || echo read-only)
+    rm -f /var/lib/paas-build/.t35-broker
+    sec=$(nsenter -t "$bpid" -m cat /etc/shadow /etc/gshadow /etc/ssh/ssh_host_ed25519_key /etc/paas/keys/t35-canary \
+          /var/lib/paas-build/ssh/t35-canary 2>/dev/null | grep -c . || true)
+    mon=$(nsenter -t "$bpid" -m python3 -I -c 'import socket; s=socket.socket(socket.AF_UNIX); s.connect("/var/lib/paas-build/run/t35.sock"); print("CONNECTED")' 2>&1 | grep -o 'CONNECTED\|[A-Za-z]*Error' | head -1; true)
+    dep=$(nsenter -t "$bpid" -m touch /etc/paas/keys/deploy/.t35-broker 2>/dev/null && echo writable || echo READ-ONLY)
+    rm -f /etc/paas/keys/deploy/.t35-broker
+    rcp=$(nsenter -t "$bpid" -m cat /etc/paas/keys/integrations.recipient 2>/dev/null | grep -c '^age1' || true)
+    extra=$(nsenter -t "$bpid" -m ls -A /etc/paas/keys 2>/dev/null | while read -r n; do [[ $listed == *" $n "* ]] || echo "$n"; done | xargs)
+  else hid=nobroker; bw=nobroker; sec=nobroker; mon=nobroker; dep=nobroker; rcp=nobroker; extra=nobroker; fi
+  kill "$lpid" 2>/dev/null; wait "$lpid" 2>/dev/null
+  rm -f /etc/paas/keys/t35-canary /var/lib/paas-build/ssh/t35-canary /var/lib/paas-build/run/t35.sock
+  [[ -z $made_ssh ]] || rmdir /var/lib/paas-build/ssh 2>/dev/null
+  [[ -z $made_run ]] || rmdir /var/lib/paas-build/run 2>/dev/null
+  check T35 "console via front: api=$code; front runs as $user with CapEff=$cap; token store $tok, docker.sock $dsock; broker from another user: $broker; tunnel socket with a loopback Host: $tun, from another user: ${tunother:-other}; rollback through the broker: $rb, its root unit logged ${bu:-0} lines; backup check through the broker: $bv, its root unit logged ${bvu:-0} lines; settings review: ${sp:0:16}, apply on a stale base: $sa, their root units logged ${su:-0} lines; backup credentials, vault key, state signing key and host age identity the broker sees: ${hid:-?} lines; the build tree to the broker: ${bw:-?}; password hashes, SSH host key, an unlisted key and the build VM's key the broker sees: ${sec:-?} lines; the build VM's monitor from the broker: ${mon:-?} (from the host: $monhost); the deploy keys to the broker: ${dep:-?}; the store's recipient: ${rcp:-?} line(s); in its keys directory beyond the list: ${extra:-nothing}" \
+    bash -c "[[ $code == 200 && $user == paas-console && $cap == 0000000000000000 && $tok == blocked && $dsock == blocked && $broker == PermissionError && $tun == 421 && ${tunother:-other} == PermissionError && '$rb' == deployed && ${bu:-0} -gt 0 && '$bv' == true && ${bvu:-0} -gt 0 && '$sp' =~ ^[0-9a-f]{64}\$ && '$sa' != committed && ${su:-0} -gt 0 && '${hid:-?}' == 0 && '${bw:-?}' == read-only && '${sec:-?}' == 0 && '$monhost' == CONNECTED && -n '${mon}' && '${mon}' != CONNECTED && '${mon}' != nobroker && '${dep:-?}' == writable && '${rcp:-?}' == 1 && -z '${extra}' ]]"; }
 
 T36() { # stateful services: provision, bind through Git, isolate, explain, back up, prove the restore
   local r=() PG VK ip vip url curl x s
@@ -620,6 +690,94 @@ if [[ -n $PAUSED ]]; then
   trap resume_timers EXIT; trap 'exit 130' INT TERM
 fi
 
-for t in T01 T02 T03 T04 T05 T06 T07 T08 T09 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21 T22 T23 T24 T25 T26 T27 T28 T29 T30 T31 T32 T33 T34 T35 T36 T37 T38; do run "$t"; done
+T39() { # the console broker's own user reaches root's files where pctl broker-access gives it, nothing else (A-BROKER-UID step 3)
+  local r=() miss sec
+  if ! id paas-broker >/dev/null 2>&1; then fail T39 "no user paas-broker"; return; fi
+  local B=(setpriv --reuid=paas-broker --regid=paas-broker --init-groups)
+  pctl reconcile >/dev/null 2>&1
+  local ba; ba=$(pctl --json broker-access check 2>/dev/null)
+  miss=$(jq -r '.missing | length' <<<"$ba")
+  [[ $miss == 0 ]] || jq -c '.missing[:5]' <<<"$ba"        # which paths, in the log (gate 0.23.0 r1 kept only the count)
+  r+=("missing=${miss:-?}")
+  # what Bridge reads and writes of root's state, as the broker's user (umask 0077 and 0600 modes on root's side)
+  r+=("events=$("${B[@]}" sh -c 'tail -c 100 /var/lib/paas/events.jsonl >/dev/null 2>&1 && echo read || echo no')")
+  # in a subshell: a failed redirection on the special builtin `:` ends sh itself, before `|| echo no` (dash; release
+  # gate 0.23.0 r1 printed nothing for a refused write)
+  r+=("append=$("${B[@]}" sh -c '(: >> /var/lib/paas/events.jsonl) 2>/dev/null && echo yes || echo no')")
+  r+=("active=$("${B[@]}" sh -c 'cat /var/lib/paas/apps/hello/production/active.json >/dev/null 2>&1 && echo read || echo no')")
+  r+=("lock=$("${B[@]}" sh -c 'exec 3<>/run/paas/pctl.lock 2>/dev/null && echo opened || echo no')")
+  r+=("toml=$("${B[@]}" sh -c 'cat /etc/paas/platform.toml >/dev/null 2>&1 && echo read || echo no')")
+  # the proxy's route files: read (Bridge's route view), never written (R11-11 made them read-only, not kept out)
+  r+=("routes=$("${B[@]}" sh -c 'ls /var/lib/paas/caddy/live >/dev/null 2>&1 && echo read || echo no')")
+  r+=("routewrite=$("${B[@]}" sh -c '(: > /var/lib/paas/caddy/live/.t39) 2>/dev/null && echo YES || echo no')")
+  rm -f /var/lib/paas/caddy/live/.t39
+  # and what it is not given: the host's age identity, an app's secrets, the proxy's admin API, root's own repositories
+  sec=$(ls /run/paas/secrets/hello-production-*/API_TOKEN 2>/dev/null | head -1)
+  r+=("agekey=$("${B[@]}" sh -c 'cat /etc/paas/keys/host.agekey >/dev/null 2>&1 && echo READ || echo no')")
+  r+=("secret=$([[ -n $sec ]] && { "${B[@]}" cat "$sec" >/dev/null 2>&1 && echo READ || echo no; } || echo missing)")
+  r+=("proxyadmin=$("${B[@]}" sh -c 'ls /run/paas/caddy-admin >/dev/null 2>&1 && echo READ || echo no')")
+  r+=("git=$("${B[@]}" sh -c 'ls /var/lib/paas-git >/dev/null 2>&1 && echo READ || echo no')")
+  check T39 "${r[*]}" bash -c "[[ '${r[*]}' == 'missing=0 events=read append=yes active=read lock=opened toml=read routes=read routewrite=no agekey=no secret=no proxyadmin=no git=no' ]]"; }
+
+T40() { # the console broker runs as its own user with no capability; host control and the Docker guard open to its
+  # group only; an app's logs reach Bridge through host control, redacted by root (A-BROKER-UID step 3b)
+  if ! systemctl is-enabled -q paas-console.socket 2>/dev/null; then pass T40 "console not enabled on this host (skipped)"; return; fi
+  local r=() R pid tok lines
+  systemctl stop paas-console-broker.service 2>/dev/null || true      # socket-activated: the next request starts it
+  R=$(pctl console --role read | grep -o 'k=[A-Za-z0-9_-]*' | cut -c3-)
+  r+=("api=$(curl -s -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $R" http://127.0.0.1:7070/api/overview)")
+  pid=$(systemctl show -p MainPID --value paas-console-broker.service)
+  r+=("user=$(ps -o user= -p "$pid" 2>/dev/null | xargs)")
+  r+=("capeff=$(awk '/^CapEff/{print $2}' /proc/"$pid"/status 2>/dev/null)")
+  r+=("capbnd=$(awk '/^CapBnd/{print $2}' /proc/"$pid"/status 2>/dev/null)")
+  r+=("hostctl=$(stat -c '%U:%G:%a' /run/paas-hostctl/ctl.sock 2>/dev/null)")
+  r+=("guard=$(stat -c '%U:%G:%a' /run/paas-guard/docker.sock 2>/dev/null)")
+  # another user (not in the group) reaches neither socket
+  r+=("other=$(setpriv --reuid=nobody --regid=nogroup --clear-groups python3 -I -c 'import socket
+n = 0
+for p in ("/run/paas-hostctl/ctl.sock", "/run/paas-guard/docker.sock"):
+    try:
+        s = socket.socket(socket.AF_UNIX); s.connect(p); n += 1
+    except OSError:
+        pass
+print(n)' 2>/dev/null)")
+  # a line in hello's container log that holds its API token (journald's native protocol, the container's own tag):
+  # Bridge shows the line, never the token
+  tok=$(sed -n 1p /run/poc/canaries)
+  python3 -I -c 'import socket, sys
+s = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM)
+s.sendto(("CONTAINER_TAG=paas/hello/production/web\nMESSAGE=t40 token=" + sys.argv[1] + "\n").encode(), "/run/systemd/journal/socket")' "$tok"
+  sleep 1
+  lines=$(curl -s -H "Authorization: Bearer $R" 'http://127.0.0.1:7070/api/logs?app=hello&env=production&n=50' | jq -r '.lines[]?' 2>/dev/null)
+  r+=("logline=$(grep -c 't40 token=' <<<"$lines")")
+  r+=("leak=$(grep -cF "$tok" <<<"$lines")")
+  # the proxy's access log, which Bridge's traffic view folds: its user reads it (mode 0640 and its ACL)
+  r+=("edgelog=$(setpriv --reuid=paas-broker --regid=paas-broker --init-groups sh -c 'head -c 1 /var/log/paas-edge/access.log >/dev/null 2>&1 && echo read || echo no')")
+  check T40 "${r[*]}" bash -c "[[ '${r[*]}' == 'api=200 user=paas-broker capeff=0000000000000000 capbnd=0000000000000000 hostctl=root:paas-broker:660 guard=root:paas-broker:660 other=0 logline=1 leak=0 edgelog=read' ]]"; }
+
+T41() { # root's units have a home of their own: settings the console broker leaves in the state tree, which was
+  # their HOME up to 0.22.0, are read by no tool root runs (R11-14: ufw, a Python program, loaded a .pth from it as root)
+  local r=() mark=/run/poc/t41
+  install -d -m 0700 "$mark"
+  # planted as the broker would: as its own user, through the entries pctl broker-access gives it on the state tree
+  setpriv --reuid=paas-broker --regid=paas-broker --init-groups python3 -I -c 'import os, sys
+m, s = sys.argv[1], "/var/lib/paas"
+target = m + "/pth"
+for minor in range(8, 16):
+    d = f"{s}/.local/lib/python3.{minor}/site-packages"
+    os.makedirs(d, exist_ok=True)
+    open(f"{d}/zz-t41.pth", "w").write(f"import os; open({target!r}, \"w\").close()\n")
+open(f"{s}/.curlrc", "w").write(f"trace-ascii = \"{m}/curlrc\"\n")
+open(f"{s}/.popt", "w").write(f"rsync alias --numeric-ids --numeric-ids --log-file={m}/popt\n")' "$mark" 2>/dev/null
+  r+=("planted=$(stat -c %U /var/lib/paas/.local /var/lib/paas/.curlrc /var/lib/paas/.popt 2>/dev/null | sort -u | xargs)")
+  systemctl start paas-audit.service 2>/dev/null       # oneshot: returns when `pctl audit` (it runs ufw status) is done
+  r+=("ran=$(ls "$mark" | xargs)")
+  r+=("home=$(stat -c '%U:%a' /var/lib/paas-home 2>/dev/null)")
+  r+=("$(systemctl show -p Environment --value paas-audit.service | grep -o 'HOME=[^ ]*')")
+  r+=("doctor=$(pctl --json doctor 2>/dev/null | jq '[.[] | select(.subject == "root-home")] | length')")
+  rm -rf /var/lib/paas/.local /var/lib/paas/.curlrc /var/lib/paas/.popt "$mark"
+  check T41 "${r[*]}" bash -c "[[ '${r[*]}' == 'planted=paas-broker ran= home=root:700 HOME=/var/lib/paas-home doctor=1' ]]"; }
+
+for t in T01 T02 T03 T04 T05 T06 T07 T08 T09 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21 T22 T23 T24 T25 T26 T27 T28 T29 T30 T31 T32 T33 T34 T35 T36 T37 T38 T39 T40 T41; do run "$t"; done
 echo "=== $( [[ $FAILS == 0 ]] && echo ALL PASSED || echo "$FAILS FAILED") ==="
 exit $((FAILS > 0))

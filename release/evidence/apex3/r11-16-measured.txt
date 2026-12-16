@@ -1,0 +1,61 @@
+R11-16 measured 2026-12-15 in the sandbox (git 2.43.0, OpenSSH ssh-keygen): get.sh and install.sh --upgrade of
+3fe9371 (the same scripts as at e58697b) and of the fix, against throwaway repositories whose tags are signed by a
+test release key that the script trusts. "mirror" = the repository get.sh clones (reached as an https:// URL that
+git maps to a local bare repository) or the checkout's origin that the upgrade fetches from. A moved name is
+`git update-ref refs/tags/vNEW <object id of vOLD's signed tag>`: no key is needed for it.
+
+tree <worktree of 3fe9371>
+get.sh, mirror's v0.3.0 -> v0.1.0's signed tag object: exit 0, installed 0.1.0
+  ok    git version 2.43.0 | ok    release v0.3.0 | ok    v0.3.0 is signed by a Patuvra release key
+get.sh, mirror without v0.2.0 (this get.sh is from v0.2.0): exit 0, installed 0.1.0
+  ok    git version 2.43.0 | ok    release v0.1.0 | ok    v0.1.0 is signed by a Patuvra release key
+upgrade from 0.2.0, origin's v0.9.0 -> v0.1.0's signed tag object: exit 0, installed 0.1.0
+  ok    v0.9.0 is signed by a release key this server trusts | warn  v0.9.0 does not contain the commit checked out now (1 commit(s) would go away) | upgrade to 0.1.0  (v0.9.0, commit de7fcac7df0a, 0 commit(s) newer)
+
+tree <fixed tree>
+get.sh, mirror's v0.3.0 -> v0.1.0's signed tag object: exit 1, installed None
+  ok    git version 2.43.0 | ok    release v0.3.0 | get.sh: v0.3.0 points at the signed tag of v0.1.0, not its own: refusing it (nothing was installed)
+get.sh, mirror without v0.2.0 (this get.sh is from v0.2.0): exit 1, installed None
+  ok    git version 2.43.0 | ok    release v0.1.0 | ok    v0.1.0 is signed by a Patuvra release key | get.sh: v0.1.0 is older than v0.2.0, the release this get.sh comes from: refusing it (nothing was installed).
+upgrade from 0.2.0, origin's v0.9.0 -> v0.1.0's signed tag object: exit 1, installed 0.2.0
+  upgrade: v0.9.0 points at the signed tag of v0.1.0, not its own: refusing it (nothing was changed)
+
+--- the probe (tools: tests/unit/test_release_rollback.py fixtures)
+"""R11-16 probe: get.sh and install.sh --upgrade of TREE against a mirror that moved a newer tag name onto an older
+signed tag object, and one that removed the newest tag. Uses tests/unit/test_release_rollback.py's fixtures from
+the fixed tree, pointed at TREE's get.sh and host/upgrade.sh. Usage: probe.py FIXED_TREE TREE"""
+import io, sys, unittest
+from pathlib import Path
+fixed, tree = Path(sys.argv[1]), Path(sys.argv[2])
+sys.path.insert(0, str(fixed / "tests" / "unit"))
+import test_upgrade, test_release_rollback as t
+t.ROOT = test_upgrade.ROOT = tree
+print(f"tree {tree}")
+
+class G(t.GetSh):
+    def runTest(self): pass
+g = G(); g.setUp()
+old = g.in_mirror("rev-parse", "refs/tags/v0.1.0")
+g.in_mirror("update-ref", "refs/tags/v0.3.0", old)
+r, got = g.getsh()
+print(f"get.sh, mirror's v0.3.0 -> v0.1.0's signed tag object: exit {r.returncode}, installed {got}")
+print("  " + " | ".join(l.strip() for l in (r.stdout + r.stderr).splitlines() if l.strip().startswith(("ok", "get.sh", "warn"))))
+g.tearDown()
+g = G(); g.setUp()
+g.in_mirror("tag", "-d", "v0.2.0")
+r, got = g.getsh()
+print(f"get.sh, mirror without v0.2.0 (this get.sh is from v0.2.0): exit {r.returncode}, installed {got}")
+print("  " + " | ".join(l.strip() for l in (r.stdout + r.stderr).splitlines() if l.strip().startswith(("ok", "get.sh", "warn"))))
+g.tearDown()
+
+class U(t.Upgrade):
+    def runTest(self): pass
+u = U(); u.setUp(); u.on_020()
+m = u.mirror()
+import subprocess
+old = subprocess.run(["git", "-C", str(m), "rev-parse", "refs/tags/v0.1.0"], capture_output=True, text=True).stdout.strip()
+subprocess.run(["git", "-C", str(m), "update-ref", "refs/tags/v0.9.0", old], check=True)
+r = u.upgrade()
+print(f"upgrade from 0.2.0, origin's v0.9.0 -> v0.1.0's signed tag object: exit {r.returncode}, installed {u.installed()}")
+print("  " + " | ".join(l.strip() for l in (r.stdout + r.stderr).splitlines() if l.strip().startswith(("ok", "upgrade:", "warn", "upgrade to"))))
+u.tearDown()

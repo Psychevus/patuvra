@@ -31,7 +31,8 @@ for _ in $(seq 1 150); do
   now=$(jq -r .release /var/lib/paas/apps/other/production/active.json)
   [[ $now != "$before" ]] && { applied=true; break; }; sleep 1
 done
-report reconcile-timer-applies-commit "$applied" "new release live $(( ($(ms) - t0) / 1000 )) s after the push (timer period 60 s)"
+why=""; [[ $applied == true ]] || why="; still $before; the timer's last word: $(journalctl -u paas-reconcile.service --since "@$((t0/1000))" -o cat --no-pager 2>/dev/null | grep -viE '^(Starting|Started|Finished|Deactivated|Consumed)' | tail -2 | tr '\n"' ' ' | cut -c1-300)"
+report reconcile-timer-applies-commit "$applied" "new release live $(( ($(ms) - t0) / 1000 )) s after the push (timer period 60 s)$why"
 
 # 3. an interrupted deploy (pctl killed mid-switch) is recovered by the next timer run
 git pull -q; sed -i 's/^memory = "136m"/memory = "144m"/' apps/other/paas.toml; git commit -qam "other: 144m (crash test)" && git push -q
@@ -49,11 +50,22 @@ for _ in $(seq 1 150); do
 done
 report interrupted-deploy-recovered-by-timer "$recovered" "journal after kill: $journal; consistent again in $(( ($(ms) - t0) / 1000 )) s; serving $(code other.poc.test /healthz)"
 
-# 4. manual operations while timers fire: they serialise on the lock, nothing errors
-errs=0
-for i in 1 2 3; do pctl rollback hello production >/dev/null 2>&1 || errs=$((errs+1)); sleep 7; pctl reconcile >/dev/null 2>&1 || errs=$((errs+1)); done
-f=$(systemctl list-units --failed --no-legend --plain | grep -c paas || true)
-report manual-ops-during-timers "$([[ $errs == 0 && $f == 0 ]] && echo true || echo false)" "manual errors=$errs, failed units=$f"
+# 4. manual operations while timers fire: they serialise on the lock, nothing errors. A unit counts when it failed
+# during these operations: one the earlier suites on this VM left failed is named, not counted
+failed_paas() { systemctl list-units --failed --no-legend --plain 'paas-*' | awk '{print $1}' | sort; }
+before_failed=$(failed_paas | tr '\n' ' ')
+t_ops=$(date +%s)
+errs=0; said=""
+op() { local out; out=$("$@" 2>&1) || { errs=$((errs+1)); [[ -n $said ]] || said="$* -> $(tail -1 <<<"$out" | tr '\n"' ' ' | cut -c1-200)"; }; }
+for i in 1 2 3; do op pctl rollback hello production; sleep 7; op pctl reconcile; done
+new_failed=""
+for u in $(failed_paas); do
+  since=$(systemctl show -p InactiveEnterTimestampMonotonic --value "$u" 2>/dev/null)
+  entered=$(( $(date +%s) - ( $(cut -d. -f1 /proc/uptime) - ${since:-0} / 1000000 ) ))
+  [[ " $before_failed " != *" $u "* || $entered -ge $t_ops ]] && new_failed+="$u "
+done
+f=$(wc -w <<<"$new_failed")
+report manual-ops-during-timers "$([[ $errs == 0 && $f == 0 ]] && echo true || echo false)" "manual errors=$errs${said:+ (first: $said)}, units failed meanwhile=$f ${new_failed:+($new_failed)}${before_failed:+; failed before: $before_failed}"
 
 echo "{\"summary\":\"$([[ $fails == 0 ]] && echo ALL PASSED || echo "$fails FAILED")\"}"
 exit $((fails > 0))

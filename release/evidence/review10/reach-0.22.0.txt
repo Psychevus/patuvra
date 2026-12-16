@@ -1,0 +1,38 @@
+# PAAS_REACH_TREE=<0.22.0 tree, 7b8d70a git archive> python3 -m unittest -v tests.unit.test_arch_reach, 2026-12-15T02:11:29Z
+test_no_broker_function_reaches_the_engine (tests.unit.test_arch_reach.Reach.test_no_broker_function_reaches_the_engine) ... FAIL
+test_the_engine_exists_where_it_is_looked_for (tests.unit.test_arch_reach.Reach.test_the_engine_exists_where_it_is_looked_for) ... ok
+test_the_three_routes_that_used_to_deploy_stay_small (tests.unit.test_arch_reach.Reach.test_the_three_routes_that_used_to_deploy_stay_small) ... FAIL
+----------------------------------------------------------------------
+AssertionError: Lists differ: ['pctl.deploy', 'pctl.rollback', 'pctl.tea[154 chars]val'] != []
+First list contains 10 additional elements.
+First extra element 0:
+- ['pctl.deploy',
+-  'pctl.rollback',
+-  'pctl.teardown',
+-  'pctl.stage_release',
+-  'pctl.confirm_action',
+-  'canary.advance',
+-  'canary.abort',
+-  'jobs.step_mark',
+-  'jobs.run_release_step',
+-  'jobs.settle_before_removal']
+----------------------------------------------------------------------
+AssertionError: 3061 not less than 400 : /api/rollback
+----------------------------------------------------------------------
+Ran 3 tests in 1.126s
+FAILED (failures=2)
+rc=1
+
+# python3 -I tools/arch/reach.py --tree <0.22.0> / --tree <this tree>, the three routes
+0.22.0  /api/rollback                        219 functions   3061 lines  deploy  teardown
+0.22.0  /api/canary                          136 functions   1890 lines  teardown
+0.22.0  /api/actions/confirm                 221 functions   3078 lines  deploy  teardown
+0.22.0  together                             237 functions   3351 lines (of 1926 functions, 33335 lines in pctl/)
+now     /api/rollback                         11 functions    129 lines
+now     /api/canary                           20 functions    180 lines
+now     /api/actions/confirm                  17 functions    168 lines
+now     together                              23 functions    204 lines (of 1953 functions, 33688 lines in pctl/)
+
+# every POST route together
+0.22.0  together                             697 functions  11642 lines (of 1926 functions, 33335 lines in pctl/)
+now     together                             594 functions   9910 lines (of 1953 functions, 33688 lines in pctl/)

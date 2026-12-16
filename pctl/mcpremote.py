@@ -35,6 +35,7 @@ import ssl
 import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 HOST_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 MODERN = ("2026-07-28",)
@@ -64,14 +65,15 @@ class McpError(Exception):
 
 # ------------------------------------------------------------------------------------------------ state
 def _dir(ctx) -> Path:
+    import safefs
     d = ctx.state / "mcp"
-    d.mkdir(parents=True, exist_ok=True, mode=0o700)
+    d.mkdir(parents=True, exist_ok=True, mode=safefs.shared_mode(d, 0o700, True, acl_of=ctx.state, default=True))
     return d
 
 
 def conf(ctx) -> dict:
     with contextlib.suppress(OSError, ValueError):
-        c = json.loads((_dir(ctx) / "remote.json").read_text())
+        c = safefs.load_json((_dir(ctx) / "remote.json"))
         if isinstance(c, dict):
             return c
     return {"enabled": False}

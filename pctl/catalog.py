@@ -107,7 +107,7 @@ def check_entry(eid: str, e: dict) -> dict:
 
 def entries(path: Path | None = None) -> dict[str, dict]:
     try:
-        raw = tomllib.loads((path or CATALOG).read_text())
+        raw = tomllib.loads(safefs.read_text(path or CATALOG))
     except (OSError, tomllib.TOMLDecodeError) as ex:
         raise CatalogError(f"the catalog cannot be read: {ex}") from ex
     return {eid: check_entry(eid, e) for eid, e in raw.items()}
@@ -132,6 +132,18 @@ def present(e: dict, registry=None) -> bool:
     return False
 
 
+def here(ctx, e: dict, registry=None) -> bool:
+    """Whether the entry's image is on this server, for Bridge. Root asks the registry itself (present). The broker's own
+    user cannot: the registry answers root and the intake only (R3-3, pctl/regfence.py), so up to 0.23's release gate
+    Bridge listed every fetched app as "not fetched" on an installed server (release gate 0.23.0 r2, R11-25). There it
+    reads root's record of its verified fetch: "ready" with the entry's pinned digest. The record is only what Bridge
+    shows: a launch is checked by root (onboarding, rootcall), against the registry."""
+    if registry is None and os.environ.get("PAAS_SANDBOXED") == "1":
+        rec = record(ctx, e["id"])
+        return rec.get("state") == "ready" and rec.get("digest") == e["digest"]
+    return present(e, registry)
+
+
 # ------------------------------------------------------------------------------------------ status
 def state_dir(ctx) -> Path:
     d = ctx.state / "catalog"
@@ -141,7 +153,7 @@ def state_dir(ctx) -> Path:
 
 def record(ctx, eid: str) -> dict:
     with contextlib.suppress(OSError, ValueError):
-        return json.loads((state_dir(ctx) / f"{eid}.json").read_text())
+        return safefs.load_json((state_dir(ctx) / f"{eid}.json"))
     return {}
 
 
@@ -151,12 +163,11 @@ def _save(ctx, eid: str, rec: dict) -> None:
 
 def status(ctx, registry=None, path: Path | None = None) -> dict:
     """Every entry with whether its image is in this server's registry (the manifest itself, not a record)."""
-    reg = registry or _registry()
     out = []
     for eid, e in entries(path).items():
         rec = record(ctx, eid)
-        here = present(e, reg)
-        state = "ready" if here else rec.get("state") if rec.get("state") in ("fetching", "failed") else "not fetched"
+        is_here = here(ctx, e, registry)
+        state = "ready" if is_here else rec.get("state") if rec.get("state") in ("fetching", "failed") else "not fetched"
         if state == "fetching" and time.time() - float(rec.get("t", 0)) > 3600:
             state = "failed"                                  # a fetch that died without saying so
         out.append({"id": eid, "title": e["title"], "about": e["about"], "license": e["license"], "homepage": e["homepage"],
@@ -164,7 +175,7 @@ def status(ctx, registry=None, path: Path | None = None) -> dict:
                     "memory": e["memory"], "first_step": e["first_step"], "state": state,
                     "progress": rec.get("progress") if state == "fetching" else None,
                     "error": rec.get("error") if state == "failed" else None,
-                    "size": rec.get("size"), "image": local_image(e) if here else None})
+                    "size": rec.get("size"), "image": local_image(e) if is_here else None})
     return {"schema": "paas.catalog/v1", "apps": out}
 
 
@@ -246,7 +257,7 @@ def fetch(ctx, eid: str, registry=None, opener=None, path: Path | None = None) -
                     if n != b["size"] or "sha256:" + h.hexdigest() != b["digest"]:
                         raise CatalogError(f"blob {b['digest'][:19]} does not match its digest: refusing")
                     if i == 0:                                # the config: this host runs linux/amd64 only
-                        c = json.loads(f.read_bytes())
+                        c = safefs.load_json(f)
                         if (c.get("os"), c.get("architecture")) != ("linux", "amd64"):
                             raise CatalogError(f"image is {c.get('os')}/{c.get('architecture')}, not linux/amd64")
                     reg.push_blob(target, b["digest"], f)

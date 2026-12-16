@@ -1,0 +1,67 @@
+tests/unit/test_broker_view.py run on 50de180 (A-BROKER-UID step 2, R11-7).
+The test file and this tree's tools/arch/reach.py copied into a checkout of 50de180; run there with
+python3 -m unittest tests.unit.test_broker_view. Generated 2026-12-15T18:43:28Z in the development sandbox.
+What fails: the unit shows the broker the real /etc/paas/keys and hides none of the host's secrets listed in
+HIDDEN; the code has no public-half reads (key_present, vault.signer in the broker, record_sshd).
+
+.FFF.EEF
+======================================================================
+ERROR: test_the_broker_reads_a_keys_presence_from_its_public_half (tests.unit.test_broker_view.WithoutThePrivateKeys.test_the_broker_reads_a_keys_presence_from_its_public_half)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_broker_view.py", line 192, in test_the_broker_reads_a_keys_presence_from_its_public_half
+    self.assertTrue(pctl.key_present(key))
+                    ^^^^^^^^^^^^^^^^
+  File "<tree>/pctl/pctl.py", line 6603, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'key_present'
+
+======================================================================
+ERROR: test_the_ssh_posture_comes_from_roots_reading_in_the_broker (tests.unit.test_broker_view.WithoutThePrivateKeys.test_the_ssh_posture_comes_from_roots_reading_in_the_broker)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_broker_view.py", line 217, in test_the_ssh_posture_comes_from_roots_reading_in_the_broker
+    self.assertTrue(cp.record_sshd(self.d, lambda p, d: (written.update({p: d}), Path(p).write_text(d)),
+                    ^^^^^^^^^^^^^^
+AttributeError: module 'cryptoposture' has no attribute 'record_sshd'
+
+======================================================================
+FAIL: test_the_list_names_nothing_the_code_does_not_use (tests.unit.test_broker_view.TheCode.test_the_list_names_nothing_the_code_does_not_use)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_broker_view.py", line 174, in test_the_list_names_nothing_the_code_does_not_use
+    self.assertTrue("pctl.key_present" in self.got, f"{n}: no pctl.key_present the broker runs")
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: False is not true : state-signing.pub: no pctl.key_present the broker runs
+
+======================================================================
+FAIL: test_the_hosts_own_secrets_are_hidden (tests.unit.test_broker_view.TheUnit.test_the_hosts_own_secrets_are_hidden)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_broker_view.py", line 124, in test_the_hosts_own_secrets_are_hidden
+    self.assertIn(p, hidden, f"{p}: {why}")
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '/etc/shadow' not found in {'/var/lib/containerd', '/etc/paas/backup.env', '/etc/paas/keys/vault_sign', '/run/containerd', '/var/lib/paas-upgrades', '/etc/paas/keys/host.agekey', '/etc/paas/keys/state-signing', '/run/dbus/system_bus_socket', '/var/lib/systemd/coredump', '/run/docker', '/etc/paas/keys/restic.pass', '/run/systemd/private'} : /etc/shadow: the accounts' password hashes: an offline guess at a password SSH accepts
+
+======================================================================
+FAIL: test_the_keys_directory_is_an_empty_one_with_a_list_bound_into_it (tests.unit.test_broker_view.TheUnit.test_the_keys_directory_is_an_empty_one_with_a_list_bound_into_it)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_broker_view.py", line 113, in test_the_keys_directory_is_an_empty_one_with_a_list_bound_into_it
+    self.assertIn(KEYS, paths(tfs), "the broker sees the real /etc/paas/keys")
+    ~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '/etc/paas/keys' not found in set() : the broker sees the real /etc/paas/keys
+
+======================================================================
+FAIL: test_the_vault_signer_shows_from_its_public_half_in_the_broker (tests.unit.test_broker_view.WithoutThePrivateKeys.test_the_vault_signer_shows_from_its_public_half_in_the_broker)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_broker_view.py", line 206, in test_the_vault_signer_shows_from_its_public_half_in_the_broker
+    self.assertTrue(s and s["fingerprint"].startswith("SHA256:"))
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: None is not true
+
+----------------------------------------------------------------------
+Ran 8 tests in 2.744s
+
+FAILED (failures=4, errors=2)

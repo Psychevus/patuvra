@@ -1,0 +1,15 @@
+tests/unit/test_root_reads.py on the fixed tree (R11-12), as root, from tests/unit. Generated 2026-12-15T20:30:32Z in the development
+sandbox. Every link below a registered tree is refused on read; outside the trees a link is read as before.
+
+test_outside_the_trees_a_link_is_read_as_before (test_root_reads.Planted.test_outside_the_trees_a_link_is_read_as_before) ... ok
+test_read_json_refuses_a_link_above_the_file (test_root_reads.Planted.test_read_json_refuses_a_link_above_the_file) ... {"ts": "2026-12-15T20:30:31Z", "level": "warn", "msg": "unreadable state file ignored", "path": "/tmp/paas-r1112-sa07nlj2/state/apps/config.json", "error": "Unreadable"}
+ok
+test_read_json_refuses_a_link_at_the_file (test_root_reads.Planted.test_read_json_refuses_a_link_at_the_file) ... {"ts": "2026-12-15T20:30:31Z", "level": "warn", "msg": "unreadable state file ignored", "path": "/tmp/paas-r1112-lx9g04uh/state/active.json", "error": "Unreadable"}
+ok
+test_read_text_refuses_a_link (test_root_reads.Planted.test_read_text_refuses_a_link) ... ok
+test_the_autodeploy_timer_does_not_copy_a_linked_file_into_the_state_tree (test_root_reads.Planted.test_the_autodeploy_timer_does_not_copy_a_linked_file_into_the_state_tree) ... ok
+
+----------------------------------------------------------------------
+Ran 5 tests in 0.018s
+
+OK

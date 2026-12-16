@@ -31,6 +31,7 @@ import re
 import time
 import zlib
 from pathlib import Path
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 DAY = 86400.0
 SEV = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -108,7 +109,7 @@ def read_dpkg(since: float, paths=("/var/log/dpkg.log.1", "/var/log/dpkg.log")) 
                 with gzip.open(p, "rt", errors="replace") as fh:
                     lines += fh.read().splitlines()
             else:
-                lines += Path(p).read_text(errors="replace").splitlines()
+                lines += safefs.read_text(Path(p), errors="replace").splitlines()
         except (OSError, EOFError, zlib.error, UnicodeError):   # missing, truncated or corrupt rotation
             continue
     return parse_dpkg(lines, since)
@@ -745,10 +746,10 @@ def collect(p, ctx) -> dict:
     now = time.time()
     f: dict = {"now": now}
     with contextlib.suppress(Exception):
-        up = float(Path("/proc/uptime").read_text().split()[0])
+        up = float(safefs.read_text(Path("/proc/uptime")).split()[0])
         f["boot"] = {"booted_at": now - up, "kernel": os.uname().release,
                      "reboot_required": os.path.exists("/run/reboot-required"),
-                     "reboot_pkgs": Path("/run/reboot-required.pkgs").read_text().split()
+                     "reboot_pkgs": safefs.read_text(Path("/run/reboot-required.pkgs")).split()
                      if os.path.exists("/run/reboot-required.pkgs") else []}
         bpf = p.read_json(ctx.state / "boot.json", None)
         if bpf:
@@ -870,7 +871,7 @@ def cached(p, ctx, max_age: float = 900) -> dict:
     """What the broker serves: the briefing a privileged run wrote, or a note that it is pending."""
     path = ctx.run / "cache" / "situation.json"
     with __import__("contextlib").suppress(OSError, ValueError):
-        d = json.loads(path.read_text())
+        d = safefs.load_json(path)
         a = max(0.0, time.time() - path.stat().st_mtime)      # never negative after a clock step
         if a <= max_age:
             return {**d, "age_s": round(a)}

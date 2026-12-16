@@ -1,0 +1,15 @@
+# R11-41: tests/unit/test_intake.py TestHttp (the intake's HTTP handler on a unix socket, the client's own socket); 2026-12-16T07:53:28Z
+# round 4 of the 0.23.0 gate: install-ubuntu step 83 (unit suite on the installed host) failed test_http_flow with BrokenPipeError: the PUT of b'zz' at the wrong offset was refused before its body was read (a race: on 13415b9 here it passed 30 of 30 runs; the new tests make it certain by sending the body after a pause)
+## pctl/intake.py of 13415b9 (round-4 tree), new tests
+test_a_part_at_the_wrong_offset_is_answered_with_where_to_carry_on (test_intake.TestHttp.test_a_part_at_the_wrong_offset_is_answered_with_where_to_carry_on) ... FAIL
+test_a_refused_request_reads_its_small_body_first (test_intake.TestHttp.test_a_refused_request_reads_its_small_body_first) ... ok
+test_an_upload_carries_on_after_a_dropped_connection (test_intake.TestHttp.test_an_upload_carries_on_after_a_dropped_connection) ... ----------------------------------------
+BrokenPipeError: [Errno 32] Broken pipe
+test_http_flow (test_intake.TestHttp.test_http_flow) ... ok
+AssertionError: BrokenPipeError(32, 'Broken pipe') != 409
+AssertionError: BrokenPipeError(32, 'Broken pipe') is not an instance of <class 'tuple'> : the client met BrokenPipeError(32, 'Broken pipe') instead of an answer
+Ran 4 tests in 2.545s
+FAILED (failures=2)
+## fixed
+Ran 35 tests in 2.596s
+OK

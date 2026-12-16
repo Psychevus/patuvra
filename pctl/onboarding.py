@@ -26,6 +26,7 @@ from product import PRODUCT
 P = PRODUCT["name"]
 from pathlib import Path
 from words import plural
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 SKIP_DIRS = {".git", "node_modules", ".next", "dist", "build", "out", "vendor", "venv", ".venv", "__pycache__",
              "coverage", ".turbo", ".vercel", "target", ".cache", "public", "static"}
@@ -234,7 +235,7 @@ def server_builds(ctx) -> dict:
     import builder
     total = 0
     with contextlib.suppress(OSError, ValueError):
-        total = next(int(l.split()[1]) // 1024 for l in Path("/proc/meminfo").read_text().splitlines() if l.startswith("MemTotal:"))
+        total = next(int(l.split()[1]) // 1024 for l in safefs.read_text(Path("/proc/meminfo")).splitlines() if l.startswith("MemTotal:"))
     try:
         mode = builder.isolation(ctx)
     except builder.BuildError as e:
@@ -273,7 +274,7 @@ def _read(path: Path, limit: int = MAX_BYTES) -> str:
     try:
         if path.is_symlink() or not path.is_file() or path.stat().st_size > limit:
             return ""
-        return path.read_text(errors="replace")
+        return safefs.read_text(path, errors="replace")
     except OSError:
         return ""
 
@@ -589,7 +590,7 @@ def db_portability(root: Path, limit_files: int = 4000, limit_bytes: int = 30 <<
             continue
         seen += 1
         try:
-            text = f.read_text(errors="replace")[:500_000]
+            text = safefs.read_text(f, errors="replace")[:500_000]
         except OSError:
             continue
         bytes_read += len(text)
@@ -646,7 +647,7 @@ def platform_contract(root: Path, limit_files: int = 4000, limit_bytes: int = 30
             continue
         seen += 1
         try:
-            text = f.read_text(errors="replace")[:500_000]
+            text = safefs.read_text(f, errors="replace")[:500_000]
         except OSError:
             continue
         bytes_read += len(text)

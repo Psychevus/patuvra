@@ -17,6 +17,7 @@ import tomllib
 from pathlib import Path
 
 from product import PRODUCT
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 EDITABLE = ("memory", "cpus", "hosts", "private", "variables")
 MAX_HOSTS = 20
@@ -210,7 +211,7 @@ def write_mode(pctl, ctx) -> str:
 def _file(pctl, ctx, app: str) -> tuple[Path, str]:
     pctl.load_paas(ctx.repo, app)                      # name, symlinks, plaintext env files: as a deploy checks them
     f = ctx.repo / "apps" / app / "paas.toml"
-    return f, f.read_text()
+    return f, safefs.read_text(f)
 
 
 def _sha(text: str) -> str:
@@ -338,7 +339,7 @@ def commit_and_reconcile(pctl, ctx, files: dict, base: tuple[str, str | None], m
         if base[1] is None:
             if bf.exists() or bf.is_symlink():
                 raise SettingsError(f"the state repository already has {base[0]}: review the change again")
-        elif not bf.is_file() or bf.is_symlink() or _sha(bf.read_text()) != base[1]:
+        elif not bf.is_file() or bf.is_symlink() or _sha(safefs.read_text(bf)) != base[1]:
             raise SettingsError(f"the state repository has a newer {base[0]} than this server has applied: wait for "
                                 "the next reconcile, then review the change again")
         for rel, content in files.items():

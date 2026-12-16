@@ -28,6 +28,7 @@ import struct
 import subprocess
 import time
 from words import plural
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 FAMILIES = {"4": socket.AF_INET, "6": socket.AF_INET6}
 PROBE_HOST = "www.cloudflare.com"       # anycast, dual-stack, answers HTTPS everywhere
@@ -269,7 +270,7 @@ def _in_prefix(addr: str, cidr: str) -> bool:
 
 def _read(path: str) -> str:
     try:
-        with open(path) as f:
+        with safefs.ropen(path) as f:
             return f.read()
     except OSError:
         return ""
@@ -332,7 +333,7 @@ DEPENDENCIES = {   # what a typical installation talks to, and why
 def os_mirror(os_release: str = "/etc/os-release") -> str:
     """Where this system's updates come from: Debian's mirror network on Debian, Ubuntu's archive otherwise."""
     with contextlib.suppress(OSError):
-        ids = {k: v.strip('"') for k, _, v in (ln.partition("=") for ln in open(os_release).read().splitlines())}
+        ids = {k: v.strip('"') for k, _, v in (ln.partition("=") for ln in safefs.ropen(os_release).read().splitlines())}
         if ids.get("ID") == "debian":
             return "deb.debian.org"
     return "archive.ubuntu.com"

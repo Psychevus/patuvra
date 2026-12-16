@@ -1,0 +1,64 @@
+test_record_parse_cost.py run on 80a9321 (the tree before R11-13's fix), each planted case in a child limited to
+1 GiB of address space: verdict per test (and per subtest that failed), then each failure's assertion or exception
+(cut at 300 characters). In the EveryReader matrix only safefs.load_json (which 80a9321 does not have) and the audit
+export's event file reader (a line nested 10,000 deep: RecursionError) fail: the older readers already refused FIFOs,
+sparse 1 GiB files, deep nesting and device links (B-EXHAUST, earlier work).
+
+test_a_deep_journal_message_is_skipped (test_record_parse_cost.AuditJournal.test_a_deep_journal_message_is_skipped) ... ERROR
+test_loads_refuses_depth_as_a_value_error (test_record_parse_cost.AuditJournal.test_loads_refuses_depth_as_a_value_error) ... ERROR
+test_each_reader_each_plant (test_record_parse_cost.EveryReader.test_each_reader_each_plant) ... (subtests or log lines below)
+  test_each_reader_each_plant (test_record_parse_cost.EveryReader.test_each_reader_each_plant) (reader='load_json', plant='fifo') ... FAIL
+  test_each_reader_each_plant (test_record_parse_cost.EveryReader.test_each_reader_each_plant) (reader='load_json', plant='1 GiB') ... FAIL
+  test_each_reader_each_plant (test_record_parse_cost.EveryReader.test_each_reader_each_plant) (reader='load_json', plant='nested') ... FAIL
+  test_each_reader_each_plant (test_record_parse_cost.EveryReader.test_each_reader_each_plant) (reader='audit file events', plant='nested') ... FAIL
+  test_each_reader_each_plant (test_record_parse_cost.EveryReader.test_each_reader_each_plant) (reader='load_json', plant='device') ... FAIL
+test_every_json_file_root_parses_goes_through_a_budget (test_record_parse_cost.NoUnbudgetedParse.test_every_json_file_root_parses_goes_through_a_budget) ... FAIL
+test_a_planted_history_costs_its_newest_records_not_the_file (test_record_parse_cost.PlantedRecords.test_a_planted_history_costs_its_newest_records_not_the_file) ... FAIL
+test_a_planted_json_array_is_not_parsed (test_record_parse_cost.PlantedRecords.test_a_planted_json_array_is_not_parsed) ... FAIL
+test_a_services_backup_record_is_found_from_the_end (test_record_parse_cost.PlantedRecords.test_a_services_backup_record_is_found_from_the_end) ... ok
+test_a_strict_reader_refuses_a_history_root_never_wrote (test_record_parse_cost.PlantedRecords.test_a_strict_reader_refuses_a_history_root_never_wrote) ... FAIL
+test_rotation_reads_only_what_it_keeps (test_record_parse_cost.PlantedRecords.test_rotation_reads_only_what_it_keeps) ... ok
+test_the_audit_export_reads_the_files_end (test_record_parse_cost.PlantedRecords.test_the_audit_export_reads_the_files_end) ... FAIL
+test_the_ledger_planted_with_lines_is_unreadable_not_parsed (test_record_parse_cost.PlantedRecords.test_the_ledger_planted_with_lines_is_unreadable_not_parsed) ... FAIL
+test_the_newest_events_cost_what_they_are (test_record_parse_cost.PlantedRecords.test_the_newest_events_cost_what_they_are) ... FAIL
+test_a_large_store_passes_its_own_budget (test_record_parse_cost.Readers.test_a_large_store_passes_its_own_budget) ... FAIL
+test_last_lines_from_the_end (test_record_parse_cost.Readers.test_last_lines_from_the_end) ... ERROR
+test_the_signals_store_names_its_budget (test_record_parse_cost.Readers.test_the_signals_store_names_its_budget) ... FAIL
+
+ERROR: test_a_deep_journal_message_is_skipped (test_record_parse_cost.AuditJournal.test_a_deep_journal_message_is_skipped)
+  RecursionError: maximum recursion depth exceeded while decoding a JSON array from a unicode string
+ERROR: test_loads_refuses_depth_as_a_value_error (test_record_parse_cost.AuditJournal.test_loads_refuses_depth_as_a_value_error)
+  AttributeError: module 'safefs' has no attribute 'loads'
+ERROR: test_last_lines_from_the_end (test_record_parse_cost.Readers.test_last_lines_from_the_end)
+  AttributeError: module 'safefs' has no attribute 'last_lines'
+FAIL: test_each_reader_each_plant (test_record_parse_cost.EveryReader.test_each_reader_each_plant) (reader='load_json', plant='fifo')
+  AssertionError: 'crash' unexpectedly found in {'crash': 'AttributeError("module \'safefs\' has no attribute \'load_json\'")'} : AttributeError("module 'safefs' has no attribute 'load_json'")
+FAIL: test_each_reader_each_plant (test_record_parse_cost.EveryReader.test_each_reader_each_plant) (reader='load_json', plant='1 GiB')
+  AssertionError: 'crash' unexpectedly found in {'crash': 'AttributeError("module \'safefs\' has no attribute \'load_json\'")'} : AttributeError("module 'safefs' has no attribute 'load_json'")
+FAIL: test_each_reader_each_plant (test_record_parse_cost.EveryReader.test_each_reader_each_plant) (reader='load_json', plant='nested')
+  AssertionError: 'crash' unexpectedly found in {'crash': 'AttributeError("module \'safefs\' has no attribute \'load_json\'")'} : AttributeError("module 'safefs' has no attribute 'load_json'")
+FAIL: test_each_reader_each_plant (test_record_parse_cost.EveryReader.test_each_reader_each_plant) (reader='audit file events', plant='nested')
+  AssertionError: 'crash' unexpectedly found in {'crash': "RecursionError('maximum recursion depth exceeded while decoding a JSON array from a unicode string')"} : RecursionError('maximum recursion depth exceeded while decoding a JSON array from a unicode string')
+FAIL: test_each_reader_each_plant (test_record_parse_cost.EveryReader.test_each_reader_each_plant) (reader='load_json', plant='device')
+  AssertionError: 'crash' unexpectedly found in {'crash': 'AttributeError("module \'safefs\' has no attribute \'load_json\'")'} : AttributeError("module 'safefs' has no attribute 'load_json'")
+FAIL: test_every_json_file_root_parses_goes_through_a_budget (test_record_parse_cost.NoUnbudgetedParse.test_every_json_file_root_parses_goes_through_a_budget)
+  AssertionError: Items in the first set but not the second: (42 direct json.loads of a read, in 24 modules)
+FAIL: test_a_planted_history_costs_its_newest_records_not_the_file (test_record_parse_cost.PlantedRecords.test_a_planted_history_costs_its_newest_records_not_the_file)
+  AssertionError: 961 not less than 150 : {'seconds': 0.9, 'error': 'MemoryError', 'added_mb': 961, 'result': None}
+FAIL: test_a_planted_json_array_is_not_parsed (test_record_parse_cost.PlantedRecords.test_a_planted_json_array_is_not_parsed)
+  AssertionError: 962 not less than 150 : {'seconds': 1.08, 'error': 'MemoryError', 'added_mb': 962, 'result': None}
+FAIL: test_a_strict_reader_refuses_a_history_root_never_wrote (test_record_parse_cost.PlantedRecords.test_a_strict_reader_refuses_a_history_root_never_wrote)
+  AssertionError: 961 not less than 150 : {'seconds': 0.91, 'error': 'MemoryError', 'added_mb': 961, 'result': None}
+FAIL: test_the_audit_export_reads_the_files_end (test_record_parse_cost.PlantedRecords.test_the_audit_export_reads_the_files_end)
+  AssertionError: 970 not less than 150 : {'seconds': 0.85, 'error': 'MemoryError', 'added_mb': 970, 'result': None}
+FAIL: test_the_ledger_planted_with_lines_is_unreadable_not_parsed (test_record_parse_cost.PlantedRecords.test_the_ledger_planted_with_lines_is_unreadable_not_parsed)
+  AssertionError: 959 not less than 150 : {'seconds': 0.89, 'error': 'MemoryError', 'added_mb': 959, 'result': None}
+FAIL: test_the_newest_events_cost_what_they_are (test_record_parse_cost.PlantedRecords.test_the_newest_events_cost_what_they_are)
+  AssertionError: 958 not less than 150 : {'seconds': 0.94, 'error': 'MemoryError', 'added_mb': 958, 'result': None}
+FAIL: test_a_large_store_passes_its_own_budget (test_record_parse_cost.Readers.test_a_large_store_passes_its_own_budget)
+  AssertionError: {'m': [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 51, 52, 53, 54, 55, 56, 57, 58, 59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 69, 70, 71,
+FAIL: test_the_signals_store_names_its_budget (test_record_parse_cost.Readers.test_the_signals_store_names_its_budget)
+  AssertionError: 'read_json(path, {}, values=8_000_000)' not found in 'def signals_store(ctx: Ctx, minutes: int) -> dict:\n    """Fold new proxy access-log lines into the per-minute histogram store (cursor-based, tmpfs)."""\n    import intel\n    path = ctx.run / "cache" / "signals.json"\n    # one f
+
+Ran 15 tests in 7.286s
+FAILED (failures=14, errors=3)

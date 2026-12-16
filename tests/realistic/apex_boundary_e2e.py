@@ -46,6 +46,7 @@ import jobs  # noqa: E402
 
 RESULTS: list[dict] = []
 MARK = "apex-host-secret-" + os.urandom(4).hex()
+HEALTH_CMD = ["wget", "-q", "-O-", "http://127.0.0.1:8080/"]
 
 
 def check(name: str, ok: bool, **detail) -> None:
@@ -167,7 +168,7 @@ def main() -> int:
     compose = {"services": {"web": {
         "image": image, "user": "10001:10001",
         "command": ["sh", "-c", "mkdir -p /tmp/www && echo ok > /tmp/www/index.html && exec httpd -f -p 8080 -h /tmp/www"],
-        "healthcheck": {"test": ["CMD", "wget", "-q", "-O-", "http://127.0.0.1:8080/"], "interval": "5s",
+        "healthcheck": {"test": ["CMD", *HEALTH_CMD], "interval": "5s",
                         "start_period": "30s", "start_interval": "1s", "retries": 3}}}}
     job = {"schedule": "@daily", "command": ["echo", "job-ran"], "timezone": "UTC", "service": "web", "timeout": 60,
            "catch_up": False}
@@ -230,10 +231,14 @@ def main() -> int:
         until = str(int(time.time()) + 1)
         ev = docker("events", "--since", since, "--until", until, "--filter", "event=exec_create",
                     "--filter", f"label=com.docker.compose.project={spec['project']}", "--format", "{{json .}}")
-        execs = [ln for ln in ev.stdout.splitlines() if ln.strip()]
+        # The fixture's own healthcheck runs as an exec every 5 s; on a slow machine one lands inside this
+        # window (gate 0.23.0 r1). Only an exec that is not that healthcheck is a teardown hook.
+        health = "exec_create: " + " ".join(HEALTH_CMD)
+        actions = [json.loads(ln).get("Action", "") for ln in ev.stdout.splitlines() if ln.strip()]
+        execs = [x for x in actions if x.strip() != health]
         left = docker("ps", "-aq", "--filter", f"label=com.docker.compose.project={spec['project']}").stdout.split()
         check("teardown-hooks", not execs and not left, execs=len(execs), left=len(left),
-              first=(json.loads(execs[0]).get("Actor", {}).get("Attributes", {}).get("execID") if execs else None))
+              healthchecks=len(actions) - len(execs), actions=execs[:3])
 
         # --- race (measured against whatever code is under test)
         if a.race:

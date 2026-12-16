@@ -26,6 +26,7 @@ import socket
 import subprocess
 import time
 from pathlib import Path
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 INCOMING = Path("/var/lib/paas-standby/incoming")
 MUNGED = "/rsyncd-munged/"
@@ -55,7 +56,7 @@ def conf_path(ctx) -> Path:
 
 def load_conf(ctx) -> dict | None:
     with contextlib.suppress(OSError, ValueError):
-        return json.loads(conf_path(ctx).read_text())
+        return safefs.load_json(conf_path(ctx))
     return None
 
 
@@ -91,7 +92,7 @@ def pair(p, ctx, host: str, port: int = 22) -> dict:
     fp = p.run(["ssh-keygen", "-lf", str(kh)]).stdout.split()[1]
     conf = {"host": host, "port": port, "paired": p.iso(), "host_key_fingerprint": fp}
     p.write_atomic(conf_path(ctx), json.dumps(conf, indent=1), mode=0o600)
-    pub = (kd / "id_ed25519.pub").read_text().strip()
+    pub = safefs.read_text(kd / "id_ed25519.pub").strip()
     ctx.event("standby.paired", host=host, port=port, fingerprint=fp)
     return {**conf, "public_key": pub,
             "on_the_standby": f"sudo pctl standby accept --primary-key '{pub}' --from <this server's public address>",
@@ -269,7 +270,7 @@ def accept(p, primary_key: str, from_addr: str, incoming: Path = INCOMING,
     os.chmod(incoming, 0o700)
     line = f'restrict,from="{src}",command="{rr} -wo {incoming}" {k.split(" ")[0]} {k.split(" ")[1]} paas-standby'
     authorized.parent.mkdir(parents=True, exist_ok=True)
-    old = authorized.read_text().splitlines() if authorized.exists() else []
+    old = safefs.read_text(authorized).splitlines() if authorized.exists() else []
     keep = [ln for ln in old if not ln.rstrip().endswith(" paas-standby")]
     p.write_atomic(authorized, "\n".join(keep + [line]) + "\n", mode=0o600)
     fp = p.run(["ssh-keygen", "-lf", "/etc/ssh/ssh_host_ed25519_key.pub"], check=False).stdout.split()
@@ -280,7 +281,7 @@ def accept(p, primary_key: str, from_addr: str, incoming: Path = INCOMING,
 # ------------------------------------------------------------------------------------------ standby: warm engines
 def heartbeat(incoming: Path = INCOMING) -> dict | None:
     with contextlib.suppress(OSError, ValueError):
-        return json.loads((incoming / "heartbeat" / "heartbeat.json").read_text())
+        return safefs.load_json(incoming / "heartbeat" / "heartbeat.json")
     return None
 
 
@@ -295,7 +296,7 @@ def observe(incoming: Path = INCOMING, now: float | None = None) -> dict | None:
     f = incoming.parent / "observed.json"
     seen = {}
     with contextlib.suppress(OSError, ValueError):
-        seen = json.loads(f.read_text())
+        seen = safefs.load_json(f)
     if seen.get("epoch") != hb.get("epoch"):
         # a heartbeat that changed since the last look arrived just now, whatever its own clock says; the very first
         # one seen here is taken at its word (nothing to compare with yet)
@@ -357,7 +358,7 @@ def shipped_services(incoming: Path = INCOMING) -> list[dict]:
             f = d / "service.json"
             if d.is_dir() and not d.name.startswith(".") and f.is_file() and not f.is_symlink():
                 with contextlib.suppress(ValueError, OSError):
-                    out.append(json.loads(f.read_text()))
+                    out.append(safefs.load_json(f))
     return out
 
 
@@ -572,7 +573,7 @@ def revoke_primary(p, authorized: Path) -> bool:
     """Remove the primary's shipping key (the paas-standby line accept() wrote)."""
     if not authorized.exists():
         return False
-    old = authorized.read_text().splitlines()
+    old = safefs.read_text(authorized).splitlines()
     keep = [ln for ln in old if not ln.rstrip().endswith(" paas-standby")]
     if keep == old:
         return False
@@ -590,7 +591,7 @@ def promotion(incoming: Path = INCOMING) -> dict | None:
     recovering engines it had already removed, bumped the generation again and kept the shipped /etc/paas as "this
     server's own"."""
     with contextlib.suppress(FileNotFoundError, ValueError):
-        j = json.loads(journal_path(incoming).read_text())
+        j = safefs.load_json(journal_path(incoming))
         if isinstance(j, dict) and j.get("status") in ("running", "data-promoted", "done"):
             return j
     if journal_path(incoming).exists():
@@ -750,6 +751,7 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
         def git():
             standalone.STATE_REPO.parent.mkdir(parents=True, exist_ok=True)
             _copy_tree(p, str(incoming / "git"), str(standalone.STATE_REPO))
+            standalone.broker_entries(ctx)            # Bridge reads it (R11-26)
         step("git", git, f"state repository in {standalone.STATE_REPO}")
     if (incoming / "volumes" / standalone.REGISTRY_NAME).is_dir():
         step("registry", lambda: standalone._start_registry(p), "local image registry started")

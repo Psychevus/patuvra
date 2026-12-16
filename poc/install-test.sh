@@ -11,6 +11,8 @@
 #   poc/install-test.sh --browser     and after that Bridge's browser journeys (tests/browser, implies --acceptance)
 #   poc/install-test.sh --destroy     only remove the VM and its directory
 #   poc/install-test.sh --faults      after the acceptance suite: the fault matrix and a reboot (implies --acceptance)
+#   poc/install-test.sh --realistic   after all of that: the realistic tests tests/realistic/manifest.json places on the
+#                                     acceptance VM (poc/realistic.sh, then run_gate.py --all poc; implies --acceptance)
 #   poc/install-test.sh --upgrade-from TREE   instead of the install test: the previous release (TREE: a directory or
 #                                     a .tar.gz of that release's files) installed and in use, upgraded to this tree
 #                                     (poc/upgrade-test-guest.sh)
@@ -33,10 +35,11 @@ IMG=ubuntu-24.04-server-cloudimg-amd64.img
 [[ $PAAS_POC_OS == debian12 ]] && IMG=debian-12-generic-amd64.qcow2
 # Reuse an already verified cloud image instead of downloading it again.
 if [[ -z ${PAAS_POC_IMAGES:-} && -f /var/lib/paas-poc/images/$IMG ]]; then export PAAS_POC_IMAGES=/var/lib/paas-poc/images; fi
-KEEP=0 REUSE=0 ACCEPT=0 DESTROY=0 BROWSER=0 FAULTS=0 FROM=""
+KEEP=0 REUSE=0 ACCEPT=0 DESTROY=0 BROWSER=0 FAULTS=0 REALISTIC=0 FROM=""
 while (($#)); do case $1 in
   --keep) KEEP=1 ;; --reuse) REUSE=1 ;; --acceptance) ACCEPT=1 ;; --destroy) DESTROY=1 ;; --browser) ACCEPT=1 BROWSER=1 ;;
   --faults) ACCEPT=1 FAULTS=1 ;;
+  --realistic) ACCEPT=1 REALISTIC=1 ;;
   --upgrade-from) [[ $# -ge 2 && -e $2 ]] || { echo "--upgrade-from needs the previous release's tree" >&2; exit 2; }; FROM=$(realpath "$2"); shift ;;
   *) echo "unknown option: $1" >&2; exit 2 ;;
 esac; shift; done
@@ -137,6 +140,15 @@ if [[ $ACCEPT == 1 ]]; then
     echo "== reboot =="
     PAAS_POC_DIR=$D "$REPO/poc/reboot-test.sh"; rc5=$?
     [[ $rc2 == 0 ]] && rc2=$rc4; [[ $rc2 == 0 ]] && rc2=$rc5
+  fi
+  if [[ $REALISTIC == 1 ]]; then
+    echo "== realistic tests on the acceptance VM =="
+    # the browser launch, the release switch under live traffic and the timers (poc/realistic.sh), then the rest;
+    # each prints its ok/FAIL line and adds its result to /var/lib/paas-test/realistic/realistic.jsonl on the VM
+    PAAS_POC_DIR=$D EVIDENCE_DIR=$D/logs/realistic "$REPO/poc/realistic.sh"; rc6=$?
+    $S 'sudo python3 -I /opt/platform/tests/realistic/run_gate.py --needs poc && sudo python3 -I /opt/platform/tests/realistic/run_gate.py --all poc'; rc7=$?
+    $S 'sudo tar -C /var/lib/paas-test -czf - realistic 2>/dev/null' > "$D/logs/realistic.tgz" 2>/dev/null || true
+    [[ $rc6 == 0 ]] && rc6=$rc7; [[ $rc2 == 0 ]] && rc2=$rc6
   fi
   set -e
   [[ $rc == 0 ]] && rc=$rc2

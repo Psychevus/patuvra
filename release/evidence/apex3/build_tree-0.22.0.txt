@@ -1,0 +1,63 @@
+tests/unit/test_build_tree_writes.py (R11-3) on 0.22.0 (tree 450cfdf): the test file copied into that tree, run as root
+python3 -m unittest tests.unit.test_build_tree_writes (Python 3.13.18, OpenSSH ssh-keygen; qemu-img, cloud-localds and curl replaced by a tool that writes its output path by name)
+5 of 6 fail. The overlay disk test passes there: the old code unlinked disk.qcow2 before qemu-img created it, so only a race reached it (not reproduced).
+
+F.FFFF
+======================================================================
+FAIL: test_the_guests_console_is_read_without_following_a_link (tests.unit.test_build_tree_writes.Console.test_the_guests_console_is_read_without_following_a_link)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_build_tree_writes.py", line 128, in test_the_guests_console_is_read_without_following_a_link
+    self.assertNotIn("$6$hash", builder.console_tail(self.P))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: '$6$hash' unexpectedly found in 'root:$6$hash:19000:0:99999:7::: | '
+
+======================================================================
+FAIL: test_a_cache_disk_is_made_without_following_a_link (tests.unit.test_build_tree_writes.Disks.test_a_cache_disk_is_made_without_following_a_link)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_build_tree_writes.py", line 102, in test_a_cache_disk_is_made_without_following_a_link
+    self.untouched()
+    ~~~~~~~~~~~~~~^^
+  File "/tmp/wt-0220/tests/unit/test_build_tree_writes.py", line 69, in untouched
+    self.assertFalse(self.absent.exists())
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false
+
+======================================================================
+FAIL: test_the_cloud_image_is_fetched_without_following_a_link (tests.unit.test_build_tree_writes.Disks.test_the_cloud_image_is_fetched_without_following_a_link)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_build_tree_writes.py", line 117, in test_the_cloud_image_is_fetched_without_following_a_link
+    self.untouched()
+    ~~~~~~~~~~~~~~^^
+  File "/tmp/wt-0220/tests/unit/test_build_tree_writes.py", line 69, in untouched
+    self.assertFalse(self.absent.exists())
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false
+
+======================================================================
+FAIL: test_the_build_keys_are_made_without_following_a_link (tests.unit.test_build_tree_writes.Keys.test_the_build_keys_are_made_without_following_a_link)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_build_tree_writes.py", line 82, in test_the_build_keys_are_made_without_following_a_link
+    self.untouched()
+    ~~~~~~~~~~~~~~^^
+  File "/tmp/wt-0220/tests/unit/test_build_tree_writes.py", line 67, in untouched
+    self.assertEqual(self.victim.read_bytes(), b"root's file\n")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: b'ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIPXa[56 chars]nt\n' != b"root's file\n"
+
+======================================================================
+FAIL: test_the_broker_cannot_write_the_build_tree (tests.unit.test_build_tree_writes.TheBrokerUnit.test_the_broker_cannot_write_the_build_tree)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "/tmp/wt-0220/tests/unit/test_build_tree_writes.py", line 135, in test_the_broker_cannot_write_the_build_tree
+    self.assertNotIn("paas-build", rw)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^
+AssertionError: 'paas-build' unexpectedly found in '/etc/paas/integrations /etc/paas/keys/tunnel /etc/paas/keys/deploy -/etc/paas/keys/users /etc/paas/services /var/lib/paas /run/paas -/run/paas-sandbox -/var/lib/paas-build'
+
+----------------------------------------------------------------------
+Ran 6 tests in 0.030s
+
+FAILED (failures=5)

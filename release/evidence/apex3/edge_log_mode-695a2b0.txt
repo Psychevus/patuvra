@@ -1,0 +1,5 @@
+{"check": "mode", "ok": false, "mode": "0o600", "owner": 110100, "writer": {"output": "file", "filename": "/var/log/edge/access.log", "roll_size_mb": 16, "roll_keep": 4, "roll_local_time": false}, "caddy": "v2.11.9", "applied": {"applied": true, "changed": 0, "unsupported": [], "left_alone": []}}
+{"check": "read", "ok": false, "acl": null, "error": "head: cannot open '/var/tmp/paas-edgelog-rwe5qeq2/logs/access.log' for reading: Permission denied"}
+{"check": "write", "ok": true, "error": "sh: 1: cannot create /var/tmp/paas-edgelog-rwe5qeq2/logs/access.log: Permission denied"}
+{"summary": "1/3 passed", "failed": ["mode", "read"]}
+exit 1

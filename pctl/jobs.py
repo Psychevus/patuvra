@@ -38,10 +38,12 @@ import os
 import re
 import secrets
 import shutil
+import stat
 import subprocess
 import sys
 import time
 from pathlib import Path
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 JOB_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}\Z")
 JOB_KEYS = {"schedule", "command", "timezone", "service", "envs", "timeout", "catch_up"}
@@ -269,7 +271,7 @@ def history(p, ctx, app: str, env: str, job: str, n: int = 20) -> list[dict]:
     out = []
     tail = getattr(p, "tail_lines", None)
     with contextlib.suppress(OSError):
-        lines = tail(f) if tail is not None else f.read_text(errors="replace").splitlines()
+        lines = tail(f) if tail is not None else safefs.read_text(f, errors="replace").splitlines()
         for line in lines[-max(1, n):]:
             with contextlib.suppress(ValueError, RecursionError):
                 rec = json.loads(line)
@@ -309,7 +311,7 @@ def _launch_unit(p, app: str, env: str, job: str, minute: int, trigger: str, tim
            "--property=After=docker.service", "--property=Requires=docker.service",
            f"--property=RuntimeMaxSec={timeout + 120}", "--property=NoNewPrivileges=yes",
            "--property=ProtectHome=yes", "--property=PrivateTmp=yes", "--property=UMask=0077",
-           "--setenv=DOCKER_CONFIG=/etc/paas/docker", "--setenv=HOME=/var/lib/paas",
+           "--setenv=DOCKER_CONFIG=/etc/paas/docker", "--setenv=HOME=/var/lib/paas-home", "--setenv=PYTHONNOUSERSITE=1",
            pctl_bin, "jobs", "exec", app, env, job, "--slot", str(minute), "--trigger", trigger]
     r = p.run(cmd, check=False, timeout=30)
     if r.returncode != 0:
@@ -441,12 +443,266 @@ def _lines(p, path: Path) -> list[str]:
     A ledger that is there but cannot be read raises LedgerUnreadable: it is never taken for an empty one."""
     f = getattr(p, "read_lines", None)
     if f is None:
-        return path.read_text().splitlines() if path.exists() else []
+        return safefs.read_text(path).splitlines() if path.exists() else []
     try:
         return f(path, strict=True)
     except OSError as e:
         raise LedgerUnreadable(f"the release-command ledger {path} cannot be read ({e.strerror or e}): nothing is run, "
                                "skipped or marked from it until it is a readable file again") from e
+
+
+# The ledger's witnesses (R9-6 residual, docs/jobs.md "Release command"). The ledger lives in the state tree, which
+# the console broker can write: a broker taken over could delete it (together with the release history) or rewrite
+# its last line, and a finished migration would read as never run, or as failed, and run again. So every transition
+# is also kept where the broker cannot change it:
+#   * the mirror: /var/lib/paas-ledger/<app>/<env>.jsonl, root's own (mode 0700, outside every ReadWritePaths of the
+#     broker), written by every process that runs outside the broker's sandbox (reconcile, autodeploy, the job runner,
+#     the watchdog, the CLI as root); kept for as long as the ledger is;
+#   * the journal: SYSLOG_IDENTIFIER=paas-ledger, sent by every writer and stored by journald with the sender's uid
+#     and unit, which the sender cannot set (docs/audit.md); kept for the journal's retention (30 days with
+#     host/files/journald-paas.conf, less if the journal is filled faster). Every local process can send to journald,
+#     so a record is a witness only when root sent it from outside the broker (R10-4): no transition is written inside
+#     the broker since Bridge's rollbacks and canary switches run as root units (rootcall.py), and step_mark refuses
+#     to write one there.
+# Before a release command is run, skipped or resolved, the ledger file is read against both:
+#   * a witness says it finished (done, resolved-done)           -> it is not run again, whatever the file says now;
+#   * the witnesses' newest record of it differs from the file's -> held for a person (the file was changed outside
+#                                                                   pctl, or a write was lost between the copies);
+#   * a witness is there but cannot be read                       -> held: missing evidence is not "never ran";
+#   * no witness has a record of it (older than the witnesses)    -> the file decides, as before.
+# A witness only ever holds or skips: it never makes a command run. What it cannot do: tell a record root wrote for a
+# real run from one root's own code wrote wrongly; keep a transition whose mirror write failed beyond the journal's
+# retention.
+FINISHED = ("done", "resolved-done")
+MIRROR_MAX = 256 * 1024 * 1024
+UNTRUSTED_SENDERS = frozenset({"paas-console-broker.service"})     # root, but the broker: never a ledger writer
+
+
+def trusted_sender(src: dict) -> bool:
+    """Is a journal record a witness? Only root's, sent from outside the broker (R10-4). journald takes the uid from
+    the kernel's credentials and the unit from the sender's cgroup; on a systemd host a record without a unit (the
+    sender was gone before journald looked) is not trusted either."""
+    if str((src or {}).get("uid")) != "0":
+        return False
+    unit = (src or {}).get("systemd_unit")
+    if unit in UNTRUSTED_SENDERS:
+        return False
+    return bool(unit) or not os.path.isdir("/run/systemd/system")
+
+
+class WitnessUnreadable(JobError):
+    """A witness is there but its record of a release command could not be read."""
+
+
+class JournalWitness:
+    def __init__(self, socket_path: str | None = None, timeout: float = 120.0):
+        import auditlog
+        self.auditlog = auditlog
+        self.socket_path = socket_path or auditlog.JOURNAL_SOCKET
+        self.timeout = timeout
+
+    def available(self) -> bool:
+        """journald runs here (its socket is under /run/systemd, which the broker cannot write)."""
+        return os.path.exists(self.socket_path)
+
+    def fields(self, scope: str, app: str, env: str, rec: dict, mirrored: bool = False) -> dict:
+        return {"PAAS_STATE": scope, "PAAS_LEDGER": f"{app}/{env}", "PAAS_RELEASE": str(rec.get("release", "")),
+                "PAAS_PHASE": str(rec.get("phase", "")), "PAAS_MIRRORED": "1" if mirrored else "0"}
+
+    def send(self, scope: str, app: str, env: str, rec: dict, mirrored: bool = False) -> bool:
+        for _ in range(2):
+            if self.auditlog.send(rec, self.socket_path, self.auditlog.LEDGER_IDENTIFIER,
+                                  self.fields(scope, app, env, rec, mirrored)):
+                return True
+        return False
+
+    def argv(self, scope: str, app: str, env: str, rid: str) -> list[str]:
+        return ["journalctl", "--no-pager", "-o", "json", "--output-fields=MESSAGE,_SYSTEMD_UNIT,_UID,_COMM",
+                f"SYSLOG_IDENTIFIER={self.auditlog.LEDGER_IDENTIFIER}", f"PAAS_STATE={scope}",
+                f"PAAS_LEDGER={app}/{env}", f"PAAS_RELEASE={rid}"]
+
+    def lines(self, argv: list[str]):
+        """journalctl's output, one line at a time (constant memory however many records were sent for a release);
+        stopped after `timeout` seconds. Raises WitnessUnreadable when journalctl fails or is stopped."""
+        import threading
+        try:
+            proc = subprocess.Popen(argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, errors="replace")
+        except OSError as e:
+            raise WitnessUnreadable(f"journalctl cannot be run ({e.strerror or e})") from e
+        timer = threading.Timer(self.timeout, proc.kill)
+        timer.start()
+        try:
+            yield from proc.stdout
+            err = proc.stderr.read()[-200:]
+            rc = proc.wait()
+        finally:
+            timer.cancel()
+            with contextlib.suppress(OSError):
+                proc.kill()
+            for pipe in (proc.stdout, proc.stderr):
+                with contextlib.suppress(OSError):
+                    pipe.close()
+            with contextlib.suppress(OSError, subprocess.SubprocessError):
+                proc.wait(timeout=5)
+        if rc != 0:
+            raise WitnessUnreadable(f"journalctl exited {rc}{' (stopped after ' + str(int(self.timeout)) + ' s)' if rc < 0 else ''}"
+                                    f"{': ' + err.strip() if err.strip() else ''}")
+
+    def records(self, scope: str, app: str, env: str, rid: str):
+        """The journal's records of one release command, oldest first, each with "source" (the sending unit, uid and
+        command as journald saw them)."""
+        for line in self.lines(self.argv(scope, app, env, rid)):
+            with contextlib.suppress(ValueError, TypeError, RecursionError):
+                j = json.loads(line)
+                rec = json.loads(j.get("MESSAGE"))
+                if isinstance(rec, dict) and rec.get("release") == rid:
+                    rec["source"] = {k.lstrip("_").lower(): j.get(k) for k in ("_SYSTEMD_UNIT", "_UID", "_COMM") if k in j}
+                    yield rec
+
+
+WITNESS = JournalWitness()
+
+
+def witness_scope(ctx) -> str:
+    """Which platform's ledger a journal record belongs to: its state directory (one per host in practice; a test's
+    or a second installation's scratch tree never meets the host's records)."""
+    import hashlib
+    return hashlib.sha256(str(Path(ctx.state).resolve()).encode()).hexdigest()[:16]
+
+
+def mirror_dir(ctx) -> Path:
+    """/var/lib/paas -> /var/lib/paas-ledger: beside the state tree, outside the broker's ReadWritePaths."""
+    conf = getattr(ctx, "p", None) or {}
+    if conf.get("ledger_dir"):
+        return Path(conf["ledger_dir"])
+    st = Path(ctx.state)
+    return st.with_name(st.name + "-ledger")
+
+
+def mirror_path(ctx, app: str, env: str) -> Path:
+    return mirror_dir(ctx) / app / f"{env}.jsonl"
+
+
+def writes_mirror() -> bool:
+    """Only processes outside the broker's sandbox write the mirror (inside it the directory is read-only)."""
+    return os.environ.get("PAAS_SANDBOXED") != "1"
+
+
+def _own_dir(d: Path) -> None:
+    d.mkdir(mode=0o700, exist_ok=True)
+    st = os.lstat(d)
+    if not stat.S_ISDIR(st.st_mode) or st.st_uid != os.geteuid() or st.st_mode & 0o077:
+        raise OSError(f"{d} is not a private directory of this user")
+
+
+def mirror_append(ctx, app: str, env: str, rec: dict) -> None:
+    path = mirror_path(ctx, app, env)
+    _own_dir(path.parent.parent)
+    _own_dir(path.parent)
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError(f"{path} is not a regular file")
+        os.write(fd, (json.dumps(rec, default=str) + "\n").encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+
+
+def mirror_records(ctx, app: str, env: str, rid: str):
+    """The mirror's records of one release command, oldest first. Raises WitnessUnreadable for a mirror that is there
+    but is not a readable regular file of root's."""
+    path = mirror_path(ctx, app, env)
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except FileNotFoundError:
+        return
+    except OSError as e:
+        raise WitnessUnreadable(f"the ledger's mirror {path} cannot be read ({e.strerror or e})") from e
+    st = os.fstat(fd)
+    if not stat.S_ISREG(st.st_mode) or st.st_size > MIRROR_MAX:
+        os.close(fd)
+        raise WitnessUnreadable(f"the ledger's mirror {path} is not a regular file under {MIRROR_MAX >> 20} MiB")
+    with os.fdopen(fd, "rb") as f:
+        for raw in f:
+            with contextlib.suppress(ValueError, RecursionError):
+                rec = json.loads(raw)
+                if isinstance(rec, dict) and rec.get("release") == rid:
+                    yield {**rec, "source": {"mirror": str(path)}}
+
+
+def witness_summary(ctx, app: str, env: str, rid: str) -> dict:
+    """{"finished": the first done/resolved-done record of either witness, "last": the newest record of either (by
+    its "at" stamp), "count", "witnesses": which were consulted}. Raises WitnessUnreadable."""
+    out = {"finished": None, "last": None, "count": 0, "witnesses": [], "ignored": []}
+    sources = [("mirror", mirror_records(ctx, app, env, rid))]
+    if WITNESS.available():
+        sources.append(("journal", WITNESS.records(witness_scope(ctx), app, env, rid)))
+    for name, recs in sources:
+        out["witnesses"].append(name)
+        for rec in recs:
+            if name == "journal" and not trusted_sender(rec.get("source")):
+                out["ignored"].append(_who(rec))          # sent by someone who may not write the ledger (R10-4)
+                continue
+            out["count"] += 1
+            if out["finished"] is None and rec.get("phase") in FINISHED:
+                out["finished"] = rec
+            if out["last"] is None or _at(rec) > _at(out["last"]):
+                out["last"] = rec
+    return out
+
+
+def _at(rec: dict) -> int:
+    with contextlib.suppress(TypeError, ValueError):
+        return int(rec.get("at") or 0)
+    return 0
+
+
+def _same(a: dict | None, b: dict | None) -> bool:
+    return bool(a and b) and all(a.get(k) == b.get(k) for k in ("phase", "ts", "run", "at"))
+
+
+def _who(rec: dict) -> str:
+    src = rec.get("source") or {}
+    if src.get("mirror"):
+        return "root's mirror of the ledger"
+    return src.get("systemd_unit") or (f"uid {src['uid']}" if src.get("uid") is not None else "an unknown sender")
+
+
+def witnessed_state(p, ctx, app: str, env: str, rid: str, settle: bool = True) -> tuple[dict | None, str | None]:
+    """(the release's newest ledger entry, why it is held or None), the file read against its witnesses.
+    When they disagree and the witnesses' newest record is a start, its container settles it as it settles a start
+    in the file: still running is held as running (nobody may rerun it or mark it done meanwhile), an exit code
+    is written to all three copies. Raises LedgerUnreadable for a ledger file that is there but cannot be read."""
+    st = step_state(p, ctx, app, env, rid)
+    try:
+        w = witness_summary(ctx, app, env, rid)
+    except WitnessUnreadable as e:
+        return st, (f"cannot be checked against its witnesses ({e}): whether it already ran cannot be told, "
+                    "so nothing is run")
+    if w["ignored"] and settle:
+        log = getattr(p, "log", None) or (lambda *a, **k: None)
+        log("warn", "release-command records in the journal from senders that may not write the ledger were ignored",
+            app=app, env=env, release=rid[:12], senders=sorted(set(w["ignored"]))[:5], count=len(w["ignored"]))
+    fin = w["finished"]
+    if fin is not None:
+        if (st or {}).get("phase") in FINISHED:
+            return st, None
+        return ({**fin, "witnessed": f"recorded as finished by {_who(fin)}; the ledger file says "
+                                     f"{(st or {}).get('phase') or 'nothing'}"}, None)
+    last = w["last"]
+    if last is None or _same(st, last):
+        return st, None
+    if settle and last.get("phase") == "started" and last.get("container"):
+        seen = settle_from_container(p, ctx, app, env, rid, {k: v for k, v in last.items() if k != "source"})
+        if seen.get("running"):
+            return seen, None                      # decided as a running start: held, and not resolvable yet
+        if seen.get("phase") != "started" or "exit" not in seen:
+            return witnessed_state(p, ctx, app, env, rid, settle=False)   # settled into all three copies
+    said = f"{st.get('phase')} on {st.get('ts')}" if st else "nothing (no entry, or no ledger file)"
+    return st, (f"is recorded differently by the ledger file ({said}) and by {_who(last)} (last: {last.get('phase')} on "
+                f"{last.get('ts')}): the file was changed outside pctl, or a write was lost; check the database, then: "
+                f"pctl release-step {app} {env} rerun|done --release {rid[:12]}")
 
 
 def step_state(p, ctx, app: str, env: str, rid: str) -> dict | None:
@@ -480,11 +736,31 @@ def newest_per_release(lines: list[str]) -> list[str]:
 
 
 def step_mark(p, ctx, app: str, env: str, rid: str, phase: str, **kv) -> None:
+    if not writes_mirror():  # inside the broker: Bridge's changes run as root units (rootcall.py), so nothing here
+        raise JobError(f"{app}/{env}: release {rid[:12]}: the ledger is not written from inside the broker "
+                       f"({phase}); its changes run as root units")
     path = ledger_path(ctx, app, env)
     rot = getattr(p, "rotate_history", None)
     if rot is not None:     # grows with every release; compacted, never cut (a dropped "done" could run again)
         rot(path, max_bytes=LEDGER_COMPACT_BYTES, keep=newest_per_release)
-    p.append_jsonl(path, {"ts": p.iso(), "release": rid, "phase": phase, **kv})
+    rec = {"ts": p.iso(), "at": time.time_ns(), "release": rid, "phase": phase, **kv}
+    red = getattr(p, "redact", None)
+    copy = json.loads(red(json.dumps(rec, default=str))) if red else json.loads(json.dumps(rec, default=str))
+    log = getattr(p, "log", None) or (lambda *a, **k: None)
+    mirrored = False
+    try:                     # the witnesses first: a crash in between then holds the step instead of losing a "done"
+        mirror_append(ctx, app, env, copy)
+        mirrored = True
+    except OSError as e:
+        if phase == "started":       # nothing has run yet: a start that root cannot witness does not happen
+            raise JobError(f"the release command's start cannot be written to the ledger's mirror "
+                           f"{mirror_path(ctx, app, env)} ({e}): it is not run") from e
+        log("warn", "release-command transition not written to the ledger's mirror: the next decision on it is "
+            "held", app=app, env=env, release=rid[:12], phase=phase, error=str(e)[:200])
+    if WITNESS.available() and not WITNESS.send(witness_scope(ctx), app, env, copy, mirrored):
+        log("warn", "release-command transition did not reach the journal", app=app, env=env, release=rid[:12],
+            phase=phase)
+    p.append_jsonl(path, rec)
 
 
 # An execution identity (0.20, Review #7 R7-5). "started" names the run and its container. The command's container is
@@ -536,14 +812,17 @@ def step_decision(p, ctx, app: str, env: str, rid: str, history: list[dict]) -> 
     A ledger, or a release history, that is there but cannot be read holds the step: missing evidence is not taken
     for "never ran" (B-EXHAUST)."""
     try:
-        st = step_state(p, ctx, app, env, rid)
+        st, held = witnessed_state(p, ctx, app, env, rid)
+        if held:
+            return "hold", held
         if (st or {}).get("phase") == "started":
             st = settle_from_container(p, ctx, app, env, rid, st)
     except LedgerUnreadable as e:
         return "hold", str(e)
     phase = (st or {}).get("phase")
-    if phase in ("done", "resolved-done"):
-        return "skip", f"it finished for this release on {st.get('ts')}; not run again"
+    if phase in FINISHED:
+        return "skip", (f"it finished for this release on {st.get('ts')}; not run again"
+                        f"{' (' + st['witnessed'] + ')' if st.get('witnessed') else ''}")
     if phase == "started" and st.get("running"):
         return "hold", (f"it started on {st.get('ts')} and is still running in {st.get('container')} although the pctl "
                         "that started it is gone: wait for it to end")
@@ -594,9 +873,18 @@ def resolve_step(p, ctx, app: str, env: str, rid: str | None, action: str, by: s
             if not cut:
                 raise JobError(f"{app}/{env}: no release command was cut off (pctl release-step {app} {env} status)")
             rid = cut[0]
-        st = step_state(p, ctx, app, env, rid)
+        st, held = witnessed_state(p, ctx, app, env, rid)
         if (st or {}).get("phase") == "started":
             st = settle_from_container(p, ctx, app, env, rid, st)
+        if st and st.get("running"):
+            raise JobError(f"{rid[:12]}: its release command is still running in {st.get('container')}: wait for it to end "
+                           "(docker logs -f " + str(st.get("container")) + ")")
+        if (st or {}).get("witnessed"):
+            raise JobError(f"{rid[:12]}: its release command finished ({st['witnessed']}): nothing to decide")
+        if held:         # the ledger file and the journal disagree: the person decides, and both get the decision
+            step_mark(p, ctx, app, env, rid, f"resolved-{action}", by=by, run=(st or {}).get("run"),
+                      witness="the ledger file and the journal disagreed")
+            return rid
         if not st or st.get("phase") not in CUT_OFF:
             raise JobError(f"{rid[:12]}: its release command is {(st or {}).get('phase', 'not recorded')}, not cut off: "
                            "nothing to decide")
@@ -696,7 +984,12 @@ def settle_before_removal(p, ctx, app: str, env: str, rid: str, c: dict) -> None
         st = step_state(p, ctx, app, env, rid)
         name = str(c.get("Name") or "").lstrip("/")
         if not st or st.get("phase") != "started" or st.get("container") != name:
-            return
+            last = None
+            with contextlib.suppress(WitnessUnreadable):
+                last = witness_summary(ctx, app, env, rid)["last"]      # the file lost it: the witnesses' start
+            if not last or last.get("phase") != "started" or last.get("container") != name:
+                return
+            st = {k: v for k, v in last.items() if k != "source"}
         state = c.get("State") or {}
         if state.get("Running"):
             step_mark(p, ctx, app, env, rid, "interrupted", settled="its release was retired while it ran",

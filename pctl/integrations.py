@@ -5,9 +5,12 @@ read-only probe per capability, and the platform features those capabilities ena
 the feature map first ("what can the platform do right now, and what is missing"), providers second.
 
 Security model (docs/integrations.md):
-* Credentials are age-encrypted to the host recipient in /etc/paas/integrations/<id>.age (root 0600)
-  and decrypted only in memory. Non-secret metadata and probe results live in
-  /var/lib/paas/integrations/. Secret values are never returned by any API, never put on a command
+* Credentials are age-encrypted in /etc/paas/integrations/<id>.age (root 0600) to the store's own recipient
+  (integrations.agekey beside host.agekey, since 0.23; earlier, the host's), and decrypted only in memory. The store has
+  its own identity because Bridge needs these credentials and must not hold the host's age identity, which decrypts
+  every app's secrets (A-BROKER-UID): the broker's unit hides host.agekey, and root re-encrypts an older store once
+  (`pctl integrations rekey`, run by bootstrap; after it the host's identity never opens anything there: the broker
+  writes this directory). Non-secret metadata and probe results live in /var/lib/paas/integrations/. Secret values are never returned by any API, never put on a command
   line (auditd records argv) and are registered with pctl.redact before any network call.
 * Probes are read-only. Anything that creates or changes an external resource (a tunnel, a DNS
   record, an Access app, a database branch) is a separate, explicitly confirmed action and needs the
@@ -40,6 +43,7 @@ import safefs  # noqa: E402 - pctl's own module (R9-5)
 UA = "paas-integrations"
 P = PRODUCT["name"]
 SECRET_DIR = Path(os.environ.get("PAAS_INTEGRATION_SECRET_DIR", "/etc/paas/integrations"))
+KEY_NAME = "integrations.agekey"          # the store's own identity, beside host.agekey (the recovery kit carries it)
 
 # ----------------------------------------------------------------------------------- registry
 # capability states: granted | missing | untested (needs a write to prove) | error | unknown
@@ -273,31 +277,132 @@ def state_dir(ctx) -> Path:
     return d
 
 
+def in_broker() -> bool:
+    """Inside the console broker's sandbox (pctl.in_broker, without importing pctl)."""
+    return os.environ.get("PAAS_SANDBOXED") == "1"
+
+
 def _host_recipient(ctx) -> str:
-    return (Path(ctx.p["age_identity"]).parent / "host.recipient").read_text().strip()
+    return safefs.read_text((Path(ctx.p["age_identity"]).parent / "host.recipient")).strip()
+
+
+def key_file(ctx) -> Path:
+    return Path(ctx.p["age_identity"]).parent / KEY_NAME
+
+
+def recipient_file(ctx) -> Path:
+    return key_file(ctx).with_name("integrations.recipient")
+
+
+def moved_file(ctx) -> Path:
+    """Written by root once the store has moved to its own identity; from then on nothing in it is opened with the
+    host's. In the keys directory, which the broker cannot write; the recovery kit carries it."""
+    return key_file(ctx).with_name("integrations.moved")
+
+
+def _recipient(ctx) -> str:
+    """The store's own recipient; the host's on a server bootstrap has not given one yet (rekey moves those)."""
+    with contextlib.suppress(OSError):
+        r = safefs.read_text(recipient_file(ctx)).strip()
+        if r.startswith("age1"):
+            return r
+    return _host_recipient(ctx)
+
+
+def identities(ctx) -> list[str]:
+    """What may decrypt the store here: its own identity; for root, until the store has moved (rekey), also the host's,
+    for a credential saved before the store had one. Never the host's in the broker, whose unit hides it. And never
+    after the move: the broker writes this directory, and root opening what it planted there with the host's identity
+    (re-encrypting it to a key the broker holds, above all) would decrypt any ciphertext of the host's for it."""
+    key = key_file(ctx)
+    own = [str(key)] if key.is_file() else []
+    if in_broker():
+        return own
+    if moved_file(ctx).exists():
+        return own
+    return own + [str(ctx.p["age_identity"])]
+
+
+def _encrypt(ctx, cfg: dict, out: Path) -> None:
+    """The ciphertext comes back on age's stdout and is written by safefs: the broker writes this directory, and up
+    to 0.23 root's `age -o <id>.tmp`, chmod and rename followed a link it left at that name (R11-2)."""
+    p = subprocess.run(["age", "-r", _recipient(ctx)], input=json.dumps(cfg).encode(), capture_output=True, timeout=30)
+    if p.returncode != 0 or not p.stdout:
+        raise RuntimeError("age encryption failed")
+    safefs.write_atomic(out, p.stdout, {SECRET_DIR}, mode=0o600)
 
 
 def save_secret(ctx, pid: str, cfg: dict) -> None:
-    SECRET_DIR.mkdir(parents=True, exist_ok=True)
-    os.chmod(SECRET_DIR, 0o700)
-    out = SECRET_DIR / f"{pid}.age"
-    tmp = out.with_suffix(".tmp")
-    p = subprocess.run(["age", "-r", _host_recipient(ctx), "-o", str(tmp)], input=json.dumps(cfg).encode(),
-                       capture_output=True, timeout=30)
+    safefs.ensure_dir(SECRET_DIR, 0o700)   # the broker's user writes it too: 0770 with its ACL
+    _encrypt(ctx, cfg, SECRET_DIR / f"{pid}.age")
+
+
+def _ciphertext(f: Path) -> bytes | None:
+    """The file's bytes, opened without following a link (the broker writes this directory), at most 1 MiB."""
+    try:
+        fd = safefs.open_file(f, os.O_RDONLY, 0, {SECRET_DIR})
+    except OSError:
+        return None
+    try:
+        data = os.read(fd, (1 << 20) + 1)
+    finally:
+        os.close(fd)
+    return data if len(data) <= 1 << 20 else None
+
+
+def _decrypt(data: bytes | None, ident: str) -> dict | None:
+    if not data:
+        return None
+    p = subprocess.run(["age", "-d", "-i", ident], input=data, capture_output=True, timeout=30)
     if p.returncode != 0:
-        raise RuntimeError("age encryption failed")
-    os.chmod(tmp, 0o600)
-    os.replace(tmp, out)
+        return None
+    try:
+        got = json.loads(p.stdout)
+    except ValueError:
+        return None
+    return got if isinstance(got, dict) else None
 
 
 def load_secret(ctx, pid: str) -> dict | None:
     f = SECRET_DIR / f"{pid}.age"
     if not f.exists():
         return None
-    p = subprocess.run(["age", "-d", "-i", ctx.p["age_identity"], str(f)], capture_output=True, timeout=30)
-    if p.returncode != 0:
-        return None
-    return json.loads(p.stdout)
+    data = _ciphertext(f)
+    for ident in identities(ctx):
+        got = _decrypt(data, ident)
+        if got is not None:
+            return got
+    return None
+
+
+def rekey(ctx) -> dict:
+    """Root (bootstrap): once, each credential the store's own identity cannot open, decrypted with the host's and
+    encrypted again to the store's recipient; then moved_file, after which the host's identity is never used here
+    again (identities). A file neither opens is left as it is."""
+    if in_broker():
+        raise RuntimeError("the store is re-encrypted by root, outside the broker")
+    out = {"rekeyed": [], "kept": [], "unreadable": []}
+    key, moved = key_file(ctx), moved_file(ctx)
+    if not key.is_file() or not recipient_file(ctx).is_file():
+        return {**out, "skipped": f"no {key} yet (bootstrap makes it)"}
+    if moved.exists():
+        return {**out, "skipped": "no credential left to move: the store has its own identity"}
+    for f in sorted(SECRET_DIR.glob("*.age")) if SECRET_DIR.is_dir() else []:
+        data = _ciphertext(f)
+        if data is None:
+            out["unreadable"].append(f.name)
+        elif _decrypt(data, str(key)) is not None:
+            out["kept"].append(f.name)
+        elif (cfg := _decrypt(data, str(ctx.p["age_identity"]))) is not None:
+            _encrypt(ctx, cfg, f)
+            out["rekeyed"].append(f.name)
+        else:
+            out["unreadable"].append(f.name)
+    tmp = moved.with_name(moved.name + ".tmp")
+    tmp.write_text(json.dumps({"moved": out["rekeyed"], "kept": out["kept"], "unreadable": out["unreadable"]}) + "\n")
+    os.chmod(tmp, 0o400)
+    os.replace(tmp, moved)
+    return out
 
 
 def fingerprint(v: str) -> str:
@@ -320,7 +425,7 @@ def _write(path: Path, data: dict) -> None:
 
 def _read(path: Path) -> dict:
     try:
-        return json.loads(path.read_text())
+        return safefs.load_json(path)
     except (OSError, ValueError):
         return {}
 

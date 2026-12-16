@@ -1,0 +1,47 @@
+Which part of the R10-6 and R10-7 fixes the model needs: tools/model/deploy_model.py of the commit that adds this file,
+without nested cut-offs (1,050 runs each), on copies of that commit's tree (pctl/ and host/, made in /tmp, not
+committed) with one part of a fix taken out each:
+
+R10-6  noA         recover() commits a healthy interrupted switch without verify_switch (0.22.0's rule)
+       noB         recover() applies the routes only while the proxy runs (0.22.0's rule)
+       noC         the watchdog does not call converge_routes
+R10-7  noBootCont  boot stops at the edge's error, before the data services and apps (0.22.0's rule)
+       noUnit      paas-boot.service has no Restart=on-failure (0.22.0's unit)
+       noRevive    the watchdog does not start a container whose secret files are missing (0.22.0's rule)
+
+$ python3 tools/model/deploy_model.py --no-nested --tree <noA>
+1050 runs, nested cut-offs: False
+VIOLATION I2: active.json names bbbb, which answers http500 (132 runs), first: strategy=rolling -> N=http500 -> cut off before effect 7 (write state/caddy/live/shop.production.rel) -> kill -> proxy up -> watchdog
+exit 1
+
+$ python3 tools/model/deploy_model.py --no-nested --tree <noB>
+1050 runs, nested cut-offs: False
+I1, I2 and I3 hold in every explored run
+exit 0
+
+$ python3 tools/model/deploy_model.py --no-nested --tree <noC>
+1050 runs, nested cut-offs: False
+I1, I2 and I3 hold in every explored run
+exit 0
+
+$ python3 tools/model/deploy_model.py --no-nested --tree <noBootCont>
+1050 runs, nested cut-offs: False
+I1, I2 and I3 hold in every explored run
+exit 0
+
+$ python3 tools/model/deploy_model.py --no-nested --tree <noUnit>
+1050 runs, nested cut-offs: False
+I1, I2 and I3 hold in every explored run
+exit 0
+
+$ python3 tools/model/deploy_model.py --no-nested --tree <noRevive>
+1050 runs, nested cut-offs: False
+I1, I2 and I3 hold in every explored run
+exit 0
+
+Reading: R10-6's re-check through the edge is what keeps I2; I1 holds with either the routes recover() writes
+whatever the proxy's state or the watchdog's convergence. R10-7's three parts back each other up: the model holds
+with any one of them taken out, and fails with all three out (the tree of 1bbda98: deploy_model-1bbda98.txt). All
+are kept, because each covers a path outside the model: the convergence heals a route write that failed, the boot's
+retry runs edge_up again (the only step that makes the proxy's directories), and the watchdog's start covers secret
+files lost while no boot runs.

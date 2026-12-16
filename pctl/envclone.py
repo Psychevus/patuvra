@@ -21,6 +21,7 @@ import tomllib
 
 import appsettings as _as
 from product import PRODUCT
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 SECRETS = ("none", "copy")
 # Values that act on real money or real people: a clone that keeps them pays, mails and posts like production does.
@@ -149,11 +150,11 @@ def _recipients(pctl, ctx) -> tuple[list[str], str]:
     out, where = [], "this server's key"
     rec = ctx.repo / "keys" / "recipients.txt"
     if rec.is_file() and not rec.is_symlink():
-        out = [ln.strip() for ln in rec.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
+        out = [ln.strip() for ln in safefs.read_text(rec).splitlines() if ln.strip() and not ln.startswith("#")]
         where = "keys/recipients.txt"
     ident = Path(ctx.p["age_identity"])
     host = next((f for f in (ident.with_suffix(".recipient"), ident.parent / "host.recipient") if f.is_file()), None)
-    host_key = host.read_text().strip() if host else \
+    host_key = safefs.read_text(host).strip() if host else \
         pctl.run(["age-keygen", "-y", str(ident)]).stdout.strip()
     if host_key and host_key not in out:
         out.append(host_key)
@@ -214,7 +215,7 @@ def propose(pctl, ctx, app: str, src: str, dst: str, hosts: list[str] | None = N
             raise CloneError(f"{src_secret} is missing in the state repository")
         if (ctx.repo / "apps" / app / f"secrets.{dst}.env.age").exists():
             raise CloneError(f"secrets.{dst}.env.age already exists in the state repository")
-        sealed = reseal(pctl, ctx, sp.read_bytes(), app, src, dst, tuple(drop or ()))
+        sealed = reseal(pctl, ctx, safefs.read_bytes(sp), app, src, dst, tuple(drop or ()))
         files[f"apps/{app}/secrets.{dst}.env.age"] = sealed["ciphertext"]
     valid = {"ok": True, "errors": []}
     src_spec = new_spec = None
