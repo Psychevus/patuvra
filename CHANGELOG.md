@@ -35,7 +35,8 @@ need `pctl backup lock-rules` again. Make a new recovery kit after the upgrade.
     `not_started` and would have run again (its container was gone); it is `interrupted`. Bridge's doctor no longer
     opens root's image record (root publishes the last collection's outcome for it); Bridge names the image
     collection timer and draws "–", not "0/min", until a stream's traffic has arrived; the hourly audit says when
-    it could not make the doctor's alerts.
+    it could not make the doctor's alerts. Two tests of R11-47 failed on GitHub's runner (no paas-broker group;
+    sudo gives pctl the runner's role) and act as root and the broker's group of their own now.
 
 * **An upgrade leaves the console broker its access, and the proxy the new version's configuration (R11-46,
   medium).** Found on the live server after its upgrade to 0.23.0: the upgrade recorded the installation after

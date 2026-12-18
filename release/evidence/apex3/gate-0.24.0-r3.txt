@@ -1,0 +1,23 @@
+# Release gate 0.24.0, round 3: candidate d27e367 (tree c22b6882e825, evidence digest 014da8a68fdd...)
+# Unit paas-release-gate-0240-r3 on the VPS, started 2026-12-18 15:25:01 UTC, finished 17:26:59 UTC, exit 0.
+# PASSED and SEALED: release/evidence/0.24.0.json (sha256 c42c76c460a2...). Logs: /root/release-gate-0.24.0-r3.log
+# and the gate's archive (copied out for reading).
+# Why a third round: round 2 (ae84d7c, sealed; gate-0.24.0-r2.txt) was followed by the public checks, whose
+# unit job failed 2 of 1,941 tests that only fail on GitHub's runner (no paas-broker group; sudo). The fix
+# changed the tree, and the evidence binds the exact tree, so the gate ran again.
+
+Suites
+  install-ubuntu      89 passed, 0 failed
+  acceptance-ubuntu   43 passed, 0 failed (T01-T43; T35, T37, T39, T40, T43 with the console)
+  faults-ubuntu       12 passed, 0 failed
+  reboot-ubuntu        1 passed
+  realistic-ubuntu    16 passed, 0 failed (browser journeys 97/97)
+  install-debian      89 passed, 0 failed
+  acceptance-debian   43 passed, 0 failed
+  upgrade 0.23.0 -> 0.24.0   9 of 9
+
+Memory (median MB, PSS; within release/footprint-budget.json, judged by the gate)
+  Ubuntu 24.04 at rest: engine 151.6, proxy 52.3, platform 78.9 (total 282.8); Bridge open: engine 149.7,
+      proxy 52.6, platform 123.1 (total 325.4)
+  Debian 12 at rest: engine 162.2, proxy 58.4, platform 87.3 (total 307.9); Bridge open: engine 166.7, proxy 58.4,
+      platform 134.8 (total 359.9)

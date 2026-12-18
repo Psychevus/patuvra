@@ -561,17 +561,18 @@
    "area": "Security",
    "priority": "P1",
    "title": "The console broker could read every secret of the host that nobody had named in its unit: it runs as root with CAP_DAC_READ_SEARCH and CAP_DAC_OVERRIDE, and the unit hid a list of files. Readable to a broker taken over: the accounts' password hashes (/etc/shadow; password login over SSH is open on some servers), the SSH host keys, the private keys of the Bridge certificate and of the direct-HTTPS proxy with its ACME account, the registry login root pulls with, WireGuard's keys, the standby's shipping key, and the build VM's SSH key and QEMU monitor socket (whoever reaches either runs the builds, and root deploys what they build; a socket can be connected on a read-only mount)",
-   "status": "partial",
+   "status": "verified",
    "evidence": [
     "tests/unit/test_broker_view.py",
     "host/systemd/paas-console-broker.service",
     "tests/acceptance/run.sh",
     "release/evidence/apex3/broker_view-0.22.0.txt",
-    "release/evidence/apex3/broker_view-50de180.txt"
+    "release/evidence/apex3/broker_view-50de180.txt",
+    "release/evidence/apex3/gate-0.24.0-r2.txt"
    ],
    "disposition": "verified when V-VMGATE-0.23's acceptance passes T35 on a real systemd host",
    "severity": "medium",
-   "residual": "needs the broker taken over first. Since A-BROKER-UID step 2 the unit shows the broker an empty /etc/paas/keys with only the entries Bridge uses bound into it (three writable, six read-only), and hides the host's secrets outside it by name; where Bridge asked whether a private key exists it reads the public half, and the SSH posture comes from root's reading of sshd -T. The list and the code are checked against each other statically (test_broker_view.py fails on 0.22.0 and 50de180); T35 checks the running broker (a key nobody listed, a file beside the build VM's key and a listening socket beside its monitor, the password hashes and a host key: none readable or connectable; the deploy keys still writable) and has not run yet. Outside /etc/paas/keys the hiding is still a list of names: a secret a later package puts elsewhere is readable until it is named (A-BROKER-UID's own user ends that)",
+   "residual": "needs the broker taken over first. Since A-BROKER-UID step 2 the unit shows the broker an empty /etc/paas/keys with only the entries Bridge uses bound into it (three writable, six read-only), and hides the host's secrets outside it by name; where Bridge asked whether a private key exists it reads the public half, and the SSH posture comes from root's reading of sshd -T. The list and the code are checked against each other statically (test_broker_view.py fails on 0.22.0 and 50de180); T35 checks the running broker (a key nobody listed, a file beside the build VM's key and a listening socket beside its monitor, the password hashes and a host key: none readable or connectable; the deploy keys still writable) and passed on both systems in the 0.24.0 gate (round 2). Outside /etc/paas/keys the hiding is still a list of names: a secret a later package puts elsewhere is readable until it is named (A-BROKER-UID's own user ends that)",
    "acceptance": "acceptance T35 on the 0.23 VM gate shows the running broker's /etc/paas/keys holding only the unit's list, the password hashes, an SSH host key, a key nobody listed and a file beside the build VM's key unreadable to it, the build VM's monitor socket not connectable from it while it answers from the host, and the deploy keys still writable and the store's recipient readable; test_broker_view.py fails on 0.22.0 and passes here",
    "depends": [
     "V-VMGATE-0.23"
@@ -1592,7 +1593,8 @@
    "depends": [
     "A-CONSOLIDATE",
     "V-REALISTIC-GATE"
-   ]
+   ],
+   "residual": "0.23.0 was sealed and released (round 8) while T35 was skipped on the gate VM (R11-54): this item's T35 was never shown on the 0.23 tree. The 0.24.0 gate (round 2) ran T35, T39 and T40 with the console and they passed; the 0.23 tree itself is not gated again"
   },
   {
    "id": "REL-PROTECTED",
@@ -1925,7 +1927,7 @@
    "area": "Performance",
    "priority": "P1",
    "title": "The 0.22 memory figure: the gate measured another state; every command compiled pctl.py at start; the footprint left out the Docker guard, hostctl and the metrics export",
-   "status": "partial",
+   "status": "verified",
    "evidence": [
     "tests/unit/test_entry_points.py",
     "tests/unit/test_footprint.py",
@@ -1935,11 +1937,12 @@
     "release/footprint-budget.json",
     "docs/footprint.md",
     "release/evidence/apex3/startup-sandbox.json",
-    "release/evidence/apex3/entry_points_footprint-0.22.0.txt"
+    "release/evidence/apex3/entry_points_footprint-0.22.0.txt",
+    "release/evidence/apex3/gate-0.24.0-r2.txt"
    ],
    "disposition": "the 0.23 VM gate (V-VMGATE-0.23) measures both states and the startup cost on each OS and fails over budget",
    "severity": "medium",
-   "residual": "measured in a sandbox (Python 3.13, an empty state); the budget is first judged by the 0.23 VM gate on Python 3.11 and 3.12 with a real app; the broker's own warm-up and requests still grow its heap with the server's logs and state",
+   "residual": "judged by the gate against release/footprint-budget.json on Ubuntu 24.04 (Python 3.12) and Debian 12 (Python 3.11) with a real app: within it in the 0.24.0 gate (at rest 281.2 / 303.4 MB, Bridge open 326.2 / 353.2 MB in all); the broker's own warm-up and requests still grow its heap with the server's logs and state",
    "ref": "docs/footprint.md",
    "acceptance": "the 0.23 VM gate's footprint at rest and with Bridge open within release/footprint-budget.json on Ubuntu 24.04 and Debian 12, and the startup cost measured on each",
    "depends": [
@@ -1971,7 +1974,7 @@
    "area": "P0 privilege boundary",
    "priority": "P0",
    "title": "The console broker runs as root (sandboxed): it reads every file in /etc/paas that is not hidden from it (up to 0.22.0 the host's age identity among them)",
-   "status": "partial",
+   "status": "verified",
    "evidence": [
     "pctl/integrations.py",
     "pctl/brokeraccess.py",
@@ -1993,10 +1996,11 @@
     "release/evidence/apex3/broker_user_unit-695a2b0.txt",
     "release/evidence/apex3/broker_user_unit-fixed.txt",
     "release/evidence/apex3/edge_log_mode-695a2b0.txt",
-    "release/evidence/apex3/edge_log_mode-fixed.txt"
+    "release/evidence/apex3/edge_log_mode-fixed.txt",
+    "release/evidence/apex3/gate-0.24.0-r2.txt"
    ],
    "disposition": "verified when V-VMGATE-0.23's acceptance passes T35, T39 and T40 on a real systemd host",
-   "residual": "step 1 done: the broker no longer holds the host's age identity (its unit hides host.agekey; the integration store has its own key, moved to once by bootstrap, after which the host's key never opens anything there; Bridge's log redaction reads root's tmpfs files; a Valkey service's health shows root's reading of the last minute; no function the broker runs opens anything with the host's key, in the broker's view of each function). Step 2 done: what it sees of /etc/paas/keys is a list (an empty directory with nine entries bound into it, kept in step with the code by test_broker_view.py), the host's secrets outside it are hidden by name, and Bridge reads public halves and root's sshd reading instead of private keys (R11-7). Step 3a done (not yet the broker's unit): a system user paas-broker (bootstrap makes it) is given what the broker needs of root's files by POSIX ACLs that root sets and checks (`pctl broker-access apply` at bootstrap and `check`, pctl/brokeraccess.py): the state and run trees read and write, the build records and logs read, the build tree, /etc and /etc/paas/keys traverse only, platform.toml, allowed_signers, vault.json, access read, the integration and service stores and the users, deploy and tunnel keys read and write, the store's key and weblogin.json read. Default ACLs carry the entries to what root makes there with umask 0077; safefs gives a new entry's group bits (the ACL's mask) only where an ACL holds them, so a tree without ACLs keeps root's exact modes; the proxy's admin socket, the apps' secret values and the services' runtime files are kept out (stripped by apply, made private on descriptors where root creates them, R11-11); the proxy's route files and default pages are read only (an earlier reading of them as its certificates was wrong: the proxy keeps those in a tmpfs). apply and check walk on descriptors, never through a link, and leave a file with two names alone. test_broker_access.py checks it as a real other user on ext4 (reads, appends, the lock, the build tree read-only, the store's key readable, the host key and an app secret not, links and FIFOs left alone, a chmod 0700 found by check and fixed by apply); acceptance T39 checks it on the gate VM as paas-broker and has not run yet. Step 3b done in the code: the unit runs as User=paas-broker with an empty capability bounding set (up to 0.22.0 root with CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER and CAP_KILL), so outside its entries it reads only what any user may; pctl lets that one user run `pctl broker` (roles.own_user_may); host control and the Docker guard listen root:paas-broker 0660 and host control checks each peer's uid again (root and paas-broker only); an app's logs reach Bridge through host control (one journalctl shape: an app's container tag, at most 2,000 lines) and root redacts them with the running release's values before they leave, and shows nothing when it cannot; the untrusted repository parser always runs in a transient unit as nobody; drift, the offsite copy's status, the secrets count and WireGuard's peers come from root's records; the ingress check reads listeners by uid (ss -p shows processes only to root); the proxy writes its access log 0640 so the broker's ACL entry reads it; the doctor reports what root's hourly `broker-access check` finds (an entry that must not be there: high; one missing: medium). broker_user_e2e.py drives every GET Bridge makes and the POSTs that write as root with 0.22's capabilities and as paas-broker with none under strace, on real Docker: 8 of 8 checks here, 5 of 8 on 695a2b0 (the logs, the guide, readiness and recovery answered differently, and the kernel refused it the offsite status and /etc/paas); edge_log_mode_probe.py on the pinned Caddy: 3 of 3, 1 of 3 on 695a2b0 (the log was 0600); test_broker_user.py: 35 tests, all failing on 695a2b0. Not shown yet: the unit itself on a real systemd host (acceptance T40: its user, CapEff and CapBnd 0, the sockets' owner and mode, a log line holding a secret shown redacted, the access log read; T35, T39), and whether 0.22's broker, root without CAP_NET_ADMIN, misread WireGuard's peers (read in the code, not measured: no WireGuard here). What stays: a broker taken over still reaches app secret values through the Docker guard (an exec's environment, R4-1's residual), host control's redactor tells it whether a string it plants in an app's log is a secret value (no worse than the exec), and it still reads and writes everything its entries give it (the state and run trees, the integration and service stores, the deploy, tunnel and user keys)",
+   "residual": "step 1 done: the broker no longer holds the host's age identity (its unit hides host.agekey; the integration store has its own key, moved to once by bootstrap, after which the host's key never opens anything there; Bridge's log redaction reads root's tmpfs files; a Valkey service's health shows root's reading of the last minute; no function the broker runs opens anything with the host's key, in the broker's view of each function). Step 2 done: what it sees of /etc/paas/keys is a list (an empty directory with nine entries bound into it, kept in step with the code by test_broker_view.py), the host's secrets outside it are hidden by name, and Bridge reads public halves and root's sshd reading instead of private keys (R11-7). Step 3a done (not yet the broker's unit): a system user paas-broker (bootstrap makes it) is given what the broker needs of root's files by POSIX ACLs that root sets and checks (`pctl broker-access apply` at bootstrap and `check`, pctl/brokeraccess.py): the state and run trees read and write, the build records and logs read, the build tree, /etc and /etc/paas/keys traverse only, platform.toml, allowed_signers, vault.json, access read, the integration and service stores and the users, deploy and tunnel keys read and write, the store's key and weblogin.json read. Default ACLs carry the entries to what root makes there with umask 0077; safefs gives a new entry's group bits (the ACL's mask) only where an ACL holds them, so a tree without ACLs keeps root's exact modes; the proxy's admin socket, the apps' secret values and the services' runtime files are kept out (stripped by apply, made private on descriptors where root creates them, R11-11); the proxy's route files and default pages are read only (an earlier reading of them as its certificates was wrong: the proxy keeps those in a tmpfs). apply and check walk on descriptors, never through a link, and leave a file with two names alone. test_broker_access.py checks it as a real other user on ext4 (reads, appends, the lock, the build tree read-only, the store's key readable, the host key and an app secret not, links and FIFOs left alone, a chmod 0700 found by check and fixed by apply); acceptance T39 checks it on the gate VM as paas-broker (passed in the 0.24.0 gate). Step 3b done in the code: the unit runs as User=paas-broker with an empty capability bounding set (up to 0.22.0 root with CAP_CHOWN, CAP_DAC_OVERRIDE, CAP_DAC_READ_SEARCH, CAP_FOWNER and CAP_KILL), so outside its entries it reads only what any user may; pctl lets that one user run `pctl broker` (roles.own_user_may); host control and the Docker guard listen root:paas-broker 0660 and host control checks each peer's uid again (root and paas-broker only); an app's logs reach Bridge through host control (one journalctl shape: an app's container tag, at most 2,000 lines) and root redacts them with the running release's values before they leave, and shows nothing when it cannot; the untrusted repository parser always runs in a transient unit as nobody; drift, the offsite copy's status, the secrets count and WireGuard's peers come from root's records; the ingress check reads listeners by uid (ss -p shows processes only to root); the proxy writes its access log 0640 so the broker's ACL entry reads it; the doctor reports what root's hourly `broker-access check` finds (an entry that must not be there: high; one missing: medium). broker_user_e2e.py drives every GET Bridge makes and the POSTs that write as root with 0.22's capabilities and as paas-broker with none under strace, on real Docker: 8 of 8 checks here, 5 of 8 on 695a2b0 (the logs, the guide, readiness and recovery answered differently, and the kernel refused it the offsite status and /etc/paas); edge_log_mode_probe.py on the pinned Caddy: 3 of 3, 1 of 3 on 695a2b0 (the log was 0600); test_broker_user.py: 35 tests, all failing on 695a2b0. Shown on a real systemd host by the 0.24.0 gate (round 2, Ubuntu 24.04 and Debian 12): T40 (its user, CapEff and CapBnd 0, the sockets root:paas-broker 0660, a log line holding a secret shown redacted, the access log read), T35 and T39 (nothing missing as paas-broker), and Bridge's browser journeys 97 of 97 through it. Not shown: whether 0.22's broker, root without CAP_NET_ADMIN, misread WireGuard's peers (read in the code, not measured: no WireGuard here). What stays: a broker taken over still reaches app secret values through the Docker guard (an exec's environment, R4-1's residual), host control's redactor tells it whether a string it plants in an app's log is a secret value (no worse than the exec), and it still reads and writes everything its entries give it (the state and run trees, the integration and service stores, the deploy, tunnel and user keys)",
    "acceptance": "the broker runs as its own system user with an empty capability set; acceptance T35, T39 and T40 on a real systemd host show it cannot read the host's age identity, the keys or any credential in /etc/paas, that its unit has no capability and its sockets open to its group only, that an app's logs reach Bridge redacted by root, and Bridge's suites pass through it",
    "depends": [
     "A-CONSOLIDATE",
@@ -2212,7 +2216,7 @@
    "priority": "P0",
    "severity": "medium",
    "title": "The release gate sealed T35, T37 and T40 (the console's broker-boundary tests) as passed in the 0.19.0 to 0.23.0 evidence: the gate VM has no console, so they printed \"PASS ... (skipped)\"; evidence.py trusted each suite's ok flag, a realistic test with zero checks counted as verified, and `register.py check --previous` treated an unresolvable ref (a shallow clone) as no previous register",
-   "status": "partial",
+   "status": "verified",
    "evidence": [
     "tools/release/evidence.py",
     "tests/acceptance/run.sh",
@@ -2223,10 +2227,10 @@
     "tests/unit/test_realistic_gate.py",
     "tests/unit/test_register.py",
     "release/evidence/apex3/release_evidence-r11-54.txt",
-    "release/evidence/apex3/gate-0.24.0-r1.txt"
+    "release/evidence/apex3/gate-0.24.0-r1.txt",
+    "release/evidence/apex3/gate-0.24.0-r2.txt"
    ],
-   "residual": "evidence is judged again from its fields (format 2), SKIP is not a pass, every T-number of run.sh must have passed; the gate runs the acceptance VM with the console (E2E_CONSOLE=1). Gate round 1 on 0.24.0 (2026-12-18): T37 and T40 passed with the console on Ubuntu and Debian; T35 measured every value right and failed on its own quoting (fixed); round 2 has to seal all three",
-   "needs": "the next VM release gate on the 0.24 tree (the owner's approval to run it on the VPS)",
+   "residual": "evidence is judged again from its fields (format 2), SKIP is not a pass, every T-number of run.sh must have passed; the gate runs the acceptance VM with the console (E2E_CONSOLE=1). The 0.24.0 gate (round 2, sealed on ae84d7c, 2026-12-18) passed T35, T37 and T40 with the console on Ubuntu 24.04 and Debian 12; round 1 had found T35's own quoting broken, which a skipped test had hidden since 0.19",
    "acceptance": "a VM gate on this tree seals acceptance with T35, T37 and T40 passed (not skipped) on Ubuntu and Debian",
    "ref": "docs/release-gate.md"
   },

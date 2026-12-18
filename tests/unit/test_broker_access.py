@@ -276,7 +276,9 @@ class HostControlAfterAnUpgrade(unittest.TestCase):
         self.assertEqual([m for m in ba.check(self.ctx, NOBODY) if m["needs"] == "connect"], [])
 
     def test_the_doctor_calls_it_high(self):
-        ba.record(self.ctx, lambda p, data: Path(p).write_text(data), 1000.0, every=0)
+        # the broker's group is the one this test acts as (GitHub's runner has no paas-broker group: public CI 0.24.0)
+        with mock.patch.object(ba, "gid", lambda: NOBODY):
+            ba.record(self.ctx, lambda p, data: Path(p).write_text(data), 1000.0, every=0)
         got = [f for f in ba.findings(self.ctx, 1000.0) if f["title"] == "Bridge cannot reach host control"]
         self.assertEqual([f["severity"] for f in got], ["high"], ba.findings(self.ctx, 1000.0))
         self.assertIn("pctl broker-access apply", got[0]["action"])
@@ -299,6 +301,10 @@ class HostControlAfterAnUpgrade(unittest.TestCase):
             tree, saved = getattr(safefs, name), set(getattr(safefs, name))
             self.addCleanup(lambda t=tree, v=saved: (t.clear(), t.update(v)))
         calls = []
+        # root itself, not "sudo by someone": under sudo pctl takes SUDO_UID's role (GitHub's runner: exit 77)
+        env = mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith("SUDO_")}, clear=True)
+        env.start()
+        self.addCleanup(env.stop)
         with mock.patch.object(ba, "apply", lambda ctx: {"applied": True, "changed": 1, "unsupported": []}), \
                 mock.patch.object(ba, "record", lambda *a, **k: calls.append(k)), redirect_stdout(io.StringIO()):
             self.assertEqual(pctl.main(["--json", "broker-access", "apply"]), 0)
