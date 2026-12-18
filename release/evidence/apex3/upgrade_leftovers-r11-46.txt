@@ -1,0 +1,82 @@
+R11-46 (medium): what an upgrade left behind, found on the live server after its upgrade to 0.23.0
+====================================================================================================
+
+Where it was seen
+-----------------
+The live server, upgraded 0.22.0 -> 0.23.0 (signed tag v0.23.0, 6f42ee6) on 2026-12-16, 17:40:25-17:40:31 UTC with
+`sudo ./install.sh --upgrade --to v0.23.0` (exit 0, upgrade.succeeded). Every app environment served the same
+release before and after. `pctl doctor` after it reported two medium findings the doctor of 0.22.0 had not:
+
+  1. the console broker lacks access (`pctl broker-access check`, read-only, rc 0):
+       /var/lib/paas: needs rw (5 where 7 is needed)
+       /var/lib/paas/install.json: needs rw (4 where 6 is needed)
+  2. drift: "proxy: on-disk config differs from rendered routes"
+
+Cause of 1, read in host/upgrade.sh of 0.23.0: bootstrap sets the broker's entries as its last step
+(`pctl broker-access apply`); the upgrade then calls record(), which ran `install -d -m 0755 /var/lib/paas`
+(on an existing directory, install chmods it: with an ACL the group bits are the mask, so the mask became r-x)
+and wrote install.json as a new file made 0644 (its entry inherited from the default ACL, masked to r--).
+install.sh wrote the record the same way after bootstrap on a fresh install.
+
+Cause of 2, read in pctl.py of 0.23.0: render_caddy of 0.23.0 writes the access log with "mode": "0640" (so that
+the broker's own user can read it through its directory's default ACL); the configuration on disk and in the
+proxy is rendered again only by apply_routes, which a deploy, a switch or converge_routes calls, and
+converge_routes applied only when a live route named another release than active.json. Nothing rendered the new
+version's configuration after an upgrade until the next deploy.
+
+On the live server: `sudo pctl broker-access apply` -> "broker-access: 2 entries set", then
+`pctl broker-access check` -> "the broker reaches everything it is given" (rc 0). The access log
+/var/log/paas-edge/access.log was already readable by paas-broker (mode 640, group:paas-broker:r-- mask r--,
+checked with setpriv as paas-broker): its directory's default ACL had given the entry. The proxy's configuration
+was left to the next deploy (psychevus/production deployed 17:51:27 UTC).
+
+Why the release gate did not fail on it: poc/upgrade-test-guest.sh `doctor_after` failed only on high or critical
+findings (a new single host has medium ones: no backup yet). Its step logs are not kept in the gate's archive, so
+whether these two showed in its output is not known.
+
+The fix (apex-0.24)
+-------------------
+* host/upgrade.sh record(): makes the state tree only where it is missing (never chmods it), then broker_access():
+  `pctl broker-access apply` when the installed pctl has that command (a version before 0.23.0 has none: going
+  back to one is not asked for it). Both the success and the going-back record are followed by it.
+* install.sh: `pctl broker-access apply` after the record, last of root's writes.
+* pctl.converge_routes (the watchdog, every 30 s, under the lock): also applies the routes again when the
+  configuration on disk is not what this version renders (live routing or not); none on disk yet: left to the
+  first deploy.
+* poc/upgrade-test-guest.sh doctor_after: keeps `pctl --json doctor` of the previous release from before the
+  upgrade and fails on any finding of medium or more (severity, title) it did not report that is still there
+  after 4 minutes (the watchdog converges the proxy within 30 s; the doctor's drift is cached for 120 s).
+
+Regression tests (fail on 0697603, apex-0.24 before the fix; pass with it)
+----------------------------------------------------------------------------
+Before (0697603's host/upgrade.sh and pctl/pctl.py, the new tests):
+  test_the_state_tree_is_not_chmoded_and_the_broker_gets_its_entries_after_the_record ... FAIL
+  test_going_back_gives_the_broker_its_entries_after_the_record_too ... FAIL
+  test_a_version_without_the_command_is_not_asked_for_it ... ok
+  test_a_configuration_this_version_renders_otherwise_is_applied_again ... FAIL
+  test_a_configuration_as_this_version_renders_it_is_left_alone ... ok
+  test_a_proxy_without_live_files_gets_this_versions_configuration_too ... FAIL
+  Ran 6 tests in 13.955s
+  FAILED (failures=4)
+    AssertionError: 493 != 504
+    AssertionError: 493 != 504
+    AssertionError: Lists differ: [] != [{'shop/production': 'aaaaaaaaaaaaaaaaaaaa[42 chars]aa'}]
+    AssertionError: 0 != 1
+
+After:
+  test_the_state_tree_is_not_chmoded_and_the_broker_gets_its_entries_after_the_record ... ok
+  test_going_back_gives_the_broker_its_entries_after_the_record_too ... ok
+  test_a_version_without_the_command_is_not_asked_for_it ... ok
+  test_a_configuration_this_version_renders_otherwise_is_applied_again ... ok
+  test_a_configuration_as_this_version_renders_it_is_left_alone ... ok
+  test_a_proxy_without_live_files_gets_this_versions_configuration_too ... ok
+  Ran 6 tests in 13.614s
+  OK
+
+(the stub pctl of test_upgrade.py records each `broker-access apply` with the release the record names by then;
+the state tree is made 0770 first, standing for the ACL mask rwx that the broker's entry needs)
+
+Not covered here: a real ACL on a real install is checked by the gate (acceptance T39 runs `pctl broker-access
+check` as paas-broker; the upgrade suite's doctor now fails on the broker-access finding). The proxy's converge
+reloads the whole configuration once (stream_close_delay 5m keeps open streams); a configuration the proxy refuses
+is tried again by each watchdog run and reported in its actions, as before.

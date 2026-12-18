@@ -1,0 +1,15 @@
+test_key_rotation.py run on the R11-17 fix: verdict per test. OpenSSH 9.6p1, git 2.43.0; throwaway keys.
+
+test_a_new_key_is_learnt_only_from_a_release_the_old_one_signed (test_key_rotation.Upgrade.test_a_new_key_is_learnt_only_from_a_release_the_old_one_signed) ... ok
+test_a_removed_key_signs_nothing (test_key_rotation.Upgrade.test_a_removed_key_signs_nothing) ... ok
+test_a_retired_key_signs_nothing_dated_after_its_end (test_key_rotation.Upgrade.test_a_retired_key_signs_nothing_dated_after_its_end) ... ok
+test_a_provenance_moved_back_in_time_does_not_verify (test_key_rotation.Verify.test_a_provenance_moved_back_in_time_does_not_verify) ... ok
+test_a_provenance_not_in_the_checksums_gives_no_time (test_key_rotation.Verify.test_a_provenance_not_in_the_checksums_gives_no_time) ... ok
+test_a_removed_key_verifies_nothing (test_key_rotation.Verify.test_a_removed_key_verifies_nothing) ... ok
+test_a_retired_key_still_verifies_what_it_signed_before_its_end (test_key_rotation.Verify.test_a_retired_key_still_verifies_what_it_signed_before_its_end) ... ok
+test_a_retired_key_verifies_nothing_made_after_its_end (test_key_rotation.Verify.test_a_retired_key_verifies_nothing_made_after_its_end) ... ok
+test_the_new_key_verifies_once_listed (test_key_rotation.Verify.test_the_new_key_verifies_once_listed) ... ok
+
+
+Ran 9 tests in 12.501s
+OK

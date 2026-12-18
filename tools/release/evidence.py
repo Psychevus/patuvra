@@ -32,7 +32,7 @@ EVIDENCE_DIR = "release/evidence"
 # suite -> what it proves (docs/release-gate.md)
 REQUIRED = {
     "install-ubuntu": "fresh Ubuntu 24.04: installer, setup, first app, HTTPS, builds, upgrades, alerts, uninstall",
-    "acceptance-ubuntu": "acceptance suite T01-T41 on Ubuntu 24.04 (isolation, secrets, backups and restores, crashes)",
+    "acceptance-ubuntu": "acceptance suite T01-T43 on Ubuntu 24.04 (isolation, secrets, backups and restores, crashes)",
     "faults-ubuntu": "fault matrix: Docker, containerd, proxy and app failures against their promises",
     "reboot-ubuntu": "a reboot: every app serves again with its secrets",
     "install-debian": "fresh Debian 12: the same installation path",
@@ -46,6 +46,19 @@ REALISTIC_RUNS = {"host": ("host-ubuntu", "host-debian"), "poc": ("poc-ubuntu",)
 SKIP_DIRS = {".git", "__pycache__", "node_modules", ".venv"}
 STEP_OK = re.compile(r"^(?:ok\s+(?:\d+\s+)?|PASS\s+)(?P<name>\S.*?)(?:\s+\(\d+s\))?$")
 STEP_FAIL = re.compile(r"^(?:FAIL\s+(?:\d+\s+)?)(?P<name>\S.*?)(?:\s+\(\d+s\))?$")
+STEP_SKIP = re.compile(r"^(?:SKIP\s+(?:\d+\s+)?)(?P<name>\S.*?)(?:\s+\(\d+s\))?$")
+# 0.24 (release-assurance review): a PASS line that says it skipped is a skip. The acceptance suite printed
+# "PASS T35 - console not enabled on this host (skipped)", and the gate's acceptance VM never enables the console:
+# 0.19.0 to 0.23.0 sealed T35, T37 and T40 (the console broker's boundary) as passed without running them.
+SKIP_WORDS = re.compile(r"\((?:skipped|not run)\b[^)]*\)\s*$", re.I)
+EVIDENCE_FORMAT = 2
+# Skips a required suite may have, each with why it is acceptable and what covers it instead. Empty: the gate runs
+# everything. Adding one is a reviewed change to this file, never a flag.
+ALLOWED_SKIPS: dict[str, dict[str, str]] = {}
+ACCEPTANCE_SUITES = ("acceptance-ubuntu", "acceptance-debian")
+ACCEPTANCE_RUNNER = "tests/acceptance/run.sh"
+# measurement tests (realistic manifest "kind": "measurement") report numbers and no verdict; every other realistic
+# test must have made at least one check
 
 
 def files(root: Path) -> list[str]:
@@ -74,16 +87,64 @@ def digest(root: Path = ROOT) -> str:
 
 
 def record(suite: str, rc: int, log: str) -> dict:
-    """One suite's outcome. Counted from the lines every runner prints (ok/PASS, FAIL); the exit code decides."""
-    passed, failed = [], []
+    """One suite's outcome. Counted from the lines every runner prints (ok/PASS, FAIL, SKIP); the exit code decides.
+    Every step's name is kept (not only a count), skips apart from passes, and the log's digest, so that check can
+    judge the record again instead of trusting its "ok"."""
+    passed, failed, skipped = [], [], []
     for line in log.splitlines():
         line = line.rstrip()
         if m := STEP_FAIL.match(line):
             failed.append(m["name"][:160])
+        elif m := STEP_SKIP.match(line):
+            skipped.append(m["name"][:160])
         elif m := STEP_OK.match(line):
-            passed.append(m["name"][:160])
-    return {"suite": suite, "exit": rc, "passed": len(passed), "failed": len(failed), "failures": failed[:50],
-            "ok": rc == 0 and not failed and bool(passed), "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+            (skipped if SKIP_WORDS.search(m["name"]) else passed).append(m["name"][:160])
+    return {"suite": suite, "format": EVIDENCE_FORMAT, "exit": rc, "passed": len(passed), "failed": len(failed),
+            "skipped": len(skipped), "failures": failed[:50], "skips": skipped[:50], "steps": passed[:500],
+            "log_sha256": hashlib.sha256(log.encode(errors="replace")).hexdigest(),
+            "ok": rc == 0 and not failed and not skipped and bool(passed),
+            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+
+
+def expected_steps(suite: str, root: Path = ROOT) -> list[str] | None:
+    """The steps a suite must report as passed, read from the tree itself (None: the suite has no fixed list)."""
+    if suite in ACCEPTANCE_SUITES:
+        f = root / ACCEPTANCE_RUNNER
+        if not f.is_file():
+            return None
+        m = re.search(r"^for t in ((?:T\d+\s*)+); do run", f.read_text(), re.M)
+        return m.group(1).split() if m else None
+    return None
+
+
+def suite_problems(name: str, s: dict, root: Path = ROOT) -> list[str]:
+    """Judge one suite's record again from its fields (never from its "ok" alone)."""
+    out = []
+    allowed = ALLOWED_SKIPS.get(name, {})
+    if s.get("format", 1) < EVIDENCE_FORMAT:
+        return [f"{name}: recorded by an evidence.py older than format {EVIDENCE_FORMAT} (no step names, no skips, "
+                "no log digest): run the gate again"]
+    if s.get("exit") != 0:
+        out.append(f"{name}: exited {s.get('exit')}")
+    if s.get("failed") or s.get("failures"):
+        out.append(f"{name}: failed ({s.get('failed')} failure(s): {', '.join(s.get('failures') or [])[:200]})")
+    if not isinstance(s.get("passed"), int) or s["passed"] < 1 or len(s.get("steps") or []) != s["passed"]:
+        out.append(f"{name}: no passed step recorded, or the count does not match the steps named")
+    for sk in s.get("skips") or []:
+        key = sk.split(" ", 1)[0]
+        if key not in allowed:
+            out.append(f"{name}: {sk[:120]} skipped (a skip is not a pass; ALLOWED_SKIPS has no reason for {key})")
+    if not re.fullmatch(r"[0-9a-f]{64}", str(s.get("log_sha256") or "")):
+        out.append(f"{name}: no log digest")
+    want = expected_steps(name, root)
+    if want is not None:
+        got = {x.split(" ", 1)[0] for x in s.get("steps") or []}
+        missing = [t for t in want if t not in got and t not in allowed]
+        if missing:
+            out.append(f"{name}: {len(missing)} of {len(want)} tests did not pass: {', '.join(missing[:12])}")
+    if s.get("ok") is not True and not out:
+        out.append(f"{name}: recorded as not ok")
+    return out
 
 
 def host() -> dict:
@@ -114,6 +175,7 @@ def realistic_problems(ev: dict, root: Path = ROOT) -> list[str]:
     if not mf.is_file():
         return []
     tests = json.loads(mf.read_text())["tests"]
+    kinds = {t["name"]: t.get("kind") for t in tests}
     got = ev.get("realistic") or {}
     out = []
     for place, runs in REALISTIC_RUNS.items():
@@ -128,6 +190,14 @@ def realistic_problems(ev: dict, root: Path = ROOT) -> list[str]:
                 elif not all(r.get("ok") is True for r in rs):
                     why = next((r.get("why") for r in rs if r.get("ok") is not True), None)
                     out.append(f"realistic {run}: {t} failed ({str(why)[:160]})")
+                else:   # judged again from the fields (0.24): an "ok" is not taken at its word
+                    for r in rs:
+                        if r.get("rc") != 0 or r.get("failed") or r.get("skipped") or not r.get("lines"):
+                            out.append(f"realistic {run}: {t} says ok but rc={r.get('rc')}, failed={r.get('failed')}, "
+                                       f"skipped={r.get('skipped')}, lines={r.get('lines')}")
+                        elif not r.get("checks") and kinds.get(t) != "measurement":
+                            out.append(f"realistic {run}: {t} made no check (0 verdicts); only a test the manifest "
+                                       "calls a measurement may pass without one")
     return out
 
 
@@ -149,8 +219,8 @@ def problems(ev: dict | None, version: str, root: Path = ROOT) -> list[str]:
         s = suites.get(name)
         if s is None:
             out.append(f"{name}: did not run")
-        elif not s.get("ok"):
-            out.append(f"{name}: failed ({s.get('failed')} failure(s): {', '.join(s.get('failures') or [])[:200]})")
+        else:
+            out += suite_problems(name, s, root)
     return out + realistic_problems(ev, root)
 
 

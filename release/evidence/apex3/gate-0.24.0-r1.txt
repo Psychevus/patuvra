@@ -1,0 +1,60 @@
+# Release gate 0.24.0, round 1: candidate 536b9bd (tree 86c06559, evidence digest 2570094a99b0...)
+# Unit paas-release-gate-0240-r1 on the VPS, started 2026-12-18 10:09:01 UTC, failed 12:12:40 UTC (exit 1). Not
+# sealed; nothing committed from it. Logs: /root/release-gate-0.24.0-r1.log and the gate's archive (copied out for
+# reading; no guest journals are kept).
+
+Suites
+  install-ubuntu      86 passed, 3 failed: 52 notify (a serious finding is told once), 64 broker_user_e2e.py,
+                      86 unit tests on the installed host
+  install-debian      86 passed, 3 failed: 64 broker_user_e2e.py, 75 jobs_e2e.py, 86 unit tests on the installed host
+  acceptance-ubuntu   40 passed, 3 failed: T35, T39, T43
+  acceptance-debian   40 passed, 3 failed: T35, T39, T43
+  faults-ubuntu       12 passed, 0 failed
+  reboot-ubuntu        1 passed
+  realistic-ubuntu    15 passed, 3 failed: the browser journeys (2 checks, and the step counting them)
+  upgrade              8 of 9: step 7, doctor after the upgrade
+
+Each failure, and what was done
+  T35 (first gate with the console: R11-54)  every value it measured was right; the verdict was built inside
+      `bash -c "[[ ... ]]"` and the stale-base apply's error ("the app's settings changed ...") holds a quote, which
+      broke the expression. The verdict is a function reading T35's variables (t35_ok).
+  T39  missing=1: /var/lib/paas-build, which T35 itself made (for its canaries) after the last broker-access apply.
+      T35 now removes the build tree again when it made it.
+  T43 (first gate with B-GC)  timer=disabled: the gate's guests run with timers off; the test asks that the timer is
+      installed. plan= (nothing) and removed=200: t43:a and t43:b were V1 and V2 re-tagged; an image a running
+      container uses keeps every name it has, t43@ included, so neither was a candidate (correctly). T43 builds
+      images of its own (V1 plus a label).
+  broker_user_e2e.py "refused" (both)  the doctor in the broker opened root's image record
+      (/var/lib/paas-ledger/images.json, B-GC) and was refused (EACCES, suppressed). Root now publishes the last
+      collection's time, outcome and error in the state tree (cache/image-gc.json) and the broker reads that;
+      test_image_gc Collect.test_the_broker_reads_what_root_published_not_roots_record (fails on 536b9bd).
+  jobs_e2e.py "retire" (Debian)  a job whose release teardown retired was recorded not_started (retry_safe):
+      its container was gone (teardown removed it) and Compose exited non-zero, which R11-53's first version read
+      as "never made". tools/model/jobs_model.py, given two new outcomes (container removed by teardown while it
+      runs, and after it exited 3), finds it on 536b9bd at depth 1 (jobs_model-536b9bd-retired.txt); fixed:
+      note_retiring notes every open run's container, a gone container with a note is interrupted, never
+      not_started; model depth 8 clean (jobs_model-retired-fixed-d8.txt); test_jobs ModelFound 2 new (fail on 536b9bd).
+  unit tests on the installed host (both)  3 failures of the tests, not the product: test_broker_access AsAnotherUser
+      (2) counted the host's real /run/paas-hostctl socket (R11-47's connect check) into a scratch tree's result:
+      the class patches SOCKETS and GUARD_SOCKET; test_register Previous: an exported tree has no history, so
+      the unresolvable-ref test is skipped there (as test_head_is_read already was).
+  notify step 52 (Ubuntu only; Debian passed)  only notify.test arrived, no doctor.finding. Cause not found: the
+      audit's alert block swallowed every exception silently. It now logs "the doctor's alerts could not be made",
+      and the step prints the audit's warnings and the alert record when it fails.
+  upgrade step 7  "[medium] Full-size IPv6 packets do not pass" appeared after the upgrade and stayed 4 minutes:
+      the network probe measures the guest's path out (user-mode network), which an upgrade does not change. The
+      step reports the network probe's findings without judging them.
+  browser (realistic)  "the stream of the app that just had visitors shows them" read 0/min: the streams are drawn
+      from the overview before /api/traffic answers, and the page drew "0/min" for no data yet. The page draws
+      "–" until then, and the check waits (15 s at most) for the rate. "platform lists the background jobs by name":
+      the new image-gc timer showed its unit name; Bridge names it "Image collection".
+
+Passed on a real server for the first time in this gate
+  T37 and T40 with the console on both systems (R11-54's acceptance asks T35 too: round 2).
+  faults 12/12, reboot, the upgrade from 0.23.0 with requests answered throughout and nothing lost.
+
+Memory (median MB, PSS; measured in this round; not sealed)
+  Ubuntu 24.04 at rest: engine 149.5, proxy 52.2, platform 79.5 (total 281.2); Bridge open: engine 148.3,
+      proxy 52.3, platform 123.8 (total 324.4)
+  Debian 12 at rest: engine 160.6, proxy 58.5, platform 85.2 (total 304.3); Bridge open: engine 165.6, proxy 58.5,
+      platform 128.8 (total 352.9)

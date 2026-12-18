@@ -1,0 +1,12 @@
+{"check": "bounded", "ok": true, "series": [{"deploys": 10, "registry_kib": 3512, "local_images": 7}, {"deploys": 20, "registry_kib": 4204, "local_images": 8}, {"deploys": 30, "registry_kib": 4192, "local_images": 8}, {"deploys": 40, "registry_kib": 4184, "local_images": 8}, {"deploys": 50, "registry_kib": 4200, "local_images": 8}, {"deploys": 60, "registry_kib": 4188, "local_images": 8}, {"deploys": 70, "registry_kib": 4196, "local_images": 8}, {"deploys": 80, "registry_kib": 4200, "local_images": 8}, {"deploys": 90, "registry_kib": 4196, "local_images": 8}, {"deploys": 100, "registry_kib": 4196, "local_images": 8}], "bound_kib": 5700, "growth_kib_since": [30, 4]}
+{"check": "api_delete", "ok": false, "answers": {"manifest": 202, "layer": 202, "upload_cancel": 204}}
+{"check": "rollback", "ok": true, "targets": ["cb823f420e1f", "9c7adc304a85", "57d755b0cf4f", "23b9639fc688", "f0063b9c6526", "c7bb4697bd3f"]}
+{"check": "unreferenced", "ok": true, "manifest": 404, "layer": 404, "local": false}
+{"check": "kept_reasons", "ok": true, "desired": "desired state", "container": "a container uses it"}
+{"check": "broker_deleted", "ok": true, "kept": 6}
+{"check": "upload", "ok": true, "reused": true, "asked": [], "old_image": "an upload in progress reuses its layers"}
+{"check": "upload_recheck", "ok": true, "old_removed": true, "asked": ["sha256:6b772b2f94880d152aed5a42f910a3a832e391b907409a9ff98ec2ad95d7a94d"]}
+{"check": "restart", "ok": true, "without_restart": {"old_removed": true, "layer_claimed": true, "manifest_unpullable": true}, "with_restart": {"layer_resent": true}}
+{"check": "grace", "ok": true, "first": 0, "later": 9}
+{"passed": 9, "failed": ["api_delete"]}
+exit 1

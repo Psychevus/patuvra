@@ -28,13 +28,20 @@ EVENTS = {
     "autodeploy.deployed": ("New version live", "low"), "preview.deployed": ("Preview ready", "low"),
     "preview.build_failed": ("Preview build failed", "default"),
     "upgrade.rolled_back": ("Upgrade went back", "high"), "job.failed": ("Scheduled job failed", "high"),
-    "job.missed": ("Scheduled job missed", "default"), "notify.test": ("Test notification", "low"),
+    "job.missed": ("Scheduled job missed", "default"),
+    "job.uncertain": ("Scheduled job ended in an unknown state", "high"),
+    "job.duplicate_refused": ("A scheduled slot was not run twice", "default"), "notify.test": ("Test notification", "low"),
     "doctor.finding": ("Needs attention", "high"), "doctor.resolved": ("Resolved", "low"),
     "rollback.held": ("Rollback waits for you: the database changed", "urgent"),
     "deploy.schema_changed": ("A failed release changed the database", "urgent"),
     "deploy.canary_started": ("Canary started", "low"), "deploy.canary_aborted": ("Canary retreated", "high"),
     "deploy.canary_promoted": ("Canary promoted", "low"),
+    "teardown.evidence_kept": ("A release command's container was kept: its outcome is not recorded yet", "high"),
+    "deploy.canary_held": ("Canary held: the database does not allow a retreat", "urgent"),
     "boot.edge_failed": ("The edge proxy did not start after a reboot", "urgent"),
+    "standby.fenced": ("This server stopped its own writes (standby lease)", "urgent"),
+    "standby.fence_unconfirmed": ("The standby fence could not be confirmed", "urgent"),
+    "standby.unsafe_override": ("The standby was promoted past a safety check", "urgent"),
 }
 TAGS = {"urgent": "rotating_light", "high": "warning", "default": "bell", "low": "white_check_mark"}
 

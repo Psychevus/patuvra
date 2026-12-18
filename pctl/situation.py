@@ -841,8 +841,7 @@ def collect(p, ctx) -> dict:
     with contextlib.suppress(Exception):
         du = shutil.disk_usage("/")
         f["disk"] = {"used_pct": 100 * du.used / du.total}
-        import sqlite3
-        db = sqlite3.connect(ctx.state / "metrics.db")
+        db = p.metrics_ro(ctx)              # root's own directory, the broker reads it (R11-23)
         rows = db.execute("SELECT ts, value FROM samples WHERE scope='host' AND key='disk_used' AND ts > ? ORDER BY ts",
                           (now - 7 * DAY,)).fetchall()
         db.close()

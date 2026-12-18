@@ -57,13 +57,32 @@ class GC(unittest.TestCase):
              mock.patch.object(pctl, "containers", return_value=cs), \
              mock.patch.object(pctl, "run", side_effect=lambda cmd, **kw: order.append(("run", cmd[:3]))), \
              mock.patch.object(jobs, "note_retiring", side_effect=lambda *a: order.append(("note", a[-1]["Name"]))), \
-             mock.patch.object(jobs, "settle_before_removal", side_effect=lambda *a: order.append(("settle", a[-1]["Name"]))), \
+             mock.patch.object(jobs, "settle_before_removal", side_effect=lambda *a: order.append(("settle", a[-1]["Name"])) or True), \
              mock.patch.dict(sys.modules, {"canary": SimpleNamespace(all_running=lambda p, c: [])}):
             pctl.gc(ctx)
         names = [x for x in order if x[0] in ("note", "settle")]
         self.assertEqual([n[0] for n in names], ["note", "settle"])
         first_rm = order.index(("run", ["docker", "rm", "-f"]))
         self.assertLess(order.index(names[0]), first_rm)
+
+
+class GCKeepsEvidence(unittest.TestCase):
+    def test_gc_does_not_remove_a_release_command_container_it_could_not_settle(self):
+        """P0 evidence review: GC removed the container whatever settle_before_removal managed to write."""
+        order = []
+        cs = [container(job="release", run="1111aaaa")]
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        ctx = SimpleNamespace(state=Path(tmp.name), run=Path(tmp.name) / "run", event=lambda *a, **k: None,
+                              active=lambda a, e: None)
+        with mock.patch.object(pctl, "all_active", return_value=[]), \
+             mock.patch.object(pctl, "containers", return_value=cs), \
+             mock.patch.object(pctl, "run", side_effect=lambda cmd, **kw: order.append(cmd[:3])), \
+             mock.patch.object(jobs, "settle_before_removal", return_value=False), \
+             mock.patch.dict(sys.modules, {"canary": SimpleNamespace(all_running=lambda p, c: [])}):
+            removed = pctl.gc(ctx)
+        self.assertNotIn(["docker", "rm", "-f"], order)
+        self.assertEqual(removed, [])
 
 
 if __name__ == "__main__":

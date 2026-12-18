@@ -86,12 +86,6 @@ def main() -> int:
                  "catch_up": False}}
     envc = {**pctl.ENV_DEFAULTS, "memory": "96m", "secrets_for": ["web"], "preview": False, "_env": env}
     meta = {"route_service": "web", "port": 8080, "health_path": "/", "backup_volumes": [], "jobs": table}
-    identity = {"render": pctl.RENDER_VERSION, "app": app, "env": env, "compose": compose, "env_config": envc,
-                "meta": meta, "secrets_sha256": None}
-    rid = pctl.sha256_hex(pctl.canonical(identity))
-    spec = {**identity, "release": rid, "project": f"{app}-{env}-{rid[:12]}"}
-    rdir = ctx.release_dir(app, env, rid)
-    rdir.mkdir(parents=True)
     # a real sealed secrets file: jobs decrypt it and render their files themselves, as root does since 0.20 (R7-1)
     key = tmp / "host.agekey"
     subprocess.run(["age-keygen", "-o", str(key)], check=True, capture_output=True)
@@ -99,6 +93,13 @@ def main() -> int:
     recipient = subprocess.run(["age-keygen", "-y", str(key)], check=True, capture_output=True, text=True).stdout.strip()
     ct = subprocess.run(["age", "-r", recipient], input=f"PAAS_SCOPE={app}/{env}\nAPI_KEY=k-123\n".encode(),
                         check=True, capture_output=True).stdout
+    # the release as build_spec makes it: its id covers the secrets file's digest (root checks both since 0.24)
+    identity = {"render": pctl.RENDER_VERSION, "app": app, "env": env, "compose": compose, "env_config": envc,
+                "meta": meta, "secrets_sha256": pctl.sha256_hex(ct)}
+    rid = pctl.sha256_hex(pctl.canonical(identity))
+    spec = {**identity, "release": rid, "project": f"{app}-{env}-{rid[:12]}"}
+    rdir = ctx.release_dir(app, env, rid)
+    rdir.mkdir(parents=True)
     (rdir / "secrets.env.age").write_bytes(ct)
     spec["_secrets_ct"] = ct
     render = pctl.render_override

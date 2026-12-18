@@ -167,6 +167,53 @@ class Deploy(unittest.TestCase):
                 with self.assertRaisesRegex(pctl.PctlError, "stopped part way"):
                     self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""})
 
+    def retire(self, state, fail_mark=False):
+        """pctl.teardown on a release whose command's container is `state`, with the ledger append failing when
+        `fail_mark`; returns the docker calls made."""
+        self.cut_off()
+        name = "paas-release-shop-production-r9"
+        c = {"Id": "cid-r9", "Name": "/" + name, "State": state,
+             "Config": {"Labels": {"paas.job": "release", "paas.job.run": "r9"}}}
+        calls = []
+
+        def run(cmd, check=True, timeout=None, **kw):
+            calls.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        real = pctl.append_jsonl
+
+        def append(path, rec):
+            if fail_mark and "release-step" in str(path) or fail_mark and str(path).endswith(".jsonl") and \
+                    rec.get("phase") in ("done", "failed", "interrupted"):
+                raise OSError(28, "No space left on device")
+            return real(path, rec)
+        with mock.patch.object(pctl, "containers", side_effect=lambda f, jobs=False: [c] if f[0].startswith("paas.app") else []), \
+                mock.patch.object(pctl, "run", run), mock.patch.object(pctl, "append_jsonl", append), \
+                mock.patch.object(jobs, "mirror_append", side_effect=OSError(28, "No space left on device")
+                                  if fail_mark else (lambda *a: None)):
+            pctl.teardown(self.ctx, "shop", "production", self.spec["release"])
+        return [x for x in calls if x[0] == "docker"]
+
+    def test_teardown_keeps_a_command_container_whose_outcome_cannot_be_written(self):
+        """P0 evidence review: 0.23's settle_before_removal swallowed a failed ledger write and teardown removed the
+        container anyway: the exit code (the only evidence of what a migration did) was gone, and the run looked as
+        if it never reported back. The container is kept until its outcome is written."""
+        calls = self.retire({"Running": False, "ExitCode": 0}, fail_mark=True)
+        self.assertNotIn(["docker", "rm", "-f", "cid-r9"], calls)
+        self.assertIn("teardown.evidence_kept", [k for k, _ in self.events])
+        self.assertIn("release_step.evidence_kept", [k for k, _ in self.events])
+        st = jobs.step_state(pctl, self.ctx, "shop", "production", self.spec["release"])
+        self.assertEqual(st["phase"], "started")                                 # nothing pretended
+
+    def test_teardown_removes_it_once_its_outcome_is_written(self):
+        calls = self.retire({"Running": False, "ExitCode": 0})
+        self.assertIn(["docker", "rm", "-f", "cid-r9"], calls)
+        st = jobs.step_state(pctl, self.ctx, "shop", "production", self.spec["release"])
+        self.assertEqual((st["phase"], st["exit"]), ("done", 0))
+
+    def test_a_running_command_is_stopped_but_kept_when_its_interruption_cannot_be_written(self):
+        calls = self.retire({"Running": True, "ExitCode": 0}, fail_mark=True)
+        self.assertEqual([x[:2] for x in calls if x[1] in ("stop", "rm")], [["docker", "stop"]])
+
     def test_a_command_that_failed_on_its_own_is_recorded_failed(self):
         self.cut_off()
         self.containers["paas-release-shop-production-r9"] = {"Running": False, "ExitCode": 2}

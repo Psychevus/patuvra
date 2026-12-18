@@ -169,6 +169,20 @@ footprint_bridge_open() {
   brief "$OUT/footprint-bridge.json" 'state' 'bridge=bridge_mb' 'units' 'budget=budget.checks'
   return "$rc"
 }
+deploy_latency() { # a signed commit pushed to the new release answering, five times (tools/bench/deploy_latency.py):
+  # measured, not judged (P-BENCH); pctl reconcile is started at once, so a timer's wait is not in it
+  local rc=0
+  python3 -I "$P/tools/bench/deploy_latency.py" --state /root/state --app hello --host "$APP_HOST" --registry "$REG" \
+    --testapp "$P/poc/testapp" --runs 5 --label "fresh install, one app, $(guest_os)" --out "$OUT/deploy-latency.json" \
+    >/dev/null || rc=$?
+  brief "$OUT/deploy-latency.json" 'completed' 'of' 'median_s' 'slowest_s'
+  return "$rc"
+}
+unit_memory() {    # each platform unit's memory peak over everything this run did (tools/bench/unit_memory.py): measured,
+  # not judged; what the root timers' MemoryMax is to be set from (R11-13). systemd before 255 logs no peak: said so
+  python3 -I "$P/tools/bench/unit_memory.py" --out "$OUT/unit-memory.json" >/dev/null
+  brief "$OUT/unit-memory.json" 'systemd' 'logged_peaks' 'largest'
+}
 startup_cost() {   # what starting a command costs on this OS's Python (tools/bench/startup.py), measured, not judged
   python3 -I "$P/tools/bench/startup.py" --tree "$P" --runs 5 --label "$(guest_os)" --out "$OUT/startup.json" >/dev/null
   brief "$OUT/startup.json" 'pctl=trees.0.pctl' 'bridge_pss_mb=trees.0.resident.bridge_pss_mb' \
@@ -548,9 +562,12 @@ edge() { grep -E '^proxy_container *=' /etc/paas/platform.toml | sed -E 's/.*= *
 alert_on_a_serious_finding() {     # the hourly audit tells the owner once, and again when it is over
   local c; c=$(edge); c=${c:-paas-edge-caddy-1}
   docker stop "$c" >/dev/null
-  pctl audit >/dev/null || true
+  pctl audit >"$HOOK/audit.out" 2>&1 || true
   pctl edge up >/dev/null                                                          # the doctor's own next step
-  got '"event": "doctor.finding"'; got 'Edge proxy is down'
+  # what the audit said and what the alert record holds, when nothing came (0.24.0 gate round 1, Ubuntu only)
+  got '"event": "doctor.finding"' || { grep -v '^ *[{}\[]' "$HOOK/audit.out" | grep -i "warn\|error" | tail -5
+    echo "alerts.json: $(head -c 600 /var/lib/paas/alerts.json 2>/dev/null)"; return 1; }
+  got 'Edge proxy is down'
   pctl audit >/dev/null || true                                                    # once, not every hour
   [[ $(grep -c '"event": "doctor.finding"' "$HOOK/got") == 1 ]] || { cat "$HOOK/got"; return 1; }
   wait_for 30 curl -fsS -H "Host: $APP_HOST" http://127.0.0.1:8080/
@@ -589,7 +606,7 @@ realistic_pause() {
   [[ -z $t ]] || systemctl stop $t
   for _ in $(seq 120); do      # a run already going finishes first
     systemctl is-active -q paas-reconcile.service paas-watchdog.service paas-metrics.service paas-backup.service \
-      paas-audit.service paas-jobs.service || break
+      paas-audit.service paas-jobs.service paas-image-gc.service || break
     sleep 1
   done
   echo "timers paused: ${t:-none}"
@@ -640,6 +657,7 @@ step "first app from a signed commit"               first_app
 step "footprint at rest, within its budget"          footprint_at_rest
 step "footprint with Bridge open, within its budget" footprint_bridge_open
 step "starting a command: memory and CPU (measured)"  startup_cost
+step "deploy latency, push to serving (measured)"      deploy_latency
 step "ingress plan"                                 ingress_plan
 step "ingress --apply (own CA)"                     ingress_apply
 step "ingress serves HTTPS and redirects HTTP"      https_served
@@ -682,6 +700,7 @@ step "realistic: the host's timers paused"            realistic_pause
 for t in "${REALISTIC[@]}"; do step "realistic: $t" realistic_one "$t"; done
 step "realistic: the host's timers started again"     realistic_resume
 step "unit tests on the installed host"             unit_tests
+step "platform units' memory peaks (measured)"      unit_memory
 step "doctor after everything"                      doctor_quiet
 [[ ${INSTALL_TEST_KEEP:-0} == 1 ]] || step "uninstall" uninstall
 

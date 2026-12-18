@@ -39,10 +39,52 @@ Open an issue with the **Beta report** form and paste the output of:
 sudo pctl report
 ```
 
-It says what kind of server this is (system, kernel, virtualisation, CPUs, memory, disk, Docker version, how
-builds and the edge are set up, how many apps and services, the timers, the number of doctor findings by severity,
-the open readiness items) and never which one: no host name, address, domain, app name, key or path. Read it before
-pasting. A failure also needs `pctl doctor` and the end of the relevant log; remove anything private from those.
+`pctl report` prints; it sends nothing. Patuvra has no telemetry: it never reports to the project on its own (it
+fetches releases and images, and talks to the services you connect it to). What reaches the project is what you
+paste.
+
+### What the report holds
+
+Every field, and nothing else (a test fails when a field is added without a line here):
+
+| Field | What it is |
+|---|---|
+| `schema`, `version` | the report's format and the Patuvra version that wrote it |
+| `installed` | the release, version and time the installer recorded (no path, no host) |
+| `os`, `kernel`, `arch` | the system's ID and version, the kernel release, the CPU architecture |
+| `virtualization` | what `systemd-detect-virt` answers (`kvm`, `none`, ...) |
+| `cpus`, `memory_mb`, `disk_gb` | the counts, and the root file system's total and free gigabytes |
+| `kvm`, `nested_kvm` | whether `/dev/kvm` exists, and the KVM module's nested setting |
+| `docker` | Docker's version |
+| `build_isolation`, `edge` | how builds run (`vm`, `container`) and the edge (`tunnel`, `direct`, `none`) |
+| `apps`, `services` | how many app environments are active, and how many services of each kind (`postgres`, ...) |
+| `timers` | whether each background timer is enabled |
+| `doctor` | how many `pctl doctor` findings there are of each severity (counts, not the findings) |
+| `readiness` | how many readiness checks pass, and the ids of those that do not (`tunnel`, `backups`, ...) |
+
+No host name, address, domain, app or service name, user, key, secret, path of yours or log line is in it. The
+kernel release can name your provider's kernel build (`...-aws`); remove it if that matters to you.
+
+### What you agree to by posting
+
+* The issue is **public**: anyone can read what you paste, and it stays in the repository's history.
+* The report is counted in the coverage table on this page by its issue number, and read to find and fix what
+  went wrong. Nothing else is done with it: it is not sold, not combined with anything about you, and not used to
+  contact you outside the issue.
+* You can ask, in the issue, for it to be edited or deleted; the maintainers do it and say so there. A count it
+  made in the coverage table goes with it.
+* A failure also needs `pctl doctor` and the end of the relevant log: those can hold names, domains and addresses,
+  so read them and remove anything private before you paste. Never paste a secret, a key or a token; if one slips
+  in, rotate it, then ask for the issue to be edited.
+
+The form asks you to tick that you read the report and agree to this before it can be sent.
+
+## Getting help
+
+[`.github/SUPPORT.md`](../.github/SUPPORT.md): `pctl doctor` and `pctl explain` first, the runbooks, then the
+repository's Discussions for questions and an issue for a bug. A security problem never goes in public:
+[SECURITY.md](../SECURITY.md). Each scenario's steps, what "done" means and what to paste when it fails:
+[beta-checklist.md](beta-checklist.md).
 
 ## How it is counted
 

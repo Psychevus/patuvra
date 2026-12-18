@@ -41,7 +41,7 @@ import sys
 import time
 
 TIMER_UNITS = ("paas-reconcile", "paas-watchdog", "paas-metrics", "paas-audit", "paas-backup", "paas-autodeploy",
-               "paas-jobs", "paas-maintenance", "paas-vault", "paas-standby-ship", "paas-standby-warm")
+               "paas-jobs", "paas-maintenance", "paas-vault", "paas-standby-ship", "paas-standby-warm", "paas-image-gc")
 # up to 0.22.0 the platform part was this list alone (legacy_platform: comparable with those releases' evidence)
 LEGACY_PLATFORM_UNITS = ("paas-routes", "paas-intake", "paas-edge-relay", "paas-console", "paas-console-broker",
                          "paas-tunnel", "paas-ingress")

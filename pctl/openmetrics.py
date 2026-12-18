@@ -119,7 +119,7 @@ def build(p, ctx, now: float | None = None) -> str:
         d.add("paas_docker_guard_installed", "gauge", "1 when every Docker request passes the guard",
               1 if dockerguard.installed() else 0)
     with contextlib.suppress(Exception):
-        bs = p.read_json(ctx.state / p.BACKUP_STATUS, {}) or {}
+        bs = p.backup_record(ctx)                 # root's ledger: the state tree's copy is the broker's to write (R11-36)
         last = (bs.get("run") or {})
         if last.get("ok") and last.get("ts"):                     # backup_note(ctx, "run", ok=True, ...)
             d.add("paas_backup_last_success_timestamp_seconds", "gauge", "Last backup that succeeded",

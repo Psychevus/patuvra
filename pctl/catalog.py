@@ -240,32 +240,33 @@ def fetch(ctx, eid: str, registry=None, opener=None, path: Path | None = None) -
             raise CatalogError(f"not a single linux/amd64 image: {ex}") from ex
         total = sum(b["size"] for b in blobs)
         done = 0
-        with tempfile.TemporaryDirectory(prefix="paas-catalog-", dir=os.environ.get("PAAS_CATALOG_TMP", "/var/tmp")) as tmp:
-            for i, b in enumerate(blobs):
-                rec.update(progress=f"{done * 100 // max(total, 1)}% ({i}/{len(blobs)} parts)", size=total)
-                _save(ctx, eid, rec)
-                if not reg.has(target, b["digest"]):
-                    f = Path(tmp) / b["digest"].split(":")[1]
-                    h, n = hashlib.sha256(), 0
-                    with _get(f"{base}/blobs/{b['digest']}", token, None, opener) as r, f.open("wb") as out:
-                        while chunk := r.read(CHUNK):
-                            n += len(chunk)
-                            if n > b["size"]:
-                                raise CatalogError(f"blob {b['digest'][:19]} is larger than its manifest says")
-                            h.update(chunk)
-                            out.write(chunk)
-                    if n != b["size"] or "sha256:" + h.hexdigest() != b["digest"]:
-                        raise CatalogError(f"blob {b['digest'][:19]} does not match its digest: refusing")
-                    if i == 0:                                # the config: this host runs linux/amd64 only
-                        c = safefs.load_json(f)
-                        if (c.get("os"), c.get("architecture")) != ("linux", "amd64"):
-                            raise CatalogError(f"image is {c.get('os')}/{c.get('architecture')}, not linux/amd64")
-                    reg.push_blob(target, b["digest"], f)
-                    f.unlink()
-                done += b["size"]
-        got = reg.put_manifest(target, e["tag"], raw, media or m["mediaType"])     # tagged: readable, and never "untagged"
-        if got and got != e["digest"]:
-            raise CatalogError(f"the registry stored {got[:19]}, not the pinned digest")
+        with intake.registry_lock(root=True):           # what has() found stays until the manifest (image-gc)
+            with tempfile.TemporaryDirectory(prefix="paas-catalog-", dir=os.environ.get("PAAS_CATALOG_TMP", "/var/tmp")) as tmp:
+                for i, b in enumerate(blobs):
+                    rec.update(progress=f"{done * 100 // max(total, 1)}% ({i}/{len(blobs)} parts)", size=total)
+                    _save(ctx, eid, rec)
+                    if not reg.has(target, b["digest"]):
+                        f = Path(tmp) / b["digest"].split(":")[1]
+                        h, n = hashlib.sha256(), 0
+                        with _get(f"{base}/blobs/{b['digest']}", token, None, opener) as r, f.open("wb") as out:
+                            while chunk := r.read(CHUNK):
+                                n += len(chunk)
+                                if n > b["size"]:
+                                    raise CatalogError(f"blob {b['digest'][:19]} is larger than its manifest says")
+                                h.update(chunk)
+                                out.write(chunk)
+                        if n != b["size"] or "sha256:" + h.hexdigest() != b["digest"]:
+                            raise CatalogError(f"blob {b['digest'][:19]} does not match its digest: refusing")
+                        if i == 0:                                # the config: this host runs linux/amd64 only
+                            c = safefs.load_json(f)
+                            if (c.get("os"), c.get("architecture")) != ("linux", "amd64"):
+                                raise CatalogError(f"image is {c.get('os')}/{c.get('architecture')}, not linux/amd64")
+                        reg.push_blob(target, b["digest"], f)
+                        f.unlink()
+                    done += b["size"]
+            got = reg.put_manifest(target, e["tag"], raw, media or m["mediaType"])     # tagged: readable, and never "untagged"
+            if got and got != e["digest"]:
+                raise CatalogError(f"the registry stored {got[:19]}, not the pinned digest")
     except (CatalogError, intake.Refused, urllib.error.URLError, OSError, ValueError) as ex:
         msg = str(getattr(ex, "reason", None) or ex)[:300]
         _save(ctx, eid, {"state": "failed", "t": time.time(), "digest": e["digest"], "error": msg})

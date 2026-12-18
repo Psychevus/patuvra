@@ -26,6 +26,15 @@ if args == ["version"]:
 elif args == ["status"]:
     broken = os.path.exists(os.path.join(var, "broken"))
     print(json.dumps({"apps": [] if broken else [{"app": "hello", "env": "production", "containers": [{"state": "running", "health": None}]}]}))
+elif args[:1] == ["broker-access"]:      # a version from before the broker's own user has no such command
+    if os.path.exists(os.path.join(var, "no-broker-access")):
+        sys.exit(2)
+    if args[1:] == ["apply"]:            # what the broker's entries would be set on: the record as it is by then
+        rec = os.path.join(var, "install.json")
+        rel = json.load(open(rec)).get("release") if os.path.exists(rec) else None
+        with open(os.path.join(var, "calls"), "a") as f:
+            f.write(f"pctl broker-access apply record={rel}\\n")
+        print("broker-access: 1 entries set")
 """
 BOOTSTRAP = r"""#!/usr/bin/env bash
 set -e
@@ -360,6 +369,82 @@ class Upgrade(unittest.TestCase):
         self.assertFalse(rec.is_symlink())
         self.assertEqual(json.loads(rec.read_text())["release"], "v0.2.0")
         self.assertEqual(rec.stat().st_mode & 0o777, 0o644)
+
+    # R11-46: up to 0.23.0 the record was written after bootstrap's last step, `pctl broker-access apply`: its
+    # `install -d -m 0755` set the state tree's ACL mask to r-x and the new install.json had no write entry, so after
+    # every upgrade `pctl doctor` said the broker lacked access to /var/lib/paas (found on the live server, 0.23.0).
+    # Each test fails on 0.23.0.
+    def broker_calls(self):
+        return [c for c in (self.var / "calls").read_text().splitlines() if c.startswith("pctl broker-access")]
+
+    def test_the_state_tree_is_not_chmoded_and_the_broker_gets_its_entries_after_the_record(self):
+        self.trust()
+        self.git("tag", "-d", "v0.3.0")
+        self.var.chmod(0o770)                     # group bits = the ACL mask the broker's entry needs (rwx)
+        (self.var / "calls").write_text("")
+        r = self.upgrade()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.var.stat().st_mode & 0o777, 0o770)
+        lines = (self.var / "calls").read_text().splitlines()
+        self.assertEqual(self.broker_calls(), ["pctl broker-access apply record=v0.2.0"])
+        self.assertGreater(lines.index("pctl broker-access apply record=v0.2.0"), lines.index("bootstrap"))
+
+    def test_going_back_gives_the_broker_its_entries_after_the_record_too(self):
+        self.trust()
+        self.release("0.4.0", "release", extra="BREAK = True\n")
+        self.git("checkout", "-q", "v0.1.0")
+        self.var.chmod(0o770)
+        (self.var / "calls").write_text("")
+        r = self.upgrade("--to", "v0.4.0")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.var.stat().st_mode & 0o777, 0o770)
+        self.assertEqual(self.broker_calls(), ["pctl broker-access apply record=v0.1.0"])
+
+    def test_a_version_without_the_command_is_not_asked_for_it(self):
+        self.trust()
+        self.git("tag", "-d", "v0.3.0")
+        (self.var / "no-broker-access").write_text("")
+        (self.var / "calls").write_text("")
+        r = self.upgrade()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.broker_calls(), [])
+        self.assertNotIn("broker's access", r.stdout + r.stderr)
+
+
+    # R11-48: "from" was the checkout's HEAD. One moved to the new tag before the upgrade (git checkout v0.23.0, then
+    # --upgrade, as on the live server: its event says from = to) made a failed upgrade go back to the release that
+    # failed. The first test fails on 7a618f8.
+    def test_a_checkout_moved_to_the_target_still_goes_back_to_what_ran(self):
+        self.trust()
+        self.release("0.4.0", "release", extra="BREAK = True\n")
+        self.git("checkout", "-q", "v0.4.0")              # moved first; 0.1.0 still runs
+        r = self.upgrade("--to", "v0.4.0")
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("goes back to v0.1.0", r.stdout)
+        self.assertEqual((self.installed(), self.git("describe", "--tags")), ("0.1.0", "v0.1.0"))
+        self.assertFalse((self.var / "broken").exists())
+
+    def test_a_moved_checkout_without_a_tag_for_what_runs_asks_for_from(self):
+        self.trust()
+        (self.var / "installed-version").write_text("0.1.5\n")     # a build no tag names
+        self.git("checkout", "-q", "v0.2.0")
+        r = self.upgrade("--to", "v0.2.0")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("pass --from", r.stderr)
+        self.assertFalse(self.keep.exists())                         # nothing was changed
+
+    def test_the_tag_of_what_runs_must_verify_too(self):
+        self.trust()
+        self.release("0.4.0", "release")
+        self.git("tag", "-d", "v0.1.0")                              # v0.1.0 moved onto a commit a stranger signed
+        self.git("checkout", "-q", "v0.3.0")
+        self.git("-c", f"user.signingkey={Path(self.tmp.name) / 'stranger'}", "tag", "-s", "v0.1.0", "-m", "0.1.0")
+        self.git("checkout", "-q", "v0.4.0")
+        r = self.upgrade("--to", "v0.4.0")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("does not verify", r.stderr)
+        self.assertFalse(self.keep.exists())
+
 
 if __name__ == "__main__":
     unittest.main()

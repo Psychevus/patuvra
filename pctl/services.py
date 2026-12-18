@@ -835,7 +835,7 @@ def functions_deploy(p, ctx, name: str, manifest: Path, bundles: Path, who: str 
 
 def container_peak(p, container: str) -> int | None:
     """The most memory a container has held since it started (cgroup v2 memory.peak), or None if unknown."""
-    r = p.run(["docker", "inspect", "-f", "{{.Id}}", container], check=False)
+    r = p.run(["docker", "inspect", "--type", "container", "-f", "{{.Id}}", container], check=False)   # its network shares the name
     cid = (r.stdout or "").strip() if r.returncode == 0 else ""
     if not re.fullmatch(r"[0-9a-f]{64}", cid):
         return None
@@ -1019,7 +1019,9 @@ def bound_apps(ctx, name: str, p) -> list[str]:
     out = []
     for app, env in p.all_active(ctx):
         act = ctx.active(app, env)
-        spec = p.read_json(ctx.release_dir(app, env, act["release"]) / "spec.json") if act else None
+        spec = p.stored_spec(ctx, app, env, act["release"]) if act else None
+        if act and spec is None and (ctx.release_dir(app, env, act["release"]) / "spec.json").exists():
+            out.append(f"{app}/{env} (its release is refused, so what it binds is unknown: pctl doctor)")   # fail closed
         for b in ((spec or {}).get("meta", {}).get("bindings") or {}).values():
             if b.get("service") == name:
                 out.append(f"{app}/{env}")
@@ -1033,7 +1035,9 @@ def plane_owners(ctx, name: str, p) -> list[str]:
     out = []
     for app, env in p.all_active(ctx):
         act = ctx.active(app, env)
-        spec = p.read_json(ctx.release_dir(app, env, act["release"]) / "spec.json") if act else None
+        spec = p.stored_spec(ctx, app, env, act["release"]) if act else None
+        if act and spec is None and (ctx.release_dir(app, env, act["release"]) / "spec.json").exists():
+            out.append(role_name(app, env))   # a refused release keeps what it held until someone looks (fail closed)
         for b in ((spec or {}).get("meta", {}).get("bindings") or {}).values():
             if b.get("service") == name and _sb.privileged_outputs(b.get("outputs")):
                 out.append(b.get("role") or role_name(app, env))

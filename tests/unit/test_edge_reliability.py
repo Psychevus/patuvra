@@ -11,6 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import relfix  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
@@ -19,6 +21,7 @@ import intel  # noqa: E402
 
 class Ctx(unittest.TestCase):
     def setUp(self):
+        relfix.trust(self, pctl)
         self.tmp = tempfile.TemporaryDirectory()
         conf = Path(self.tmp.name) / "platform.toml"
         conf.write_text(f'[platform]\nstate_dir = "{self.tmp.name}/state"\nrun_dir = "{self.tmp.name}/run"\n'

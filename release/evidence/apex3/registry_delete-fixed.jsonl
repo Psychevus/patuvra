@@ -1,0 +1,14 @@
+{"docker": "29.9.3", "fence": true, "tree": "with pctl/regfence.py"}
+{"fence": {"table": "paas_registry", "uids": [0, 64999], "bridge": "docker0"}}
+{"check": "other_loopback", "ok": true, "answer": {"error": "URLError: <urlopen error [Errno 111] Connection refused>"}}
+{"check": "other_bridge", "ok": true, "answer": {"error": "URLError: <urlopen error [Errno 111] Connection refused>"}}
+{"check": "other_push", "ok": true, "answer": {"error": "URLError: <urlopen error [Errno 111] Connection refused>"}}
+{"check": "container_default", "ok": true, "rc": 1, "out": "wget: download timed out"}
+{"check": "container_app", "ok": true, "rc": 1, "out": "wget: download timed out"}
+{"check": "root_pull", "ok": true, "out": ["127.0.0.1:5000/appa/web:1"]}
+{"check": "root_catalog", "ok": true, "answer": {"status": 200, "body": "{\"repositories\":[\"appa/web\",\"appb/web\"]}\n"}}
+{"check": "intake_push", "ok": true, "answer": {"status": 202}}
+{"check": "intake_delete", "ok": true, "answer": {"status": 405}, "after": 200}
+{"check": "fence_status", "ok": true, "status": {"loaded": true, "current": true, "uids": [0, 64999], "bridge": "docker0"}}
+{"passed": 10, "of": 10, "failed": []}
+exit 0

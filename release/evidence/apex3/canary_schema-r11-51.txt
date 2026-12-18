@@ -1,0 +1,24 @@
+# tests of this tree run on 68261d5 (apex-0.24 before this work), 2026-12-18T09:31:30Z
+# sh before.sh test_canary test_datastate
+ERROR: test_a_newer_release_replaces_a_canary_on_a_changed_schema (tests.unit.test_canary.Life.test_a_newer_release_replaces_a_canary_on_a_changed_schema)
+ERROR: test_a_person_may_retreat_onto_a_changed_schema_explicitly (tests.unit.test_canary.Life.test_a_person_may_retreat_onto_a_changed_schema_explicitly)
+ERROR: test_the_table (tests.unit.test_datastate.RetreatDecision.test_the_table) (state='same', automatic=True, accepted=False, recovery='integrity')
+ERROR: test_the_table (tests.unit.test_datastate.RetreatDecision.test_the_table) (state='none', automatic=True, accepted=False, recovery='integrity')
+ERROR: test_the_table (tests.unit.test_datastate.RetreatDecision.test_the_table) (state='changed', automatic=True, accepted=False, recovery='availability')
+ERROR: test_the_table (tests.unit.test_datastate.RetreatDecision.test_the_table) (state='changed', automatic=False, accepted=False, recovery='integrity')
+ERROR: test_the_table (tests.unit.test_datastate.RetreatDecision.test_the_table) (state='changed', automatic=False, accepted=True, recovery='integrity')
+ERROR: test_the_table (tests.unit.test_datastate.RetreatDecision.test_the_table) (state='changed', automatic=True, accepted=True, recovery='integrity')
+ERROR: test_the_table (tests.unit.test_datastate.RetreatDecision.test_the_table) (state='unknown', automatic=True, accepted=False, recovery='integrity')
+ERROR: test_the_table (tests.unit.test_datastate.RetreatDecision.test_the_table) (state='unknown', automatic=True, accepted=False, recovery='availability')
+ERROR: test_the_table (tests.unit.test_datastate.RetreatDecision.test_the_table) (state='unknown', automatic=False, accepted=False, recovery='integrity')
+ERROR: test_the_table (tests.unit.test_datastate.RetreatDecision.test_the_table) (state=None, automatic=True, accepted=False, recovery='integrity')
+FAIL: test_the_failed_mark_is_written_before_the_routes_change (tests.unit.test_canary.Life.test_the_failed_mark_is_written_before_the_routes_change)
+FAIL: test_the_watchdog_holds_a_canary_whose_release_changed_the_database (tests.unit.test_canary.Life.test_the_watchdog_holds_a_canary_whose_release_changed_the_database)
+FAIL: test_the_watchdog_tick_reports_a_hold (tests.unit.test_canary.Life.test_the_watchdog_tick_reports_a_hold)
+Ran 45 tests in 2.658s
+FAILED (failures=3, errors=12)
+
+# the same tests on this tree
+Ran 45 tests in 2.289s
+
+OK

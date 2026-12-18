@@ -369,6 +369,8 @@ HELP = {
     "setup": "standalone setup on this server: state repository, signing key and image registry; shows the plan, --apply does it (admin)",
     "integrations": "integration center: list | check P | connect P (JSON on stdin) | disconnect P | verify-lock | rekey (admin)",
     "broker-access": "what the console broker's own user may reach of root's files (ACLs): check | apply (admin; bootstrap runs it)",
+    "image-gc": "images no release needs: what would go and why the rest stays | --apply removes them (admin; paas-image-gc.timer runs it daily) | --settle (admin)",
+    "release-integrity": "stored releases root would refuse (changed after root wrote them): check | seal-legacy [--again] (admin; bootstrap runs it)",
     "recovery-kit": "encrypt the keys a restore needs (not in any backup) for the owner's offline storage",
     "export": "every app's configuration, databases and volumes in open formats, with where the data lives: --to NEW_DIR [--no-volumes] (admin)",
     "automation": "background jobs: status | pause JOB --reason TEXT | resume JOB (pause/resume: admin)",
@@ -556,6 +558,8 @@ def build_parser() -> argparse.ArgumentParser:
     p = cmd("canary"); p.add_argument("action", nargs="?", default="status", choices=["status", "promote", "abort"])
     p.add_argument("words", nargs="*", metavar="APP [ENV]")
     p.add_argument("--reason", default="", help="abort: why (kept in the history)")
+    p.add_argument("--schema-changed-ok", action="store_true",
+                   help="abort: retreat although the database changed since the previous release ran")
     p = cmd("release-step"); p.add_argument("action", nargs="?", default="status", choices=["status", "rerun", "done"])
     p.add_argument("app"); p.add_argument("env")
     p.add_argument("--release", default=None, help="the release (default: the one whose command was cut off)")
@@ -618,7 +622,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--email", help="contact address for the certificate authority (optional, with --apply)")
     p.add_argument("--ca", help='ACME directory URL, or "internal" for the proxy\'s own CA (with --apply; default Let\'s Encrypt)')
     p = cmd("backup"); p.add_argument("action", choices=["status", "run", "verify", "restore-test", "lock-rules", "recovery",
-                                                         "facts"])
+                                                         "facts", "verify-lock"])
     p.add_argument("--months", type=int, default=24); p.add_argument("--lock-days", type=int, default=45)
     p.add_argument("--if-configured", action="store_true",
                    help="run, verify: do nothing (exit 0) while backup_env does not exist (the nightly unit)")
@@ -668,6 +672,13 @@ def build_parser() -> argparse.ArgumentParser:
     p = cmd("domain"); p.add_argument("action", choices=["status", "plan", "apply", "verify"])
     p.add_argument("--domain"); p.add_argument("--email", action="append", default=[])
     p = cmd("broker-access"); p.add_argument("action", nargs="?", choices=["check", "apply"], default="check")
+    p = cmd("image-gc"); p.add_argument("--apply", action="store_true", help="remove what the plan lists (admin)")
+    p.add_argument("--repository", action="append", metavar="NAME", help="only this repository of the registry (repeatable)")
+    p.add_argument("--grace-days", type=float, metavar="N", help="instead of image_gc_grace_days, this once")
+    p.add_argument("--settle", action="store_true",
+                   help="only make the registry refuse deletes: one started before 0.24 is created again on its volume (admin; bootstrap)")
+    p = cmd("release-integrity"); p.add_argument("action", nargs="?", choices=["check", "seal-legacy"], default="check")
+    p.add_argument("--again", action="store_true", help="seal-legacy: record what is there now, after looking at what check lists")
     p = cmd("integrations"); p.add_argument("action", nargs="?", choices=["list", "check", "connect", "disconnect", "verify-lock", "rekey"], default="list")
     p.add_argument("provider", nargs="?")
     p = cmd("automation"); p.add_argument("action", nargs="?", choices=["status", "pause", "resume"], default="status")
@@ -1216,13 +1227,15 @@ def main(argv: list[str] | None = None) -> int:
                         pctl.record_backup_facts(ctx)
             res = pctl.audit(ctx, emit=role == "admin")
             if role == "admin":
-                with contextlib.suppress(Exception):    # serious findings reach the owner (pctl notify), once a day each
+                try:                                     # serious findings reach the owner (pctl notify), once a day each
                     found = pctl.doctor_findings(ctx)
                     pctl.alert_findings(ctx, found)
                     counts = {}
                     for f in found:                      # the metrics export reads these counts (openmetrics.py)
                         counts[f.get("severity", "info")] = counts.get(f.get("severity", "info"), 0) + 1
                     pctl.write_atomic(ctx.state / "doctor-counts.json", json.dumps({"ts": pctl.now(), "counts": counts}))
+                except Exception as e:  # noqa: BLE001 - the audit's own result still counts; the failure is said
+                    pctl.log("warn", "the doctor's alerts could not be made", error=f"{type(e).__name__}: {e}"[:300])
             if pctl.can_read_firewall():                 # the Bridge reads this result; it cannot read the firewall itself
                 with contextlib.suppress(OSError):
                     pctl.write_atomic(ctx.run / "cache" / "audit.json", json.dumps(res, default=str))
@@ -1285,7 +1298,8 @@ def main(argv: list[str] | None = None) -> int:
                         if not st:
                             raise pctl.PctlError(f"{w[0]}/{w[1]}: no canary is running")
                         if args.action == "abort":
-                            emit(canary.abort(pctl, ctx, w[0], w[1], args.reason or f"stopped by {who}", by=who))
+                            emit(canary.abort(pctl, ctx, w[0], w[1], args.reason or f"stopped by {who}", by=who,
+                                              automatic=False, schema_changed_ok=args.schema_changed_ok))
                         else:
                             ev = canary.evidence(pctl, ctx, w[0], w[1], st)
                             emit({"promoted": st["release"], "result": canary.advance(pctl, ctx, w[0], w[1], st, ev, by=who, forced=True)})
@@ -1758,6 +1772,10 @@ def main(argv: list[str] | None = None) -> int:
                 raise pctl.PctlError("pctl broker-access runs as root, outside the broker")
             if args.action == "apply":
                 r = ba.apply(ctx)
+                # the doctor (Bridge's too) reads root's record of what the broker lacks, kept for an hour: up to
+                # 0.23.0 it went on naming what this had just set right (R11-47)
+                with contextlib.suppress(OSError):
+                    ba.record(ctx, pctl.write_atomic, pctl.now(), every=0)
                 emit(r, r.get("why") or f"broker-access: {r['changed']} entries set"
                         + (f"; no ACLs on {', '.join(r['unsupported'])}" if r["unsupported"] else ""))
             else:
@@ -1767,10 +1785,51 @@ def main(argv: list[str] | None = None) -> int:
                      "broker-access: the broker reaches everything it is given" if not miss else
                      "\n".join(f"{m['path']}: needs {m['needs']} ({m['why']})" for m in miss))
                 return 1 if miss else 0
+        elif c == "image-gc":                  # B-GC: images no release, rollback target or upload needs
+            import imagegc
+            try:
+                if args.settle:
+                    r = imagegc.settle(pctl, ctx)
+                else:
+                    r = imagegc.collect(pctl, ctx, apply=args.apply, grace_days=args.grace_days,
+                                        only=set(args.repository) if args.repository else None)
+            except imagegc.GcError as e:
+                raise pctl.PctlError(f"image-gc: {e}") from e
+            if args.settle:
+                emit(r, "image-gc: the registry " + ("was created again: it refuses deletes now" if r.get("recreated") else
+                                                     "refuses deletes" if r.get("current") else
+                                                     f"is left as it is ({r.get('skipped')})"))
+            elif args.apply:
+                reg = r.get("registry") or {}
+                emit(r, r["skipped"] if r.get("skipped") else
+                     f"image-gc: {len(r['removed'])} manifest(s) removed from the registry"
+                     + (f", {reg['freed_bytes'] / 1048576:.1f} MiB freed" if reg.get("freed_bytes") is not None else "")
+                     + (f" ({reg['skipped']})" if reg.get("skipped") else "")
+                     + f"; {len(r['local_removed'])} image(s) removed from Docker's store"
+                     + f", {r['local']['freed_bytes'] / 1048576:.1f} MiB")
+            else:
+                reg = r.get("registry") or {}
+                lines = [f"image-gc (plan; --apply removes): registry: " +
+                         (reg["skipped"] if reg.get("skipped") else
+                          f"{reg['manifests']} manifest(s), {len(r['remove'])} would go"),
+                         f"Docker's store: {r['local']['images']} image(s), {r['local']['remove']} would go"]
+                lines += [f"  remove {v['repo']}@{v['digest'][:19]} (first seen {v['first_seen']})" for v in r["remove"][:50]]
+                lines += [f"  remove local {', '.join(v['names'])[:120]}" for v in r["local_remove"][:50]]
+                emit(r, "\n".join(lines))
+        elif c == "release-integrity":         # B-SPECS, R11-18: what root takes from a stored release
+            if args.action == "seal-legacy":
+                r = pctl.seal_legacy(ctx, again=args.again)
+                emit(r, f"release-integrity: {r['count']} older release(s) recorded"
+                        + (f" ({r['why']}, {r['sealed_at']})" if r["why"] else ""))
+            else:
+                r = pctl.release_integrity(ctx)
+                emit(r, f"release-integrity: {r['releases']} stored release(s), none refused" if not r["refused"] else
+                     "\n".join(f"{x['app']}/{x['env']} {x['release'][:12]}: " + "; ".join(x["why"]) for x in r["refused"]))
+                return 1 if r["refused"] else 0
         elif c == "integrations":
             import integrations as ig
             if args.action == "list":
-                emit(ig.overview(ctx))
+                emit(ig.overview(ctx, pctl.backups_judged(ctx)))
             elif pctl.ROLES[role] < pctl.ROLES["admin"]:
                 raise pctl.PctlError("changing or probing integrations needs the admin role")
             elif args.action == "rekey":         # bootstrap: the store to its own identity (A-BROKER-UID)
@@ -1782,15 +1841,24 @@ def main(argv: list[str] | None = None) -> int:
             elif not args.provider and args.action not in ("verify-lock", "rekey"):
                 raise pctl.PctlError(f"which provider? one of: {', '.join(ig.PROVIDERS)}")
             elif args.action == "check":
-                emit(ig.check(pctl, ctx, args.provider))
-            elif args.action == "verify-lock":
-                emit(ig.verify_r2_lock(pctl, ctx))
+                try:
+                    emit(ig.check(pctl, ctx, args.provider))
+                except ValueError as e:              # R2 is root's (backup.env), an unknown or unconnected provider
+                    raise pctl.PctlError(str(e)) from None
+            elif args.action == "verify-lock":    # root, with backup.env's key; then the Cloudflare token's reach
+                pctl.backup_lock_check(ctx)
+                judged = pctl.backups_judged(ctx)
+                ig.unlock_check(pctl, ctx, judged.get("target"))
+                emit(next(p for p in ig.overview(ctx, judged)["providers"] if p["id"] == "r2")["status"] or {})
             elif args.action == "disconnect":
                 emit(ig.disconnect(ctx, args.provider, pctl.caller()[1]))
             else:   # secrets never on the command line (auditd records argv): JSON on stdin
                 if sys.stdin.isatty():
                     raise pctl.PctlError("pipe the fields as JSON on stdin, or connect from Bridge > Integrations")
-                emit(ig.connect(pctl, ctx, args.provider, json.loads(sys.stdin.read(65536) or "{}"), pctl.caller()[1]))
+                try:
+                    emit(ig.connect(pctl, ctx, args.provider, json.loads(sys.stdin.read(65536) or "{}"), pctl.caller()[1]))
+                except ValueError as e:
+                    raise pctl.PctlError(str(e)) from None
         elif c == "export":
             import export as _export
             try:
@@ -1825,6 +1893,11 @@ def main(argv: list[str] | None = None) -> int:
                     emit(pctl.recovery_overview(ctx))
                 elif args.action == "lock-rules":
                     emit(pctl.lock_rules(dt.date.today(), args.months, args.lock_days))
+                elif args.action == "verify-lock":     # what tonight's backup checks, now (R11-37)
+                    rec = pctl.backup_lock_check(ctx)
+                    emit(rec or {"skipped": "deletion protection is checked for R2 monthly repositories at the bucket's "
+                                            "root only (docs/runbooks/backup-restore.md)"})
+                    return 0 if rec and rec["state"] == "granted" else 1
                 elif args.action == "run":
                     emit(pctl.backup_run(ctx))
                 elif args.action == "verify":

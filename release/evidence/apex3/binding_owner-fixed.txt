@@ -1,18 +1,18 @@
-# tests/unit/test_binding_owner.py on the fixed tree (0.23.0 round 2), 2026-12-16T00:17:48Z
+# tests/unit/test_binding_owner.py on the fixed tree (apex-0.24), 2026-12-16T00:08:00Z
 test_VULN_a_new_environment_cannot_be_seeded_from_another_apps_database (test_binding_owner.AnotherAppsDatabase.test_VULN_a_new_environment_cannot_be_seeded_from_another_apps_database) ... ok
 test_VULN_a_preview_cannot_start_as_a_copy_of_another_apps_production (test_binding_owner.AnotherAppsDatabase.test_VULN_a_preview_cannot_start_as_a_copy_of_another_apps_production) ... ok
 test_VULN_a_preview_does_not_land_in_another_apps_preview_database (test_binding_owner.AnotherAppsDatabase.test_VULN_a_preview_does_not_land_in_another_apps_preview_database) ... ok
 test_VULN_naming_another_apps_database_does_not_connect_to_it (test_binding_owner.AnotherAppsDatabase.test_VULN_naming_another_apps_database_does_not_connect_to_it) ... ok
 test_control_a_new_app_gets_a_new_database_of_its_own (test_binding_owner.AnotherAppsDatabase.test_control_a_new_app_gets_a_new_database_of_its_own) ... ok
-test_control_a_new_environment_seeded_from_its_own_apps_production (test_binding_owner.AnotherAppsDatabase.test_control_a_new_environment_seeded_from_its_own_apps_production) ... {"ts": "2026-12-16T00:17:43Z", "level": "info", "msg": "database seeded", "service": "pg", "database": "shop_staging", "from": "shop_production", "bytes": 1, "seconds": 0}
+test_control_a_new_environment_seeded_from_its_own_apps_production (test_binding_owner.AnotherAppsDatabase.test_control_a_new_environment_seeded_from_its_own_apps_production) ... {"ts": "2026-12-16T00:08:00Z", "level": "info", "msg": "database seeded", "service": "pg", "database": "shop_staging", "from": "shop_production", "bytes": 1, "seconds": 0}
 ok
-test_control_a_preview_starts_as_a_copy_of_its_own_apps_production (test_binding_owner.AnotherAppsDatabase.test_control_a_preview_starts_as_a_copy_of_its_own_apps_production) ... {"ts": "2026-12-16T00:17:43Z", "level": "info", "msg": "database seeded", "service": "pg", "database": "shop_pr_8", "from": "shop_production", "bytes": 1, "seconds": 0}
+test_control_a_preview_starts_as_a_copy_of_its_own_apps_production (test_binding_owner.AnotherAppsDatabase.test_control_a_preview_starts_as_a_copy_of_its_own_apps_production) ... {"ts": "2026-12-16T00:08:00Z", "level": "info", "msg": "database seeded", "service": "pg", "database": "shop_pr_8", "from": "shop_production", "bytes": 1, "seconds": 0}
 ok
 test_control_an_app_binds_its_own_database (test_binding_owner.AnotherAppsDatabase.test_control_an_app_binds_its_own_database) ... ok
 test_VULN_a_copy_is_not_given_to_a_role_the_record_names_instead (test_binding_owner.RestoreGoesToTheOwner.test_VULN_a_copy_is_not_given_to_a_role_the_record_names_instead) ... ok
 test_control_a_copy_goes_to_the_owner (test_binding_owner.RestoreGoesToTheOwner.test_control_a_copy_goes_to_the_owner) ... ok
 
 ----------------------------------------------------------------------
-Ran 10 tests in 0.026s
+Ran 10 tests in 0.022s
 
 OK

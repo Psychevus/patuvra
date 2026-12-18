@@ -128,23 +128,31 @@ PROVIDERS: dict[str, dict] = {
                 + urllib.parse.quote(json.dumps([{"key": "dns", "type": "edit"}, {"key": "access_acct", "type": "edit"}])),
     },
     "r2": {
-        "name": "Cloudflare R2", "group": "Backups", "credential": "Bucket-scoped S3 key (object read/write)",
+        # Since 0.24 Bridge keeps no key to the bucket: the backups' own key is in backup.env, which root reads and the
+        # broker cannot, and root proves the lock with it after every backup (R11-37). The bucket-scoped key Bridge kept
+        # up to 0.23 could write and delete every object a lock rule did not cover, and the broker decrypts the
+        # integration store (B-BACKUP). What Bridge shows here is root's record of the backups.
+        "name": "Cloudflare R2", "group": "Backups",
+        "credential": "The backups' own key in /etc/paas/backup.env, read by root; Bridge keeps none",
         "base": None,   # https://<account_id>.r2.cloudflarestorage.com
-        "fields": [{"key": "account_id", "label": "Account ID"}, {"key": "bucket", "label": "Bucket"},
-                   {"key": "access_key_id", "label": "Access key ID"},
-                   {"key": "secret_access_key", "label": "Secret access key", "secret": True}],
-        "caps": {"read": "List and read backup objects", "write": "Write new backups",
-                 "lock": "Deletion protection (bucket lock) verified"},
-        "never": ["change bucket settings or lock rules", "delete locked backups", "touch other buckets"],
-        "setup": "token",
+        "fields": [],
+        "caps": {"read": "Backups go to this bucket (root's record)", "write": "Nightly backups land there",
+                 "lock": "Deletion protection (bucket lock) verified by root"},
+        "never": ["keep a key to the bucket (root reads backup.env)", "change bucket settings or lock rules",
+                  "delete locked backups", "touch other buckets"],
+        "setup": "root",
         "steps": ["Best: a separate Cloudflare account just for backups (hardware-key 2FA). This server must never hold a "
                   "token with R2 admin rights: such a token can remove lock rules and then delete everything.",
                   "Create a bucket (for example paas-backups). Backups go to one restic repository per month "
                   "(RESTIC_EPOCH=monthly), so a time-limited lock covers every object the newest snapshot needs. "
                   f"Apply the rules from '{P} backup lock-rules' (one age-based lock per monthly prefix, plus a lifecycle "
                   "rule that expires old months): storage stays bounded and nothing is locked forever. Never lock locks/.",
-                  "Create an R2 API token with 'Object Read & Write' limited to that bucket only and paste its S3 credentials.",
-                  f"Run 'Verify deletion protection': {P} writes lockprobe/paas-probe and must fail to delete it (409).",
+                  "Create an R2 API token with 'Object Read & Write' limited to that bucket only, and put its S3 key in "
+                  "/etc/paas/backup.env on the server: RESTIC_REPOSITORY_BASE=s3:https://<account>.r2.cloudflarestorage.com/"
+                  "<bucket>, RESTIC_EPOCH=monthly, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY (docs/runbooks/backup-restore.md). "
+                  "Bridge never sees it.",
+                  f"Run 'Verify deletion protection' here or 'sudo {P} backup verify-lock' (root does it after each "
+                  f"backup too): root writes epoch-YYYY-MM/lockprobe with that key and must fail to delete it (409).",
                   "Pruning old backups happens only from your own computer with a short-lived admin token "
                   "(docs/runbooks/backup-restore.md), never from this server."],
         "link": "https://dash.cloudflare.com/?to=/:account/r2/api-tokens",
@@ -641,41 +649,39 @@ def s3(method: str, cfg: dict, key: str = "", query: str = "", body: bytes = b""
     return code, raw
 
 
-def probe_r2(cfg: dict, prior: dict | None = None) -> dict:
-    code, raw = s3("GET", cfg, "", "list-type=2&max-keys=1")
-    if code in (401, 403):
-        raise ProbeError(code, "R2 rejected the key (or it is not allowed on this bucket)")
-    if code == 404:
-        raise ProbeError(code, f"bucket {cfg['bucket']} not found")
-    if code != 200:
-        raise ProbeError(code, f"R2 list returned {code}")
-    caps = {"read": {"state": "granted", "detail": f"bucket {cfg['bucket']} listable"},
-            "write": {"state": "untested", "detail": "proven by the first backup or by 'Verify deletion protection'"},
-            "lock": (prior or {}).get("lock") or {"state": "untested", "detail": "run 'Verify deletion protection'"}}
-    return {"identity": f"bucket {cfg['bucket']}", "caps": caps, "actions": [] if caps["lock"]["state"] == "granted" else
-            [{"text": "Add bucket lock rules, then run 'Verify deletion protection'"}], "notes": []}
-
-
-LOCK_PROBE_KEY = "lockprobe/paas-probe"
 LOCKED = (409, 403)          # R2 answers 409 ObjectLockedByBucketPolicy for locked objects
 
 
-def r2_verify_lock(cfg: dict) -> dict:
-    """Create (once) lockprobe/paas-probe, then try to delete it: the delete must FAIL for the backups
-    to be ransomware-resistant. A single tiny object, reused by every later verification (an
-    overwrite of a locked object is refused too, which proves the lock just as well)."""
-    pcode, _ = s3("PUT", cfg, LOCK_PROBE_KEY, body=b"deletion-protection probe\n")
+def lock_probe_key(epoch: str) -> str:
+    """This month's probe object, beside its repository (epoch-YYYY-MM/lockprobe, locked by that month's rule of
+    'pctl backup lock-rules'). Until 0.24 it was one lockprobe/paas-probe for every month: it proved a rule for
+    lockprobe/ and nothing about the months the backups write to (R11-37)."""
+    if not re.fullmatch(r"epoch-\d{4}-\d{2}", epoch or ""):
+        raise ValueError(f"not a backup epoch: {epoch!r}")
+    return f"{epoch}/lockprobe"
+
+
+def r2_verify_lock(cfg: dict, epoch: str) -> dict:
+    """Create (once a month) this month's probe object, then try to delete it: the delete must FAIL for this
+    month's backups to be ransomware-resistant. A tiny object restic never reads (it lists only its own
+    directories), reused by every later verification in the month (an overwrite of a locked object is refused
+    too, which proves the lock just as well). The result names the month it proves."""
+    key = lock_probe_key(epoch)
+    pcode, _ = s3("PUT", cfg, key, body=b"deletion-protection probe\n")
     if pcode not in (200, 201) and pcode not in LOCKED:
         return {"write": {"state": "missing", "detail": f"write refused ({pcode})"},
                 "lock": {"state": "unknown", "detail": "cannot test without write access"}}
     write = {"state": "granted", "detail": "test object written"} if pcode in (200, 201) else \
         {"state": "untested", "detail": "probe object already exists and is locked"}
-    dcode, _ = s3("DELETE", cfg, LOCK_PROBE_KEY)
-    hcode, _ = s3("HEAD", cfg, LOCK_PROBE_KEY)
+    dcode, _ = s3("DELETE", cfg, key)
+    hcode, _ = s3("HEAD", cfg, key)
     if dcode in LOCKED or (dcode in (200, 204) and hcode == 200):
-        lock = {"state": "granted", "detail": f"delete refused ({dcode}): existing backups survive a compromised host"}
+        lock = {"state": "granted", "epoch": epoch,
+                "detail": f"delete in {epoch}/ refused ({dcode}): this month's backups survive a compromised host"}
     else:
-        lock = {"state": "missing", "detail": f"delete succeeded ({dcode}): apply the rules from 'backup lock-rules' (they include lockprobe/)"}
+        lock = {"state": "missing", "epoch": epoch,
+                "detail": f"delete in {epoch}/ succeeded ({dcode}): apply the rules from 'pctl backup lock-rules' "
+                          f"(from 0.24 they lock each month's lockprobe too; regenerate them before the date they print)"}
     return {"write": write, "lock": lock}
 
 
@@ -878,7 +884,7 @@ def probe_ai(cfg: dict) -> dict:
     return {"identity": who, "caps": {"chat": {"state": "granted", "detail": "test request answered"}}, "actions": [], "notes": []}
 
 
-PROBES = {"ai": probe_ai, "github": probe_github, "ghcr": probe_ghcr, "cloudflare": probe_cloudflare, "r2": probe_r2,
+PROBES = {"ai": probe_ai, "github": probe_github, "ghcr": probe_ghcr, "cloudflare": probe_cloudflare,
           "neon": probe_neon, "supabase": probe_supabase, "telegram": probe_telegram, "notify": probe_notify}
 
 
@@ -911,7 +917,7 @@ def validate_fields(pid: str, cfg: dict) -> dict:
 def run_probe(pid: str, cfg: dict, prior: dict | None = None) -> dict:
     t0 = time.time()
     try:
-        res = PROBES[pid](cfg, prior) if pid == "r2" else PROBES[pid](cfg)
+        res = PROBES[pid](cfg)
         caps = res["caps"]
         status = "connected" if all(c["state"] in ("granted", "untested") for c in caps.values()) else "needs attention"
         res.update(status=status, error=None)
@@ -932,7 +938,14 @@ def register_secrets(pctl, cfg: dict, pid: str) -> None:
                     pctl._KNOWN_SECRETS.add(line)
 
 
+ROOT_HELD = {"r2": "R2 is set in /etc/paas/backup.env on the server, which root reads: since 0.24 Bridge keeps no key "
+                   "to the bucket (a key it kept could write and delete what no lock rule covers). Put the bucket's S3 key "
+                   "there (docs/runbooks/backup-restore.md), then Verify deletion protection"}
+
+
 def connect(pctl, ctx, pid: str, fields: dict, who: str = "") -> dict:
+    if pid in ROOT_HELD:
+        raise ValueError(ROOT_HELD[pid])
     try:
         cfg = validate_fields(pid, fields)
     except ValueError as e:              # a form problem, not a transport error: nothing stored
@@ -957,6 +970,8 @@ def connect(pctl, ctx, pid: str, fields: dict, who: str = "") -> dict:
 def check(pctl, ctx, pid: str) -> dict:
     if pid not in PROVIDERS:                      # never decrypt arbitrary files (review BR-11)
         raise ValueError(f"unknown integration {pid!r}")
+    if pid in ROOT_HELD:
+        raise ValueError(ROOT_HELD[pid])
     cfg = load_secret(ctx, pid)
     if not cfg:
         raise ValueError(f"{pid} is not connected")
@@ -973,25 +988,34 @@ def check(pctl, ctx, pid: str) -> dict:
     return res
 
 
-def verify_r2_lock(pctl, ctx) -> dict:
-    cfg = load_secret(ctx, "r2")
-    if not cfg:
-        raise ValueError("R2 is not connected")
-    register_secrets(pctl, cfg, "r2")
-    st = _read(state_dir(ctx) / "r2.status.json")
-    st.setdefault("caps", {}).update(r2_verify_lock(cfg))
-    cf = load_secret(ctx, "cloudflare")
-    if cf and st["caps"]["lock"]["state"] == "granted":
+def r2_target(target: dict | None) -> dict | None:
+    """The account and bucket root's record says the backups write to, when that is R2 ({account_id, bucket, epoch})."""
+    t = target or {}
+    host = str(t.get("endpoint") or "")
+    acct = host.split(".", 1)[0]
+    if t.get("provider") != "Cloudflare R2" or host != R2_HOST.format(acct) or not t.get("bucket"):
+        return None
+    return {"account_id": acct, "bucket": t["bucket"], "epoch": t.get("epoch")}
+
+
+def unlock_check(pctl, ctx, target: dict | None) -> dict:
+    """Bridge's half of 'Verify deletion protection': can the Cloudflare token Bridge keeps change the backups' bucket's
+    lock rules? Root proved the lock itself (pctl.backup_lock_check, backup.env's key); this only ever lowers the
+    claim, so it may live in Bridge's state ({"unlockable": True|False|None, "checked_at"})."""
+    r2, cf = r2_target(target), load_secret(ctx, "cloudflare")
+    res = {"unlockable": None, "checked_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    if r2 and cf:
         register_secrets(pctl, cf, "cloudflare")
-        if cloudflare_can_unlock(cf, cfg):
-            st["caps"]["lock"] = {"state": "missing", "detail": "the Cloudflare token on this host can change the bucket's "
-                                  "lock rules: remove R2 admin rights from it (or keep backups in a separate account)"}
-    st["checked_at"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-    st["status"] = "connected" if all(c["state"] in ("granted", "untested") for c in st["caps"].values()) else "needs attention"
-    st["actions"] = [] if st["caps"]["lock"]["state"] == "granted" else [{"text": "Add bucket lock rules, then verify again"}]
-    _write(state_dir(ctx) / "r2.status.json", st)
-    ctx.event("integration.r2_lock_verified", ok=st["caps"]["lock"]["state"] == "granted")
-    return st
+        with contextlib.suppress(ProbeError, OSError, ValueError, KeyError):
+            res["unlockable"] = cloudflare_can_unlock(cf, r2)
+    _write(state_dir(ctx) / "r2.unlock.json", res)
+    ctx.event("integration.r2_lock_verified", unlockable=res["unlockable"])
+    return res
+
+
+def legacy_key(ctx) -> bool:
+    """A key to the bucket that Bridge kept up to 0.23 (the broker decrypts it): Disconnect removes it (B-BACKUP)."""
+    return (SECRET_DIR / "r2.age").exists() or (state_dir(ctx) / "r2.json").exists()
 
 
 def disconnect(ctx, pid: str, who: str = "") -> dict:
@@ -1003,12 +1027,105 @@ def disconnect(ctx, pid: str, who: str = "") -> dict:
     return {"disconnected": pid, "note": "revoke the credential at the provider too"}
 
 
-def overview(ctx) -> dict:
-    """Everything Bridge needs: providers with public metadata + probe status, and the feature map."""
+R2_HOST = "{}.r2.cloudflarestorage.com"
+
+
+def backup_protection(target: dict | None, nightly: dict | None, unlockable: bool | None = None) -> dict:
+    """Do the backups themselves sit where deletion protection was proven, for this month's repository (R11-37)?
+
+    target: root's record of where the backups write (pctl.backup_target, with the bucket and the month); nightly:
+    root's own probe with the backups' key from backup.env (pctl.backup_lock_check, after each backup and on Verify);
+    unlockable: whether the Cloudflare token Bridge keeps can change the bucket's lock rules (unlock_check; it only
+    ever lowers the claim). Until 0.24 the claim came from Bridge's R2 connection: a delete refused in lockprobe/ of
+    whatever bucket was connected, with a key Bridge kept (B-BACKUP), while the backups could go to a local directory,
+    another bucket, or nowhere, and the months' rules could have run out. {"uses_bucket", "protected", "detail"}."""
+    t = target or {}
+    host, bucket, epoch = t.get("endpoint"), t.get("bucket"), t.get("epoch")
+    out = lambda ok, why: {"uses_bucket": bool(r2_target(t)), "protected": ok, "detail": why}   # noqa: E731
+    if not t or t.get("where") in (None, "nowhere"):
+        return out(False, "the backups are not configured: there is no repository to protect")
+    where = f"{t.get('provider')} at {host}" + (f"/{bucket}" if bucket else "")
+    if t.get("provider") != "Cloudflare R2":
+        return out(False, f"the backups go to {where}: only R2 bucket locks are verified here")
+    if not epoch:
+        return out(False, "one repository for every month (RESTIC_REPOSITORY): an age-based lock frees objects its newest "
+                          "snapshot still needs; set RESTIC_REPOSITORY_BASE and RESTIC_EPOCH=monthly (backup-restore.md)")
+    if t.get("prefix"):
+        return out(False, f"the monthly repositories lie below {t['prefix']}/ in the bucket: the lock rules name epoch-* "
+                          "at the bucket's root")
+    if unlockable:
+        return out(False, "the Cloudflare token on this host can change the bucket's lock rules: remove R2 admin rights "
+                          "from it (or keep backups in a separate account)")
+    n = nightly or {}
+    if n.get("epoch") == epoch and n.get("endpoint") == host and n.get("bucket") == bucket:
+        return out(n.get("state") == "granted", f"{n.get('detail')} (checked by root with the backups' own key, {n.get('ts')})")
+    if n.get("state") == "granted":
+        return out(False, f"verified for {n.get('bucket')}/{n.get('epoch')}, not for this month's repository "
+                          f"{bucket}/{epoch}: Verify deletion protection again, or wait for tonight's backup")
+    return out(False, f"not verified for {where}/{epoch}: Verify deletion protection (root checks with backup.env's key)")
+
+
+def protection(ctx, backups: dict) -> dict:
+    return backup_protection(backups.get("target"), backups.get("lock"),
+                             _read(state_dir(ctx) / "r2.unlock.json").get("unlockable"))
+
+
+def _backup_features(feats: list, backups: dict, prot: dict) -> None:
+    """Off-server and ransomware-resistant backups say what the backups do, not only what a connection could do."""
+    tgt = backups.get("target") or {}
+    for f in feats:
+        ok = {"offsite_backup": tgt.get("where") == "off-server", "ransomware": prot["protected"]}.get(f["id"])
+        if ok is None:
+            continue
+        why = (prot["detail"] if f["id"] == "ransomware" else
+               "the backups are not configured" if not tgt or tgt.get("where") == "nowhere" else
+               f"the backups go to {tgt.get('provider')} at {tgt.get('endpoint')} ({tgt.get('where')})")
+        f["ready"], f["detail"] = ok, why
+        if ok:
+            f["missing"] = []
+        elif not f["missing"]:
+            f["missing"] = [{"provider": "backup_env", "cap": "target", "label": why, "provider_name": "backup.env"}]
+
+
+def _r2_status(ctx, backups: dict, prot: dict) -> tuple[bool, dict, dict]:
+    """Bridge's R2 card from root's record of the backups (no key here since 0.24): (connected, public, status)."""
+    tgt, lock = backups.get("target") or {}, backups.get("lock") or {}
+    r2 = r2_target(tgt)
+    old = legacy_key(ctx)
+    notes = (["Bridge still keeps the R2 key pasted before 0.24, which can write and delete what no lock rule covers: "
+              "Disconnect removes it (root uses backup.env's key)"] if old else [])
+    if not r2:
+        return old, {}, ({"status": "needs attention", "caps": {}, "notes": notes,
+                          "actions": [{"text": "Disconnect the old key"}]} if old else {})
+    where = f"{r2['bucket']} ({r2['account_id'][:8]}...)"
+    caps = {"read": {"state": "granted", "detail": f"the backups' repository is {tgt.get('endpoint')}/{r2['bucket']}"
+                     + (f"/{r2['epoch']}" if r2.get("epoch") else "") + " (backup.env)"},
+            "write": {"state": "untested", "detail": "root's nightly backup writes there; Recovery shows the last one"},
+            "lock": {"state": "granted" if prot["protected"] else "missing", "detail": prot["detail"],
+                     **({"epoch": lock.get("epoch")} if lock.get("epoch") else {})}}
+    unlock = _read(state_dir(ctx) / "r2.unlock.json")
+    st = {"identity": f"bucket {where}, this month's repository {r2.get('epoch') or 'one for every month'}",
+          "caps": caps, "checked_at": lock.get("ts") or unlock.get("checked_at"),
+          "status": "connected" if prot["protected"] and not old else "needs attention",
+          "actions": ([] if prot["protected"] else [{"text": "Add this month's lock rule (pctl backup lock-rules), then "
+                                                             "Verify deletion protection"}])
+          + ([{"text": "Disconnect the old key"}] if old else []),
+          "notes": notes}
+    return True, {"account_id": r2["account_id"], "bucket": r2["bucket"], "epoch": r2.get("epoch")}, st
+
+
+def overview(ctx, backups: dict | None = None) -> dict:
+    """Everything Bridge needs: providers with public metadata + probe status, and the feature map. With `backups`
+    ({"target", "lock"}: root's record of them) the two backup features judge the backups themselves (R11-37)."""
     provs, granted = [], set()
+    backups_ = backups or {}
+    prot = protection(ctx, backups_)
     for pid, p in PROVIDERS.items():
         meta = _read(state_dir(ctx) / f"{pid}.json")
         st = _read(state_dir(ctx) / f"{pid}.status.json") if meta else {}
+        if pid == "r2":                           # root's record, not a connection of Bridge's (B-BACKUP)
+            on, pub, st = _r2_status(ctx, backups_, prot)
+            meta = {"public": pub, "connected_at": None} if on else {}
         for c, v in (st.get("caps") or {}).items():
             # "untested" (read works, write proven on first use) is enough for convenience features, never
             # for a protection claim: deletion protection counts only once a delete was actually refused
@@ -1018,10 +1135,12 @@ def overview(ctx) -> dict:
                       "fields": p["fields"], "caps": p["caps"], "never": p["never"], "setup": p["setup"],
                       "steps": p.get("steps", []), "link": p.get("link"), "docs": p.get("docs"), "check": p.get("check"),
                       "connected": bool(meta), "meta": meta.get("public", {}), "connected_at": meta.get("connected_at"),
-                      "status": st or None})
+                      "status": st or None, **({"legacy_key": legacy_key(ctx)} if pid == "r2" else {})})
     feats = []
     for f in FEATURES:
         missing = [{"provider": pid, "cap": c, "label": PROVIDERS[pid]["caps"][c], "provider_name": PROVIDERS[pid]["name"]}
                    for pid, c in f["needs"] if (pid, c) not in granted]
         feats.append({"id": f["id"], "name": f["name"], "benefit": f["benefit"], "ready": not missing, "missing": missing})
+    if backups is not None:
+        _backup_features(feats, backups, prot)
     return {"providers": provs, "features": feats}

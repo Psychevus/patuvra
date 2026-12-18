@@ -9,7 +9,9 @@ credentials (age-encrypted in Git), state-repo deploy key.
 3. Re-encrypt: add the new host's recipient (`/etc/paas/keys/host.recipient`) to
    `keys/recipients.txt` in the state repo and re-encrypt secrets with the recovery identity
    (`age -d -i recovery.agekey f.age | pctl secrets encrypt --recipients ... --out f.age`).
-4. Put `/etc/paas/backup.env` back; `restic snapshots --tag paas` and pick the newest snapshot whose paths are only
+4. Put `/etc/paas/backup.env` back (with `RESTIC_REPOSITORY_BASE` and `RESTIC_EPOCH=monthly`, each month is its own
+   repository: export `RESTIC_REPOSITORY=$RESTIC_REPOSITORY_BASE/epoch-YYYY-MM` of the newest month, as the recovery
+   kit says); `restic snapshots --tag paas` and pick the newest snapshot whose paths are only
    the platform's (the state directory, `/etc/paas`, Docker volumes' `_data`, granted host directories); one with any
    other path was not written by `pctl backup run` (R10-5) and is never restored. Then
    `restic restore <id> --include /var/lib/paas --target /` (release history + routes), then restore volumes

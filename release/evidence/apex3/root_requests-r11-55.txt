@@ -1,0 +1,24 @@
+# tests of this tree run on 68261d5 (apex-0.24 before this work), 2026-12-18T09:31:51Z
+# sh before.sh test_action_confirm test_hostctl
+ERROR: test_FIX_a_missing_or_odd_field_is_refused_not_a_traceback (tests.unit.test_action_confirm.Confirm.test_FIX_a_missing_or_odd_field_is_refused_not_a_traceback) (over={'ts': Ellipsis})
+ERROR: test_FIX_a_missing_or_odd_field_is_refused_not_a_traceback (tests.unit.test_action_confirm.Confirm.test_FIX_a_missing_or_odd_field_is_refused_not_a_traceback) (over={'kind': Ellipsis})
+ERROR: test_FIX_a_missing_or_odd_field_is_refused_not_a_traceback (tests.unit.test_action_confirm.Confirm.test_FIX_a_missing_or_odd_field_is_refused_not_a_traceback) (over={'by': Ellipsis})
+ERROR: test_FIX_a_missing_or_odd_field_is_refused_not_a_traceback (tests.unit.test_action_confirm.Confirm.test_FIX_a_missing_or_odd_field_is_refused_not_a_traceback) (over={'ts': 'now'})
+FAIL: test_FIX_a_missing_or_odd_field_is_refused_not_a_traceback (tests.unit.test_action_confirm.Confirm.test_FIX_a_missing_or_odd_field_is_refused_not_a_traceback) (over={'id': '9999999999'})
+FAIL: test_FIX_a_missing_or_odd_field_is_refused_not_a_traceback (tests.unit.test_action_confirm.Confirm.test_FIX_a_missing_or_odd_field_is_refused_not_a_traceback) (over={'by': 'xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx'})
+FAIL: test_FIX_a_record_dated_in_the_future_is_refused (tests.unit.test_action_confirm.Confirm.test_FIX_a_record_dated_in_the_future_is_refused)
+FAIL: test_FIX_names_are_checked_again (tests.unit.test_action_confirm.Confirm.test_FIX_names_are_checked_again) (over={'app': '../../etc'})
+FAIL: test_FIX_names_are_checked_again (tests.unit.test_action_confirm.Confirm.test_FIX_names_are_checked_again) (over={'env': 'production/../../x'})
+FAIL: test_FIX_names_are_checked_again (tests.unit.test_action_confirm.Confirm.test_FIX_names_are_checked_again) (over={'app': ['shop']})
+FAIL: test_FIX_names_are_checked_again (tests.unit.test_action_confirm.Confirm.test_FIX_names_are_checked_again) (over={'env': None})
+FAIL: test_FIX_the_release_must_be_an_id (tests.unit.test_action_confirm.Confirm.test_FIX_the_release_must_be_an_id)
+FAIL: test_FIX_a_refused_root_action_is_recorded_too (tests.unit.test_action_confirm.RootActionAudit.test_FIX_a_refused_root_action_is_recorded_too)
+FAIL: test_FIX_each_root_action_is_recorded_with_what_the_broker_asserted (tests.unit.test_action_confirm.RootActionAudit.test_FIX_each_root_action_is_recorded_with_what_the_broker_asserted)
+FAIL: test_FIX_a_root_command_gets_no_working_directory (tests.unit.test_hostctl.Refused.test_FIX_a_root_command_gets_no_working_directory)
+Ran 15 tests in 0.119s
+FAILED (failures=11, errors=4)
+
+# the same tests on this tree
+Ran 15 tests in 0.126s
+
+OK

@@ -18,6 +18,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import relfix  # noqa: E402
 import pctl  # noqa: E402
 import canary  # noqa: E402
 import services  # noqa: E402
@@ -35,6 +37,7 @@ def spec() -> dict:
 
 class Base(unittest.TestCase):
     def setUp(self):
+        relfix.trust(self, pctl)
         self.tmp = Path(tempfile.mkdtemp(prefix="paas-boot-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         conf = self.tmp / "platform.toml"

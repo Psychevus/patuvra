@@ -50,6 +50,7 @@ import secrets
 import shutil
 import socket
 import socketserver
+import stat
 import sys
 import threading
 import time
@@ -216,6 +217,58 @@ def authorize(claims: dict, cfg: dict, pins: dict | None = None) -> tuple[str, d
 
 
 # ------------------------------------------------------------------------------------- the registry
+# A push holds a registry lock shared, from its first blob to its manifest; `pctl image-gc` takes both exclusive while
+# it deletes manifests and removes the layers none names (imagegc.py, B-GC). Between those two steps a push that found
+# a layer in the registry (has(), mount()) would store a manifest whose layer is gone. Root's pushers (builds,
+# imports, ready-made apps) share a lock only root can make; this service's uploads share one in its own directory.
+ROOT_LOCK = Path(os.environ.get("PAAS_REGISTRY_ROOT_LOCK", "/run/paas-registry.lock"))
+LOCK_NAME = "registry.lock"
+
+
+def _lock_fd(root: bool, state: Path) -> int | None:
+    if root:
+        if os.geteuid() != 0:
+            return None                 # not root: not one of root's pushers (a test run)
+        return os.open(ROOT_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    if not state.is_dir():
+        return None                     # no intake on this server: nothing of its can push
+    path = state / LOCK_NAME
+    if os.geteuid() == 0:               # root takes this service's lock: its directory is this service's to change
+        with contextlib.suppress(ImportError):
+            import safefs
+            return safefs.open_file(path, os.O_RDWR | os.O_CREAT, 0o640, {state})
+    return os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o640)
+
+
+@contextlib.contextmanager
+def registry_lock(exclusive: bool = False, root: bool | None = None, wait: float | None = None,
+                  state: Path | None = None):
+    """flock on a registry lock for the duration: shared for a push, exclusive for the collector. root: root's lock
+    (default when running as root) or this service's, in its directory `state`. wait: seconds before TimeoutError
+    (None: as long as it takes)."""
+    root = (os.geteuid() == 0) if root is None else root
+    fd = _lock_fd(root, Path(state or STATE))
+    if fd is None:
+        yield
+        return
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("the registry lock is not a regular file")
+        how = fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH
+        end = None if wait is None else time.monotonic() + wait
+        while True:
+            try:
+                fcntl.flock(fd, how | (fcntl.LOCK_NB if end is not None else 0))
+                break
+            except BlockingIOError:
+                if time.monotonic() >= end:
+                    raise TimeoutError(f"the registry is busy ({'root' if root else 'intake'} lock held)") from None
+                time.sleep(0.5)
+        yield
+    finally:
+        os.close(fd)
+
+
 class Registry:
     """The few calls of the OCI distribution API this needs, against the loopback registry."""
 
@@ -443,7 +496,7 @@ class Intake:
         if body.get("digest") not in (None, digest):
             raise Refused(400, f"manifest digest is {digest}, not {body.get('digest')}")
         manifest, blobs = parse_manifest(text)
-        with self.lock:
+        with registry_lock(root=False, state=self.state), self.lock:   # what the registry has stays (image-gc)
             if self._sweep() >= SESSIONS_MAX:
                 raise Refused(429, "too many uploads in progress; try again in a few minutes")
             need = sum(b["size"] for b in blobs)
@@ -493,6 +546,22 @@ class Intake:
                 left -= len(chunk)
             return {"offset": cur + length, "size": size}
 
+    def _still_there(self, d: Path, meta: dict, app: str) -> None:
+        """The layers begin() found in the registry are still there: image-gc keeps the ones a session reuses, and
+        this asks for any that went anyway (the client sends a blob a 409 names, from its offset)."""
+        _, blobs = parse_manifest(meta["manifest"])
+        others = None
+        for b in blobs:
+            if b["digest"] in meta["missing"] or self.registry.has(app, b["digest"]):
+                continue
+            others = [r for r in self.registry.repositories() if r != app][:12] if others is None else others
+            if any(self.registry.mount(app, b["digest"], o) for o in others if self.registry.has(o, b["digest"])):
+                continue
+            with self.lock:
+                meta["missing"][b["digest"]] = b["size"]
+                _write(d / "session.json", meta)
+            raise Refused(409, f"blob {b['digest'][:19]} is no longer on the server: send it", blob=b["digest"], offset=0)
+
     def commit(self, claims: dict, app: str, sid: str, token: str) -> dict:
         d, meta = self._load_session(sid, claims, app)
         for digest, size in meta["missing"].items():
@@ -507,13 +576,15 @@ class Intake:
             if f"sha256:{h.hexdigest()}" != digest:
                 p.unlink()
                 raise Refused(422, f"blob {digest[:19]} does not match its digest: send it again", blob=digest, offset=0)
-        cfgd = meta["config"]
-        cfgp = d / "blobs" / cfgd.split(":", 1)[1]
-        raw = cfgp.read_bytes() if cfgd in meta["missing"] else self.registry.get_blob(app, cfgd)
-        tree = check_config(raw, claims)              # before anything reaches the registry
-        for digest in meta["missing"]:
-            self.registry.push_blob(app, digest, d / "blobs" / digest.split(":", 1)[1])
-        got = self.registry.put_manifest(app, f"ci-{claims['sha'][:12]}", meta["manifest"].encode(), meta["media_type"])
+        with registry_lock(root=False, state=self.state):
+            self._still_there(d, meta, app)
+            cfgd = meta["config"]
+            cfgp = d / "blobs" / cfgd.split(":", 1)[1]
+            raw = cfgp.read_bytes() if cfgd in meta["missing"] else self.registry.get_blob(app, cfgd)
+            tree = check_config(raw, claims)              # before anything reaches the registry
+            for digest in meta["missing"]:
+                self.registry.push_blob(app, digest, d / "blobs" / digest.split(":", 1)[1])
+            got = self.registry.put_manifest(app, f"ci-{claims['sha'][:12]}", meta["manifest"].encode(), meta["media_type"])
         if got and got != meta["digest"]:
             raise Refused(502, f"registry stored digest {got}, expected {meta['digest']}")
         rec = {"sha": claims["sha"], "tree": tree, "digest": meta["digest"], "image": f"{REGISTRY}/{app}@{meta['digest']}",

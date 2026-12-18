@@ -93,6 +93,12 @@ class Refused(unittest.TestCase):
         self.no(["systemd-run", "--working-directory=/etc", "-p", "User=65534", "-p", "NoNewPrivileges=yes", "sh"],
                 "sandbox")
 
+    def test_FIX_a_root_command_gets_no_working_directory(self):
+        """0.24: the broker could start a root pctl in a directory it chose (/tmp is shared without PrivateTmp)."""
+        h.check(["systemd-run", "--wait", PCTL, "reconcile"])
+        self.no(["systemd-run", "--working-directory=/tmp/planted", PCTL, "reconcile"], "working directory")
+        self.no(["systemd-run", "--working-directory=/run/paas-sandbox/x", PCTL, "reconcile"], "working directory")
+
     def test_unprivileged_commands_cannot_regain_privileges(self):
         base = ["systemd-run", "-p", "User=65534", "-p", "NoNewPrivileges=yes"]
         h.check(base + ["sh", "-c", "anything as nobody"])

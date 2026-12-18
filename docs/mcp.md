@@ -67,7 +67,9 @@ clients > Connection key, or `sudo pctl mcp key "Laptop" --role read --days 90`)
 | `propose` | also prepare a rollback | carry it out: a prepared rollback waits for a person (Bridge or `sudo pctl confirm <id>`) and expires after 15 minutes |
 
 Admin is never granted to an agent. Approving needs a deploy or admin session in Bridge, and an agent never gets
-more than the session that approved it.
+more than the session that approved it. Approving a client and making a connection key give a way in that
+outlives the session, so from a web sign-in session they need a sign-in within the last 10 minutes (Bridge offers
+to sign in again and comes back to the request; R11-40). Declining never waits.
 
 ### How it is protected
 - **Standards.** OAuth 2.1 as the MCP authorization specification (2026-07-28) describes it: protected resource

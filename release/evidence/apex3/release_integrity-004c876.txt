@@ -1,0 +1,182 @@
+# tests/unit/test_release_integrity.py on 004c876 (0.23.0), 2026-12-15T23:52:57Z
+test_export_writes_the_checked_spec_it_read (test_release_integrity.EveryRootRead.test_export_writes_the_checked_spec_it_read) ... skipped 'what the fix adds'
+test_root_reads_a_stored_spec_only_through_the_check (test_release_integrity.EveryRootRead.test_root_reads_a_stored_spec_only_through_the_check) ... skipped 'what the fix adds'
+test_the_check_covers_every_field_root_stores (test_release_integrity.EveryRootRead.test_the_check_covers_every_field_root_stores) ... skipped 'what the fix adds'
+test_a_recorded_release_edited_afterwards_is_refused (test_release_integrity.OlderReleases.test_a_recorded_release_edited_afterwards_is_refused) ... skipped 'what the fix adds'
+test_a_release_with_its_real_id_is_never_recorded (test_release_integrity.OlderReleases.test_a_release_with_its_real_id_is_never_recorded) ... skipped 'what the fix adds'
+test_an_older_release_is_refused_until_recorded_then_used (test_release_integrity.OlderReleases.test_an_older_release_is_refused_until_recorded_then_used) ... skipped 'what the fix adds'
+test_check_lists_what_root_would_refuse (test_release_integrity.OlderReleases.test_check_lists_what_root_would_refuse) ... skipped 'what the fix adds'
+test_persist_release_writes_only_a_spec_that_matches_its_id (test_release_integrity.OlderReleases.test_persist_release_writes_only_a_spec_that_matches_its_id) ... skipped 'what the fix adds'
+test_sealing_is_once_what_comes_later_is_not_recorded (test_release_integrity.OlderReleases.test_sealing_is_once_what_comes_later_is_not_recorded) ... skipped 'what the fix adds'
+test_the_broker_cannot_seal (test_release_integrity.OlderReleases.test_the_broker_cannot_seal) ... skipped 'what the fix adds'
+test_FIX_a_service_bound_by_a_refused_release_counts_as_bound (test_release_integrity.WhatRootTakes.test_FIX_a_service_bound_by_a_refused_release_counts_as_bound) ... FAIL
+test_FIX_a_spec_naming_another_project_is_refused_at_once (test_release_integrity.WhatRootTakes.test_FIX_a_spec_naming_another_project_is_refused_at_once) ... FAIL
+test_FIX_the_doctor_says_a_running_release_is_refused (test_release_integrity.WhatRootTakes.test_FIX_the_doctor_says_a_running_release_is_refused) ... FAIL
+test_VULN_a_binding_edited_to_another_apps_role_and_database_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_binding_edited_to_another_apps_role_and_database_is_refused) ... FAIL
+test_VULN_a_binding_edited_to_the_superuser_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_binding_edited_to_the_superuser_is_refused) ... FAIL
+test_VULN_a_release_made_up_whole_with_another_role_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_release_made_up_whole_with_another_role_is_refused) ... FAIL
+test_VULN_a_replaced_secrets_file_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_replaced_secrets_file_is_refused) ... FAIL
+test_VULN_a_seed_added_to_a_binding_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_seed_added_to_a_binding_is_refused) ... FAIL
+test_VULN_an_edited_compose_file_that_policy_allows_is_refused (test_release_integrity.WhatRootTakes.test_VULN_an_edited_compose_file_that_policy_allows_is_refused) ... FAIL
+test_VULN_an_edited_job_is_refused (test_release_integrity.WhatRootTakes.test_VULN_an_edited_job_is_refused) ... FAIL
+test_VULN_routes_and_memory_are_not_taken_from_an_edited_release (test_release_integrity.WhatRootTakes.test_VULN_routes_and_memory_are_not_taken_from_an_edited_release) ... FAIL
+test_VULN_secrets_are_not_restored_from_an_edited_release (test_release_integrity.WhatRootTakes.test_VULN_secrets_are_not_restored_from_an_edited_release) ... FAIL
+test_VULN_the_watchdog_does_not_revive_an_edited_release (test_release_integrity.WhatRootTakes.test_VULN_the_watchdog_does_not_revive_an_edited_release) ... FAIL
+test_control_a_release_as_root_wrote_it_is_used (test_release_integrity.WhatRootTakes.test_control_a_release_as_root_wrote_it_is_used) ... ok
+test_control_the_ids_written_by_build_spec_are_the_ones_checked (test_release_integrity.WhatRootTakes.test_control_the_ids_written_by_build_spec_are_the_ones_checked) ... ok
+
+======================================================================
+FAIL: test_FIX_a_service_bound_by_a_refused_release_counts_as_bound (test_release_integrity.WhatRootTakes.test_FIX_a_service_bound_by_a_refused_release_counts_as_bound)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_release_integrity.py", line 190, in test_FIX_a_service_bound_by_a_refused_release_counts_as_bound
+    self.assertTrue(services.bound_apps(self.ctx, "pg", pctl))
+    ~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [] is not true
+
+======================================================================
+FAIL: test_FIX_a_spec_naming_another_project_is_refused_at_once (test_release_integrity.WhatRootTakes.test_FIX_a_spec_naming_another_project_is_refused_at_once)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_release_integrity.py", line 155, in test_FIX_a_spec_naming_another_project_is_refused_at_once
+    self.assertRefused("another Compose project")
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<tree>/tests/unit/test_release_integrity.py", line 100, in assertRefused
+    self.fail(f"the edited release was used: bindings {got['meta'].get('bindings')}")
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: the edited release was used: bindings {'DATABASE_URL': {'service': 'pg', 'kind': 'postgres', 'inject': 'file', 'database': 'shop_production', 'role': 'shop_production'}}
+
+======================================================================
+FAIL: test_FIX_the_doctor_says_a_running_release_is_refused (test_release_integrity.WhatRootTakes.test_FIX_the_doctor_says_a_running_release_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_release_integrity.py", line 185, in test_FIX_the_doctor_says_a_running_release_is_refused
+    self.assertEqual([f["severity"] for f in got], ["high"])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: [] != ['high']
+
+Second list contains 1 additional elements.
+First extra element 0:
+'high'
+
+- []
++ ['high']
+
+======================================================================
+FAIL: test_VULN_a_binding_edited_to_another_apps_role_and_database_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_binding_edited_to_another_apps_role_and_database_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_release_integrity.py", line 124, in test_VULN_a_binding_edited_to_another_apps_role_and_database_is_refused
+    self.assertRefused()
+    ~~~~~~~~~~~~~~~~~~^^
+  File "<tree>/tests/unit/test_release_integrity.py", line 100, in assertRefused
+    self.fail(f"the edited release was used: bindings {got['meta'].get('bindings')}")
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: the edited release was used: bindings {'DATABASE_URL': {'service': 'pg', 'kind': 'postgres', 'inject': 'file', 'database': 'blog_production', 'role': 'blog_production'}}
+
+======================================================================
+FAIL: test_VULN_a_binding_edited_to_the_superuser_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_binding_edited_to_the_superuser_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_release_integrity.py", line 120, in test_VULN_a_binding_edited_to_the_superuser_is_refused
+    self.assertRefused("changed after root wrote it")
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "<tree>/tests/unit/test_release_integrity.py", line 100, in assertRefused
+    self.fail(f"the edited release was used: bindings {got['meta'].get('bindings')}")
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: the edited release was used: bindings {'DATABASE_URL': {'service': 'pg', 'kind': 'postgres', 'inject': 'file', 'database': 'shop_production', 'role': 'postgres'}}
+
+======================================================================
+FAIL: test_VULN_a_release_made_up_whole_with_another_role_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_release_made_up_whole_with_another_role_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_release_integrity.py", line 149, in test_VULN_a_release_made_up_whole_with_another_role_is_refused
+    with self.assertRaises(pctl.PctlError) as cm:
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+AssertionError: PctlError not raised
+
+======================================================================
+FAIL: test_VULN_a_replaced_secrets_file_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_replaced_secrets_file_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_release_integrity.py", line 141, in test_VULN_a_replaced_secrets_file_is_refused
+    self.assertRefused("secrets file")
+    ~~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^
+  File "<tree>/tests/unit/test_release_integrity.py", line 100, in assertRefused
+    self.fail(f"the edited release was used: bindings {got['meta'].get('bindings')}")
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: the edited release was used: bindings {'DATABASE_URL': {'service': 'pg', 'kind': 'postgres', 'inject': 'file', 'database': 'shop_production', 'role': 'shop_production'}}
+
+======================================================================
+FAIL: test_VULN_a_seed_added_to_a_binding_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_seed_added_to_a_binding_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_release_integrity.py", line 128, in test_VULN_a_seed_added_to_a_binding_is_refused
+    self.assertRefused()
+    ~~~~~~~~~~~~~~~~~~^^
+  File "<tree>/tests/unit/test_release_integrity.py", line 100, in assertRefused
+    self.fail(f"the edited release was used: bindings {got['meta'].get('bindings')}")
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: the edited release was used: bindings {'DATABASE_URL': {'service': 'pg', 'kind': 'postgres', 'inject': 'file', 'database': 'shop_production', 'role': 'shop_production', 'seed': 'blog_production'}}
+
+======================================================================
+FAIL: test_VULN_an_edited_compose_file_that_policy_allows_is_refused (test_release_integrity.WhatRootTakes.test_VULN_an_edited_compose_file_that_policy_allows_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_release_integrity.py", line 132, in test_VULN_an_edited_compose_file_that_policy_allows_is_refused
+    self.assertRefused()
+    ~~~~~~~~~~~~~~~~~~^^
+  File "<tree>/tests/unit/test_release_integrity.py", line 100, in assertRefused
+    self.fail(f"the edited release was used: bindings {got['meta'].get('bindings')}")
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: the edited release was used: bindings {'DATABASE_URL': {'service': 'pg', 'kind': 'postgres', 'inject': 'file', 'database': 'shop_production', 'role': 'shop_production'}}
+
+======================================================================
+FAIL: test_VULN_an_edited_job_is_refused (test_release_integrity.WhatRootTakes.test_VULN_an_edited_job_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_release_integrity.py", line 137, in test_VULN_an_edited_job_is_refused
+    self.assertRefused()
+    ~~~~~~~~~~~~~~~~~~^^
+  File "<tree>/tests/unit/test_release_integrity.py", line 100, in assertRefused
+    self.fail(f"the edited release was used: bindings {got['meta'].get('bindings')}")
+    ~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: the edited release was used: bindings {'DATABASE_URL': {'service': 'pg', 'kind': 'postgres', 'inject': 'file', 'database': 'shop_production', 'role': 'shop_production'}}
+
+======================================================================
+FAIL: test_VULN_routes_and_memory_are_not_taken_from_an_edited_release (test_release_integrity.WhatRootTakes.test_VULN_routes_and_memory_are_not_taken_from_an_edited_release)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_release_integrity.py", line 179, in test_VULN_routes_and_memory_are_not_taken_from_an_edited_release
+    self.assertNotIn("shop/production", pctl.routes_from_state(self.ctx))
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: 'shop/production' unexpectedly found in {'shop/production': {'hosts': ['bank.example.com'], 'upstream': 'shop-production-9f2505b2d124-web-1:8080', 'release': '9f2505b2d12414698b24938ac74c1c15a94a2940e3cf18cd4e89f17490819275', 'name': 'shop-production-9f2505b2d124-web-1:8080'}}
+
+======================================================================
+FAIL: test_VULN_secrets_are_not_restored_from_an_edited_release (test_release_integrity.WhatRootTakes.test_VULN_secrets_are_not_restored_from_an_edited_release)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_release_integrity.py", line 162, in test_VULN_secrets_are_not_restored_from_an_edited_release
+    self.assertEqual(got, [], "the superuser's credentials would be decrypted into the app's files")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: Lists differ: [{'render': 2, 'app': 'shop', 'env': 'prod[952 chars] []}] != []
+
+First list contains 1 additional elements.
+First extra element 0:
+{'render': 2, 'app': 'shop', 'env': 'production', 'env_config': {'memory': '256m', 'cpus': 1.0, 'pids': 256, 'strategy': 'blue-green', 'drain_seconds': 3, 'wait_timeout': 90, 'read_only': True, 'hosts': ['shop.x.test'], 'secrets': None, 'secrets_for': [], 'enabled': True, '_env': 'production', 'preview': False}, 'secrets_sha256': '10e592879dbd46e7f92cceebb50973578a66f0176bcc7e4fbc3d70f7442bbb31', 'meta': {'route_service': 'web', 'port': 8080, 'health_path': '/', 'backup_volumes': [], 'bindings': {'DATABASE_URL': {'service': 'pg', 'kind': 'postgres', 'inject': 'file', 'database': 'shop_production', 'role': 'postgres'}}}, 'compose': {'services': {'web': {'image': 'ghcr.io/acme/shop@sha256:1111111111111111111111111111111111111111111111111111111111111111'}}}, 'release': '9f2505b2d12414698b24938ac74c1c15a94a2940e3cf18cd4e89f17490819275', 'project': 'shop-production-9f2505b2d124', '_secrets_ct': b"age-encryption.org/v1\n-> X25519 fake\nciphertext of the app's secrets\n", 'violations': []}
+
+Diff is 1522 characters long. Set self.maxDiff to None to see it. : the superuser's credentials would be decrypted into the app's files
+
+======================================================================
+FAIL: test_VULN_the_watchdog_does_not_revive_an_edited_release (test_release_integrity.WhatRootTakes.test_VULN_the_watchdog_does_not_revive_an_edited_release)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "<tree>/tests/unit/test_release_integrity.py", line 174, in test_VULN_the_watchdog_does_not_revive_an_edited_release
+    self.assertFalse([c for c in calls if c[:2] == ["docker", "compose"] and "up" in c])
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: [['docker', 'compose', '-p', 'shop-production-9f2505b2d124', '--project-directory', '<tmp>/run-exec/shop-production-9f2505b2d124', '-f', '<tmp>/run-exec/shop-production-9f2505b2d124/compose.json', '-f', '<tmp>/run-exec/shop-production-9f2505b2d124/override.json', 'up', '-d', '--pull', 'never']] is not false
+
+----------------------------------------------------------------------
+Ran 25 tests in 0.413s
+
+FAILED (failures=13, skipped=10)

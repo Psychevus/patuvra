@@ -639,7 +639,7 @@ def write_mode(pctl, ctx) -> str:
     go = pctl.gitops_status(ctx)
     if go["repo"]["kind"] == "remote":
         return "pull-request"
-    if any(s.get("private_key_on_host") for s in go["signers"]) and ctx.p.get("onboarding_local_commit"):
+    if any(s.get("signing_key") for s in go["signers"]) and ctx.p.get("onboarding_local_commit"):
         return "local-commit"
     return "manual"
 
@@ -802,8 +802,8 @@ def finish(pctl, ctx, name: str) -> dict:
             raise ImportError_("; ".join([f["text"] for f in pl["findings"] if f["level"] == "block"] + pl["validation"]["errors"])[:600])
         _status(ctx, name, state="committing")
         go = pctl.gitops_status(ctx)
-        key = next(s["private_key_on_host"] for s in go["signers"] if s.get("private_key_on_host"))
-        principal = next(s["principal"] for s in go["signers"] if s.get("private_key_on_host"))
+        key = next(s["signing_key"] for s in go["signers"] if s.get("signing_key"))
+        principal = next(s["principal"] for s in go["signers"] if s.get("signing_key"))
         with tempfile.TemporaryDirectory(prefix="paas-import-") as tmp:
             wd = Path(tmp) / "state"
             pctl.git(ctx, "clone", "--quiet", "--branch", ctx.p["repo_branch"], ctx.p["repo_url"], str(wd))

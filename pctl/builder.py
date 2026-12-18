@@ -660,7 +660,9 @@ def _layout(P: Paths) -> None:
     os.chmod(P.root, 0o711)
     for d in (P.images, P.ssh, P.queue, P.records, P.logs, P.tmp):
         d.mkdir(exist_ok=True)
-        os.chmod(d, 0o700)
+        # the records and logs keep the broker's read (as in setup_container): a plain 0700 set their ACL's mask to
+        # nothing, so Bridge lost its build history until `pctl broker-access apply` (R11-49)
+        os.chmod(d, safefs.shared_mode(d, 0o700, is_dir=True))
     for d in (P.run, P.cache):
         d.mkdir(exist_ok=True)
         os.chown(d, uid, gid)
@@ -1284,29 +1286,35 @@ def import_image(tar: Path, app: str, tag: str, reg, tmpdir: Path) -> tuple[str,
             raise BuildError("no linux/amd64 image in the build's archive")
         m, blobs = intake.parse_manifest(manifest.decode())
         config = read(m["config"]["digest"])
-        for b in blobs:
-            if reg.has(app, b["digest"]):
-                continue
-            mem = files.get(f"blobs/sha256/{b['digest'][7:]}")
-            if not mem or mem.size != b["size"]:
-                raise BuildError(f"the archive's blob {b['digest'][:19]} is missing or has the wrong size")
-            out = tmpdir / b["digest"][7:]
-            h = hashlib.sha256()
-            src = tf.extractfile(mem)
-            with safefs.fopen(out, "wb", _TREES) as f:
-                while chunk := src.read(4 * 1024 * 1024):
-                    h.update(chunk)
-                    f.write(chunk)
-            try:
-                if "sha256:" + h.hexdigest() != b["digest"]:
-                    raise BuildError(f"blob {b['digest'][:19]} does not match its digest")
-                reg.push_blob(app, b["digest"], out)
-            finally:
-                out.unlink(missing_ok=True)
-        got = reg.put_manifest(app, tag, manifest, m["mediaType"])
-        if got and got != mdigest:
-            raise BuildError(f"the registry stored {got[:19]}, expected {mdigest[:19]}")
-        return mdigest, config, sum(b["size"] for b in blobs)
+        with intake.registry_lock(root=True):              # what has() found stays until the manifest (image-gc)
+            return _push(tf, files, reg, app, tag, manifest, mdigest, m, blobs, config, tmpdir)
+
+
+def _push(tf, files, reg, app, tag, manifest, mdigest, m, blobs, config, tmpdir) -> tuple[str, bytes, int]:
+    """import_image's pushes, under the registry lock: each blob the registry lacks, then the manifest."""
+    for b in blobs:
+        if reg.has(app, b["digest"]):
+            continue
+        mem = files.get(f"blobs/sha256/{b['digest'][7:]}")
+        if not mem or mem.size != b["size"]:
+            raise BuildError(f"the archive's blob {b['digest'][:19]} is missing or has the wrong size")
+        out = tmpdir / b["digest"][7:]
+        h = hashlib.sha256()
+        src = tf.extractfile(mem)
+        with safefs.fopen(out, "wb", _TREES) as f:
+            while chunk := src.read(4 * 1024 * 1024):
+                h.update(chunk)
+                f.write(chunk)
+        try:
+            if "sha256:" + h.hexdigest() != b["digest"]:
+                raise BuildError(f"blob {b['digest'][:19]} does not match its digest")
+            reg.push_blob(app, b["digest"], out)
+        finally:
+            out.unlink(missing_ok=True)
+    got = reg.put_manifest(app, tag, manifest, m["mediaType"])
+    if got and got != mdigest:
+        raise BuildError(f"the registry stored {got[:19]}, expected {mdigest[:19]}")
+    return mdigest, config, sum(b["size"] for b in blobs)
 
 
 def check_config(config: bytes, job: dict) -> None:
@@ -1490,7 +1498,10 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
             log_print(f"  {name}: {steps[name]}s")
 
     with safefs.fopen(logf, "ab", _TREES) as log:
-        os.chmod(logf, 0o600)
+        # 0600 with the read the logs' tree gives the broker's user (an ACL's mask is these group bits): up to 0.23.0 a
+        # plain chmod 0600 here set the mask to nothing, so Bridge could not show any build log made after an upgrade
+        # had set its entries (found on the live server, R11-49)
+        os.fchmod(log.fileno(), safefs.shared_mode(logf, 0o600, acl_of=log.fileno()))
         log.write(f"build of {app} {commit} (tree {job['tree']}) from {job['cfg'].get('repo_name') or job['cfg']['github']}, {rec['at']}"
                   f"{' in a container (build_isolation)' if mode == 'container' else ''}\n".encode())
         try:

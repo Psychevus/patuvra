@@ -15,6 +15,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import relfix  # noqa: E402
 import pctl  # noqa: E402
 
 RID = "a" * 64
@@ -23,6 +25,7 @@ EVIL = {"services": {"web": {"privileged": True, "volumes": ["/:/host"], "pid": 
 
 class Base(unittest.TestCase):
     def setUp(self):
+        relfix.trust(self, pctl)     # these test what lies beneath the id check (test_release_integrity)
         self.tmp = tempfile.TemporaryDirectory()
         t = Path(self.tmp.name)
         conf = t / "platform.toml"

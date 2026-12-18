@@ -1,0 +1,6 @@
+{"setup": "fa3ff11 with its own tests/realistic/standby_e2e.py; both dockerds with userns-remap default (as the installer configures them)", "host": "cloud sandbox (Docker 29.9.3, cgroup v1, no systemd), 2026-12-16"}
+{"check": "pair", "ok": true, "fingerprint": "SHA256:rX1V0HIA2H1Fiy2GGNq1un2PsrngAyYeFx9IKTA1pu0", "accept": "/tmp/paas-standby-e2e-r9bfc_tk/incoming"}
+{"check": "ship", "ok": true, "shipped": ["wal/sbe2e", "volumes/paas.shop.production.media", "volumes/paas-registry", "etc", "state"], "failed": [], "dirs": ["etc/keys", "state/services", "volumes/paas-registry", "volumes/paas.shop.production.media", "wal/sbe2e", "etc", "heartbeat", "state", "volumes", "wal"]}
+{"check": "write-only", "ok": true, "pull": "tes received so far) [Receiver]\nrsync error: error in rsync protocol data stream (code 12) at io.c(262) [Receiver=3.2.8]", "command": "/usr/bin/rrsync error: SSH_ORIGINAL_COMMAND does not run rsync"}
+{"stopped": "pctl.PctlError: command failed (1): docker run --rm --network...: rm: can't remove '/archive/.base-20261216T040821Z.tar.gz': Permission denied"}
+{"exit": 1}

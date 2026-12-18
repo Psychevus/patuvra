@@ -1,0 +1,84 @@
+# Removing images no release needs (`pctl image-gc`)
+
+Every upload, build, import and ready-made app pushes an image into this server's loopback registry
+(127.0.0.1:5000), and every deploy pulls one into Docker's image store. Up to 0.23 nothing removed either, so a
+server that deploys often filled its disk: 100 deploys of one small app kept 34 MB in the registry and 100 images in
+Docker's store (release/evidence/apex3/image_gc-c4a9921.jsonl). From 0.24 `paas-image-gc.timer` removes, once a
+day, what no release, rollback target, upload or container needs; the same 100 deploys stay flat at 4.2 MB and 8
+images (image_gc-fixed.jsonl).
+
+```
+pctl image-gc                       # what would go, and why each kept image stays (changes nothing)
+pctl image-gc --apply               # remove it (what the timer runs)
+pctl image-gc --apply --repository web --grace-days 0
+```
+
+## What stays
+
+An image stays, whatever its age, when any of these names it:
+
+| Reason shown | What |
+|---|---|
+| a stored release names it | every release directory left after `prune_releases`: the active one, the previous one, the `keep_releases` rollback targets, a canary, an interrupted deploy, one waiting for approval |
+| root's record says it ran | the last `keep_releases` + 1 releases of each environment, in root's own record (`/var/lib/paas-ledger/images.json`), which the console broker cannot write: deleting release directories cannot make root delete what a rollback needs |
+| desired state | what the repository's `apps/` names now (a release still to come) |
+| a ready-made app pins it | the catalog's images |
+| a container uses it | running or stopped |
+| an upload in progress reuses its layers | the intake told a client a layer was already here; the manifest holding it stays until that upload ends |
+| first seen less than the grace period ago | `image_gc_grace_days` (default 7) after the collector first saw it; the first run after an upgrade has seen nothing before, so it removes nothing |
+| the newest of its repository | the image each repository got last (by when the collector first saw it) |
+
+The children of a kept multi-platform index stay with it.
+
+## How a collection runs
+
+1. It takes the deploy lock and the registry's push lock. Every push (the intake, builds and image imports, the
+   Compose import's image copies, the catalog) holds that lock shared from its first layer to its manifest, so no
+   push is half done.
+2. It removes each manifest that is not kept, and the tags that point to it, in the registry's storage. The
+   registry's API refuses deletes from every client (R11-27): `pctl setup` starts it with
+   `REGISTRY_STORAGE_DELETE_ENABLED=false`, because the registry fence lets the intake in for its uploads and a
+   taken-over intake could otherwise have removed any app's images. A registry started before 0.24 is created
+   again on its volume, with its images, at the upgrade (`pctl image-gc --settle`, run by bootstrap) or at the next
+   collection.
+3. It runs the registry's own collector (`registry garbage-collect`, never `--delete-untagged`), then removes the
+   empty directories that collector leaves (they grow with every deploy otherwise).
+4. It restarts the registry. A running registry keeps answering for the layers its collector just removed, so the
+   next push that reuses one would skip it and store a manifest no pull can complete (measured:
+   release/evidence/apex3/image_gc-measured.txt). The intake also checks, when an upload commits, that every layer
+   it said was here still is, and asks the client again for one that went.
+5. It removes from Docker's store each image that no container uses, has no tag, is known only by names in this
+   registry, and no kept reference names.
+
+Only the registry `pctl setup` started is collected: the container `paas-registry` (or `registry_container` in
+platform.toml) with the label `paas.platform=true` and this release's pinned image. A registry the owner runs
+under that name with another image is left alone.
+
+The result is in `pctl events` (`images.collected`, `images.collect_failed`). When the last collection failed,
+`pctl doctor` shows "Old images are not being removed" (medium). Bridge's doctor (the broker) cannot read root's
+record; root writes the last collection's time, outcome and error to `/var/lib/paas/cache/image-gc.json` for it.
+
+## Settings (platform.toml, `[platform]`)
+
+| Key | Default | |
+|---|---|---|
+| `image_gc` | `true` | `false`: the timer does nothing (`pctl automation pause image-gc --reason TEXT` also stops it) |
+| `image_gc_grace_days` | `7` | never an image first seen less than this many days ago |
+| `registry_container` | `paas-registry` | the loopback registry's container name (the PoC's is `poc-registry`) |
+| `keep_releases` | `5` | how many rollback targets keep their release directory, and so their images |
+
+## Rolling back further than what is kept
+
+`pctl rollback` can reach the releases whose directory is kept (`keep_releases`) and those root's record says ran.
+An older release's image may be gone: deploy its commit again from Git (`pctl build run APP --ref BRANCH` on a
+server that builds, or a new upload from CI), which builds and pushes the image anew. Raise
+`keep_releases` before a risky change if you want a longer window; each kept release keeps its images.
+
+## What it does not do
+
+* Images from other registries (ghcr.io, Docker Hub) in Docker's store stay: the platform pulls them for services
+  and the build VM, and their owner is not this server. `docker image prune` without `-a` would remove the
+  images releases were pulled from by digest (Docker 29 counts them as dangling), so do not run it on a platform
+  host.
+* A regular environment that is destroyed keeps its release directories (and so its images) until it is created
+  again or the directories are removed; a preview's go with it.

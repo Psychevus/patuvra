@@ -1,0 +1,10 @@
+# B-BACKUP: with R2 set up the way Bridge offered, could a broker taken over delete backup objects?
+# measured 2026-12-16T07:02:10Z in the sandbox: pctl/integrations.py against the S3 mock of tests/unit/test_integrations.py (SigV4, lock rules by prefix: this month locked, an older month's rule run out), the store with its own age identity as bootstrap makes it, the broker's view as PAAS_SANDBOXED=1
+# probe: /home/user/work/bbackup/probe.py, run from TREE/tests/unit
+
+before (apex-0.24 85897b0): {"Bridge stores an R2 key": true, "the broker decrypts a key to the bucket": true, "its DELETE of epoch-2000-01 (old month / this month)": 204, "its DELETE of epoch-2026-12 (old month / this month)": 409, "objects left": ["epoch-2026-12/data/12/3456"]}
+fixed (B-BACKUP change on 85897b0): {"Bridge stores an R2 key": "refused: R2 is set in /etc/paas/backup.env on the server, which root reads: since 0.24 Bridge keeps", "the broker decrypts a key to the bucket": false, "objects left": ["epoch-2000-01/data/ab/cdef", "epoch-2026-12/data/12/3456"]}
+
+# before: Bridge kept the bucket-scoped key it asked for, the broker decrypted it and deleted a pack of an older month (204); this month's was refused by its lock rule (409).
+# fixed: Bridge takes no key (root reads backup.env and proves the lock with it, rootcall backup-verify-lock); the broker has none to decrypt. A key kept before 0.24 is named by the doctor and Bridge until it is removed.
+# not shown here: the same against a real S3-compatible server with object lock (the register's acceptance).

@@ -11,7 +11,8 @@ REGISTRY_IMAGE=docker.io/library/registry:3@sha256:82f6ff4a7f982960c8aa51617fea3
 
 if ! docker inspect poc-registry >/dev/null 2>&1; then
   docker run -d --name poc-registry --restart unless-stopped -p 127.0.0.1:5000:5000 \
-    --label paas.platform=true --log-driver journald -e REGISTRY_LOG_LEVEL=info -v poc-registry:/var/lib/registry "$REGISTRY_IMAGE" >/dev/null
+    --label paas.platform=true --log-driver journald -e REGISTRY_LOG_LEVEL=info -e REGISTRY_STORAGE_DELETE_ENABLED=false \
+    -v poc-registry:/var/lib/registry "$REGISTRY_IMAGE" >/dev/null
 fi
 for _ in $(seq 1 40); do curl -fs "http://$REG/v2/" >/dev/null && break; sleep 0.5; done
 

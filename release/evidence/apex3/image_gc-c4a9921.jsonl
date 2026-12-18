@@ -1,0 +1,4 @@
+{"check": "bounded", "ok": false, "series": [{"deploys": 10, "registry_kib": 3508, "local_images": 10}, {"deploys": 20, "registry_kib": 6924, "local_images": 20}, {"deploys": 30, "registry_kib": 10320, "local_images": 30}, {"deploys": 40, "registry_kib": 13716, "local_images": 40}, {"deploys": 50, "registry_kib": 17108, "local_images": 50}, {"deploys": 60, "registry_kib": 20508, "local_images": 60}, {"deploys": 70, "registry_kib": 23892, "local_images": 70}, {"deploys": 80, "registry_kib": 27276, "local_images": 80}, {"deploys": 90, "registry_kib": 30648, "local_images": 90}, {"deploys": 100, "registry_kib": 34016, "local_images": 100}], "bound_kib": 5700, "growth_kib_since": [30, 23696]}
+{"check": "collector", "ok": false, "why": "no imagegc module on this tree: nothing removes an image"}
+{"passed": 0, "failed": 2}
+exit 1

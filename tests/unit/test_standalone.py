@@ -148,6 +148,39 @@ class TestPlan(unittest.TestCase):
 
 
 @unittest.skipUnless(shutil.which("ssh-keygen") and shutil.which("git"), "needs ssh-keygen and git")
+class RegistryNamedLikeItsVolume(unittest.TestCase):
+    """0.24 (R11-29): `docker inspect paas-registry` answers for any object of that name, the registry's volume
+    included. With the volume there and no container (a standby that never ran setup, its volume shipped and put in
+    place by the promotion; a server whose registry container was removed), 0.23 took the volume for the container,
+    ran `docker start paas-registry`, failed, and every promotion stopped at its registry step, again on each rerun
+    (measured with tests/realistic/standby_e2e.py: "promotion stopped at registry ... No such container")."""
+
+    def test_a_volume_of_that_name_is_not_taken_for_the_container(self):
+        import json
+        import types
+        from unittest import mock
+        calls = []
+
+        def run(cmd, check=True, **kw):
+            calls.append(list(cmd))
+            if cmd[:2] == ["docker", "inspect"]:
+                if "--type" in cmd and cmd[cmd.index("--type") + 1] == "container":
+                    return subprocess.CompletedProcess(cmd, 1, "[]\n", "Error: No such container: paas-registry")
+                return subprocess.CompletedProcess(cmd, 0, json.dumps([{"Name": "paas-registry", "Driver": "local",
+                                                                        "Mountpoint": "/var/lib/docker/volumes/paas-registry/_data"}]), "")
+            if cmd[:2] == ["docker", "start"]:
+                raise pctl.PctlError("command failed (1): docker start paas-registry...: No such container: paas-registry")
+            return subprocess.CompletedProcess(cmd, 0, "cid\n", "")
+        fake = types.SimpleNamespace(run=run, PctlError=pctl.PctlError)
+        import regfence
+        with mock.patch.object(regfence, "apply", lambda *a, **k: None):
+            sa._start_registry(fake)
+        runs = [c for c in calls if c[:3] == ["docker", "run", "-d"]]
+        self.assertEqual(len(runs), 1, calls)
+        self.assertIn("paas-registry:/var/lib/registry", runs[0])      # on the volume that is there
+        self.assertFalse([c for c in calls if c[:2] == ["docker", "start"]])
+
+
 class TestApply(unittest.TestCase):
     def test_apply_then_everything_is_in_place_and_verifiable(self):
         h = Host(self)

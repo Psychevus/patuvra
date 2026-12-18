@@ -1,0 +1,3 @@
+# tree: 536b9bd pctl/jobs.py + model with retired outcomes
+64 states, 520 transitions, depth 4
+VIOLATION J2: run recorded as never started (retry_safe), but its command ran: exec:retired -> J2: run recorded as never started (retry_safe), but its command ran

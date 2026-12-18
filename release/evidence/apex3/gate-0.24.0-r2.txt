@@ -1,0 +1,31 @@
+# Release gate 0.24.0, round 2: candidate ae84d7c (tree 28ffefb4dafc, evidence digest 3c3f34474355...)
+# Unit paas-release-gate-0240-r2 on the VPS, started 2026-12-18 12:39:11 UTC, finished 14:40:17 UTC, exit 0.
+# PASSED and SEALED: release/evidence/0.24.0.json (sha256 05238a93...). Logs: /root/release-gate-0.24.0-r2.log and
+# the gate's archive (copied out for reading).
+
+Suites
+  install-ubuntu      89 passed, 0 failed
+  acceptance-ubuntu   43 passed, 0 failed (T01-T43)
+  faults-ubuntu       12 passed, 0 failed
+  reboot-ubuntu        1 passed
+  realistic-ubuntu    16 passed, 0 failed (browser journeys 97/97)
+  install-debian      89 passed, 0 failed
+  acceptance-debian   43 passed, 0 failed
+  upgrade 0.23.0 -> 0.24.0   9 of 9 (no failed request under load; a failed upgrade goes back; nothing new of
+                      medium or more in the doctor afterwards)
+
+Passed on a real server for the first time (both systems)
+  T35 with the console (the broker's view of /etc/paas/keys, the hidden files, the build VM's key and monitor,
+      rollback/backup check/settings review through root units), T39 (paas-broker: missing=0), T40 (the broker's
+      unit as paas-broker, CapEff/CapBnd 0, sockets root:paas-broker 0660, a secret in a log line shown redacted,
+      the access log read), T43 (image collection: api_delete=405, the older image removed, the live ones kept).
+  Round 1's failures: jobs_e2e retire (interrupted), broker_user_e2e refused (nothing unexpected), notify step 52
+      (passed, 8 s: round 1's failure did not repeat; its cause was not found), the browser's traffic rate (1.0/s,
+      60 of 60 requests answered) and "Image collection".
+
+Memory (median MB, PSS; judged against release/footprint-budget.json by the gate: within)
+  Ubuntu 24.04 at rest: engine 148.9, proxy 52.6, platform 79.7 (total 281.2); Bridge open: engine 149.4,
+      proxy 52.9, platform 123.9 (total 326.2)
+  Debian 12 at rest: engine 158.1, proxy 58.2, platform 87.1 (total 303.4); Bridge open: engine 164.3, proxy 58.0,
+      platform 130.9 (total 353.2)
+  (The mandate's 0.23 baselines: Ubuntu 281.8 / 325.5, Debian 307.4 / 354.7.)

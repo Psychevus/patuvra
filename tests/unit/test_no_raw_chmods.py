@@ -58,6 +58,10 @@ REVIEWED = {
     ("standby.py", "accept"): ROOT_ONLY + " (/var/lib/paas-standby)",
     ("standby.py", "_sync_archive"): VOLUME,
     ("standby.py", "warm"): VOLUME,
+    ("standby.py", "shift_owners"): VOLUME + "; relative to os.fwalk's descriptors, links never followed (chown with "
+                                    "follow_symlinks=False, chmod only on what is not a link), at a promotion, before any "
+                                    "container mounts the volume (R11-35)",
+    ("standby.py", "one"): VOLUME + "; shift_owners' own helper (R11-35)",
     ("supabase.py", "keygen"): TMP,
     ("supabase.py", "write_object"): VOLUME,
     ("vault.py", "save_conf"): ROOT_ONLY + " (/etc/paas/vault.json)",

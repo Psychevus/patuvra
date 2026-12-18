@@ -1,0 +1,4 @@
+# python3 -I tools/model/jobs_model.py --tree <d5170a2> --depth 5
+118 states, 836 transitions, depth 5
+VIOLATION J2: run recorded as never started (retry_safe), but its command ran: exec:inspect_down -> J2: run recorded as never started (retry_safe), but its command ran
+VIOLATION J2: run recorded ok, but its command never started: exec:created -> J2: run recorded ok, but its command never started

@@ -203,7 +203,7 @@ def write_mode(pctl, ctx) -> str:
     go = pctl.gitops_status(ctx)
     if go["repo"]["kind"] == "remote":
         return "pull-request"
-    if any(s.get("private_key_on_host") for s in go["signers"]) and ctx.p.get("onboarding_local_commit"):
+    if any(s.get("signing_key") for s in go["signers"]) and ctx.p.get("onboarding_local_commit"):
         return "local-commit"
     return "manual"
 
@@ -331,7 +331,7 @@ def commit_and_reconcile(pctl, ctx, files: dict, base: tuple[str, str | None], m
     if go["reconcile_paused"]:
         raise SettingsError(f"automatic deploys are paused by the owner: resume them first "
                             f"({PRODUCT['cli']} automation resume reconcile)")
-    key, principal = next((s["private_key_on_host"], s["principal"]) for s in go["signers"] if s.get("private_key_on_host"))
+    key, principal = next((s["signing_key"], s["principal"]) for s in go["signers"] if s.get("signing_key"))
     with tempfile.TemporaryDirectory(prefix="paas-settings-", dir=__import__("gittrust").tmp_base(ctx)) as tmp:
         wd = Path(tmp) / "state"
         pctl.git(ctx, "clone", "--quiet", "--branch", ctx.p["repo_branch"], ctx.p["repo_url"], str(wd))

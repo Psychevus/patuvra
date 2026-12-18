@@ -1,0 +1,26 @@
+# tests of this tree run on 68261d5 (apex-0.24 before this work), 2026-12-18T09:31:37Z
+# sh before.sh test_jobs
+ERROR: test_a_container_still_running_is_left_until_it_ends (tests.unit.test_jobs.Identity.test_a_container_still_running_is_left_until_it_ends)
+ERROR: test_a_run_that_never_started_is_safe_to_try_again (tests.unit.test_jobs.Identity.test_a_run_that_never_started_is_safe_to_try_again)
+ERROR: test_a_run_whose_pctl_died_is_settled_from_its_container (tests.unit.test_jobs.Identity.test_a_run_whose_pctl_died_is_settled_from_its_container)
+ERROR: test_a_run_with_nothing_left_is_uncertain_and_never_retried (tests.unit.test_jobs.Identity.test_a_run_with_nothing_left_is_uncertain_and_never_retried)
+ERROR: test_a_start_that_cannot_be_recorded_runs_nothing (tests.unit.test_jobs.Identity.test_a_start_that_cannot_be_recorded_runs_nothing)
+ERROR: test_never_started_is_tried_at_most_twice (tests.unit.test_jobs.Identity.test_never_started_is_tried_at_most_twice)
+ERROR: test_nothing_is_settled_while_a_run_holds_the_lock (tests.unit.test_jobs.Identity.test_nothing_is_settled_while_a_run_holds_the_lock)
+ERROR: test_FIX_a_container_made_and_never_started_did_not_run_ok (tests.unit.test_jobs.ModelFound.test_FIX_a_container_made_and_never_started_did_not_run_ok)
+ERROR: test_FIX_settle_leaves_a_run_open_while_docker_does_not_answer (tests.unit.test_jobs.ModelFound.test_FIX_settle_leaves_a_run_open_while_docker_does_not_answer)
+ERROR: test_a_launched_slot_is_not_missed_or_launched_again (tests.unit.test_jobs.TickCrash.test_a_launched_slot_is_not_missed_or_launched_again)
+FAIL: test_a_failed_slot_is_not_run_again (tests.unit.test_jobs.Identity.test_a_failed_slot_is_not_run_again)
+FAIL: test_a_slot_runs_once (tests.unit.test_jobs.Identity.test_a_slot_runs_once)
+FAIL: test_the_start_is_on_disk_before_the_container_runs (tests.unit.test_jobs.Identity.test_the_start_is_on_disk_before_the_container_runs)
+FAIL: test_FIX_docker_not_answering_after_a_run_is_not_never_started (tests.unit.test_jobs.ModelFound.test_FIX_docker_not_answering_after_a_run_is_not_never_started)
+FAIL: test_the_model_finds_nothing (tests.unit.test_jobs.ModelFound.test_the_model_finds_nothing)
+FAIL: test_argv_reaches_compose_unchanged_and_no_shell (tests.unit.test_jobs.Run.test_argv_reaches_compose_unchanged_and_no_shell)
+FAIL: test_timeout_stops_the_container (tests.unit.test_jobs.Run.test_timeout_stops_the_container)
+Ran 48 tests in 0.160s
+FAILED (failures=7, errors=10)
+
+# the same tests on this tree
+Ran 48 tests in 2.863s
+
+OK

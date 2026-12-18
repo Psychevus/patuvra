@@ -6,7 +6,9 @@
 The primary is this host's Docker daemon; the standby is a second daemon (its own data root, `--bridge none`), so
 nothing is shared but what the platform ships. Shipping goes over SSH to a throw-away sshd on 127.0.0.1:47333 whose
 only entry for the shipping key is the forced write-only rsync `pctl standby accept` writes. Needs rsync (with rrsync),
-openssh-server and the postgres image in both daemons. One line of JSON per check, exit 1 on any failure:
+openssh-server and the postgres image in both daemons (and, when this host runs the platform's registry, whose volume
+is then shipped, its image through mirror.gcr.io in the standby's daemon). One line of JSON per check, exit 1 on any
+failure:
 
   pair        a key of its own, the standby's host key pinned, the accept line forced to `rrsync -wo` from one address
   ship        WAL, base backups, a backup-labelled volume, configuration and state arrive; a heartbeat too
@@ -15,9 +17,13 @@ openssh-server and the postgres image in both daemons. One line of JSON per chec
               serves read-only queries with the primary's rows
   follow      rows written on the primary after that reach the standby with the next ship and replay
   refuse      promote refuses while the primary's heartbeat is fresh, and without the typed PROMOTE
+  tail        (0.24) the last shipment arrived after the warm timer's last run: its WAL is in incoming only
   promote     with --force: the engine is promoted, configuration, state and the volume are in place (its symlink
-              as the primary had it), and the service starts on the standby from the shipped record with every row,
-              writable
+              as the primary had it, and its files writable by the app's uid in this daemon's remapped range, also
+              when that range differs: --standby-remap-base, R11-35), and the service starts on the standby from
+              the shipped record with every row,
+              the last shipment's too (R11-28: 0.23 promoted without it), writable; a shipped registry volume gets
+              its registry container (R11-29: 0.23 took the volume for the container and stopped there)
   fence       (0.19) promote revoked the primary's shipping key first: the primary's next ship is refused by sshd and
               its Doctor says, as critical, that the standby may have taken over
 """
@@ -38,6 +44,9 @@ import pctl  # noqa: E402
 import pitr  # noqa: E402
 import services as svc  # noqa: E402
 import standby as sb  # noqa: E402
+import standalone  # noqa: E402
+
+REGISTRY_MIRROR = "mirror.gcr.io/library/registry"
 
 RESULTS: list[dict] = []
 NAME, PORT = "sbe2e", 47333
@@ -59,6 +68,13 @@ def run(args, **kw):            # json-file instead of journald (no journald in 
         a[i + 1] = "json-file"
         if "--log-opt" in a:
             j = a.index("--log-opt")
+            del a[j:j + 2]
+    if a[:2] == ["docker", "run"] and standalone.REGISTRY_IMAGE in a and os.environ.get("DOCKER_HOST"):
+        # the standby's registry (promote's registry step): the same image by digest through the mirror this test
+        # pulls from, and no port: both daemons live on one host, and the primary's registry holds 127.0.0.1:5000
+        a[a.index(standalone.REGISTRY_IMAGE)] = REGISTRY_MIRROR + "@" + standalone.REGISTRY_IMAGE.split("@", 1)[1]
+        if "-p" in a:
+            j = a.index("-p")
             del a[j:j + 2]
     return _real_run(a, **kw)
 
@@ -131,10 +147,15 @@ def main() -> int:
     ap.add_argument("--standby-docker", default="unix:///tmp/d2/docker.sock")
     ap.add_argument("--image", default="mirror.gcr.io/library/postgres:17-alpine")
     ap.add_argument("--busybox", default="mirror.gcr.io/library/busybox:1.37")
+    ap.add_argument("--standby-remap-base", type=int, default=None,
+                    help="where the standby daemon's remapped ids start, when its userns-remap user is another "
+                         "than this host's (both servers read one /etc/docker/daemon.json here): R11-35")
     a = ap.parse_args()
     S = a.standby_docker
     tmp = Path(tempfile.mkdtemp(prefix="paas-standby-e2e-"))
     prim, stby = ctx_for(tmp, "primary"), ctx_for(tmp, "standby")
+    if a.standby_remap_base is not None:
+        stby._remap = a.standby_remap_base
     incoming = tmp / "incoming"
     cleanup(S)
     daemon = sshd(tmp)
@@ -255,17 +276,22 @@ def main() -> int:
                     refusals.append(str(e)[:90])
         check("refuse", all(refusals), got=refusals)
 
+        before = json.loads(X(pitr.ARCHIVER_SQL).strip())["archived"]
         X('SET ROLE "shop_production"; INSERT INTO orders (total) VALUES (999);', db="shop_production")
         X("SELECT pg_switch_wal();")
-        time.sleep(3)
+        for _ in range(30):
+            if json.loads(X(pitr.ARCHIVER_SQL).strip())["archived"] > before:
+                break
+            time.sleep(1)
         sb.ship(pctl, prim, force=True)
         sh("docker", "stop", "-t", "30", rec["container"])  # the primary goes down
         with Side(S):
-            sb.warm(svc, pctl, stby, incoming=incoming)
-            for _ in range(60):
-                if X("SELECT count(*) FROM orders", db="shop_production", c=sb.warm_name(NAME)).strip() == "421":
-                    break
-                time.sleep(1)
+            # 0.24 (R11-28): promote --force within the minute after that shipment, before the warm timer copied the
+            # new WAL into the engine's archive: the segment holding row 999 is here, in incoming, and only there
+            amp = json.loads(sh("docker", "volume", "inspect", f"paas-standby-{NAME}-archive").stdout)[0]["Mountpoint"]
+            arrived = {e.name for e in os.scandir(incoming / "wal" / NAME / pitr.ARCHIVE_DIR) if not e.name.startswith(".")}
+            tail = sorted(arrived - set(os.listdir(amp)))
+            check("tail", bool(tail), only_in_incoming=tail)
             (tmp / "standby-etc").mkdir()
             real_copy, cut = sb._copy_tree, []
 
@@ -301,11 +327,16 @@ def main() -> int:
                 sb._copy_tree = real_copy
                 sb.revoke_primary = real_revoke
             started = svc.start(pctl, stby, NAME, wait=120)
+            reg = sh("docker", "inspect", "--type", "container", "-f", "{{.State.Running}} {{range .Mounts}}{{.Name}}{{end}}",
+                     standalone.REGISTRY_NAME).stdout.split() if (incoming / "volumes" / standalone.REGISTRY_NAME).is_dir() else None
             final = X("SELECT count(*), max(total) FROM orders", db="shop_production").strip()
             X('SET ROLE "shop_production"; INSERT INTO orders (total) VALUES (1000);', db="shop_production")
             after = X("SELECT count(*) FROM orders", db="shop_production").strip()
             link = sh("docker", "run", "--rm", "--network", "none", "-v", f"{VOL}:/v:ro", a.busybox, "sh", "-c",
                       "readlink /v/current; cat /v/current; stat -c %u /v/img/logo.svg").stdout.split()
+            # the app's own uid writes its own file there (R11-35: with another remap range here, nobody owned it)
+            wrote = sh("docker", "run", "--rm", "--network", "none", "--user", "10001:10001", "-v", f"{VOL}:/v", a.busybox,
+                       "sh", "-c", "echo here >> /v/img/logo.svg && echo written")
             marker = (tmp / "standby-etc" / "platform-marker").read_text().strip()
         j = sb.promotion(incoming)
         # start=False: the data is promoted, nothing was booted, so the promotion is "data", not complete (R8-8)
@@ -314,8 +345,10 @@ def main() -> int:
               and pr["ready"]["data"] and not pr["ready"]["applications"] and f"db:{NAME}:left-recovery" in j["done"],
               first=first, rewarm=rewarm, engine=engine, status=j["status"], promoted=pr["promoted"])
         check("promote", final == "421\t999" and after == "422" and link == ["img/logo.svg", "logo", "10001"] and
-              marker == "from the primary" and started.get("name") == NAME,
-              steps=pr["steps"], rows=final, link=link)
+              wrote.stdout.strip() == "written" and
+              marker == "from the primary" and started.get("name") == NAME and reg in (None, ["true", "paas-registry"]),
+              steps=pr["steps"], rows=final, link=link, wrote=(wrote.stdout + wrote.stderr).strip()[:120], registry=reg,
+              caught_up=j.get("wal_caught_up"), remap=j.get("remap"), owners_moved=j.get("owners_moved"))
         shipped = sb.ship(pctl, prim, force=True)            # the old primary comes back and ships again
         fs = sb.primary_status(pctl, prim)["findings"]
         check("fence", "paas-standby" not in (tmp / "sshd" / "authorized_keys").read_text() and not shipped["heartbeat"]

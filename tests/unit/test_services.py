@@ -317,6 +317,9 @@ class PlaneReset(unittest.TestCase):
 
             def read_json(self, path):
                 return {"meta": {"bindings": {"DB": {"service": "shop-prod"}}}}
+
+            def stored_spec(self, ctx, app, env, rid):         # root reads a stored release through the id check
+                return self.read_json(None)
         with tempfile.TemporaryDirectory() as t:
             ctx = self._ctx(t, {"name": "cache", "kind": "valkey"})
             with self.assertRaisesRegex(S.ServiceError, "supabase"):
@@ -355,6 +358,9 @@ class PlaneOwnership(unittest.TestCase):
                 read_json = staticmethod(lambda path: {"meta": {"bindings": {"DB": {
                     "service": "shop-prod", "role": "{}_{}".format(*path.parent.name.split("-", 1)),
                     "outputs": active_bindings[tuple(path.parent.name.split("-", 1))]}}}})
+                # since 0.24 root reads a stored release only through the id check (R11-18): the same release here
+                stored_spec = staticmethod(lambda ctx, app, env, rid: {"meta": {"bindings": {"DB": {
+                    "service": "shop-prod", "role": f"{app}_{env}", "outputs": active_bindings[(app, env)]}}}})
             res = S.ensure_binding(P, Ctx, {"service": "shop-prod", "kind": "supabase", **binding})
             return res, S.load(Ctx, "shop-prod")
 

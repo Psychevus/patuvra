@@ -226,16 +226,25 @@ def tick(p, ctx) -> list[str]:
 
 
 def judge(p, ctx, app: str, env: str, st: dict) -> str | None:
-    spec = p.read_json(ctx.release_dir(app, env, st["release"]) / "spec.json") or {}
+    spec = p.stored_spec(ctx, app, env, st["release"]) or {}
     envc = spec.get("env_config") or {}
     copies = envc.get("replicas", 1) if isinstance(envc.get("replicas", 1), int) else 1
     n = (len(spec.get("compose", {}).get("services", {})) or 1) + max(0, copies - 1)
+    if st.get("held"):                       # waits for a person: no step, no second retreat (see hold)
+        return None
     if not p.release_healthy(app, env, st["release"], n):
-        abort(p, ctx, app, env, "the canary's containers are not healthy", by="watchdog")
+        try:
+            abort(p, ctx, app, env, "the canary's containers are not healthy", by="watchdog")
+        except p.RollbackHeld:
+            return f"{app}/{env}: canary {st['release'][:12]} unhealthy, HELD: the database does not allow a retreat"
         return f"{app}/{env}: canary {st['release'][:12]} unhealthy, retreated"
     ev = evidence(p, ctx, app, env, st)
     if ev["verdict"] == "regression":
-        abort(p, ctx, app, env, f"regression against the previous release: {ev['reason']}", by="watchdog", ev=ev)
+        try:
+            abort(p, ctx, app, env, f"regression against the previous release: {ev['reason']}", by="watchdog", ev=ev)
+        except p.RollbackHeld:
+            return (f"{app}/{env}: canary {st['release'][:12]} regressed ({ev['reason']}), HELD: the database does not "
+                    "allow a retreat")
         return f"{app}/{env}: canary {st['release'][:12]} regressed ({ev['reason']}), retreated"
     with contextlib.suppress(Exception):     # container addresses can change: keep the split's upstreams current
         p.apply_routes(ctx, p.routes_from_state(ctx))
@@ -287,30 +296,75 @@ def promote(p, ctx, app, env, st, *, by: str) -> None:
     p.prune_releases(ctx, app, env)
 
 
-def abort(p, ctx, app, env, why: str, *, by: str, ev: dict | None = None, mark_failed: bool = True) -> dict:
+def schema_vs_previous(p, ctx, app: str, env: str, st: dict) -> dict:
+    """The database now against what the previous release saw when it went live (datastate.compare). A comparison
+    that cannot be made is "unknown", never "same"."""
+    import datastate
+    try:
+        prev = p.stored_spec(ctx, app, env, st["previous"]) or {}
+        if not prev.get("meta", {}).get("bindings"):
+            return {"state": "none", "changes": []}
+        return datastate.compare(datastate.recorded(ctx.history(app, env), st["previous"]), _measure(p, ctx, prev))
+    except Exception as e:  # noqa: BLE001 - not measurable is unknown
+        return {"state": "unknown", "changes": [f"the database could not be compared ({type(e).__name__})"]}
+
+
+def hold(p, ctx, app: str, env: str, st: dict, why: str, cmp: dict, *, by: str) -> dict:
+    """The retreat is not safe: the canary keeps its containers and its share of traffic, stops stepping, and waits
+    for a person (docs/canary.md, "A retreat the database does not allow")."""
+    first = not st.get("held")
+    st["held"] = {"at": p.iso(), "by": by, "why": why[:300], "state": cmp["state"], "changes": cmp["changes"][:10]}
+    save(p, ctx, app, env, st)
+    if first:
+        ctx.event("deploy.canary_held", app=app, env=env, release=st["release"], weight=st["weight"], reason=why[:300],
+                  state=cmp["state"], changes=cmp["changes"][:10], serving=st["previous"], by=by)
+    return st["held"]
+
+
+def abort(p, ctx, app, env, why: str, *, by: str, ev: dict | None = None, mark_failed: bool = True,
+          automatic: bool | None = None, schema_changed_ok: bool = False, superseded: bool = False) -> dict:
+    """Retreat a canary: every request back to the previous release, the canary removed (and marked failed).
+
+    The order is the point (0.24, P0 canary review). 0.23 unlinked the canary, routed everything to the previous
+    release and removed the canary's containers, and only then compared the database: a canary whose release command
+    had migrated the schema left the older code serving a schema it never ran on, with the newer code already gone.
+    Now the database is compared first, under the same rule as a rollback (datastate.retreat_decision); a retreat it
+    does not allow holds the canary as it is (RollbackHeld for a person, a held canary for the watchdog). Then the
+    decision is made durable (the failed marker), then the routes change, then the containers go.
+
+    `superseded`: a newer release replaces the canary (reconcile). That is a step forward, not a rollback, so it is
+    not held; the comparison is still made first and reported."""
     st = load(p, ctx, app, env)
     if not st:
         raise CanaryError(f"{app}/{env}: no canary is running")
+    automatic = (by == "watchdog") if automatic is None else automatic
+    import datastate
+    cmp = schema_vs_previous(p, ctx, app, env, st)
+    envc = (p.stored_spec(ctx, app, env, st["previous"]) or {}).get("env_config") or {}
+    decision = datastate.retreat_decision(cmp, automatic=automatic, accepted=schema_changed_ok,
+                                          recovery=envc.get("recovery", "integrity"))
+    if not decision["go"] and not superseded:
+        held = hold(p, ctx, app, env, st, why, cmp, by=by)
+        hint = (f"the canary keeps serving its {st['weight']}%. Decide: pctl canary promote {app} {env} (forward), "
+                f"pctl canary abort {app} {env} --schema-changed-ok (back, if the older code reads this schema), or "
+                f"deploy a fix (docs/canary.md)")
+        raise p.RollbackHeld(f"{app}/{env}: canary {st['release'][:12]} not retreated: {decision['why']} "
+                             f"({'; '.join(held['changes'][:3])})", cmp, hint=hint)
+    if mark_failed:                         # the decision first: a crash below retreats again, never deploys it again
+        p.write_atomic(ctx.env_dir(app, env) / "failed" / st["release"], p.iso())
     with contextlib.suppress(FileNotFoundError):
         path(ctx, app, env).unlink()
     p.apply_routes(ctx, p.routes_from_state(ctx))
-    spec = p.read_json(ctx.release_dir(app, env, st["release"]) / "spec.json") or \
+    spec = p.stored_spec(ctx, app, env, st["release"]) or \
         {"app": app, "env": env, "release": st["release"], "project": st["project"]}
     p.teardown(ctx, app, env, st["release"], st["project"])
-    if mark_failed:
-        p.write_atomic(ctx.env_dir(app, env) / "failed" / st["release"], p.iso())
-    # The previous release served on the same database all along, but a canary's release command may have migrated it:
-    # a retreat is a rollback of code, so it says what changed since the previous release went live (docs/rollback.md)
+    # The previous release served on the same database all along; what changed since it went live is reported
     changed = None
-    with contextlib.suppress(Exception):
-        import datastate
-        prev = p.read_json(ctx.release_dir(app, env, st["previous"]) / "spec.json") or {}
-        if prev.get("meta", {}).get("bindings"):
-            cmp = datastate.compare(datastate.recorded(ctx.history(app, env), st["previous"]), _measure(p, ctx, prev))
-            if cmp["state"] in ("changed", "unknown"):
-                changed = cmp
-                ctx.event("deploy.schema_changed", app=app, env=env, release=st["release"], changes=cmp["changes"][:10],
-                          serving=st["previous"], state=cmp["state"], during="canary")
+    if cmp["state"] in ("changed", "unknown"):
+        changed = cmp
+        ctx.event("deploy.schema_changed", app=app, env=env, release=st["release"], changes=cmp["changes"][:10],
+                  serving=st["previous"], state=cmp["state"], during="canary",
+                  accepted=bool(schema_changed_ok), superseded=bool(superseded))
     p.record(ctx, spec, "failed", stage="canary", error=why[:400], weight=st["weight"],
              canary=st["evidence"] + ([{"weight": st["weight"], **ev}] if ev else []), retryable=False,
              **({"schema_changed": changed["changes"][:10]} if changed else {}))
@@ -344,7 +398,8 @@ def status(p, ctx, app: str | None = None) -> list[dict]:
         rows.append({"app": a, "env": e, "release": st["release"], "previous": st["previous"], "weight": st["weight"],
                      "steps": st["steps"], "step": st["step"], "step_seconds": st["step_seconds"],
                      "step_left": max(0, round(st["step_seconds"] - (p.now() - st["step_started"]))),
-                     "started": p.iso(st["started"]), "now": ev, "evidence": st["evidence"]})
+                     "started": p.iso(st["started"]), "now": ev, "evidence": st["evidence"],
+                     **({"held": st["held"]} if st.get("held") else {})})
     return rows
 
 

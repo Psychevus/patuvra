@@ -1,0 +1,26 @@
+# tests of this tree run on 68261d5 (apex-0.24 before this work), 2026-12-18T09:31:40Z
+# sh before.sh test_release_evidence test_realistic_gate test_register
+ERROR: test_a_pass_line_that_says_skipped_is_a_skip (tests.unit.test_release_evidence.Semantic.test_a_pass_line_that_says_skipped_is_a_skip)
+ERROR: test_this_trees_acceptance_list_is_read (tests.unit.test_release_evidence.Semantic.test_this_trees_acceptance_list_is_read)
+ERROR: test_an_export_has_no_previous (tests.unit.test_register.Previous.test_an_export_has_no_previous)
+ERROR: test_an_unresolvable_ref_is_refused (tests.unit.test_register.Previous.test_an_unresolvable_ref_is_refused)
+FAIL: test_a_skip_fails_the_evidence (tests.unit.test_release_evidence.Semantic.test_a_skip_fails_the_evidence)
+FAIL: test_an_ok_flag_does_not_stand_in_for_the_counts (tests.unit.test_release_evidence.Semantic.test_an_ok_flag_does_not_stand_in_for_the_counts) [{'failed': 2, 'failures': ['x']}]
+FAIL: test_an_ok_flag_does_not_stand_in_for_the_counts (tests.unit.test_release_evidence.Semantic.test_an_ok_flag_does_not_stand_in_for_the_counts) [{'passed': 0, 'steps': []}]
+FAIL: test_an_ok_flag_does_not_stand_in_for_the_counts (tests.unit.test_release_evidence.Semantic.test_an_ok_flag_does_not_stand_in_for_the_counts) [{'exit': 1}]
+FAIL: test_an_ok_flag_does_not_stand_in_for_the_counts (tests.unit.test_release_evidence.Semantic.test_an_ok_flag_does_not_stand_in_for_the_counts) [{'passed': 9}]
+FAIL: test_an_ok_flag_does_not_stand_in_for_the_counts (tests.unit.test_release_evidence.Semantic.test_an_ok_flag_does_not_stand_in_for_the_counts) [{'log_sha256': None}]
+FAIL: test_every_acceptance_test_of_the_tree_must_have_passed (tests.unit.test_release_evidence.Semantic.test_every_acceptance_test_of_the_tree_must_have_passed)
+FAIL: test_old_records_are_not_enough (tests.unit.test_release_evidence.Semantic.test_old_records_are_not_enough)
+FAIL: test_a_test_with_no_check_is_not_a_verification (tests.unit.test_realistic_gate.TheEvidence.test_a_test_with_no_check_is_not_a_verification)
+FAIL: test_ok_is_judged_again_from_the_fields (tests.unit.test_realistic_gate.TheEvidence.test_ok_is_judged_again_from_the_fields) [{'rc': 1}]
+FAIL: test_ok_is_judged_again_from_the_fields (tests.unit.test_realistic_gate.TheEvidence.test_ok_is_judged_again_from_the_fields) [{'failed': ['x']}]
+FAIL: test_ok_is_judged_again_from_the_fields (tests.unit.test_realistic_gate.TheEvidence.test_ok_is_judged_again_from_the_fields) [{'skipped': ['no restic']}]
+FAIL: test_ok_is_judged_again_from_the_fields (tests.unit.test_realistic_gate.TheEvidence.test_ok_is_judged_again_from_the_fields) [{'lines': 0}]
+Ran 61 tests in 5.312s
+FAILED (failures=13, errors=4)
+
+# the same tests on this tree
+Ran 61 tests in 5.303s
+
+OK

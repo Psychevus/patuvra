@@ -5,7 +5,8 @@
 # unit: it does not survive a host reboot. Remove everything with poc/vm/destroy.sh.
 # A second, independent VM (poc/install-test.sh): PAAS_POC_DIR, PAAS_POC_UNIT, PAAS_POC_SSH_PORT, PAAS_POC_TABLE,
 # PAAS_POC_MEM_MB, PAAS_POC_CPUS and PAAS_POC_IMAGES (a directory that already holds the verified cloud image).
-# PAAS_POC_OS=ubuntu2404 (default) or debian12 picks the guest system.
+# PAAS_POC_OS=ubuntu2404 (default) or debian12 picks the guest system. PAAS_POC_HOSTNAME names the guest (paas-poc);
+# PAAS_POC_QEMU_EXTRA adds QEMU arguments (split on spaces), e.g. a second network device (poc/dr.sh's private link).
 set -euo pipefail
 D=${PAAS_POC_DIR:-/var/lib/paas-poc}
 UNIT=${PAAS_POC_UNIT:-paas-poc-vm}
@@ -40,7 +41,7 @@ fi
 [[ -f $D/vm/disk.qcow2 ]] || qemu-img create -q -f qcow2 -F qcow2 -b "$IMAGES/$IMG" "$D/vm/disk.qcow2" 25G
 cat > "$D/vm/user-data" <<EOF
 #cloud-config
-hostname: paas-poc
+hostname: ${PAAS_POC_HOSTNAME:-paas-poc}
 users:
   - name: poc
     groups: [sudo]
@@ -52,16 +53,17 @@ ssh_pwauth: false
 package_update: false
 growpart: {mode: auto, devices: ['/']}
 EOF
-printf 'instance-id: paas-poc-001\nlocal-hostname: paas-poc\n' > "$D/vm/meta-data"
+printf 'instance-id: paas-poc-001\nlocal-hostname: %s\n' "${PAAS_POC_HOSTNAME:-paas-poc}" > "$D/vm/meta-data"
 cloud-localds "$D/vm/seed.iso" "$D/vm/user-data" "$D/vm/meta-data"
 systemctl is-active -q "$UNIT" && { echo "already running"; exit 0; }
 # PAAS_POC_DISK_BUS=ide boots the disk the way the production VPS sees it today (i440fx + PIIX IDE,
 # "QEMU HARDDISK" on /dev/sda); the default is virtio-blk (/dev/vda). Used by poc/virtio-rehearsal.sh.
+read -ra EXTRA_ARGS <<< "${PAAS_POC_QEMU_EXTRA:-}"
 BUS=${PAAS_POC_DISK_BUS:-virtio}; MACHINE=${PAAS_POC_MACHINE:-$([[ $BUS == ide ]] && echo pc || echo q35)}
 systemd-run --unit="$UNIT" --description="PaaS PoC test VM (transient)" -p MemoryMax=$((MEM + 1024))M -p CPUWeight=50 \
   /usr/bin/qemu-system-x86_64 -name "$UNIT" -machine "$MACHINE,accel=kvm" -cpu host -smp "$CPUS" -m "$MEM" \
   -drive "file=$D/vm/disk.qcow2,if=$BUS,cache=none,aio=native" \
   -drive "file=$D/vm/seed.iso,if=virtio,format=raw,readonly=on" \
   -netdev user,id=n0,hostfwd=tcp:127.0.0.1:$PORT-:22 -device virtio-net-pci,netdev=n0 \
-  -display none -serial "file:$D/vm/console.log" -monitor "unix:$D/vm/monitor.sock,server,nowait"
+  -display none -serial "file:$D/vm/console.log" -monitor "unix:$D/vm/monitor.sock,server,nowait" "${EXTRA_ARGS[@]}"
 PAAS_POC_UNIT=$UNIT "$(dirname "$0")/isolate.sh"

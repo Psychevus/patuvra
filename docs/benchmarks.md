@@ -11,7 +11,7 @@ method as the point: run the script on your own hardware before relying on a num
 | Memory of the platform itself | `tools/bench/footprint.py` | `release/evidence/<version>.json` (`measurements`), measured in every VM release gate | measured per release (docs/footprint.md) |
 | Docker guard overhead | `tools/bench/guard_overhead.py` | `bench/guard_overhead-sandbox-run1.jsonl`, `-run2.jsonl` | sandbox |
 | Point-in-time restore time | `tools/bench/pitr_restore.py` | `bench/pitr_restore-sandbox.jsonl` | sandbox |
-| Deploy latency (push to serving) | none yet | none | **not measured** |
+| Deploy latency (push to serving) | `tools/bench/deploy_latency.py` | `release/evidence/<version>.json` (`measurements`), from the 0.24 VM release gate | **not measured yet** (the gate's install test runs it from 0.24) |
 
 ## Docker guard overhead
 
@@ -64,7 +64,10 @@ benchmark is what exposed R9-7: on 0.21.0 this base backup failed outright (docs
 
 ## What is not measured yet
 
-* **Deploy latency** (from a push to the new release serving): not measured. It depends mostly on the app's own build,
-  so a meaningful figure needs a fixed reference app and a real server. It is open in the register (P-BENCH).
+* **Deploy latency** (from a push to the new release serving): not measured yet. It depends mostly on the app's own
+  build, so the figure uses a fixed reference app (`poc/testapp`, an image built before the clock starts) on the gate's
+  fresh install: `tools/bench/deploy_latency.py` times five signed commits from `git push` to the edge answering with
+  the new version, with `pctl reconcile` started at once (a server's reconcile timer adds up to 60 s when nothing
+  starts it). The install test runs it from 0.24; no budget judges it yet (P-BENCH).
 * **Anything on the production server or across two servers.** The standby's recovery point and recovery time
   between two real servers are open (X-STANDBY-2HOST, which needs a second server).

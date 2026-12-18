@@ -73,7 +73,8 @@ app repo --CI or a build on this server--> image@sha256 --signed commit--> state
   ciphertext hash: content-addressed and idempotent.
 * **Blue/green** by default (two releases briefly coexist); `strategy = "recreate"` for singletons, with the
   previous release restored if the new one fails.
-* **Rollback** uses the stored release spec, not Git, so it works while the Git host or registry is down. It
+* **Rollback** uses the stored release spec, not Git, so it works while the Git host or registry is down; root
+  takes a stored release only if it matches its own id (the digest of what it is: R11-18). It
   compares the schema and migration ledgers of every bound PostgreSQL database with what the target release ran
   on and waits for a person when they differ ([rollback.md](rollback.md)).
 * **Previews**: `apps/<app>/previews/pr-<n>.toml` (image override, expiry), written by autodeploy for open pull

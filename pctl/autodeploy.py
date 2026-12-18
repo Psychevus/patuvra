@@ -645,8 +645,8 @@ def set_image(text: str, service: str, ref: str, also=()) -> str:
 
 def _signer(pctl, ctx) -> tuple[str, str]:
     for s in pctl.gitops_status(ctx)["signers"]:
-        if s.get("private_key_on_host"):
-            return s["private_key_on_host"], s["principal"]
+        if s.get("signing_key"):
+            return s["signing_key"], s["principal"]
     raise AutodeployError("no state-repository signing key on this host: the new image cannot be recorded")
 
 

@@ -34,7 +34,9 @@ STATE = ("appsettings.propose", "appsettings.apply", "appsettings.commit_and_rec
          "envclone.apply", "composeimport.propose", "composeimport.apply", "onboarding.propose", "onboarding.apply",
          "autodeploy.commit_state", "autodeploy.commit_files", "standalone.apply")
 UNTRUSTED_INPUT = ("/api/onboarding/analyze",)      # parses a repository: stays out of root (see above)
-BUDGET = 3000                                       # lines every other POST route reaches together (0.22.0: 10,083)
+BUDGET = 3100                                       # lines every other POST route reaches together (0.22.0: 10,083)
+# 3,000 up to R11-31 (2,929 on 9b3ab6d): its fix adds 142, brokeraccess.share and the ACL helpers it uses, reached
+# through pctl.write_atomic, which runs them only as root (in the broker, share_with_broker returns at the uid check)
 
 
 class Reach(unittest.TestCase):

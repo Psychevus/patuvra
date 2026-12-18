@@ -72,7 +72,7 @@ class Binding(unittest.TestCase):
         self.tmp.cleanup()
 
     def sealed(self):
-        recs = [{"suite": s, "ok": True, "passed": 5, "failed": 0, "failures": []} for s in ev.REQUIRED]
+        recs = [ev.record(s, 0, "PASS step-a\nPASS step-b\n") for s in ev.REQUIRED]
         return ev.seal("1.0.0", recs, self.root)
 
     def test_the_digest_ignores_the_evidence_and_caches_but_nothing_else(self):
@@ -110,7 +110,7 @@ class Binding(unittest.TestCase):
     def test_every_required_suite_must_have_run_and_passed(self):
         e = self.sealed()
         del e["suites"]["upgrade"]
-        e["suites"]["faults-ubuntu"] = {"suite": "faults-ubuntu", "ok": False, "failed": 1, "failures": ["dockerd-restart"]}
+        e["suites"]["faults-ubuntu"] = ev.record("faults-ubuntu", 1, MATRIX_LOG)
         bad = " ".join(ev.problems(e, "1.0.0", self.root))
         self.assertIn("upgrade: did not run", bad)
         self.assertIn("faults-ubuntu: failed", bad)
@@ -118,6 +118,55 @@ class Binding(unittest.TestCase):
 
     def test_the_evidence_names_no_host(self):
         self.assertEqual(set(self.sealed()["host"]), {"kernel", "machine", "cpus", "memory_mb", "kvm"})
+
+
+class Semantic(Binding):
+    """0.24 (release-assurance review): a suite's record is judged again from its fields, never from its "ok"; a skip
+    is not a pass; the acceptance suite must name every test of the tree's own list."""
+
+    def test_a_pass_line_that_says_skipped_is_a_skip(self):
+        """What 0.19.0 to 0.23.0 sealed: the gate's acceptance VM has no console, and three broker tests printed
+        PASS ... (skipped). They counted as passed."""
+        r = ev.record("acceptance-ubuntu", 0, "PASS T01 - isolation\nPASS T35 - console not enabled on this host (skipped)\n"
+                                              "SKIP T37 - console not enabled on this host\n")
+        self.assertEqual((r["passed"], r["skipped"], r["ok"]), (1, 2, False))
+        self.assertEqual(r["steps"], ["T01 - isolation"])
+
+    def test_a_skip_fails_the_evidence(self):
+        e = self.sealed()
+        e["suites"]["reboot-ubuntu"] = ev.record("reboot-ubuntu", 0, "PASS reboot\nSKIP tunnel - no token\n")
+        self.assertTrue(any("skipped (a skip is not a pass" in b for b in ev.problems(e, "1.0.0", self.root)))
+
+    def test_an_ok_flag_does_not_stand_in_for_the_counts(self):
+        for change in ({"failed": 2, "failures": ["x"]}, {"passed": 0, "steps": []}, {"exit": 1}, {"passed": 9},
+                       {"log_sha256": None}):
+            with self.subTest(change):
+                e = self.sealed()
+                e["suites"]["install-ubuntu"].update(change)      # "ok" stays True: it is not believed
+                self.assertTrue(any(b.startswith("install-ubuntu:") for b in ev.problems(e, "1.0.0", self.root)))
+
+    def test_old_records_are_not_enough(self):
+        e = self.sealed()
+        e["suites"]["upgrade"] = {"suite": "upgrade", "ok": True, "passed": 9, "failed": 0, "failures": []}
+        self.assertTrue(any("older than format" in b for b in ev.problems(e, "1.0.0", self.root)))
+
+    def test_every_acceptance_test_of_the_tree_must_have_passed(self):
+        (self.root / "tests" / "acceptance").mkdir(parents=True)
+        (self.root / "tests" / "acceptance" / "run.sh").write_text('for t in T01 T02 T03; do run "$t"; done\n')
+        recs = [ev.record(s, 0, "PASS T01 - a\nPASS T02 - b\nPASS T03 - c\n" if s.startswith("acceptance") else "PASS x\n")
+                for s in ev.REQUIRED]
+        good = ev.seal("1.0.0", recs, self.root)
+        self.assertEqual(ev.problems(good, "1.0.0", self.root), [])
+        good["suites"]["acceptance-debian"] = ev.record("acceptance-debian", 0, "PASS T01 - a\nPASS T03 - c\n")
+        self.assertIn("acceptance-debian: 1 of 3 tests did not pass: T02", ev.problems(good, "1.0.0", self.root))
+
+    def test_this_trees_acceptance_list_is_read(self):
+        want = ev.expected_steps("acceptance-ubuntu", ROOT)
+        self.assertEqual(want[0], "T01")
+        self.assertGreaterEqual(len(want), 43)
+        run = (ROOT / "tests" / "acceptance" / "run.sh").read_text()
+        self.assertNotRegex(run, r'pass T\d+ "[^"]*\(skipped\)"')       # a skip says SKIP
+        self.assertIn("export E2E_CONSOLE=1", (ROOT / "poc" / "release-gate.sh").read_text())
 
 
 class FaultMatrix(unittest.TestCase):

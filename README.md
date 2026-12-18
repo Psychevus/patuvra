@@ -103,7 +103,7 @@ container gets the Docker socket; secrets exist in plaintext only on tmpfs; desi
 signed commits; releases and upgrades are verified against signed tags; roles are enforced by the operating
 system, not by the console. Ten adversarial reviews, done inside the project, found issues; each is fixed and covered
 by a regression test (from Review #8 on, each test is also shown to fail on the code before the fix), and what each
-fix leaves is written next to it. No independent audit has been done yet. Read [SECURITY.md](SECURITY.md) and the [threat model](docs/threat-model.md); report vulnerabilities
+fix leaves is written next to it. No independent audit has been done yet ([the brief for one](docs/audit-brief.md)). Read [SECURITY.md](SECURITY.md) and the [threat model](docs/threat-model.md); report vulnerabilities
 privately as described there.
 
 ## Documentation

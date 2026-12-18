@@ -11,6 +11,7 @@ import sys
 import tempfile
 import threading
 import unittest
+from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlsplit, parse_qs
@@ -22,7 +23,14 @@ pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
 import integrations as ig  # noqa: E402
 
-STATE = {"r2_locked": True, "cf_can_unlock": False, "objects": {}}
+STATE = {"r2_locked": True, "cf_can_unlock": False, "objects": {}, "locked_prefixes": None, "keys_seen": []}
+
+
+def r2_locked(key: str) -> bool:
+    """The bucket's lock rules: every object (r2_locked), or only those below locked_prefixes when it is set."""
+    if STATE["locked_prefixes"] is not None:
+        return any(key.startswith(p) for p in STATE["locked_prefixes"])
+    return STATE["r2_locked"]
 
 
 class Mock(BaseHTTPRequestHandler):
@@ -76,15 +84,16 @@ class Mock(BaseHTTPRequestHandler):
             if "Credential=r2key/" not in self.auth():
                 return self.reply(403, raw=b"<Error>AccessDenied</Error>")
             key = p.split("/", 2)[2] if p.count("/") >= 2 else ""
+            STATE["keys_seen"].append((method, p.split("/")[1], key))
             if method == "GET" and "list-type" in q:
                 return self.reply(200, raw=b"<ListBucketResult/>")
             if method == "PUT":
-                if key in STATE["objects"] and STATE["r2_locked"]:
+                if key in STATE["objects"] and r2_locked(key):
                     return self.reply(409, raw=b"<Error>ObjectLockedByBucketPolicy</Error>")
                 STATE["objects"][key] = self.rfile.read(int(self.headers.get("Content-Length", 0)))
                 return self.reply(200, raw=b"")
             if method == "DELETE":
-                if STATE["r2_locked"]:
+                if r2_locked(key):
                     return self.reply(409, raw=b"<Error>ObjectLockedByBucketPolicy</Error>")
                 STATE["objects"].pop(key, None)
                 return self.reply(204, raw=b"")
@@ -163,7 +172,7 @@ class TestIntegrations(unittest.TestCase):
         conf.write_text(f'[platform]\nstate_dir = "{self.t}/state"\nrun_dir = "{self.t}/run"\nage_identity = "{keys}/host.agekey"\n')
         self.ctx = pctl.Ctx(conf)
         ig.SECRET_DIR = self.t / "secrets"
-        STATE.update(r2_locked=True, cf_can_unlock=False, objects={})
+        STATE.update(r2_locked=True, cf_can_unlock=False, objects={}, locked_prefixes=None, keys_seen=[])
 
     def feature(self, fid):
         return next(f for f in ig.overview(self.ctx)["features"] if f["id"] == fid)
@@ -206,29 +215,75 @@ class TestIntegrations(unittest.TestCase):
         self.assertTrue(self.feature("domains")["ready"])
         self.assertEqual([m["cap"] for m in self.feature("protected")["missing"]], ["access"])
 
-    def test_r2_deletion_protection_is_proven_not_assumed(self):
-        cfg = {"account_id": "acct1", "bucket": "patuvra-backups", "access_key_id": "r2key", "secret_access_key": "r2secret"}
-        res = ig.connect(pctl, self.ctx, "r2", cfg, "t")
-        self.assertEqual((res["caps"]["read"]["state"], res["caps"]["lock"]["state"]), ("granted", "untested"))
-        self.assertFalse(self.feature("ransomware")["ready"])                     # untested is not protected
-        st = ig.verify_r2_lock(pctl, self.ctx)
-        self.assertEqual(st["caps"]["lock"]["state"], "granted"); self.assertIn("409", st["caps"]["lock"]["detail"])
-        st = ig.verify_r2_lock(pctl, self.ctx)                                    # second run: probe object reused
-        self.assertEqual(st["caps"]["lock"]["state"], "granted")
-        self.assertEqual(list(STATE["objects"]), ["lockprobe/paas-probe"])                    # one probe object, ever
-        self.assertTrue(self.feature("ransomware")["ready"])
-        STATE["r2_locked"] = False                                                # someone removed the lock rules
-        st = ig.verify_r2_lock(pctl, self.ctx)
-        self.assertEqual(st["caps"]["lock"]["state"], "missing")
+    def test_bridge_keeps_no_key_to_the_backups_bucket(self):
+        """Up to 0.23 Bridge kept a bucket-scoped R2 key in the store the broker decrypts: it wrote and deleted every
+        object no lock rule covered. Root has the backups' own key in backup.env and proves the lock with it (R11-37),
+        so Bridge takes none any more and shows root's record (B-BACKUP)."""
+        cfg = {"account_id": "0123456789abcdef0123456789abcdef", "bucket": "b", "access_key_id": "r2key",
+               "secret_access_key": "r2secretvalue"}
+        for call in (lambda: ig.connect(pctl, self.ctx, "r2", cfg, "t"), lambda: ig.check(pctl, self.ctx, "r2")):
+            with self.assertRaises(ValueError) as e:
+                call()
+            self.assertIn("backup.env", str(e.exception))
+        self.assertFalse((ig.SECRET_DIR / "r2.age").exists())
+        self.assertIsNone(ig.load_secret(self.ctx, "r2"))
+        self.assertEqual(STATE["keys_seen"], [])                                  # nothing reached the bucket
+        r2 = next(p for p in ig.overview(self.ctx)["providers"] if p["id"] == "r2")
+        self.assertEqual((r2["connected"], r2["fields"], r2["setup"], r2["legacy_key"]), (False, [], "root", False))
         self.assertFalse(self.feature("ransomware")["ready"])
 
+    def test_a_key_kept_before_is_named_until_removed(self):
+        ig.save_secret(self.ctx, "r2", {"account_id": "a" * 32, "bucket": "b", "access_key_id": "r2key",
+                                        "secret_access_key": "r2secretvalue"})              # what 0.23's connect left
+        self.assertTrue(ig.legacy_key(self.ctx))
+        r2 = next(p for p in ig.overview(self.ctx)["providers"] if p["id"] == "r2")
+        self.assertTrue(r2["legacy_key"] and r2["connected"])                    # so Bridge offers to remove it
+        self.assertIn("Disconnect removes it", r2["status"]["notes"][0])
+        ig.disconnect(self.ctx, "r2", "t")
+        self.assertFalse(ig.legacy_key(self.ctx))
+
+    def test_root_checks_the_lock_with_the_backups_own_key(self):
+        """After each backup root probes this month's repository with backup.env's key, not with the integration
+        store the broker writes, and keeps the answer in its own ledger (R11-37)."""
+        t = self.t
+        conf = t / "platform-root.toml"
+        conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\nage_identity = "{t}/keys/host.agekey"\n'
+                        f'backup_env = "{t}/backup.env"\nledger_dir = "{t}/ledger"\n')
+        ctx = pctl.Ctx(conf)
+        acct = "0123456789abcdef0123456789abcdef"
+        (t / "backup.env").write_text(f"RESTIC_REPOSITORY_BASE=s3:https://{acct}.r2.cloudflarestorage.com/backups\n"
+                                      "RESTIC_EPOCH=monthly\nAWS_ACCESS_KEY_ID=r2key\nAWS_SECRET_ACCESS_KEY=r2secretvalue\n")
+        STATE["locked_prefixes"] = [f"{pctl.backup_epoch()}/lockprobe"]
+        rec = pctl.backup_lock_check(ctx)
+        self.assertEqual((rec["state"], rec["epoch"], rec["bucket"]), ("granted", pctl.backup_epoch(), "backups"))
+        self.assertIn(("DELETE", "backups", f"{pctl.backup_epoch()}/lockprobe"), STATE["keys_seen"])
+        self.assertEqual(pctl.backup_ledger_data(ctx)["lock"]["state"], "granted")
+        self.assertEqual(pctl.backup_status(ctx)["lock"]["epoch"], pctl.backup_epoch())
+        STATE["locked_prefixes"] = ["lockprobe/"]                                 # rules for no month (R11-37)
+        self.assertEqual(pctl.backup_lock_check(ctx)["state"], "missing")
+        STATE["locked_prefixes"] = []
+        self.assertEqual(pctl.backup_lock_check(ctx)["state"], "missing")
+        (t / "backup.env").write_text("RESTIC_REPOSITORY=/srv/restic\n")             # nothing to prove for a local one
+        self.assertIsNone(pctl.backup_lock_check(ctx))
+        with mock.patch.dict(os.environ, {"PAAS_SANDBOXED": "1"}), self.assertRaises(pctl.PctlError):
+            pctl.backup_lock_check(ctx)
+
     def test_host_token_that_could_remove_locks_is_flagged(self):
+        """Bridge's Cloudflare token reaching the backups' bucket's lock rules lowers the claim, whatever root proved."""
         STATE["cf_can_unlock"] = True
         ig.connect(pctl, self.ctx, "cloudflare", {"account_id": "acct1", "api_token": "cf-good-token", "zone_id": "z1"}, "t")
-        ig.connect(pctl, self.ctx, "r2", {"account_id": "acct1", "bucket": "b", "access_key_id": "r2key", "secret_access_key": "s"}, "t")
-        st = ig.verify_r2_lock(pctl, self.ctx)
-        self.assertEqual(st["caps"]["lock"]["state"], "missing")
-        self.assertIn("can change the bucket's lock rules", st["caps"]["lock"]["detail"])
+        acct = "0123456789abcdef0123456789abcdef"
+        target = {"provider": "Cloudflare R2", "endpoint": f"{acct}.r2.cloudflarestorage.com", "bucket": "b",
+                  "epoch": pctl.backup_epoch(), "where": "off-server"}
+        self.assertTrue(ig.unlock_check(pctl, self.ctx, target)["unlockable"])
+        lock = {"state": "granted", "epoch": target["epoch"], "endpoint": target["endpoint"], "bucket": "b", "ts": "t",
+                "detail": "refused"}
+        prot = ig.protection(self.ctx, {"target": target, "lock": lock})
+        self.assertFalse(prot["protected"])
+        self.assertIn("can change the bucket's lock rules", prot["detail"])
+        STATE["cf_can_unlock"] = False
+        ig.unlock_check(pctl, self.ctx, target)
+        self.assertTrue(ig.protection(self.ctx, {"target": target, "lock": lock})["protected"])
 
     def test_databases(self):
         res = ig.connect(pctl, self.ctx, "neon", {"project_id": "proj-1", "api_key": "neon-good"}, "t")

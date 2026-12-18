@@ -37,8 +37,23 @@ def load(text: str | None = None) -> dict:
     return json.loads(text if text is not None else REGISTER.read_text())
 
 
-def previous(ref: str) -> dict | None:
-    p = subprocess.run(["git", "-C", str(ROOT), "show", f"{ref}:release/register.json"], capture_output=True, text=True)
+class NoPrevious(Exception):
+    pass
+
+
+def previous(ref: str, root: Path = ROOT) -> dict | None:
+    """The register at REF, or None when REF has none (before the register existed) or this is not a git checkout
+    (an exported tree has no history to compare with). A REF that cannot be resolved raises NoPrevious: 0.23 read
+    that as "no previous register" and skipped the "no item disappears" rule, which is exactly what a shallow clone
+    or a mistyped --previous produces (release-assurance review, 0.24)."""
+    if not (root / ".git").exists():
+        return None
+    v = subprocess.run(["git", "-C", str(root), "rev-parse", "--verify", "--quiet", f"{ref}^{{commit}}"],
+                       capture_output=True, text=True)
+    if v.returncode != 0:
+        raise NoPrevious(f"{ref} cannot be resolved in this checkout (a shallow clone, or a ref that was not "
+                         f"fetched): fetch it, e.g. git fetch --depth=50 origin {ref.split('/')[-1]}")
+    p = subprocess.run(["git", "-C", str(root), "show", f"{ref}:release/register.json"], capture_output=True, text=True)
     return load(p.stdout) if p.returncode == 0 else None
 
 
@@ -174,7 +189,12 @@ def main(argv: list[str] | None = None) -> int:
             if it.get("blocking") and it["status"] != "verified":
                 print(f"{it['blocking']:>7}  {it['id']:<18} {it['status']:<21} {it['title']}")
         return 0
-    found = problems(reg, previous(a.previous))
+    try:
+        prev = previous(a.previous)
+    except NoPrevious as e:
+        print(f"register: {e}", file=sys.stderr)
+        return 2
+    found = problems(reg, prev)
     if not RENDERED.exists() or RENDERED.read_text() != render(reg):
         found.append("docs/register.md is not the rendering of release/register.json: run tools/register.py render")
     for f in found:

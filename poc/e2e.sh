@@ -2,6 +2,7 @@
 # Full reproducibility run on the host: fresh VM disk -> bootstrap -> seed -> acceptance tests.
 # Production is untouched; everything happens inside the nested PoC VM.
 #   E2E_AUTOMATION=1 poc/e2e.sh   timers + console on from bootstrap (as on production since 0.3.1)
+#   E2E_CONSOLE=1 poc/e2e.sh      the console only (the release gate: T35, T37 and T40 test its broker)
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 D=${PAAS_POC_DIR:-/var/lib/paas-poc}
@@ -15,7 +16,7 @@ rm -f "$D/vm/disk.qcow2" "$D/ssh/known_hosts"
 for _ in $(seq 1 60); do $S 'cloud-init status --wait >/dev/null 2>&1 && true' 2>/dev/null && break; sleep 5; done
 T1=$(t)
 "$REPO/poc/sync.sh" >/dev/null
-AUTO="PAAS_ENABLE_TIMERS=${E2E_AUTOMATION:-0} PAAS_ENABLE_CONSOLE=${E2E_AUTOMATION:-0}"
+AUTO="PAAS_ENABLE_TIMERS=${E2E_AUTOMATION:-0} PAAS_ENABLE_CONSOLE=${E2E_CONSOLE:-${E2E_AUTOMATION:-0}}"
 $S "cd /opt/platform && sudo PAAS_MODE=poc PAAS_MANAGE_UFW=1 $AUTO host/bootstrap.sh" | tail -1
 T2=$(t)
 $S 'sudo bash /opt/platform/poc/seed.sh' | tail -1

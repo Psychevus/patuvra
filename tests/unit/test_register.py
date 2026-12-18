@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import importlib.util
+import tempfile
 import unittest
 from pathlib import Path
 
@@ -76,6 +77,26 @@ class Register(unittest.TestCase):
         blockers = [i for i in self.reg["items"] if i.get("blocking") == "1.0" and i["status"] != "verified"]
         self.assertTrue(blockers)
         self.assertNotEqual(self.reg["product_version"].split(".")[0], "1")
+
+class Previous(unittest.TestCase):
+    """0.24: a --previous ref that cannot be resolved is an error, not "no previous register" (which silently
+    skipped the rule that no item disappears, e.g. in a shallow clone)."""
+
+    def test_an_unresolvable_ref_is_refused(self):
+        if not (ROOT / ".git").exists():
+            self.skipTest("an exported tree has no history to resolve against")
+        with self.assertRaises(register.NoPrevious):
+            register.previous("refs/heads/no-such-branch-here")
+        self.assertEqual(register.main(["check", "--previous", "refs/heads/no-such-branch-here"]), 2)
+
+    def test_head_is_read(self):
+        if not (ROOT / ".git").exists():
+            self.skipTest("an exported tree has no history")
+        self.assertIsInstance(register.previous("HEAD"), dict)
+
+    def test_an_export_has_no_previous(self):
+        with tempfile.TemporaryDirectory() as t:
+            self.assertIsNone(register.previous("HEAD", Path(t)))
 
 
 if __name__ == "__main__":

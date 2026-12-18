@@ -1,0 +1,21 @@
+test_a_link_a_hard_link_or_a_large_file_is_not_taken (test_metrics_home.OldSamples.test_a_link_a_hard_link_or_a_large_file_is_not_taken) ... {"ts": "2026-12-16T01:18:41Z", "level": "warn", "msg": "metrics: the state tree's samples were not taken", "path": "/var/tmp/tmpty97wzgc/state/metrics.db", "bytes": 8192, "links": 2}
+{"ts": "2026-12-16T01:18:41Z", "level": "warn", "msg": "metrics: the state tree's samples were not taken", "path": "/var/tmp/tmpty97wzgc/state/metrics.db", "bytes": 8192, "links": 1}
+ok
+test_a_view_named_samples_is_not_run (test_metrics_home.OldSamples.test_a_view_named_samples_is_not_run) ... ok
+test_only_the_samples_typed_columns_are_taken (test_metrics_home.OldSamples.test_only_the_samples_typed_columns_are_taken) ... ok
+test_sqlite_s_work_on_it_is_bounded (test_metrics_home.OldSamples.test_sqlite_s_work_on_it_is_bounded) ... {"ts": "2026-12-16T01:18:41Z", "level": "warn", "msg": "metrics: the state tree's samples were not taken", "path": "/var/tmp/tmpfqdcgk9n/state/metrics.db", "error": "[Errno 2] No such file or directory: '/var/tmp/tmpfqdcgk9n/state-metrics/.metrics.db.import'"}
+ok
+test_the_samples_are_taken_once_and_the_old_name_removed (test_metrics_home.OldSamples.test_the_samples_are_taken_once_and_the_old_name_removed) ... ok
+test_a_metrics_dir_below_a_broker_tree_is_not_used (test_metrics_home.Readers.test_a_metrics_dir_below_a_broker_tree_is_not_used) ... ok
+test_no_reader_names_the_state_tree_s_file (test_metrics_home.Readers.test_no_reader_names_the_state_tree_s_file) ... ok
+test_the_forecast_reads_root_s_directory (test_metrics_home.Readers.test_the_forecast_reads_root_s_directory) ... ok
+test_a_directory_others_may_write_is_refused (test_metrics_home.SamplesHome.test_a_directory_others_may_write_is_refused) ... ok
+test_a_link_at_root_s_directory_is_refused (test_metrics_home.SamplesHome.test_a_link_at_root_s_directory_is_refused) ... ok
+test_a_link_the_broker_leaves_at_the_old_name_is_not_followed (test_metrics_home.SamplesHome.test_a_link_the_broker_leaves_at_the_old_name_is_not_followed) ... ok
+test_root_s_directory_is_outside_every_tree_the_broker_writes (test_metrics_home.SamplesHome.test_root_s_directory_is_outside_every_tree_the_broker_writes) ... ok
+test_the_broker_reads_the_samples (test_metrics_home.SamplesHome.test_the_broker_reads_the_samples) ... ok
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.696s
+
+OK

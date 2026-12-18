@@ -288,7 +288,9 @@ def copy(info: dict, target: str, registry=None, opener=None, public=_public, pr
     passwd: dict = {}
     tools: dict | None = {}                                 # None once a layer could not be read (unknown)
     done, total = 0, info["size"]
-    with tempfile.TemporaryDirectory(prefix="paas-image-", dir=tmpdir or os.environ.get("PAAS_CATALOG_TMP", "/var/tmp")) as tmp:
+    # under the registry lock (shared): what has() found stays until the manifest is stored (image-gc)
+    with intake.registry_lock(root=True), \
+            tempfile.TemporaryDirectory(prefix="paas-image-", dir=tmpdir or os.environ.get("PAAS_CATALOG_TMP", "/var/tmp")) as tmp:
         for i, b in enumerate(info["blobs"]):
             if progress:
                 progress(done, total, i, len(info["blobs"]))

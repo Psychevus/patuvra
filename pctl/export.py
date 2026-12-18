@@ -169,7 +169,7 @@ def export(p, ctx, to: str, volumes: bool = True) -> dict:
         _mkdir(d / env)
         with _create(d / env / "active.json") as f:
             f.write((json.dumps(act, indent=1) + "\n").encode())
-        spec = p.read_json(ctx.release_dir(app, env, rid) / "spec.json") if rid else None
+        spec = p.stored_spec(ctx, app, env, rid) if rid else None
         if spec:
             with _create(d / env / "spec.json") as f:
                 f.write((json.dumps(spec, indent=1) + "\n").encode())

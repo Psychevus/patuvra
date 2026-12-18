@@ -33,7 +33,7 @@ come second. Code: `pctl/integrations.py` (stdlib only), API in `pctl/console.py
 | GitHub | Private GitHub App from a one-click manifest (Contents read, Actions read, Metadata) | repo.read (installation token lists repos), actions.read, events (needs a tunnel) | push, merge, open PRs, change workflows, read secrets |
 | GHCR | classic PAT with only read:packages (GitHub App and fine-grained tokens cannot pull) | pull (registry token for a package) | push, delete |
 | Cloudflare | account-owned API token from a prefilled template | token (verify), tunnel, dns, access (read probes) | other zones, billing, R2 data |
-| Cloudflare R2 | bucket-scoped S3 key, Object Read & Write | read (ListObjectsV2), write, lock (a delete must be refused with 409) | change lock rules, touch other buckets |
+| Cloudflare R2 | none in Bridge since 0.24: the bucket-scoped S3 key (Object Read & Write) is in `/etc/paas/backup.env`, which root reads | read and write from root's record of the backups, lock (root's delete must be refused with 409) | keep a key to the bucket, change lock rules, touch other buckets |
 | Neon | project-scoped API key | project, branches | delete the project |
 | Supabase | scoped access token | health, pooler | read data, change settings |
 | Notifications | an address you own: ntfy topic, Slack/Mattermost/Discord webhook, or a JSON receiver | send (a test message must get 2xx; sent on save and on check) | read anything, send secret values (messages are redacted); `pctl notify --set` takes precedence (docs/notifications.md) |
@@ -60,6 +60,23 @@ whole months after their lock ends. `pctl backup lock-rules` generates both. Sto
 with R2 admin rights can remove the rules, so `Verify deletion protection` also checks that the
 Cloudflare token stored on this host cannot read the bucket's lock configuration. Pruning happens
 only from the owner's computer with a short-lived admin token (backup-restore.md).
+
+A refused delete proves the rule it hit, nothing more. Each month's rules therefore lock that month's own
+`epoch-YYYY-MM/lockprobe`, and "Ransomware-resistant backups" (with readiness's "Backups cannot be deleted
+from this host") is judged for the backups themselves: their repository must be this month's, at the root of
+the bucket where the delete was refused, as `backup.env` says (root's record of it), and the refusal must be
+this month's, from root's check after each backup with `backup.env`'s own key or from `Verify deletion
+protection` here. "Off-server backups" says where the backups go, not what a connection could do. Until 0.24
+a refused delete in `lockprobe/` of the connected bucket counted, wherever the backups were (R11-37).
+
+Since 0.24 Bridge keeps no key to the bucket. Up to 0.23 it asked for the bucket-scoped key and kept it in the
+integration store, which the console's broker decrypts: a broker taken over could write the bucket and delete
+every object no lock rule covered (an older month's packs, say: `release/evidence/apex3/backup_key_out_of_bridge.txt`).
+The key lives in `backup.env` alone, root's file, and `Verify deletion protection` asks root to prove this month's
+lock with it in its own unit (`pctl bridge backup-verify-lock`, the same as `sudo pctl backup verify-lock`);
+Bridge then adds whether its Cloudflare token could change the bucket's lock rules, which can only lower the
+claim. A key Bridge kept before 0.24 is named by the doctor and on the R2 card (Remove the old key) until it is
+removed; nothing uses it.
 
 ## GitOps trust (pctl gitops_status, commit_trust)
 * Signers: fingerprints, and a signer whose **private key is on this host** is flagged (today: the

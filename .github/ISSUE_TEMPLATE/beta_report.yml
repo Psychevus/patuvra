@@ -7,6 +7,16 @@ body:
       value: |
         Thank you for testing. **Security problems do not belong here**: report them privately (SECURITY.md).
         `pctl report` leaves out names and addresses; read what you paste anyway.
+  - type: checkboxes
+    id: consent
+    attributes:
+      label: Before you post
+      description: What a report holds and what is done with it, field by field (docs/beta.md, "How to report").
+      options:
+        - label: I read the report and what I paste below, and removed anything private from logs
+          required: true
+        - label: I agree that this issue is public, and that it is counted in docs/beta.md by its number and read only to find and fix problems
+          required: true
   - type: textarea
     id: report
     attributes:

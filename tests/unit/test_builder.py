@@ -5,6 +5,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import os
 import shlex
 import subprocess
 import sys
@@ -525,6 +526,64 @@ class Import(unittest.TestCase):
         p.write_bytes(idx_fixed)
         with self.assertRaises(bd.BuildError):
             bd.import_image(p, "shop", "build-x", FakeRegistry(), self.dir)
+
+
+class LogReadableToTheBroker(unittest.TestCase):
+    """R11-49: a build log is made 0600 in a tree the broker's user reads through a default ACL; up to 0.23.0 the build
+    chmod'ed it 0600 after the open, which set the ACL's mask to nothing (the live server's doctor after two deploys:
+    "logs/<app>/<id>.log: needs r (0 where 4 is needed)"). Fails on 7a618f8."""
+
+    def test_a_new_log_keeps_the_read_its_directory_hands_down(self):
+        import brokeraccess as ba
+        import safefs
+        with tempfile.TemporaryDirectory() as t:
+            ctx = ctx_in(Path(t))
+            P = bd.Paths(ctx)
+            (P.logs / "shop").mkdir(parents=True)
+            P.tmp.mkdir(parents=True)
+            g = 4242
+            try:
+                for d in (P.logs, P.logs / "shop"):
+                    os.setxattr(d, ba.ACCESS, ba.access_acl(0o700, g, 5))
+                    os.setxattr(d, ba.DEFAULT, ba.default_acl(g, 5))
+            except OSError as e:
+                self.skipTest(f"no ACLs here: {e}")
+            boom = mock.patch.object(bd, "source_tar", side_effect=bd.BuildError("stopped after the log was opened"))
+            with boom, mock.patch.object(safefs, "READABLE", {P.logs}), mock.patch.object(bd, "isolation", lambda c: "container"):
+                rec = bd.build(pctl, ctx, job())
+            log = Path(rec["log"])
+            self.assertTrue(log.is_file(), rec)
+            self.assertEqual(ba.group_perm(str(log), g), 4)
+            self.assertEqual(log.stat().st_mode & 0o707, 0o600)        # owner only, apart from the broker's read
+
+    def test_the_vm_setup_leaves_the_broker_its_read_of_records_and_logs(self):
+        # the VM builder's layout chmod'ed records/ and logs/ 0700 at every setup: their ACL's mask went to nothing,
+        # and Bridge lost the build history (setup_container already kept it). Fails on 7a618f8.
+        import brokeraccess as ba
+        import safefs
+        with tempfile.TemporaryDirectory() as t:
+            ctx = ctx_in(Path(t))
+            P = bd.Paths(ctx)
+            for d in (P.root, P.records, P.logs, P.ssh):
+                d.mkdir(parents=True, exist_ok=True)
+            for k in (P.key, P.host_key):
+                k.write_text("key\n"); k.with_suffix(".pub").write_text("ssh-ed25519 AAAA x\n")
+            g = 4242
+            try:
+                for d in (P.records, P.logs):
+                    os.setxattr(d, ba.ACCESS, ba.access_acl(0o700, g, 5))
+                    os.setxattr(d, ba.DEFAULT, ba.default_acl(g, 5))
+            except OSError as e:
+                self.skipTest(f"no ACLs here: {e}")
+            me = os.getuid()
+            with mock.patch.object(bd, "_ensure_user", lambda: me), \
+                    mock.patch.object(bd.pwd, "getpwnam", lambda n: mock.Mock(pw_uid=me, pw_gid=os.getgid())), \
+                    mock.patch.object(safefs, "READABLE", {P.records, P.logs}), mock.patch.object(os, "chown"):
+                bd._layout(P)
+            for d in (P.records, P.logs):
+                self.assertEqual(ba.group_perm(str(d), g), 5, d)
+                self.assertEqual(d.stat().st_mode & 0o707, 0o700, d)
+            self.assertEqual(P.ssh.stat().st_mode & 0o777, 0o700)     # what the broker is not given stays root's
 
 
 class Recipe(unittest.TestCase):

@@ -16,6 +16,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import relfix  # noqa: E402
 import pctl  # noqa: E402
 
 APP, ENV, HOST = "shop", "production", "shop.x.test"
@@ -31,6 +33,7 @@ def spec(rid: str) -> dict:
 
 class Base(unittest.TestCase):
     def setUp(self):
+        relfix.trust(self, pctl)
         self.tmp = Path(tempfile.mkdtemp(prefix="paas-recover-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         conf = self.tmp / "platform.toml"
@@ -187,6 +190,37 @@ class TheWatchdogsRoutes(Base):
             self.put(N)
             self.assertEqual(pctl.converge_routes(self.ctx), [])
         self.assertEqual(self.routes(), [])
+
+    # R11-46: an upgrade replaces render_caddy, and up to 0.23.0 nothing applied what the new one renders until a
+    # deploy changed a route (0.23.0's access log mode 0640 stayed unapplied on the live server). Each fails on 0.23.0.
+    def on_disk(self, live: bool = True, older: bool = False):
+        routes = pctl.routes_from_state(self.ctx)
+        conf = json.loads(pctl.canonical(pctl.render_caddy(self.ctx, routes, live=live)))
+        if older:                       # what 0.22.0 rendered: the access log without its mode
+            del conf["logging"]["logs"]["access"]["writer"]["mode"]
+        path = self.ctx.state / "caddy" / "caddy.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(pctl.canonical(conf))
+
+    def test_a_configuration_this_version_renders_otherwise_is_applied_again(self):
+        self.put(O)
+        self.on_disk(older=True)
+        changed = pctl.converge_routes(self.ctx)
+        self.assertEqual(self.routes(), [{f"{APP}/{ENV}": O}])
+        self.assertEqual(len(changed), 1)
+        self.assertIn("proxy configuration", changed[0])
+
+    def test_a_configuration_as_this_version_renders_it_is_left_alone(self):
+        self.put(O)
+        self.on_disk()
+        self.assertEqual(pctl.converge_routes(self.ctx), [])
+        self.assertEqual(self.routes(), [])
+
+    def test_a_proxy_without_live_files_gets_this_versions_configuration_too(self):
+        with mock.patch.object(pctl, "live_routing", lambda ctx: False):
+            self.on_disk(live=False, older=True)
+            self.assertEqual(len(pctl.converge_routes(self.ctx)), 1)
+        self.assertEqual(self.routes(), [{f"{APP}/{ENV}": O}])
 
 
 class Model(unittest.TestCase):

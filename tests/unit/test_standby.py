@@ -32,6 +32,12 @@ class Shipping(unittest.TestCase):
         self.assertNotIn("--delete-after", local)
         self.assertEqual(sb._dest({"host": "2001:db8::1"}), "root@[2001:db8::1]:")
 
+    def test_the_record_of_older_releases_ships_alone(self):
+        a = sb.rsync_argv({"name": "ledger", "src": "/var/lib/paas-ledger", "include": ["/legacy-releases.json"],
+                           "exclude": ["*"]}, "root@standby.example.org:", None)
+        self.assertLess(a.index("--include=/legacy-releases.json"), a.index("--exclude=*"))   # first match wins
+        self.assertEqual(a[-1], "root@standby.example.org:ledger/")
+
     def test_late_or_failed_streams_are_findings(self):
         rows = {"wal/main": {"ok": True, "age": 30}, "etc": {"ok": True, "age": 600},
                 "heartbeat": {"ok": False, "age": 900, "error": "Connection refused"},
@@ -138,7 +144,7 @@ class Promote(unittest.TestCase):
 class FakeP:
     """pctl as promote uses it, with docker, rsync and systemctl recorded instead of run."""
     def __init__(self, fail_on=None):
-        self.calls, self.fail_on, self.containers = [], fail_on, set()
+        self.calls, self.fail_on, self.containers, self.volumes = [], fail_on, set(), {}
         self.write_atomic, self.read_json, self.iso = pctl.write_atomic, pctl.read_json, pctl.iso
 
     def run(self, argv, check=True, timeout=None):
@@ -152,6 +158,9 @@ class FakeP:
         if argv[:2] == ["docker", "inspect"]:
             rc = 0 if argv[-1] in self.containers else 1
             out = "true" if rc == 0 and "-f" in argv else ""
+        if argv[:3] == ["docker", "volume", "inspect"]:
+            mp = self.volumes.get(argv[-1])
+            rc, out = (0, json.dumps([{"Name": argv[-1], "Mountpoint": mp}])) if mp else (1, "")
         if argv[:3] == ["docker", "ps", "-a"]:
             vol = next((a.split("=", 1)[1] for a in argv if a.startswith("volume=")), "")
             out = "\n".join(self.volume_users.get(vol, []))
@@ -194,11 +203,65 @@ class FakeSvc:
 
 
 class Ctx:
+    remap = 0                                   # Docker's userns-remap base (0: none)
+
     def __init__(self, state):
         self.state, self.events = state, []
 
+    def host_uid(self, uid):
+        return uid + self.remap
+
+    def remap_base(self):
+        return self.remap or None
+
     def event(self, kind, **kw):
         self.events.append((kind, kw))
+
+
+class WarmUnderRemap(unittest.TestCase):
+    """0.24 (R11-30): the installer runs Docker with userns-remap, so the recovering engine's postgres (uid 70 in the
+    image) is uid base+70 on the host. warm gave the archive and data volumes, and every WAL file it copied, host
+    uid 70: the engine could not remove the base it had unpacked (measured with tests/realistic/standby_e2e.py on
+    two remapped daemons: "rm: can't remove '/archive/.base-...tar.gz': Permission denied"), so a standby on a real
+    installation never became warm, and promote refused for want of a recovering engine."""
+
+    def test_the_engines_files_belong_to_postgres_as_the_remapped_namespace_has_it(self):
+        t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, t, True)
+        inc = t / "in"
+        (inc / "heartbeat").mkdir(parents=True)
+        (inc / "heartbeat" / "heartbeat.json").write_text(json.dumps({"epoch": time.time() - 30, "primary_time": "x"}))
+        d = inc / "state" / "services" / "main"
+        d.mkdir(parents=True)
+        (d / "service.json").write_text(json.dumps({"name": "main", "kind": "postgres", "pitr": {"on": True},
+                                                    "memory": "256m", "image": "postgres@sha256:" + "1" * 64}))
+        base = inc / "wal" / "main" / "base" / "20261216T040000Z"
+        base.mkdir(parents=True)
+        (base / "backup.json").write_text(json.dumps({"started": "2026-12-16T04:00:00Z"}))
+        (base / "base.tar.gz").write_bytes(b"tar")
+        (inc / "wal" / "main" / "archive").mkdir()
+        for n in ("000000010000000000000001", "000000010000000000000002"):
+            (inc / "wal" / "main" / "archive" / n).write_text(n)
+
+        class P(FakeP):
+            def run(self, argv, check=True, timeout=None):
+                if argv[:3] == ["docker", "volume", "create"]:
+                    self.calls.append(argv)
+                    v = t / "volumes" / argv[-1]
+                    v.mkdir(parents=True, exist_ok=True)
+                    self.volumes[argv[-1]] = str(v)
+                    return type("R", (), {"returncode": 0, "stdout": argv[-1], "stderr": ""})()
+                return super().run(argv, check, timeout)
+        fp = P()
+        svc = FakeSvc(fp, ["main"])
+        ctx = Ctx(t / "state")
+        ctx.remap = 100000
+        chowns = []
+        with mock.patch.object(os, "chown", lambda path, u, g: chowns.append((os.path.basename(str(path)), u, g))):
+            out = sb.warm(svc, fp, ctx, incoming=inc)
+        self.assertEqual(out["main"]["state"], "replaying", out)
+        self.assertGreaterEqual(len(chowns), 4, chowns)          # the archive, the data volume, two WAL files
+        self.assertEqual({(u, g) for _, u, g in chowns}, {(100070, 100070)}, chowns)
 
 
 class ResumablePromote(unittest.TestCase):
@@ -252,6 +315,17 @@ class ResumablePromote(unittest.TestCase):
         with self.assertRaisesRegex(sb.StandbyError, "was promoted at"):
             self.go(p, svc)
 
+    def test_the_primarys_record_of_older_releases_is_taken_over(self):
+        (self.inc / "ledger").mkdir()
+        rec = {"sealed_at": "2026-12-16T00:00:00Z", "releases": {"shop/production/" + "a" * 64: {"spec": "b" * 64, "secrets": None}}}
+        (self.inc / "ledger" / sb.LEGACY).write_text(json.dumps(rec))
+        p = FakeP()
+        p.boot = lambda ctx: {"started": [], "failed": [], "recovered": []}
+        self.go(p, FakeSvc(p, ["main", "shop"]))
+        got = self.t / "state-ledger" / sb.LEGACY
+        self.assertEqual(json.loads(got.read_text())["releases"], rec["releases"])
+        self.assertEqual(oct(got.stat().st_mode & 0o777), "0o600")
+
     def test_a_database_counts_as_promoted_only_when_it_says_so(self):
         p = FakeP()
         svc = FakeSvc(p, ["main", "shop"])
@@ -266,6 +340,33 @@ class ResumablePromote(unittest.TestCase):
             self.go(p, svc)
         self.assertIn(sb.warm_name("main"), p.containers)     # never removed while unconfirmed
         self.assertNotIn("db:main", sb.promotion(self.inc)["done"])
+
+    def test_wal_that_arrived_after_warms_last_run_is_replayed_before_the_promotion(self):
+        """0.24 (R11-28): the engine restores only what its archive volume holds; warm copies there once a minute.
+        0.23 promoted without the segments that had arrived since, though they were here."""
+        arch = self.t / "arch-main"
+        arch.mkdir()
+        (arch / "000000010000000000000008").write_text("8")
+        wal = self.inc / "wal" / "main" / "archive"
+        wal.mkdir(parents=True)
+        for n in ("000000010000000000000008", "000000010000000000000009", "00000001000000000000000A"):
+            (wal / n).write_text(n)
+        (wal / ".00000001000000000000000B.Xa9z").write_text("partial")      # rsync's file while it copies
+        p = FakeP()
+        p.volumes = {"paas-standby-main-archive": str(arch)}
+        svc = FakeSvc(p, ["main", "shop"])
+        seen, real = {}, svc._exec
+
+        def watch(p_, eng, sql, timeout=None):
+            if "pg_promote" in sql:
+                seen[eng["container"]] = sorted(os.listdir(arch))
+            return real(p_, eng, sql, timeout)
+        svc._exec = watch
+        with mock.patch.object(os, "chown"):
+            self.go(p, svc)
+        self.assertEqual(seen[sb.warm_name("main")], ["000000010000000000000008", "000000010000000000000009",
+                                                     "00000001000000000000000A"])
+        self.assertEqual(sb.promotion(self.inc)["wal_caught_up"], {"main": 2, "shop": 0})
 
     def test_an_engine_that_vanished_before_confirmation_is_not_taken_as_promoted(self):
         p = FakeP()
@@ -341,7 +442,52 @@ class ResumablePromote(unittest.TestCase):
         r = self.go(p, svc)
         self.assertTrue(flag.exists())
         self.assertEqual(r["done"][0], "fence")
-        self.assertEqual(r["fencing"], "stonith")
+        # P0 fencing review: a fence command that exits 0 with nothing checking it is not proof (0.23 said "stonith")
+        self.assertEqual(r["fencing"], "stonith-unconfirmed")
+        self.assertEqual(r["fence"]["outcome"], "unconfirmed")
+        self.assertIsNone(r["override"])
+
+    def fence_script(self, code=0, check_code=None):
+        etc = self.t / "etc"
+        etc.mkdir(exist_ok=True)
+        script = self.t / "fence.sh"
+        script.write_text(f"#!/bin/sh\nexit {code}\n")
+        script.chmod(0o755)
+        rec = {"command": [str(script)]}
+        if check_code is not None:
+            chk = self.t / "check.sh"
+            chk.write_text(f"#!/bin/sh\nexit {check_code}\n")
+            chk.chmod(0o755)
+            rec["check"] = [str(chk)]
+        (etc / "standby-fence.json").write_text(json.dumps(rec))
+
+    def test_a_fence_confirmed_by_its_check_is_stonith(self):
+        self.fence_script(0, 0)
+        p = FakeP()
+        r = self.go(p, FakeSvc(p, ["main", "shop"]))
+        self.assertEqual((r["fencing"], r["fence"]["outcome"]), ("stonith", "confirmed"))
+
+    def test_forcing_past_a_failed_fence_is_reported_as_such(self):
+        """0.23 recorded "fence" as done and reported fencing "stonith" for a promotion forced past a fence command
+        that had failed: the journal said the old primary was fenced when nothing had stopped it."""
+        self.fence_script(5)
+        p = FakeP()
+        r = self.go(p, FakeSvc(p, ["main", "shop"]), force=True)
+        self.assertEqual(r["fencing"], "stonith-failed")
+        self.assertEqual(r["fence"]["outcome"], "failed")
+        self.assertTrue(any("forced past it" in x for x in r["override"]["risks"]))
+        ev = [kv for k, kv in self.ctx.events if k == "standby.unsafe_override"]
+        self.assertEqual(len(ev), 1)
+        self.assertEqual(sb.promotion(self.inc)["override"]["reported"], True)
+
+    def test_forcing_before_the_lease_ran_out_is_an_override(self):
+        (self.inc / "heartbeat" / "heartbeat.json").write_text(json.dumps(
+            {"epoch": time.time() - 30, "primary_time": "x", "lease_seconds": 600}))
+        p = FakeP()
+        r = self.go(p, FakeSvc(p, ["main", "shop"]), force=True)
+        self.assertEqual(r["fencing"], "lease")
+        self.assertTrue(any("lease no longer proves" in x for x in r["override"]["risks"]))
+        self.assertIn("standby.unsafe_override", [k for k, _ in self.ctx.events])
 
     def test_an_unreadable_journal_stops_everything(self):
         sb.journal_path(self.inc).write_text("{")
@@ -359,3 +505,127 @@ class ResumablePromote(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+@unittest.skipUnless(os.geteuid() == 0 and shutil.which("rsync"), "needs root (chown) and rsync")
+class VolumesAcrossRemapRanges(unittest.TestCase):
+    """0.24 (R11-30's residual): under userns-remap a container's uid N is host uid base+N, the volumes are shipped and
+    restored with rsync --numeric-ids, and nothing compared the two servers' bases. A standby whose /etc/subuid gives
+    Docker another range restored every file of every volume with the primary's numbers: in the containers they
+    belonged to nobody (an app's uploads, the registry's blobs). 0.23 measured warm only between equal bases."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t, True)
+        os.chmod(self.t, 0o755)
+
+    def tree(self, root: Path) -> dict:
+        root.mkdir(parents=True)
+        os.chown(root, 100000, 100000)
+        (root / "uploads").mkdir()
+        os.chown(root / "uploads", 100070, 100070)
+        (root / "uploads" / "a.png").write_bytes(b"png")
+        os.chown(root / "uploads" / "a.png", 100070, 100070)
+        (root / "suid").write_text("x")
+        os.chown(root / "suid", 100000, 100000)
+        os.chmod(root / "suid", 0o4755)
+        (root / "host-root").write_text("x")           # not one of the primary's remapped ids: left as it is
+        os.chown(root / "host-root", 0, 0)
+        (root / "beyond").write_text("x")
+        os.chown(root / "beyond", 165536, 165536)
+        os.symlink("/etc/hostname", root / "link")
+        os.chown(root / "link", 100001, 100001, follow_symlinks=False)
+        return {"uploads/a.png": (100070, 100070)}
+
+    def owners(self, root: Path) -> dict:
+        out = {}
+        for f in ["."] + sorted(str(x.relative_to(root)) for x in root.rglob("*")):
+            st = os.lstat(root / f)
+            out[f] = (st.st_uid, st.st_gid)
+        return out
+
+    def promote_with(self, there, here, hb_extra=True):
+        inc = self.t / "in"
+        (inc / "heartbeat").mkdir(parents=True)
+        beat = {"epoch": time.time() - 900, "primary_time": "x"}
+        if hb_extra:
+            beat["remap_base"] = there
+        (inc / "heartbeat" / "heartbeat.json").write_text(json.dumps(beat))
+        (inc / "etc").mkdir()
+        (inc / "state").mkdir()
+        self.tree(inc / "volumes" / "paas.shop.prod.uploads")
+        ak = self.t / "authorized_keys"
+        ak.write_text("restrict ssh-ed25519 BBBB paas-standby\n")
+        t = self.t
+
+        class P(FakeP):
+            def run(self, argv, check=True, timeout=None):
+                if argv[0] == "rsync":                  # the copy itself, for real: owners as rsync keeps them
+                    self.calls.append(argv)
+                    import subprocess
+                    r = subprocess.run(argv, capture_output=True, text=True)
+                    assert r.returncode == 0, r.stderr
+                    return r
+                if argv[:3] == ["docker", "volume", "create"]:
+                    self.calls.append(argv)
+                    v = t / "docker" / argv[-1]
+                    v.mkdir(parents=True)
+                    self.volumes[argv[-1]] = str(v)
+                    return type("R", (), {"returncode": 0, "stdout": argv[-1], "stderr": ""})()
+                return super().run(argv, check, timeout)
+        fp = P()
+        ctx = Ctx(self.t / "state")
+        ctx.state.mkdir()
+        ctx.remap = here or 0
+        (self.t / "etcdst").mkdir()
+        sb.promote(FakeSvc(fp, []), fp, ctx, "PROMOTE", incoming=inc, etc=self.t / "etcdst", start=False, probe=False,
+                   authorized=ak)
+        return self.owners(self.t / "docker" / "paas.shop.prod.uploads"), sb.promotion(inc)
+
+    def test_a_standby_with_another_range_gives_the_files_its_own_ids(self):
+        got, j = self.promote_with(100000, 231072)
+        self.assertEqual(got["."], (231072, 231072))
+        self.assertEqual(got["uploads"], (231142, 231142))
+        self.assertEqual(got["uploads/a.png"], (231142, 231142))
+        self.assertEqual(got["suid"], (231072, 231072))
+        self.assertEqual(got["host-root"], (0, 0))
+        self.assertEqual(got["beyond"], (165536, 165536))
+        self.assertEqual(got["link"], (100001 - 100000 + 231072,) * 2)
+        self.assertEqual(os.stat(self.t / "docker" / "paas.shop.prod.uploads" / "suid").st_mode & 0o7777, 0o4755)
+        self.assertEqual(os.stat("/etc/hostname").st_uid, 0)       # the link's target was never touched
+
+    def test_the_same_range_on_both_servers_changes_nothing(self):
+        got, j = self.promote_with(100000, 100000)
+        self.assertEqual(got["uploads/a.png"], (100070, 100070))
+        self.assertEqual(got["."], (100000, 100000))
+
+    def test_a_primary_without_remap_and_a_standby_with_it(self):
+        got, j = self.promote_with(None, 100000)
+        self.assertEqual(got["host-root"], (100000, 100000))     # a container's root on the primary is base+0 here
+        self.assertEqual(got["uploads/a.png"], (100070, 100070))  # was 100070 there: an id beyond 65535, left alone
+
+    def test_the_primary_says_where_its_ids_start_with_every_heartbeat(self):
+        ctx = Ctx(self.t / "state")
+        ctx.remap = 100000
+        (self.t / "state").mkdir()
+        fp = FakeP()
+        fp.routes_from_state = lambda c: {}
+        fp.VERSION = "0.24.0-dev"
+        with mock.patch.object(sb, "load_conf", lambda c: {"local_dir": str(self.t / "out")}), \
+                mock.patch.object(sb, "streams", lambda p, c: []):
+            sb.ship(fp, ctx)
+        beat = json.loads((self.t / "state" / "standby" / "heartbeat" / "heartbeat.json").read_text())
+        self.assertEqual(beat["remap_base"], 100000)
+
+    def test_a_plan_says_when_the_primary_did_not_say(self):
+        inc = self.t / "in"
+        (inc / "heartbeat").mkdir(parents=True)
+        (inc / "heartbeat" / "heartbeat.json").write_text(json.dumps({"epoch": time.time() - 900, "primary_time": "x"}))
+        (inc / "volumes" / "paas.shop.prod.uploads").mkdir(parents=True)
+        ctx = Ctx(self.t / "state")
+        ctx.remap = 100000
+        fp = FakeP()
+        plan = sb.plan_promote(FakeSvc(fp, []), fp, ctx, inc, probe=False)
+        self.assertTrue(any("/etc/subuid" in s and "before 0.24" in s for s in plan["steps"]), plan["steps"])
+        self.assertEqual(plan["blockers"], [])
+

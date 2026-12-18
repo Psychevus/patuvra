@@ -72,8 +72,11 @@ on its short list of app pages and app actions is refused for a limited account,
 until it is placed on that list on purpose. Changing the limit ends the account's sessions; if the account
 file cannot be read, the session is refused rather than let through unlimited.
 
-Each person manages their own sign-in under **Access > Your account**: add or remove passkeys and change
-the password.
+Each person manages their own sign-in under **Access > Your account**: add or remove passkeys, change
+the password, and sign out their other sessions. Adding a passkey needs a sign-in less than 10 minutes old
+(sign out and in again first): a passkey outlasts the session that adds it, so an older session, or someone
+who got hold of one, cannot turn it into a lasting way in. Removing a passkey or changing the password ends
+every other session of the account.
 
 ## Single sign-on
 
@@ -156,7 +159,14 @@ the new link.
   affected.
 - **Sessions.** A session belongs to one account and one role, lasts an hour for admin (4 hours deploy,
   12 hours read) and is checked against the account on every request. Access > Sessions shows who holds each
-  session and ends any of them.
+  session and ends any of them; anyone ends their own other sessions under Your account, and removing a
+  passkey or changing a password does it too (R11-38). Whatever makes a way in that outlives the session
+  needs a web session signed in within the last 10 minutes: adding a passkey (R11-39), inviting someone,
+  resetting someone's sign-in, setting up single sign-on, giving an account a higher role, more apps or
+  turning it on again, making an MCP connection key and letting an MCP client in (R11-40). Bridge offers to
+  sign in again and comes back to the same page. Lowering, turning off, removing, declining and ending
+  sessions never wait. Sessions through WireGuard or Cloudflare Access prove that identity at every
+  request, and SSH sessions are the server's own, so the rule is for web sign-in sessions.
 - **Audit.** Every change is an event: `user.invited`, `user.joined`, `user.reset`, `user.changed`,
   `user.removed`, `user.invite_revoked`, `user.passkey_added`, `user.passkey_removed`,
   `user.password_changed`, `access.sso.on`, `access.sso.off`, and every sign-in (`console.session`, with the

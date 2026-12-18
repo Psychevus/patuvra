@@ -2,7 +2,7 @@
 
 Replicas and point-in-time recovery protect against a process or a mistake. A **warm standby** protects against
 losing the machine: a second server, installed with the same version, that keeps up with this one and takes over in
-minutes with at most about a minute of database writes lost.
+minutes with at most about two minutes of database writes lost.
 
 ```
 # on the standby (a fresh install of the same version)
@@ -58,7 +58,11 @@ replayed. A takeover does not restore anything: it ends recovery.
    finding: "the standby has been promoted, stop serving";
 4. ends recovery on each engine (`pg_promote`): the engine's data becomes the service's data volume;
 5. keeps this server's own `/etc/paas` aside, then puts the shipped configuration, state, state repository and
-   volumes in place (symlinks as the primary had them); starts the image registry when one was shipped;
+   volumes in place (symlinks as the primary had them); starts the image registry when one was shipped. Docker
+   runs with userns-remap, so a container's uid N is host uid base+N, and the two servers' bases can differ (useradd
+   gives the first ordinary user 100000, and dockremap the next range): the primary says its base with every
+   heartbeat, and promote gives each restored volume's files this server's ids (0.24, R11-35). A primary before
+   0.24 does not say; the plan then tells you to compare `/etc/subuid` on both servers;
 6. turns archiving on again with a fresh archive, starts the services and the apps (`boot`), and takes a first
    base backup, so this server has a recovery window of its own from then on.
 
@@ -77,8 +81,8 @@ volume another container already mounts (two PostgreSQL servers on one data fold
 
 ## Fencing
 
-Two mechanisms, both optional, both off until configured; `pctl standby status` shows the level (`stonith`,
-`lease`, `none`).
+Two mechanisms, both optional, both off until configured; `pctl standby status` shows the configured level
+(`stonith`, `lease`, `none`); a promotion reports what its fence step actually saw (below).
 
 * **A fence command on the standby** (`pctl standby fence-command --run /usr/local/bin/fence-primary ARGS
   --check /usr/local/bin/primary-is-off ARGS`): promote runs it first, and a promotion whose fence command or check
@@ -96,6 +100,48 @@ What fencing does not prove: a lease cannot stop a primary that is frozen (a pau
 standby promoted; Docker restarts containers with a restart policy when the daemon starts, before pctl's boot
 runs. Exclusive write authority needs the fence command (power or network off, by the provider).
 
+### What a fence record says (0.24)
+
+A fence is never recorded as more than was seen. On the primary, `/etc/paas/keys/standby/fenced.json` has a
+`state`:
+
+| state | meaning |
+|---|---|
+| `requested` | the decision is on disk; it is written before Docker is asked, so a crash after it still stops watchdog, boot and deploy |
+| `attempted` | restart policies off and the kill sent, but Docker did not answer the listing afterwards: unknown whether anything runs |
+| `failed` | after the kill, app or service containers still run (`running` lists their ids) |
+| `confirmed` | Docker, asked after the kill, lists no running app or service container (`confirmed_at`) |
+
+Every check on a fenced server (each ship, each watchdog and boot run, every minute) enforces again: a container
+that a person or dockerd started since is killed, and the state is read again. `standby.fenced` is sent when the
+state becomes `confirmed`, `standby.fence_unconfirmed` when it is anything else. A server whose fence state cannot
+be read (an unreadable `standby.json` or `fenced.json`, a check that raises) is treated as fenced: watchdog, boot and
+deploy refuse with "the fence state cannot be determined". 0.23 answered "may write" in that case.
+
+The lease is renewed with the boot-clock reading taken **before** the heartbeat is sent, never after rsync returns:
+the standby starts counting no earlier than the heartbeat landed, so the primary's lease must start no later than
+it left.
+
+On the standby, the promotion journal and `promote`'s answer say what the fence step saw, never only what is
+configured:
+
+| `fencing` | meaning |
+|---|---|
+| `stonith` | the fence command exited 0 and then the separate check command exited 0 |
+| `stonith-unconfirmed` | the fence command exited 0 and no check command is set: the provider took the request, nothing read the result |
+| `stonith-failed` | the fence command or its check failed and the promotion was forced past it |
+| `lease` | no fence command; the old primary's own lease (see the limits above) |
+| `none` | witness only |
+
+A promotion forced past anything that would have stopped it (the silence the lease needs, the primary's names still
+answered by this platform's edge, a failed fence) records each risk under `override` in the journal and sends
+`standby.unsafe_override` once. The fence and check commands must be idempotent: an interrupted promotion runs them
+again.
+
+Not covered by these mechanisms, by design: writes a frozen primary makes in the seconds between resuming and its
+next timer run; writes that reach the old primary through paths outside this platform (a client with a direct
+connection to its database). Only the provider's fence (power or network) closes those.
+
 ## A promotion that stops half way
 
 Each step of promote (revoke the key, the generation, each database, this server's own configuration kept aside,
@@ -112,11 +158,15 @@ servers on one data folder).
 
 ## Limits
 
-* Database writes since the last shipped segment are lost (at most about a minute while anything is written); files
-  in volumes since the last 15-minute copy.
+* Database writes since the last shipped segment are lost: PostgreSQL closes a segment within 60 s of a write
+  (archive_timeout) and the next minutely shipment sends it, so up to about two minutes while anything is written;
+  files in volumes since the last 15-minute copy. Promote replays every segment that arrived, also those that came
+  after warm's last run (0.24, R11-28). `tools/dr/dr.py` measures it (docs/dr-test.md).
 * A PostgreSQL service without point-in-time recovery, and a Supabase plane, are not kept warm: promote names them,
   and they come back from their nightly backups.
 * One standby per primary; the standby does not serve while it is a standby.
-* RPO and RTO are not measured on real separate servers yet: the two-daemon test proves correctness, not timings.
+* RPO and RTO are not measured on real separate servers yet: the two-daemon test proves correctness, not timings;
+  the harness that measures them is ready (docs/dr-test.md).
 * Proven between two Docker daemons and a real SSH hop in `tests/realistic/standby_e2e.py` (pairing, shipping,
-  write-only key, warm replay, follow, refusals, promote with every row and the volume's files, links and owners).
+  write-only key, warm replay, follow, refusals, promote with every row and the volume's files, links and owners;
+  with `--standby-remap-base`, also between two daemons whose remapped ranges differ).

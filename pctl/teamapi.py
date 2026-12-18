@@ -22,8 +22,49 @@ SESSION_PATHS = ("/api/session/login", "/api/session/passkey/begin", "/api/sessi
 PEOPLE_POST = ("/api/people/invite", "/api/people/update", "/api/people/remove", "/api/people/reset",
                "/api/people/revoke-invite", "/api/people/sso", "/api/people/sso-off")
 ACCOUNT_POST = ("/api/account/passkey/begin", "/api/account/passkey/finish", "/api/account/passkey/remove",
-                "/api/account/password")
+                "/api/account/password", "/api/account/sessions/end-others")
 SSO_CALLBACK = "/sso/callback"
+# Whatever makes a way in that outlives the session asking (a passkey, an invitation or a reset link, single sign-on,
+# more access for an account, an MCP key or client) needs a web session signed in this recently. Up to 0.24 any web
+# session could, for its whole life (1 to 12 hours), so whoever held one made it a lasting way in: a passkey on its
+# own account (R11-39), or, from an admin's or a deploy session, an account, a provider or an MCP client of their own
+# (R11-40). Sessions bound to a WireGuard device or a Cloudflare Access identity prove that again at every request,
+# and loopback ones are SSH's: the rule is for web sessions, which are a bearer token alone.
+RECENT_SIGN_IN = 600
+RANK = {"read": 1, "deploy": 2, "admin": 3}
+
+
+def recent(meta: dict) -> bool:
+    return not meta.get("web") or time.time() - float(meta.get("created") or 0) <= RECENT_SIGN_IN
+
+
+def not_recent(what: str) -> str:
+    return (f"{what} needs a recent sign-in: sign out, sign in again, and do it within {RECENT_SIGN_IN // 60} minutes "
+            "(it makes a way in that outlives this session)")
+
+
+class NotRecent(us.UserError):
+    """Bridge offers to sign in again (the answer carries sign_in_again)."""
+
+
+def need_recent(meta: dict, what: str) -> None:
+    if not recent(meta):
+        raise NotRecent(not_recent(what))
+
+
+def widens(u: dict, body: dict) -> bool:
+    """Whether a change to an account gives it more than it has: a higher role, turning it on, more apps."""
+    if body.get("role") and RANK.get(str(body["role"]), 0) > RANK.get(u.get("role"), 0):
+        return True
+    if body.get("active") is True and u.get("status", "active") != "active":
+        return True
+    if "apps" in body:
+        old, new = dict(u.get("apps") or {}), dict(body.get("apps") or {})
+        if not new:                                   # {} = every app
+            return bool(old)
+        if old and any(k not in old or RANK.get(str(v), 0) > RANK.get(str(old[k]), 0) for k, v in new.items()):
+            return True
+    return False
 
 
 class Team:
@@ -271,6 +312,7 @@ class Team:
             return sum(revoke_tokens(self.b.run_dir, t["id"]) for t in list_tokens(self.b.run_dir) if t.get("user") == uid)
         me = meta.get("user")
         if path == "/api/people/invite":
+            need_recent(meta, "inviting someone")
             self._link("")                 # refuse early when there is no address to send people to
             with self._edit() as db:
                 token, rec = us.invite(db, str(body.get("email") or ""), str(body.get("role") or "read"), who,
@@ -278,6 +320,7 @@ class Team:
             self._event("user.invited", email=rec["email"], role=rec["role"], expires=rec["exp"], by=who)
             return {"invite": us.public_invite("", rec), "link": self._link(token)}
         if path == "/api/people/reset":
+            need_recent(meta, "resetting someone's sign-in")
             self._link("")
             with self._edit() as db:
                 token, rec, u = us.reset(db, str(body.get("id") or ""), who, int(body.get("days") or us.INVITE_DAYS))
@@ -288,6 +331,8 @@ class Team:
             uid = str(body.get("id") or "")
             if uid == me and (body.get("active") is False or (body.get("role") and body["role"] != "admin")):
                 raise us.UserError("you cannot lower or disable your own account here: ask another admin")
+            if not recent(meta) and widens(self._db()["users"].get(uid) or {}, body):
+                raise NotRecent(not_recent("giving an account more access"))         # lowering never waits
             with self._edit() as db:
                 if body.get("role"):
                     u = us.set_role(db, uid, str(body["role"]))
@@ -317,6 +362,7 @@ class Team:
             self._event("user.invite_revoked", email=inv["email"], by=who)
             return {"revoked": inv["id"]}
         if path == "/api/people/sso":
+            need_recent(meta, "setting up single sign-on")
             cur = self._db()["sso"]
             secret = body.get("client_secret")
             if not secret and cur.get("enabled") and cur.get("issuer", "").rstrip("/") == str(body.get("issuer") or "").rstrip("/") \
@@ -345,10 +391,22 @@ class Team:
         u = self._db()["users"].get(uid or "")
         return {"user": us.public(u) if u else None}
 
+    def _end_other_sessions(self, uid: str, keep: str | None) -> int:
+        """Every session of this account but the one asking (R11-38)."""
+        from console import list_tokens, revoke_tokens
+        return sum(revoke_tokens(self.b.run_dir, t["id"]) for t in list_tokens(self.b.run_dir)
+                   if t.get("web") and t.get("user") == uid and t["id"] != keep)
+
     def account_post(self, path: str, body: dict, meta: dict, host: str, who: str) -> dict:
         uid = meta.get("user") or (us.OWNER if meta.get("web") else None)
         if not uid:
             raise us.UserError("only a person signed in on the web sign-in address has an account")
+        if path in ("/api/account/passkey/begin", "/api/account/passkey/finish"):
+            need_recent({**meta, "web": True}, "adding a passkey")
+        if path == "/api/account/sessions/end-others":
+            n = self._end_other_sessions(uid, meta.get("id"))
+            self._event("console.revoked", sessions=n, actor=who, which="others", user=uid)
+            return {"ended": n}
         if path == "/api/account/passkey/begin":
             with self._edit() as db:
                 u = db["users"].get(uid)
@@ -374,8 +432,9 @@ class Team:
         if path == "/api/account/passkey/remove":
             with self._edit() as db:
                 k = us.remove_passkey(db["users"][uid], str(body.get("id") or ""))
-            self._event("user.passkey_removed", user=uid, passkey=k.get("name"), by=who)
-            return {"removed": k["id"]}
+            n = self._end_other_sessions(uid, meta.get("id"))     # a session the removed passkey opened ends with it
+            self._event("user.passkey_removed", user=uid, passkey=k.get("name"), by=who, sessions_ended=n)
+            return {"removed": k["id"], "sessions_ended": n}
         if path == "/api/account/password":
             with self._edit() as db:
                 u = db["users"][uid]
@@ -387,6 +446,7 @@ class Team:
                 if why:
                     raise us.UserError(f"new password: {why}")
                 u["password"] = wl.hash_password(str(body["password"]))
-            self._event("user.password_changed", user=uid, by=who)
-            return {"ok": True}
+            n = self._end_other_sessions(uid, meta.get("id"))
+            self._event("user.password_changed", user=uid, by=who, sessions_ended=n)
+            return {"ok": True, "sessions_ended": n}
         raise us.UserError("not found")

@@ -204,9 +204,16 @@ with sync_playwright() as pw:
         check("live traffic draws a stream for every public app environment", routes.count() >= 2,
               ", ".join(routes.nth(i).get_attribute("data-key") for i in range(routes.count())))
         hello = page.locator(".fl-route[data-key='hello/production'] .fl-rate")
-        rate = hello.text_content() if hello.count() else None          # an SVG <text>: no innerText
+        # the streams are drawn from the overview, their rates when /api/traffic answers ("–" until then): 0.24.0
+        # gate round 1 read the rate before that answer, and the page drew 0/min for "no data yet"
+        rate, t_end = None, time.time() + 15
+        while time.time() < t_end:
+            rate = hello.text_content() if hello.count() else None      # an SVG <text>: no innerText
+            if rate not in (None, "–"):
+                break
+            time.sleep(0.5)
         check("the stream of the app that just had visitors shows them", rate not in (None, "0/min", "–"),
-              rate if rate is not None else "no hello/production stream")
+              f"{rate if rate is not None else 'no hello/production stream'} ({sent} of 60 requests answered)")
         nav = json.loads(page.evaluate("JSON.stringify(performance.getEntriesByType('navigation')[0])"))
         # everything the overview loads, the font included: summed once it has all arrived (round 4 of the 0.23.0
         # gate counted the font, round 3 summed before it came; tests/unit/test_console_ui_regressions.py too)
@@ -336,7 +343,7 @@ with sync_playwright() as pw:
                 names = jobs.locator("td:first-child b").all_inner_texts()
                 core = ["Reconcile", "Watchdog", "Metrics", "Backup", "Security audit", "Maintenance window", "Vault copy"]
                 check("platform lists the background jobs by name, each with its state",
-                      names[:7] == core and set(names[7:]) <= {"Automatic deploys", "Scheduled jobs"}
+                      names[:7] == core and set(names[7:]) <= {"Automatic deploys", "Scheduled jobs", "Image collection"}
                       and jobs.locator(".pill").count() == len(names), ", ".join(names))
         page.keyboard.press("?")
         page.wait_for_selector("text=Keyboard shortcuts")

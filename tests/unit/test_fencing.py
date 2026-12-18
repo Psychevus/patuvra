@@ -18,16 +18,47 @@ import standby as sb  # noqa: E402
 
 
 class P:
+    """A Docker with state: containers by id with labels, a status and a restart policy. `ps_fails` makes every
+    listing fail; `unkillable` ids stay running after a kill; `resurrect` ids come back after a kill unless their
+    restart policy was turned off (what dockerd does at its own start)."""
+
     def __init__(self):
         self.calls = []
         self.write_atomic, self.iso = pctl.write_atomic, pctl.iso
+        self.c = {"aaa": {"label": "paas.app", "status": "running", "restart": "unless-stopped"},
+                  "bbb": {"label": "paas.app", "status": "running", "restart": "unless-stopped"},
+                  "ccc": {"label": "paas.stateful", "status": "running", "restart": "unless-stopped"},
+                  "ddd": {"label": "other", "status": "running", "restart": "always"}}
+        self.ps_fails = False
+        self.unkillable: set[str] = set()
 
     def run(self, argv, check=True, timeout=None):
         self.calls.append(argv)
-        out = ""
+        out, rc = "", 0
         if argv[:3] == ["docker", "ps", "-aq"]:
-            out = {"label=paas.app": "aaa\nbbb", "label=paas.stateful": "ccc"}.get(argv[-1], "")
-        return types.SimpleNamespace(returncode=0, stdout=out, stderr="")
+            if self.ps_fails:
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="Cannot connect to the Docker daemon")
+            filt = [argv[i + 1] for i, x in enumerate(argv) if x == "--filter"]
+            want_label = [x.split("=", 1)[1] for x in filt if x.startswith("label=")]
+            want_status = [x.split("=", 1)[1] for x in filt if x.startswith("status=")]
+            out = "\n".join(i for i, c in sorted(self.c.items()) if all(c["label"] == w for w in want_label)
+                            and all(c["status"] == w for w in want_status))
+        elif argv[:2] == ["docker", "update"]:
+            for i in argv[4:]:
+                self.c[i]["restart"] = argv[3]
+        elif argv[:2] == ["docker", "kill"]:
+            for i in argv[2:]:
+                if i not in self.unkillable:
+                    self.c[i]["status"] = "exited"
+        return types.SimpleNamespace(returncode=rc, stdout=out, stderr="")
+
+    def dockerd_restart(self):
+        for c in self.c.values():
+            if c["restart"] in ("always", "unless-stopped"):
+                c["status"] = "running"
+
+    def running(self):
+        return sorted(i for i, c in self.c.items() if c["status"] == "running" and c["label"] != "other")
 
 
 class Lease(unittest.TestCase):
@@ -61,10 +92,13 @@ class Lease(unittest.TestCase):
         self.clock[0] += 2
         rec = fencing.check(self.p, self.ctx)
         self.assertIn("not renewed for 601 s", rec["why"])
+        self.assertEqual(rec["state"], "confirmed")
         upd = [c for c in self.p.calls if c[:2] == ["docker", "update"]][0]
         kill = [c for c in self.p.calls if c[:2] == ["docker", "kill"]][0]
         self.assertEqual(upd[:4], ["docker", "update", "--restart", "no"])     # dockerd may not bring them back
         self.assertEqual(sorted(kill[2:]), ["aaa", "bbb", "ccc"])                # killed: a grace period is time to write
+        self.assertEqual(self.p.running(), [])
+        self.assertEqual(self.p.c["ddd"]["status"], "running")                   # not the platform's: left alone
         self.clock[0] = 0                                                         # nothing undoes it by itself
         fencing.renewed(self.p, self.ctx)
         self.assertTrue(fencing.check(self.p, self.ctx))
@@ -102,6 +136,113 @@ class Lease(unittest.TestCase):
         self.assertEqual(fencing.required_silence({"lease_seconds": 5}, sb.STALE_HEARTBEAT), sb.STALE_HEARTBEAT)
 
 
+class FenceStates(Lease):
+    """P0 fencing review (0.24): a fence record is never more than what Docker was seen to do. 0.23 wrote the marker,
+    listed containers with check=False, and recorded "fenced" even when Docker did not answer; every later check
+    returned the marker without looking again."""
+
+    def expire(self):
+        fencing.set_lease(self.p, self.ctx, 600)
+        self.clock[0] += 601
+
+    def test_docker_not_answering_is_attempted_not_fenced_and_is_retried(self):
+        self.p.ps_fails = True
+        self.expire()
+        rec = fencing.check(self.p, self.ctx)
+        self.assertEqual(rec["state"], "attempted")
+        self.assertIn("Cannot connect", rec["error"])
+        self.assertIn("standby.fence_unconfirmed", [k for k, _ in self.ctx.events])
+        self.assertNotIn("standby.fenced", [k for k, _ in self.ctx.events])
+        self.p.ps_fails = False                                       # the next check (a minute later) does the work
+        rec = fencing.check(self.p, self.ctx)
+        self.assertEqual((rec["state"], self.p.running()), ("confirmed", []))
+        self.assertEqual(rec["attempts"], 2)
+
+    def test_a_container_that_survives_the_kill_is_failed_with_its_id(self):
+        self.p.unkillable = {"bbb"}
+        self.expire()
+        rec = fencing.check(self.p, self.ctx)
+        self.assertEqual((rec["state"], rec["running"]), ("failed", ["bbb"]))
+        self.assertNotIn("confirmed_at", rec)
+
+    def test_a_fenced_server_kills_again_what_came_back(self):
+        """A container started after the fence (by hand, or by dockerd from a policy the update did not change) is
+        killed by the next check; 0.23's check returned the marker and looked no further."""
+        self.expire()
+        self.assertEqual(fencing.check(self.p, self.ctx)["state"], "confirmed")
+        self.p.c["aaa"]["status"] = "running"                         # `docker start` by someone
+        rec = fencing.check(self.p, self.ctx)
+        self.assertEqual((rec["state"], self.p.running()), ("confirmed", []))
+        self.p.dockerd_restart()                                      # policies were set to no: nothing comes back
+        self.assertEqual(self.p.running(), [])
+
+    def test_the_decision_is_on_disk_before_docker_is_asked(self):
+        self.expire()
+        seen = []
+        real = self.p.run
+
+        def run(argv, **kw):
+            seen.append((argv[:2], (fencing.fenced(self.ctx) or {}).get("state")))
+            return real(argv, **kw)
+        self.p.run = run
+        fencing.check(self.p, self.ctx)
+        self.assertEqual(seen[0], (["docker", "ps"], "requested"))
+
+    def test_an_unreadable_fence_record_still_fences(self):
+        self.expire()
+        fencing.check(self.p, self.ctx)
+        fencing.fenced_path(self.ctx).write_text("{")
+        self.p.c["aaa"]["status"] = "running"
+        rec = fencing.check(self.p, self.ctx)
+        self.assertTrue(rec)
+        self.assertEqual(self.p.running(), [])
+
+    def test_the_lease_starts_when_the_heartbeat_left(self):
+        """The standby counts from the landing; a primary that renews after rsync returned (0.23) wrote on for as
+        long as rsync took past the standby's deadline. A renewal is dated to the stamp taken before sending."""
+        fencing.set_lease(self.p, self.ctx, 600)
+        sent = fencing.stamp()
+        self.clock[0] += 110                                          # rsync took 110 s to return
+        fencing.renewed(self.p, self.ctx, sent=sent)
+        self.clock[0] += 600 - 110 + 1                                 # 601 s after it left
+        self.assertFalse(fencing.lease_state(self.ctx)["valid"])
+
+    def test_a_stamp_from_an_earlier_boot_renews_nothing(self):
+        fencing.set_lease(self.p, self.ctx, 600)
+        sent = fencing.stamp()
+        self.boot[0] = "boot-2"
+        before = fencing.lease_path(self.ctx).read_text()
+        fencing.renewed(self.p, self.ctx, sent=sent)
+        self.assertEqual(fencing.lease_path(self.ctx).read_text(), before)
+
+
+class FencedNow(unittest.TestCase):
+    """pctl.fenced_now gates watchdog, boot and deploy. 0.23 caught every exception and answered None ("may write")."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t, True)
+        (self.t / "etc" / "keys").mkdir(parents=True)
+        self.ctx = types.SimpleNamespace(p={"age_identity": str(self.t / "etc" / "keys" / "host.agekey")},
+                                         state=self.t / "state", events=[])
+        self.ctx.event = lambda kind, **kv: self.ctx.events.append((kind, kv))
+
+    def test_no_standby_paired_is_not_fenced(self):
+        self.assertIsNone(pctl.fenced_now(self.ctx))
+
+    def test_an_unreadable_standby_configuration_does_not_write(self):
+        (self.t / "etc" / "standby.json").write_text("{not json")
+        rec = pctl.fenced_now(self.ctx)
+        self.assertEqual(rec["state"], "unknown")
+        self.assertIn("cannot be determined", rec["why"])
+
+    def test_a_check_that_raises_does_not_write(self):
+        (self.t / "etc" / "standby.json").write_text(json.dumps({"host": "203.0.113.9", "lease_seconds": 600}))
+        with mock.patch.object(fencing, "check", side_effect=RuntimeError("boom")):
+            rec = pctl.fenced_now(self.ctx)
+        self.assertEqual(rec["state"], "unknown")
+
+
 class FenceCommand(unittest.TestCase):
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
@@ -130,7 +271,9 @@ class FenceCommand(unittest.TestCase):
         with self.assertRaisesRegex(fencing.FenceError, "check exited 3"):
             fencing.fence_other(self.p, self.ctx)
         fencing.set_fence_command(self.p, self.ctx, [ok, "vps-1"], [ok])
-        self.assertTrue(fencing.fence_other(self.p, self.ctx)["fenced"])
+        self.assertEqual(fencing.fence_other(self.p, self.ctx)["outcome"], "confirmed")
+        fencing.set_fence_command(self.p, self.ctx, [ok, "vps-1"])
+        self.assertEqual(fencing.fence_other(self.p, self.ctx)["outcome"], "unconfirmed")   # nothing read the result
         fencing.set_fence_command(self.p, self.ctx, [])
         self.assertEqual(fencing.level(self.ctx, {"lease_seconds": 600}), "lease")
         self.assertEqual(fencing.level(self.ctx, {}), "none")

@@ -1,0 +1,10 @@
+{"setup": "fa3ff11 (apex-0.24 before R11-28/29/30) with this commit's tests/realistic/standby_e2e.py; primary: the sandbox's dockerd with userns-remap (its own paas-registry running, so the registry volume is shipped); standby: a second dockerd WITHOUT userns-remap (/tmp/d2)", "host": "cloud sandbox (Docker 29.9.3, cgroup v1, no systemd), 2026-12-16"}
+{"check": "pair", "ok": true, "fingerprint": "SHA256:IhgP1ROe0xe7U8f5U4mNUAii29ES3Eb7sqEvQ/jWi7M", "accept": "/tmp/paas-standby-e2e-w6ko3xdz/incoming"}
+{"check": "ship", "ok": true, "shipped": ["wal/sbe2e", "volumes/paas.shop.production.media", "volumes/paas-registry", "etc", "state"], "failed": [], "dirs": ["etc/keys", "state/services", "volumes/paas-registry", "volumes/paas.shop.production.media", "wal/sbe2e", "etc", "heartbeat", "state", "volumes", "wal"]}
+{"check": "write-only", "ok": true, "pull": "tes received so far) [Receiver]\nrsync error: error in rsync protocol data stream (code 12) at io.c(262) [Receiver=3.2.8]", "command": "/usr/bin/rrsync error: SSH_ORIGINAL_COMMAND does not run rsync"}
+{"check": "warm", "ok": true, "state": {"state": "replaying", "created": true, "new_segments": 4, "in_recovery": null, "replayed_until": null}, "rows": "300"}
+{"check": "follow", "ok": true, "rows": "420", "shipped": ["wal/sbe2e"], "status": {"sbe2e": {"in_recovery": true, "replayed_until": "2026-12-16T03:52:26Z"}}, "heartbeat": {"primary_time": "2026-12-16T03:53:23Z", "age": 1, "by_primary_clock": 2, "version": "0.23.0"}}
+{"check": "refuse", "ok": true, "got": ["the primary was heard from 2 s ago (promote waits 180 s): it is probably still serving. Tw", "type PROMOTE to confirm (--confirm PROMOTE)"]}
+{"check": "tail", "ok": true, "only_in_incoming": ["000000010000000000000005"]}
+{"stopped": "standby.StandbyError: promotion stopped at registry: command failed (1): docker start paas-registry...: Error response from daemon: No such container: paas-registry"}
+{"exit": 1}

@@ -137,6 +137,9 @@ class World:
         pctl.run = self.docker
         pctl.log = lambda *a, **k: None
         pctl.fault = lambda point: None
+        if hasattr(pctl, "stored_release_problems"):   # the model's releases have made-up ids (checked: R11-18)
+            pctl.stored_release_problems = lambda *a, **k: []
+            pctl.id_of = lambda spec: spec["release"]
         pctl.time.sleep = lambda s: None
         pctl.fenced_now = lambda ctx, renew=None: None
         pctl.fence_registry = lambda ctx: None

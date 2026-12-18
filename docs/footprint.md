@@ -97,7 +97,12 @@ On any installation, as root, read-only:
 sudo tools/bench/footprint.py --label "my server"            # about a minute; --out FILE keeps the JSON
 sudo tools/bench/footprint.py --state at-rest --budget release/footprint-budget.json
 tools/bench/startup.py --tree /path/to/older/checkout --tree .   # what starting a command costs, both trees
+tools/bench/unit_memory.py                                   # each paas-* unit's memory peak this boot (systemd 255+)
 ```
+
+`unit_memory.py` reads the peaks systemd logs when a unit stops (a timer's service at the end of every run). The
+release gate's install test runs it last, over everything the run did; the root timers' memory limit is to be set
+from those figures.
 
 `startup.py` installs each checkout into a temporary directory; its resident part runs as root in a private mount
 namespace with a tmpfs over each socket directory, so an installed platform's sockets are never touched.

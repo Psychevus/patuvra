@@ -143,6 +143,7 @@ def check_systemd_run(argv: list[str]) -> None:
     props: dict[str, str] = {}
     setenv: list[str] = []
     scope = False
+    workdir = False
     while i < len(args):
         a = args[i]
         if a == "--":
@@ -174,6 +175,7 @@ def check_systemd_run(argv: list[str]) -> None:
         elif a.startswith("--working-directory="):
             if not a[20:].startswith(("/run/paas-sandbox/", "/tmp/")):
                 raise Refused("systemd-run: working directory outside the sandbox")
+            workdir = True
         else:
             raise Refused(f"systemd-run: option {a[:40]} is not allowed")
         i += 1
@@ -202,6 +204,11 @@ def check_systemd_run(argv: list[str]) -> None:
                     e.split("=", 1)[0] in ("LD_PRELOAD", "LD_LIBRARY_PATH", "LD_AUDIT"):
                 raise Refused("systemd-run: environment variable not allowed")
         return
+    if workdir:
+        # 0.24: a root command starts in "/" (systemd's default). A directory the broker names (/tmp is shared unless
+        # the broker also asks for PrivateTmp) would be root's working directory, where a tool that looks in its
+        # current directory (a compose file, a config, a relative path) reads what the broker put there.
+        raise Refused("systemd-run: a root command gets no working directory from Bridge")
     for k, v in props.items():
         if k == "RuntimeMaxSec" and v.isdigit():
             continue

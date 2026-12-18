@@ -874,7 +874,7 @@ def propose(pctl, ctx, analysis: dict, opts: dict) -> dict:
     level = "high" if any(r["level"] == "high" for r in risks) else "medium" if any(r["level"] == "medium" for r in risks) else "low"
     # the path to production depends on GitOps trust (never on this wizard)
     go = pctl.gitops_status(ctx)
-    host_signer = any(s.get("private_key_on_host") for s in go["signers"])
+    host_signer = any(s.get("signing_key") for s in go["signers"])
     built = (f"this server builds {src['branch']} in a throwaway "
              f"{'container' if builds.get('isolation') == 'container' else 'VM'} and pins its digest" if build_here else
              "the image is already pinned (fetched into this server's registry)" if analysis.get("catalog") else
@@ -928,8 +928,8 @@ def apply(pctl, ctx, analysis: dict, opts: dict, secret_values: dict, who: str) 
             raise pctl.PctlError(f"secret {k}: invalid name or value")
         if len(str(v)) >= 6:
             pctl._KNOWN_SECRETS.add(str(v))
-    key = next(s["private_key_on_host"] for s in go["signers"] if s.get("private_key_on_host"))
-    principal = next(s["principal"] for s in go["signers"] if s.get("private_key_on_host"))
+    key = next(s["signing_key"] for s in go["signers"] if s.get("signing_key"))
+    principal = next(s["principal"] for s in go["signers"] if s.get("signing_key"))
     name, envs = pr["name"], [e for e in pr["environments"] if e != "preview"]
     with tempfile.TemporaryDirectory(prefix="paas-launch-") as tmp:
         wd = Path(tmp) / "state"

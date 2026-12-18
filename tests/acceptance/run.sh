@@ -31,6 +31,8 @@ ms()   { date +%s%3N; }
 rec()  { jq -nc --arg t "$1" --arg r "$2" --arg d "$3" '{ts:(now|todate),test:$t,result:$r,detail:$d}' >> "$RES"; }
 pass() { echo "PASS $1 - $2"; rec "$1" pass "$2"; }
 fail() { echo "FAIL $1 - $2"; rec "$1" fail "$2"; FAILS=$((FAILS + 1)); }
+# a test that cannot run here says so: SKIP is never counted as a pass (tools/release/evidence.py refuses it in the gate)
+skip() { echo "SKIP $1 - $2"; rec "$1" skip "$2"; }
 check(){ local t=$1 d=$2; shift 2; if "$@"; then pass "$t" "$d"; else fail "$t" "$d"; fi; }
 get()  { curl -s -m 5 -H "Host: $1" "$PROXY$2"; }
 code() { curl -s -m 5 -o /dev/null -w '%{http_code}' -H "Host: $1" "$PROXY$2"; }
@@ -451,14 +453,17 @@ T31() { # console API security (loopback server on a test port)
   check T31 "${r[*]}" bash -c "[[ '${r[*]}' == 'static=200 csp=1 noauth=401 read=200 rebind=421 tunnelport=200 readpost=403 csrf=403 formpost=415 badtarget=400 leaks=0 rollback=deployed' ]]"; }
 
 T35() { # privilege-separated console (review BR-07): the real socket, the front's identity and limits
-  if ! systemctl is-enabled -q paas-console.socket 2>/dev/null; then pass T35 "console not enabled on this host (skipped)"; return; fi
+  if ! systemctl is-enabled -q paas-console.socket 2>/dev/null; then skip T35 "console not enabled on this host"; return; fi
   local R code pid user cap tok dsock broker
   # the vault's signing key, as `pctl vault connect` makes it, before the broker below starts (R10-8: its unit hides it)
   [[ -e /etc/paas/keys/vault_sign ]] || { ssh-keygen -q -t ed25519 -N '' -C 'vault manifest signing key' \
     -f /etc/paas/keys/vault_sign && chmod 0400 /etc/paas/keys/vault_sign; }
   # what the broker's view must leave out though nobody named it (A-BROKER-UID step 2, R11-7): a key added to
   # /etc/paas/keys later, a file beside the build VM's SSH key and a listening socket beside its QEMU monitor
-  local made_ssh="" made_run="" lpid
+  local made_ssh="" made_run="" made_build="" lpid
+  # the build tree exists only once a build has run: made here, it is taken away again at the end, or T39 finds a
+  # directory with no broker entries that no apply ever saw (0.24.0 gate r1, the first gate that ran T35)
+  [[ -d /var/lib/paas-build ]] || made_build=1
   [[ -d /var/lib/paas-build/ssh ]] || { install -d -m 0700 /var/lib/paas-build/ssh; made_ssh=1; }
   [[ -d /var/lib/paas-build/run ]] || { install -d -m 0700 /var/lib/paas-build/run; made_run=1; }
   echo t35-canary > /etc/paas/keys/t35-canary; chmod 0600 /etc/paas/keys/t35-canary
@@ -529,8 +534,18 @@ T35() { # privilege-separated console (review BR-07): the real socket, the front
   rm -f /etc/paas/keys/t35-canary /var/lib/paas-build/ssh/t35-canary /var/lib/paas-build/run/t35.sock
   [[ -z $made_ssh ]] || rmdir /var/lib/paas-build/ssh 2>/dev/null
   [[ -z $made_run ]] || rmdir /var/lib/paas-build/run 2>/dev/null
+  [[ -z $made_build ]] || rmdir /var/lib/paas-build 2>/dev/null
   check T35 "console via front: api=$code; front runs as $user with CapEff=$cap; token store $tok, docker.sock $dsock; broker from another user: $broker; tunnel socket with a loopback Host: $tun, from another user: ${tunother:-other}; rollback through the broker: $rb, its root unit logged ${bu:-0} lines; backup check through the broker: $bv, its root unit logged ${bvu:-0} lines; settings review: ${sp:0:16}, apply on a stale base: $sa, their root units logged ${su:-0} lines; backup credentials, vault key, state signing key and host age identity the broker sees: ${hid:-?} lines; the build tree to the broker: ${bw:-?}; password hashes, SSH host key, an unlisted key and the build VM's key the broker sees: ${sec:-?} lines; the build VM's monitor from the broker: ${mon:-?} (from the host: $monhost); the deploy keys to the broker: ${dep:-?}; the store's recipient: ${rcp:-?} line(s); in its keys directory beyond the list: ${extra:-nothing}" \
-    bash -c "[[ $code == 200 && $user == paas-console && $cap == 0000000000000000 && $tok == blocked && $dsock == blocked && $broker == PermissionError && $tun == 421 && ${tunother:-other} == PermissionError && '$rb' == deployed && ${bu:-0} -gt 0 && '$bv' == true && ${bvu:-0} -gt 0 && '$sp' =~ ^[0-9a-f]{64}\$ && '$sa' != committed && ${su:-0} -gt 0 && '${hid:-?}' == 0 && '${bw:-?}' == read-only && '${sec:-?}' == 0 && '$monhost' == CONNECTED && -n '${mon}' && '${mon}' != CONNECTED && '${mon}' != nobroker && '${dep:-?}' == writable && '${rcp:-?}' == 1 && -z '${extra}' ]]"; }
+    t35_ok; }
+# T35's verdict, read from T35's own variables (bash's dynamic scope): never through `bash -c "[[ ... ]]"`, where a
+# value with a quote in it (an error such as "the app's settings changed") broke the expression (0.24.0 gate r1)
+t35_ok() {
+  [[ $code == 200 && $user == paas-console && $cap == 0000000000000000 && $tok == blocked && $dsock == blocked &&
+     $broker == PermissionError && $tun == 421 && ${tunother:-other} == PermissionError && $rb == deployed &&
+     ${bu:-0} -gt 0 && $bv == true && ${bvu:-0} -gt 0 && $sp =~ ^[0-9a-f]{64}$ && $sa != committed && ${su:-0} -gt 0 &&
+     ${hid:-?} == 0 && ${bw:-?} == read-only && ${sec:-?} == 0 && $monhost == CONNECTED && -n $mon &&
+     $mon != CONNECTED && $mon != nobroker && ${dep:-?} == writable && ${rcp:-?} == 1 && -z $extra ]]
+}
 
 T36() { # stateful services: provision, bind through Git, isolate, explain, back up, prove the restore
   local r=() PG VK ip vip url curl x s
@@ -631,7 +646,7 @@ T34() { # zero-reload release switches: a rollback and a roll-forward swap per-r
     bash -c "[[ $lv == 1 && $n == 0 && $(jq '.errors + (.resets // 0)' "$OUT/t34k.json") == 0 && $(jq '.errors + (.resets // 0)' "$OUT/t34n.json") == 0 ]]"; }
 
 T37() { # the broker believes the kernel, not the front: a front that lies about where a request came from gets nothing
-  if ! systemctl is-enabled -q paas-console.socket 2>/dev/null; then pass T37 "console not enabled on this host (skipped)"; return; fi
+  if ! systemctl is-enabled -q paas-console.socket 2>/dev/null; then skip T37 "console not enabled on this host"; return; fi
   systemctl start paas-console-broker.socket >/dev/null 2>&1
   local probe='import json, socket, sys
 def ask(marker, fds):
@@ -686,7 +701,7 @@ PAUSED=$(systemctl list-units 'paas-*.timer' --state=active --plain --no-legend 
 resume_timers() { [[ -n $PAUSED ]] && systemctl start $PAUSED && echo "timers resumed: $PAUSED"; }
 if [[ -n $PAUSED ]]; then
   systemctl stop $PAUSED; echo "timers paused for the run: $PAUSED"
-  for _ in $(seq 120); do systemctl is-active -q paas-reconcile.service paas-watchdog.service paas-metrics.service paas-backup.service paas-audit.service || break; sleep 1; done
+  for _ in $(seq 120); do systemctl is-active -q paas-reconcile.service paas-watchdog.service paas-metrics.service paas-backup.service paas-audit.service paas-image-gc.service || break; sleep 1; done
   trap resume_timers EXIT; trap 'exit 130' INT TERM
 fi
 
@@ -721,7 +736,7 @@ T39() { # the console broker's own user reaches root's files where pctl broker-a
 
 T40() { # the console broker runs as its own user with no capability; host control and the Docker guard open to its
   # group only; an app's logs reach Bridge through host control, redacted by root (A-BROKER-UID step 3b)
-  if ! systemctl is-enabled -q paas-console.socket 2>/dev/null; then pass T40 "console not enabled on this host (skipped)"; return; fi
+  if ! systemctl is-enabled -q paas-console.socket 2>/dev/null; then skip T40 "console not enabled on this host"; return; fi
   local r=() R pid tok lines
   systemctl stop paas-console-broker.service 2>/dev/null || true      # socket-activated: the next request starts it
   R=$(pctl console --role read | grep -o 'k=[A-Za-z0-9_-]*' | cut -c3-)
@@ -778,6 +793,56 @@ open(f"{s}/.popt", "w").write(f"rsync alias --numeric-ids --numeric-ids --log-fi
   rm -rf /var/lib/paas/.local /var/lib/paas/.curlrc /var/lib/paas/.popt "$mark"
   check T41 "${r[*]}" bash -c "[[ '${r[*]}' == 'planted=paas-broker ran= home=root:700 HOME=/var/lib/paas-home doctor=1' ]]"; }
 
-for t in T01 T02 T03 T04 T05 T06 T07 T08 T09 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21 T22 T23 T24 T25 T26 T27 T28 T29 T30 T31 T32 T33 T34 T35 T36 T37 T38 T39 T40 T41; do run "$t"; done
+T42() { # root's minutely samples are in its own directory: a link the console broker leaves at the state tree's old
+  # name is not followed (R11-23: sqlite opened state/metrics.db by name and made a database wherever a link pointed)
+  local r=() mark=/run/poc/t42
+  install -d -m 0700 "$mark"
+  rm -f /var/lib/paas/metrics.db
+  setpriv --reuid=paas-broker --regid=paas-broker --init-groups ln -s "$mark/made.db" /var/lib/paas/metrics.db 2>/dev/null
+  r+=("linked=$(stat -c %U /var/lib/paas/metrics.db 2>/dev/null)")
+  systemctl start paas-metrics.service 2>/dev/null     # oneshot: returns when the collection is done
+  r+=("made=$([[ -e $mark/made.db ]] && echo yes || echo no)")
+  r+=("dir=$(stat -c '%U:%a' /var/lib/paas-metrics 2>/dev/null)" "db=$(stat -c '%U:%a' /var/lib/paas-metrics/metrics.db 2>/dev/null)")
+  r+=("read=$(setpriv --reuid=paas-broker --regid=paas-broker --init-groups python3 -I -c 'import sqlite3
+c = sqlite3.connect("file:/var/lib/paas-metrics/metrics.db?mode=ro", uri=True)
+print("ok" if c.execute("SELECT count(*) FROM samples").fetchone()[0] > 0 else "empty")' 2>/dev/null || echo refused)")
+  r+=("write=$( (setpriv --reuid=paas-broker --regid=paas-broker --init-groups touch /var/lib/paas-metrics/t42) 2>/dev/null \
+      && echo allowed || echo refused)")
+  rm -f /var/lib/paas/metrics.db /var/lib/paas-metrics/t42; rm -rf "$mark"
+  check T42 "${r[*]}" bash -c "[[ '${r[*]}' == 'linked=paas-broker made=no dir=root:750 db=root:640 read=ok write=refused' ]]"; }
+
+T43() { # images no release needs leave the registry; what the running releases use stays (B-GC, pctl image-gc);
+  # the registry's API refuses deletes (R11-27).
+  # Only the test's own repository is a candidate (--repository), so the other tests' images are never touched.
+  # Images of their own (V1 plus a label: a new config, so a new manifest, no network): 0.24.0 gate round 1 tagged V1
+  # itself, and an image a running container uses keeps every name it has (t43@ too), so nothing was a candidate.
+  local r=() t=127.0.0.1:5000/t43 before after
+  printf 'FROM %s\nLABEL paas.test=t43-a\n' "$V1" | docker build -q -t "$t:a" - >/dev/null 2>&1
+  docker push -q "$t:a" >/dev/null 2>&1
+  local a; a=$(docker inspect --format '{{index .RepoDigests 0}}' "$t:a" | grep -o 'sha256:[0-9a-f]*' | head -1)
+  pctl image-gc --apply --grace-days 0 --repository t43 >/dev/null 2>&1     # first seen: the newest, kept
+  printf 'FROM %s\nLABEL paas.test=t43-b\n' "$V1" | docker build -q -t "$t:b" - >/dev/null 2>&1
+  docker push -q "$t:b" >/dev/null 2>&1
+  # installed (the gate's guests run with timers off: PAAS_ENABLE_TIMERS=0, so "enabled" is the install test's)
+  r+=("timer=$(systemctl cat paas-image-gc.timer >/dev/null 2>&1 && echo installed)")
+  # the registry's API refuses a delete from any client (R11-27): only root's collection removes, in the storage
+  local b; b=$(docker inspect --format '{{index .RepoDigests 0}}' "$t:b" | grep -o 'sha256:[0-9a-f]*' | head -1)
+  r+=("api_delete=$(curl -s -o /dev/null -w '%{http_code}' -X DELETE "http://127.0.0.1:5000/v2/t43/manifests/$b")")
+  r+=("plan=$(pctl --json image-gc --grace-days 0 --repository t43 2>/dev/null | jq -r '[.remove[].repo] | join(",")')")
+  pctl image-gc --apply --grace-days 0 --repository t43 >/dev/null 2>&1; r+=("rc=$?")
+  r+=("removed=$(curl -s -o /dev/null -w '%{http_code}' -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+      -H 'Accept: application/vnd.oci.image.manifest.v1+json' "http://127.0.0.1:5000/v2/t43/manifests/$a")")
+  local live=0 gone=0 ref       # the seeded app's images: the same manifest as t43:a, in their own repository
+  for ref in "$V1" "$V2"; do
+    curl -fs -o /dev/null -H 'Accept: application/vnd.docker.distribution.manifest.v2+json' \
+      -H 'Accept: application/vnd.oci.image.manifest.v1+json' "http://127.0.0.1:5000/v2/testapp/manifests/${ref##*@}" \
+      && live=$((live + 1)) || gone=$((gone + 1))
+  done
+  r+=("kept=$live/$((live + gone))")
+  r+=("record=$(pctl --json doctor 2>/dev/null | jq '[.[] | select(.subject == "image-gc")] | length')")
+  docker image rm "$t:a" "$t:b" >/dev/null 2>&1
+  check T43 "${r[*]}" bash -c "[[ '${r[*]}' == 'timer=installed api_delete=405 plan=t43 rc=0 removed=404 kept=2/2 record=0' ]]"; }
+
+for t in T01 T02 T03 T04 T05 T06 T07 T08 T09 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21 T22 T23 T24 T25 T26 T27 T28 T29 T30 T31 T32 T33 T34 T35 T36 T37 T38 T39 T40 T41 T42 T43; do run "$t"; done
 echo "=== $( [[ $FAILS == 0 ]] && echo ALL PASSED || echo "$FAILS FAILED") ==="
 exit $((FAILS > 0))

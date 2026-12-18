@@ -11,6 +11,7 @@ require_signed_commits = true
 allowed_signers = "/etc/paas/allowed_signers"
 memory_budget = "1536m"
 keep_releases = 5
+registry_container = "poc-registry"   # poc/seed.sh starts the loopback registry under this name (pctl image-gc)
 auto_rollback_window = 1800
 allowed_public_ports = [22]
 notify_url = ""

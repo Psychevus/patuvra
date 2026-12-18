@@ -32,7 +32,7 @@ KEYS
 )
   # the release this copy of get.sh comes from: a repository or mirror whose newer tags were removed, or whose tag
   # names were moved onto older signed tags, cannot hand out an older release with the bugs a newer one fixed
-  local FLOOR="v0.23.0"
+  local FLOOR="v0.24.0"
   local DIR=/opt/patuvra VERSION="" UNSIGNED=0 OLDER=0
   local -a PASS=()
   say()  { printf '%s\n' "$*"; }

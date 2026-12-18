@@ -171,8 +171,10 @@ fi
 
 # ------------------------------------------------------------ dirs, keys, conf
 # paas-git: root's own repositories (R8-11); paas-home: the home of root's units, which up to 0.22.0 was the state
-# tree, where the broker could leave settings the tools root runs read from $HOME (R11-14)
-for d in /etc/paas /etc/paas/keys /etc/paas/docker /var/lib/paas/backup /var/lib/paas-git /var/lib/paas-home; do
+# tree, where the broker could leave settings the tools root runs read from $HOME (R11-14); paas-metrics: the minutely
+# samples, which root opens through sqlite (it follows a link at the name) and up to 0.23 kept in the state tree (R11-23)
+for d in /etc/paas /etc/paas/keys /etc/paas/docker /var/lib/paas/backup /var/lib/paas-git /var/lib/paas-metrics \
+         /var/lib/paas-home; do
   [[ -d $d ]] || { install -d -m 0700 "$d"; bump "dir $d"; }
 done
 # 0.21.0 and older kept copies of /etc/paas, the backups' password and credentials with it, in the broker's tree:
@@ -228,6 +230,10 @@ chmod 0755 "$LIB/__pycache__" 2>/dev/null || true
 # before the broker starts with this version's unit (which hides the host's identity): the store opens with its own
 rk=$(/usr/local/sbin/pctl integrations rekey 2>&1) || echo "[bootstrap] the integration store was not re-encrypted: $rk" >&2
 [[ $rk == *" 0 re-encrypted"* || $rk == no\ * ]] || bump "$rk"
+# releases an older version wrote, whose ids it computed from other fields: recorded once, at the upgrade that brings
+# the check (root then uses a stored release only if it is the one its id names; R11-18, pctl release-integrity)
+ri=$(/usr/local/sbin/pctl release-integrity seal-legacy 2>&1) || echo "[bootstrap] older releases were not recorded: $ri" >&2
+[[ $ri == *"sealed once already"* ]] || bump "$ri"
 getent group paas-tunnel >/dev/null || { groupadd --system paas-tunnel; bump "group paas-tunnel (may open the console's tunnel socket)"; }
 id paas-console >/dev/null 2>&1 || { useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin paas-console
   bump "user paas-console (console front: no groups, no privileges)"; }
@@ -337,7 +343,7 @@ if [[ ${PAAS_ENABLE_CONSOLE:-0} == 1 ]] || systemctl is-enabled -q paas-console.
   fi
 fi
 if [[ $ENABLE_TIMERS == 1 ]]; then
-  for t in reconcile watchdog metrics backup audit maintenance vault jobs standby-ship standby-warm; do
+  for t in reconcile watchdog metrics backup audit maintenance vault jobs standby-ship standby-warm image-gc; do
     [[ " $paused " == *" $t "* ]] && { echo "[bootstrap] paas-$t.timer stays paused (pctl automation)"; continue; }
     systemctl is-enabled -q "paas-$t.timer" 2>/dev/null || { systemctl enable -q --now "paas-$t.timer"; bump "enable paas-$t.timer"; }
   done
@@ -368,6 +374,11 @@ if ! docker inspect -f '{{.State.Health.Status}}' paas-edge-caddy-1 2>/dev/null 
 fi
 systemctl is-enabled -q paas-edge.socket 2>/dev/null && systemctl is-active -q paas-edge.socket \
   || { systemctl enable -q --now paas-edge.socket; bump "enable paas-edge.socket"; }
+
+# the loopback registry refuses deletes from every client, the intake's included (R11-27): one `pctl setup` started
+# before 0.24 is created again on its volume (its images stay), under the deploy lock and the push locks
+rs=$(timeout 600 /usr/local/sbin/pctl image-gc --settle 2>&1) || echo "[bootstrap] the registry was not settled: $rs" >&2
+[[ $rs != *"created again"* ]] || bump "$rs"
 
 # what the broker's user may reach of root's files, last: after every chmod above (pctl/brokeraccess.py)
 ba=$(/usr/local/sbin/pctl broker-access apply 2>&1) || echo "[bootstrap] the broker's access was not set: $ba" >&2

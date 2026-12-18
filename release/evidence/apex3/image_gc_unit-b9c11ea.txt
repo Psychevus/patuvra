@@ -1,0 +1,38 @@
+tests/unit/test_image_gc.py (with R11-27's cases) run on b9c11ea (B-GC before R11-27): the file copied into a worktree of
+that commit and run from tests/unit, then deleted. 14 of 36 fail: the 6 Settle cases (the registry is started with
+registry:3's own configuration, deletes on, and nothing creates an older one again), and 8 cases whose fake registry
+refuses deletes as the fixed one does: the collector of b9c11ea deletes through the API, so it stops at the first
+manifest (HTTP 405).
+
+
+ERROR: test_only_the_repositories_asked_for (test_image_gc.Collect.test_only_the_repositories_asked_for)
+  imagegc.GcError: the registry refused to delete t43@sha256:26487e31adaf (HTTP 405)
+ERROR: test_order_deletes_then_collector_then_tidy_then_restart (test_image_gc.Collect.test_order_deletes_then_collector_then_tidy_then_restart)
+  imagegc.GcError: the registry refused to delete web@sha256:6c9c0e8bd266 (HTTP 405)
+ERROR: test_removal_is_in_the_storage_and_takes_the_tags_that_point_to_it (test_image_gc.Collect.test_removal_is_in_the_storage_and_takes_the_tags_that_point_to_it)
+  imagegc.GcError: the registry refused to delete web@sha256:6c9c0e8bd266 (HTTP 405)
+ERROR: test_desired_state_ready_made_apps_and_containers_keep_theirs (test_image_gc.Kept.test_desired_state_ready_made_apps_and_containers_keep_theirs)
+  imagegc.GcError: the registry refused to delete web@sha256:5c82b4138f14 (HTTP 405)
+ERROR: test_grace_keeps_what_was_first_seen_recently (test_image_gc.Kept.test_grace_keeps_what_was_first_seen_recently)
+  imagegc.GcError: the registry refused to delete web@sha256:6c9c0e8bd266 (HTTP 405)
+ERROR: test_root_s_record_keeps_what_ran_when_the_releases_are_deleted (test_image_gc.Kept.test_root_s_record_keeps_what_ran_when_the_releases_are_deleted)
+  imagegc.GcError: the registry refused to delete web@sha256:3e0ec28f22b4 (HTTP 405)
+ERROR: test_what_a_stored_release_names_stays_and_the_rest_goes (test_image_gc.Kept.test_what_a_stored_release_names_stays_and_the_rest_goes)
+  imagegc.GcError: the registry refused to delete web@sha256:3b318e199e06 (HTTP 405)
+FAIL: test_a_removal_that_fails_stops_the_collection_and_is_recorded (test_image_gc.Collect.test_a_removal_that_fails_stops_the_collection_and_is_recorded)
+  AssertionError: 'could not be removed' not found in 'the registry refused to delete web@sha256:26487e31adaf (HTTP 405)'
+FAIL: test_a_current_registry_is_left_running (test_image_gc.Settle.test_a_current_registry_is_left_running)
+  AssertionError: the registry is started with deletes on: any client the fence lets in removes manifests (R11-27)
+FAIL: test_a_registry_started_before_is_created_again_on_its_volume (test_image_gc.Settle.test_a_registry_started_before_is_created_again_on_its_volume)
+  AssertionError: the registry is started with deletes on: any client the fence lets in removes manifests (R11-27)
+FAIL: test_one_the_owner_started_is_left_alone (test_image_gc.Settle.test_one_the_owner_started_is_left_alone)
+  AssertionError: the registry is started with deletes on: any client the fence lets in removes manifests (R11-27)
+FAIL: test_pctl_setup_creates_an_older_one_again (test_image_gc.Settle.test_pctl_setup_creates_an_older_one_again)
+  AssertionError: the registry is started with deletes on: any client the fence lets in removes manifests (R11-27)
+FAIL: test_pctl_setup_starts_it_with_deletes_off (test_image_gc.Settle.test_pctl_setup_starts_it_with_deletes_off)
+  AssertionError: the registry is started with deletes on: any client the fence lets in removes manifests (R11-27)
+FAIL: test_the_daily_collection_settles_it_first (test_image_gc.Settle.test_the_daily_collection_settles_it_first)
+  AssertionError: the registry is started with deletes on: any client the fence lets in removes manifests (R11-27)
+
+Ran 36 tests in 2.067s
+FAILED (failures=7, errors=7)

@@ -1,0 +1,3 @@
+# tree: apex-0.24 after the round-1 retire fix (model with retired, retired_after)
+250 states, 2574 transitions, depth 8
+no violation of J1, J2, J3

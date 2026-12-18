@@ -18,6 +18,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import relfix  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
@@ -219,6 +221,7 @@ class Cycle(unittest.TestCase):
 
 class Gate(unittest.TestCase):
     def setUp(self):
+        relfix.trust(self, pctl)
         self.tmp = tempfile.TemporaryDirectory()
         conf = Path(self.tmp.name) / "platform.toml"
         conf.write_text(f'[platform]\nstate_dir = "{self.tmp.name}/state"\nrun_dir = "{self.tmp.name}/run"\n'
@@ -357,7 +360,7 @@ class Gate(unittest.TestCase):
         gate = pctl.route_gate(self.ctx, {"app": "shop", "env": "production", "env_config": envc})["gate"]
         self.assertEqual(gate, pctl.preview_pass(self.ctx, "shop", "production"))
         # a live private environment opens from Bridge like a preview
-        rel = "r" * 64
+        rel = "e" * 64                     # a release id is hex (stored_spec reads no other name)
         rd = self.ctx.release_dir("shop", "production", rel)
         rd.mkdir(parents=True, exist_ok=True)
         (rd / "spec.json").write_text(json.dumps({"env_config": {**envc, "hosts": ["shop.example.com"]}}))

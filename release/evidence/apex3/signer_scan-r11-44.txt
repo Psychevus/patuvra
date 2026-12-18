@@ -1,0 +1,50 @@
+R11-44 (low): root's search for a signer's private key followed links in users' homes
+=====================================================================================
+
+What it is for: pctl.signer_key_facts tells the doctor ("Desired state can be signed on this host") and readiness
+("Desired state is signed off this host") whether an allowed signer's private key is on this host, and tells root's
+own commits (automatic deploys, launches, imports, settings: autodeploy._signer, onboarding, composeimport,
+appsettings) which key to sign with. It runs as root in every doctor, readiness and situation, and in the audit
+timer; the console reads its cache (state/cache/signer-facts.json, in the tree the console broker shares).
+
+Up to 0.24 it globbed every directory of KEY_SEARCH, /home included, read each *.pub by name and took its second
+word for a key whenever a file of the same name without .pub stood beside it.
+
+Probe: /home/user/work/keysearch/probe.py (sandbox, Ubuntu 24.04, Python 3.13, root). A local user paas-keyprobe
+(no platform group) plants in its own home:
+  leak.pub -> /root/kprobe-secret.env (0600 root: "FIRST=1 s3cr3t-second-word")   leak (an empty file)
+  .cache-signer.pub = "ssh-ed25519 <an allowed signer's public key>"              .cache-signer ("not-a-key")
+  then 300,000 empty files in nested directories
+and root's scan runs from the tree in a fresh state directory.
+
+42cd394 (the scan as 0.23.0 and live 0.22.0 have it):
+  planted links and key, no tree: 0.01 s, root-only word in the cache the console reads: YES, allowed signer reported as on this host at: /home/paas-keyprobe/.cache-signer, scan complete: True, keys found: 2
+  planted links and key, 300000 files: 0.17 s, root-only word in the cache the console reads: YES, allowed signer reported as on this host at: /home/paas-keyprobe/.cache-signer, scan complete: True, keys found: 2
+
+579977a + the fix (working tree):
+  planted links and key, no tree: 0.01 s, root-only word in the cache the console reads: no, allowed signer reported as on this host at: /home/paas-keyprobe/.cache-signer, scan complete: True, keys found: 1
+  planted links and key, 300000 files: 0.06 s, root-only word in the cache the console reads: no, allowed signer reported as on this host at: /home/paas-keyprobe/.cache-signer, scan complete: False, keys found: 1
+
+Reading: on 42cd394 root read the root-only file through the user's link and kept its second word in the
+console's cache; on the fix it does not (the link is refused: each *.pub is reached from its search base without a
+link, safefs.open_read, and must hold a well-formed public key whose base64 decodes to a key of the type it names).
+Both report the signer's key as on this host at the user's path: whoever has that home could sign, so the doctor and
+readiness still say so; what changed is that root never signs with it (signing_key is None for a key in a user's
+home; tests/unit/test_signer_scan.py: autodeploy._signer refuses it, on 42cd394 it returned eve's file). The
+tree costs little to walk (0.17 s for 300,000 files on 42cd394): this is not a way to stall root, and the
+fix's cut at KEY_SCAN_MAX (200,000 entries per search base) marks the scan partial, so the console shows the check
+as unknown instead of "no key".
+
+What a link could take: the second whitespace-separated word of any file root can read. Of root's own files we
+checked (here, by the same split), /etc/shadow gives its second line ("daemon:*:207..."), an OpenSSH private key
+"OPENSSH", an age identity "created:": no secret we know of sits there, but the cache is the broker's
+to read and the file is the user's choice, so it is a leak by design, not by luck. The user needs a shell account on
+the server (no platform group); the broker taken over reads the cache.
+
+Also found by tests/realistic/hostile_env_e2e.py (the B-ENV harness, hostile_env-sudo.txt): a paas-ops user's link
+~/.ssh/id_ed25519.pub -> /etc/shadow had root's `pctl readiness` and `pctl situation` open /etc/shadow through it on
+42cd394 ("openat /home/paas-envprobe/.ssh/id_ed25519.pub -> 3</etc/shadow>"); on the fix pctl walks the home and
+opens nothing there but with O_NOFOLLOW.
+
+Regression tests: tests/unit/test_signer_scan.py, 9 tests; on 42cd394 4 fail (link followed, non-key taken for a
+key, a home key signed with, an over-large tree not cut), the 5 controls pass on both.

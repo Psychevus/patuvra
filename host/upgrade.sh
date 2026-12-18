@@ -81,6 +81,10 @@ pctl.Ctx().event(sys.argv[1], **dict(a.split("=", 1) for a in sys.argv[2:]))
 PY
 }
 has_keys() { [[ -f $1 ]] && grep -qvE '^[[:space:]]*(#|$)' "$1"; }
+signed_release() {   # signed_release TAG: signed by a key this server trusts, and the signed tag names itself
+  git -C "$HERE" -c gpg.format=ssh -c gpg.ssh.program=ssh-keygen -c "gpg.ssh.allowedSignersFile=$SIGNERS" verify-tag "$1" >/dev/null 2>&1 \
+    && [[ $(git -C "$HERE" cat-file tag "$1" 2>/dev/null | sed -n 's/^tag //p' | head -1) == "$1" ]]
+}
 semver() { [[ $1 =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; }
 older() {        # older A B: release A comes before release B
   [[ $1 != "$2" && $(printf '%s\n%s\n' "$1" "$2" | sort -V | head -1) == "$1" ]]
@@ -91,7 +95,9 @@ console_code() {   # what Bridge's front answers on loopback; nothing when its s
   curl -s -o /dev/null -m 5 -w '%{http_code}' "$CONSOLE" || true
 }
 record() {       # record COMMIT LABEL: where this installation came from (pctl version shows it)
-  install -d -m 0755 "$(dirname "$RECORD")"
+  # made where it is missing, never chmod'ed: the state tree carries the console broker's ACL, whose mask a chmod
+  # sets to the mode's group bits; up to 0.23.0 every upgrade left the broker unable to write it (R11-46)
+  [[ -d $(dirname "$RECORD") ]] || install -d -m 0755 "$(dirname "$RECORD")"
   # a new file of a random name, then a rename: never through a name the broker may have made a link (R9-4)
   python3 -I -c 'import json, os, sys, tempfile, datetime
 d = json.dumps({"checkout": sys.argv[1], "commit": sys.argv[2], "release": sys.argv[3], "version": sys.argv[4],
@@ -101,6 +107,13 @@ with os.fdopen(fd, "w") as f:
     f.write(d)
 os.chmod(tmp, 0o644)
 os.replace(tmp, sys.argv[5])' "$HERE" "$1" "$2" "$(version_of "$1")" "$RECORD"
+  broker_access
+}
+broker_access() {   # the broker's entries, after this script's own writes in its trees: bootstrap sets them last of
+  # its steps, and the record above came after it, a new file without them (R11-46). Not on a version from before
+  # the broker had a user of its own (0.23.0): that pctl has no such command, and going back may install one.
+  "$PCTL" broker-access --help >/dev/null 2>&1 || return 0
+  local ba; ba=$("$PCTL" broker-access apply 2>&1) || say "  warn  the console broker's access was not set: $ba" >&2
 }
 
 # ------------------------------------------------------------------------------------------------ plan
@@ -157,6 +170,20 @@ print(d.get("commit", ""))' "$RECORD" 2>/dev/null || true)
       die "$TO holds version ${to_version:-unknown}, not ${TO#v}: refusing it (nothing was changed)"
     fi
     say "  ok    $TO is signed by a release key this server trusts"
+  fi
+  # going back returns to what runs, never to whatever the checkout holds: one moved to the new tag before the upgrade
+  # (git checkout v0.23.0, then --upgrade) made "from" the target itself, so a failed upgrade would have gone back to
+  # the release that failed (the live server's upgrade to 0.23.0 recorded from = to, R11-48). Root's own pctl says
+  # which version runs, and that release's signed tag which commit; the record is not asked (the broker can write it)
+  if [[ -z $FROMREF ]] && semver "$now_version" && [[ $(version_of "$from") != "$now_version" ]]; then
+    back="v$now_version"
+    git -C "$HERE" rev-parse -q --verify "refs/tags/$back" >/dev/null \
+      || die "this checkout ($(git -C "$HERE" rev-parse --short HEAD)) is not the $now_version that runs, and there is no tag $back: pass --from <the commit that runs now> (nothing was changed)"
+    if has_keys "$SIGNERS"; then
+      signed_release "$back" || die "$back, the release that runs now, does not verify against $SIGNERS: pass --from <the commit that runs now> (nothing was changed)"
+    fi
+    from=$(git -C "$HERE" rev-parse "$back^{commit}")
+    say "  note  the checkout is at $(git -C "$HERE" rev-parse --short HEAD), but $now_version runs: a failed upgrade goes back to $back (${from:0:12})"
   fi
   # an older release only on purpose: one that was removed from the repository, or a tag moved onto an older one,
   # must not take a server back to the bugs a newer release fixed (B-INSTALL)

@@ -16,6 +16,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import relfix  # noqa: E402
 import datastate  # noqa: E402
 import services  # noqa: E402
 
@@ -139,6 +141,7 @@ class RollbackDecisions(unittest.TestCase):
     """rollback(): same schema goes ahead, a changed one needs a person, the watchdog holds."""
 
     def setUp(self):
+        relfix.trust(self, pctl)
         self.tmp = tempfile.TemporaryDirectory()
         t = self.tmp.name
         conf = Path(t) / "platform.toml"
@@ -257,3 +260,20 @@ class RollbackDecisions(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class RetreatDecision(unittest.TestCase):
+    """datastate.retreat_decision: the one rule every path that puts older code back on a database asks (0.24)."""
+
+    def test_the_table(self):
+        import datastate as ds
+        rows = [  # state, automatic, accepted, recovery -> go
+            ("same", True, False, "integrity", True), ("none", True, False, "integrity", True),
+            ("changed", True, False, "availability", False), ("changed", False, False, "integrity", False),
+            ("changed", False, True, "integrity", True), ("changed", True, True, "integrity", True),
+            ("unknown", True, False, "integrity", False), ("unknown", True, False, "availability", True),
+            ("unknown", False, False, "integrity", True), (None, True, False, "integrity", False)]
+        for state, auto, ok, rec, go in rows:
+            with self.subTest(state=state, automatic=auto, accepted=ok, recovery=rec):
+                d = ds.retreat_decision({"state": state} if state else {}, automatic=auto, accepted=ok, recovery=rec)
+                self.assertEqual(d["go"], go)

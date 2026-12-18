@@ -1,0 +1,12 @@
+# tests of this tree run on 68261d5 (apex-0.24 before this work), 2026-12-18T09:31:35Z
+# sh before.sh test_release_step test_job_retire
+FAIL: test_a_running_command_is_stopped_but_kept_when_its_interruption_cannot_be_written (tests.unit.test_release_step.Deploy.test_a_running_command_is_stopped_but_kept_when_its_interruption_cannot_be_written)
+FAIL: test_teardown_keeps_a_command_container_whose_outcome_cannot_be_written (tests.unit.test_release_step.Deploy.test_teardown_keeps_a_command_container_whose_outcome_cannot_be_written)
+FAIL: test_gc_does_not_remove_a_release_command_container_it_could_not_settle (tests.unit.test_job_retire.GCKeepsEvidence.test_gc_does_not_remove_a_release_command_container_it_could_not_settle)
+Ran 20 tests in 0.626s
+FAILED (failures=3)
+
+# the same tests on this tree
+Ran 20 tests in 0.666s
+
+OK

@@ -1,5 +1,268 @@
 # Changelog
 
+## 0.24.0
+
+The 0.23.0 gate's leftovers and three more internal reviews (docs/threat-model.md, R11-17 to R11-55): root checks a
+stored release against its own id, the registry refuses deletes,
+images no release needs are collected, sessions can no longer make lasting ways in, Bridge keeps no key to the
+backups' bucket, the warm standby works on an installed server, and the P0 hardening review of 2026-12-18 (fencing
+that says whether it worked, a canary held on a changed schema, a run identity for scheduled jobs, release evidence
+judged from its fields). High among them: R11-47 (found on the live server: Bridge could not reach host control
+after an upgrade from 0.22), R11-50 and R11-53.
+Upgrading: nothing to run first. The upgrade seals the releases stored by older versions once (`pctl
+release-integrity seal-legacy`), recreates the image registry once on its volume (seconds) and moves root's metric
+samples. An app whose `database` names another app's database stops at its next deploy: check `pg_database` owners
+before upgrading. A key Bridge kept for R2 is named by the doctor until it is removed; lock rules made before 0.24
+need `pctl backup lock-rules` again. Make a new recovery kit after the upgrade.
+
+* **P0 hardening review of 2026-12-18 (R11-50 to R11-55; docs/threat-model.md).**
+  * A fence says whether it worked (R11-50, high): requested, attempted, confirmed or failed, from a second
+    listing after the kill; a failed listing is never "nothing running"; promote reports `stonith-unconfirmed` or
+    `stonith-failed` when the provider's check did not confirm, records a forced promote's overrides
+    (`standby.unsafe_override`); `fenced_now` fails closed.
+  * A canary on a changed schema is held, not retreated (R11-51): `deploy.canary_held` until a person retreats with
+    `pctl canary abort --schema-changed-ok` (Bridge: a checkbox in Retreat) or promotes; the same admission rule as
+    rollback (`datastate.retreat_decision`).
+  * Teardown and GC keep a release command's container until its outcome is written (R11-52).
+  * Scheduled jobs have a durable run identity and each slot runs once (R11-53): `started` before the container,
+    no `--rm`, settled from the container's exit code or `uncertain` (`job.uncertain`), only `not_started` is
+    retried; `tools/model/jobs_model.py` checks it.
+  * Release evidence is judged from its fields; a skipped acceptance test fails it (R11-54). T35, T37 and T40 had
+    been sealed as passed in the 0.19.0 to 0.23.0 evidence while the gate VM had no console; the gate now runs them.
+  * Root checks a request an agent prepared before running it; every root action leaves `bridge.root_action`; a
+    root command started by Bridge gets no working directory (R11-55).
+  * Found by this version's first release gate: a job whose release teardown or GC retired was recorded
+    `not_started` and would have run again (its container was gone); it is `interrupted`. Bridge's doctor no longer
+    opens root's image record (root publishes the last collection's outcome for it); Bridge names the image
+    collection timer and draws "–", not "0/min", until a stream's traffic has arrived; the hourly audit says when
+    it could not make the doctor's alerts.
+
+* **An upgrade leaves the console broker its access, and the proxy the new version's configuration (R11-46,
+  medium).** Found on the live server after its upgrade to 0.23.0: the upgrade recorded the installation after
+  bootstrap had set the broker's entries, so its `install -d -m 0755` set the state tree's ACL mask to r-x and the new
+  `install.json` had no write entry (the doctor said the broker lacked rw on both, until `sudo pctl broker-access
+  apply`); and nothing rendered the proxy's configuration again until a deploy changed a route, so 0.23.0's access
+  log mode stayed unapplied ("proxy: on-disk config differs from rendered routes"). The record now makes the tree only
+  where it is missing and is followed by `pctl broker-access apply` (the upgrade, its way back and the installer); the
+  watchdog applies the routes again when the configuration on disk is not what this version renders. Neither could
+  fail the gate's upgrade suite, which failed only on high findings: it now fails on any finding of medium or more
+  the previous release did not report that is still there four minutes after the upgrade. `tests/unit/test_upgrade.py`
+  and `tests/unit/test_deploy_recovery.py` (4 of 6 new fail without it). After an upgrade to 0.23.0: `sudo pctl
+  broker-access apply` once ([docs/upgrade.md](docs/upgrade.md)).
+* **After an upgrade from 0.22, Bridge reaches host control again (R11-47, high).** Found on the live server after
+  its upgrade from 0.22.0 to 0.23.0: systemd makes a socket's directory once per boot, and 0.22 had made
+  `/run/paas-hostctl` 0700, so the broker's own user could not pass through it to the socket 0.23 made for its group.
+  Until the next boot every systemctl, systemd-run and log read of Bridge's failed: its doctor, readiness and drift,
+  the apps' logs, and what root's units do for it (a rollback, a backup run); the remote MCP's readiness,
+  platform_context and drift_report (and at times its doctor) answered "internal error (see the server journal)"
+  with nothing in the journal. `pctl broker-access apply`, which bootstrap, the upgrade and the installer run, now
+  gives that directory (and the Docker guard's, kept 0700 the same way) the socket unit's mode (0711); its check and the doctor walk the socket's path as the broker's
+  group and the doctor calls it high; an apply writes the doctor's record again at once (it went on naming for up to
+  an hour what it had set right); a failing MCP tool is written to the journal with its trace; the gate's upgrade
+  suite connects to host control as the broker's user. `tests/unit/test_broker_access.py` and
+  `tests/unit/test_mcp_remote.py` (4 of 5 new fail without it). After an upgrade from 0.22 to 0.23.0: `sudo chmod
+  0711 /run/paas-hostctl /run/paas-guard` once, or a reboot ([docs/upgrade.md](docs/upgrade.md)).
+* **A failed upgrade goes back to what ran, also from a checkout moved to the new tag (R11-48, medium).** The
+  upgrade took the commit to go back to from the checkout's HEAD: one moved to the new tag first (`git checkout
+  v0.23.0`, as on the live server, whose upgrade recorded from = to) would have gone "back" to the release that had
+  failed. When the checkout is not the version that runs, it is now that version's signed tag, verified against the
+  server's release keys; without one the upgrade stops before changing anything and asks for `--from`.
+  `tests/unit/test_upgrade.py` (3 new, all fail without it).
+* **New build logs stay readable to Bridge (R11-49, low).** A build chmod'ed its new log 0600 after making it in a
+  directory that hands down the broker's read, which set the log's ACL mask to nothing (the live server's doctor named
+  the two logs of its next deploys); the VM builder's setup did the same to the records and logs directories. Both
+  keep the broker's read now, as the container setup did. `tests/unit/test_builder.py` (2 new, both fail without it).
+* **Root's search for a signer's key no longer reads through links in users' homes (R11-44, low).** To tell the
+  doctor and readiness whether an allowed signer's private key is on this host, root globbed every home under /home
+  and read each `*.pub` by name: a local user's link had root read a root-only file and keep its second word in the
+  cache Bridge reads, and a file holding an allowed signer's public key beside any file made root report that
+  signer's key as on this host and sign its own commits (automatic deploys, launches, imports) with the user's file.
+  Each key file is now reached without a link and must hold a well-formed public key; a key in a user's home is still
+  reported but root signs only with a key in its own directories; a home of more than 200,000 entries is cut and the
+  check shown as unknown. `tests/unit/test_signer_scan.py` (4 of 9 fail without it). Needs a shell account on the
+  server.
+* **The sudo door measured with a hostile caller (B-ENV).** `tests/realistic/hostile_env_e2e.py` gives a user in
+  paas-ops 111 hostile variables (PYTHON*, LD_*, GIT_*, DOCKER_*, SSH_*, proxies, every PAAS_* pctl reads,
+  SUDO_UID=0), a planted home and a hostile working directory, and traces root's pctl and every program it starts:
+  sudo refused -E, --preserve-env and each variable, root's process had root's HOME and the caller's uid, and no
+  program it started got a variable or touched the bait. It found R11-44. Root's git and findmnt now run from /
+  rather than the caller's directory (findmnt resolved this sandbox's mount source against it; git would look for a
+  repository there, which its own ownership check refuses). The release gate runs it on the installed guest;
+  `tests/unit/test_sudo_boundary.py` keeps the sudoers rules it measured.
+* **The doctor names a local backup repository the console broker can delete (B-BACKUP).** A RESTIC_REPOSITORY below
+  the state or run tree, or below any directory whose entries the broker's own user can change (its own, its
+  group's, a named-group entry with write, or anyone's without the sticky bit), is removed by whoever takes the broker
+  over with one rename (measured with the real broker user: `mv` of root's 0700 repository succeeded). Root's record
+  of the backups now says so, Bridge lists it first among what the backups do not protect against, and the doctor
+  reports it (high) with the way out: a directory only root writes, or R2. `tests/unit/test_backup_exposure.py`
+  (5 of 7 fail without it).
+* **A takeover measured: RPO and RTO between two servers (X-STANDBY-PREP).** `tools/dr/dr.py` writes through the
+  primary (each write with a token of its own, acknowledged only once PostgreSQL committed it), makes the failure
+  (power off, cut the link, pause), promotes the standby, keeps writing through both, and reports the acknowledged
+  writes the standby does not hold and the window they span, holes, seconds to the standby's first write and first
+  answer (and through the public name after a DNS or tunnel switch), and writes the old primary still took once
+  the standby had: a split brain, or "not exclusive" when no fence is configured. A trial that measured nothing is
+  an error, never a pass. `poc/dr.sh` runs crash, partition and pause trials between two disposable VMs joined by a
+  private link; on two real servers it is X-STANDBY-2HOST (docs/dr-test.md). `tests/unit/test_dr.py` runs whole
+  trials against a fake pair whose losses are known. Not run between servers yet: no RPO or RTO figure exists.
+* **A warm standby works on an installed server (R11-30, medium).** The installer runs Docker with
+  userns-remap, so the recovering engine's postgres (uid 70 in the image) is uid 100070 on the host; warm gave
+  the engine's archive and data volumes, and each WAL file it copied, host uid 70. The engine could not remove the
+  base backup it had unpacked, warm failed at every run, and promote refused for want of a recovering engine: on
+  any real installation the standby never became warm. The test between two Docker daemons had used daemons
+  without remapping. Ownership now follows Docker's remapped uid of postgres. Measured between two remapped
+  daemons (`tests/realistic/standby_e2e.py`): 0.23 fails at warm; now every check passes. No live server has a
+  standby.
+* **Bridge keeps no key to the backups' bucket (B-BACKUP).** Up to 0.23 Bridge's R2 connection asked for the
+  bucket-scoped key and kept it in the integration store, which the console's broker decrypts: a broker taken over
+  could write the bucket and delete every object no lock rule covered (measured on the S3 mock: an older month's
+  pack deleted, 204; this month's refused by its rule). The backups' key is in `backup.env` alone, root's file;
+  Bridge's R2 card shows root's record of the backups (bucket, month, root's own lock proof), and "Verify deletion
+  protection" asks root to prove the month's lock with that key in its own unit, then adds whether Bridge's
+  Cloudflare token could change the lock rules. Connecting R2 in Bridge is refused with where the key goes.
+  **Upgrade note:** a key Bridge kept before 0.24 is named by the doctor and on the R2 card (Remove the old key,
+  or `sudo pctl integrations disconnect r2`) until it is removed; revoke it in Cloudflare unless `backup.env` uses
+  the same one.
+* **An old session can no longer make any lasting way in (R11-40, medium).** Beyond a passkey, an admin's web
+  session of any age could invite an account or reset one and be handed the link, point single sign-on at a
+  provider of its choosing whose people then joined as admin, give an account more access, or make an MCP
+  connection key (deploy, up to a year); a deploy session could let an MCP client in (a refresh token that each
+  use renews). Each of these now needs a web sign-in less than 10 minutes old, and Bridge offers to sign in again
+  and comes back to the same page; lowering, turning off, removing and declining never wait (measured: a
+  half-hour-old admin session and a three-hour-old deploy session did all six, the admin it invited signed in
+  later; now each is refused and a fresh sign-in still may).
+* **A session can no longer add a passkey of its own (R11-39, medium; R11-38, low).** Any web session could
+  register a passkey on its account for as long as it lasted (1 to 12 hours), so whoever got hold of one (an
+  unlocked browser, a token read out of the page) added a passkey of their own and signed in as that person
+  afterwards, whenever they liked. Adding a passkey now needs a sign-in less than 10 minutes old. And removing a
+  passkey or changing the password ended no session: the session the removed passkey had opened went on until it
+  expired, and an account below admin had no way to end its other sessions. Both now end every other session of
+  the account, and Your account has "Sign out other sessions" (measured: a half-hour-old admin session added a
+  passkey that signed in, and a removed passkey's session and a changed password's other session kept working;
+  now refused, and both sessions end).
+* **"Backups cannot be deleted from this host" is said only of the backups themselves (R11-37, medium).** The
+  off-server layout the runbook documents, a repository per month below `RESTIC_REPOSITORY_BASE`
+  (`RESTIC_EPOCH=monthly`), was known to the backup alone: root's record, Bridge's readiness and recovery views, the
+  doctor and the recovery kit read `RESTIC_REPOSITORY`, called that setup "a local directory on this host" ("Backups
+  never leave this host", medium), and the kit a person opens after losing the server named it as the backup target.
+  And deletion protection counted as verified whenever Bridge's R2 connection had seen a delete refused in
+  `lockprobe/` of its bucket: with the backups in a local directory, in another bucket, nowhere at all, or in a month
+  whose lock rules had run out (measured: verified in all six cases, true in one). Every reader of `backup.env` now
+  takes the month's repository; the claim holds only for this month's repository in the bucket the backups write to,
+  proven by a delete refused in that month's own `lockprobe`, which root checks after each backup with the backups'
+  own key (`sudo pctl backup verify-lock` does it at once) or Bridge's "Verify deletion protection". The kit says how
+  to find the month's repository, and both backup findings of the doctor now say to write `backup.env`: connecting R2
+  in Bridge checks a bucket and never decided where the backups go. **Upgrade note:** lock rules made before 0.24
+  lock no month's probe; run `pctl backup lock-rules` again and apply its output, or the readiness item stays open.
+* **Root judges the backups from its own record (R11-36, low).** The doctor took the age of the last backup from
+  the event log, and the recovery kit's key digests, the last check and restore test from `backup/status.json`,
+  both in the state tree the console broker writes. A broker taken over could keep it from saying "Restore keys
+  changed since the last recovery kit" or "Last backup is N h old" (both high), and set the backup metric (measured:
+  no finding on the old tree, both now). Root's record is now in its ledger directory, Bridge gets a copy, and the
+  age also comes from the newest snapshot restic lists. The first write after the upgrade takes over the kit, restore
+  test and drill once; runs and checks start again from the next backup.
+* **A takeover keeps the volumes' files usable when the two servers' remapped ids differ (R11-35, low).** Under
+  userns-remap a container's uid N is host uid base+N, and promote copied each volume with the primary's numbers.
+  The bases differ whenever `/etc/subuid` gave Docker another range (useradd gives the first ordinary user 100000,
+  dockremap then 165536): the restored files then belonged to nobody in the containers, and an app could not
+  write its own uploads (measured between two daemons with 100000 and 231072: "Permission denied" before, written
+  after). The primary now says its base with every heartbeat, and promote gives each restored volume's files the
+  same ids in this server's range, links never followed, set-id bits kept. A primary before 0.24 does not say: the
+  plan tells you to compare `/etc/subuid` on both servers.
+* **Every program root starts is reviewed for what it reads (B-ENV).** The 39 programs pctl starts by name each
+  have a reviewed line saying what they read besides their arguments (configuration under /etc, files in $HOME,
+  variables) and why none of it is the broker's to write; a new program fails `tests/unit/test_root_programs.py`
+  until someone has looked at it, and curl is always started with -q.
+* **The release gate records each platform unit's memory peak, and how long a deploy takes.** systemd 255 and
+  later log a unit's memory peak when it stops; the install test now keeps those of every `paas-*` service over the
+  whole run (`tools/bench/unit_memory.py`), so the root timers' memory limit, still unset, can be set from measured
+  figures (Debian 12's systemd, 252, logs none, and the file says so). It also times five deploys of the reference
+  app from a signed commit pushed to the new version answering (`tools/bench/deploy_latency.py`). Both are sealed
+  with the other measurements, measured and not judged.
+* **A promotion soon after a shipment no longer drops WAL that had reached the standby (R11-28, low).** The
+  recovering engine restores only its own archive, which `paas-standby-warm.timer` fills once a minute; promote
+  ended recovery without the segments that had arrived since, so `pctl standby promote --force` within that minute
+  of a shipment lost up to a minute of the primary's committed writes that were already on the standby (measured:
+  420 of 421 rows). Promote now copies everything that arrived first. A promotion without `--force` waits three
+  minutes after the last heartbeat, by which time warm had copied everything; it lost nothing before either.
+* **A promotion or `pctl setup` no longer takes the registry's volume for its container (R11-29, low).** `docker
+  inspect paas-registry` answers for any object of that name: on a standby without a registry container, whose
+  shipped volume the promotion had put in place, promote ran `docker start paas-registry`, failed, and stopped at
+  that step on every rerun; `pctl setup` did the same on a server whose registry container had been removed. Every
+  existence check by name now asks for a container. docs/standby.md now says what the design allows: up to about
+  two minutes of writes (a segment closes within 60 s and ships within the next minute), not one.
+* `poc/soak.sh start` wrote no ssh configuration for its fresh VM and could not reach it; it uses
+  `poc/vm/ssh-config.sh` now, as `poc/dr.sh` does.
+* **A soak test, ready to run (V-SOAK).** `tools/soak/soak.py` sends traffic through the front door, has the
+  reconcile timer deploy a new release every hour, samples the platform's memory per unit, its record files, the
+  disk and the registry every five minutes, and judges the run: 72 hours, memory within 5 % of the first hour,
+  every record under the code's own bound, at most 1 % failed requests over the run and in its worst hour, every
+  deploy active. `poc/soak.sh` runs it in a disposable VM of its own (docs/soak.md). `tests/unit/test_soak.py`
+  shows the judge fails each criterion on a run that breaks it. Not run yet: no soak result exists.
+* **Beta programme (X-BETA-PREP): what a report holds and what a tester agrees to, and a checklist.**
+  docs/beta.md now lists every field of `pctl report` (a test fails when the report gains one the page does not
+  name), says that Patuvra has no telemetry, and says what posting a report means: the issue is public, it is
+  counted by its number and read only to fix problems, and it is edited or deleted on request. The Beta report
+  form asks for that consent before it can be sent. docs/beta-checklist.md gives each of the eight scenarios its
+  steps, what "done" means and what to paste when it fails. Nobody outside the project has used them yet.
+* **The image registry refuses deletes; the intake could remove any app's images (R11-27, low).** registry:3's
+  own configuration allows deletes, `pctl setup` started the registry with it, and the registry fence lets the
+  intake's uid in for its uploads: a client of that uid deleted another app's manifest (202, then gone), after
+  which a rollback to that release, a standby or a recreated container could not pull it. The registry now runs
+  with `REGISTRY_STORAGE_DELETE_ENABLED=false` (deletes answer 405; cancelling an upload still works); one started
+  before 0.24 is created again on its volume, with its images, by bootstrap (`pctl image-gc --settle`) or the next
+  collection; root's image collection removes in the registry's storage. Acceptance T43 checks the 405.
+  `tests/realistic/registry_fence_e2e.py` (`intake_delete`) fails on 0.22.0 and on the code before; 14 of
+  `tests/unit/test_image_gc.py`'s 36 cases fail there. Live 0.22.0 and 0.23.0 have it (the intake taken over first).
+* **Images no release needs leave the registry and Docker's store (B-GC).** Nothing removed an image: every
+  upload, build, import and ready-made app stayed in the loopback registry and every pull in Docker's store, so a
+  server that deploys often filled its disk (100 deploys of a small app: 34 MB and 100 images, growing linearly).
+  `paas-image-gc.timer` now runs `pctl image-gc --apply` daily: it keeps every image a stored release, root's own
+  record of what ran (which the console broker cannot write), the desired state, the catalog, a container or an
+  upload in progress needs, and anything first seen less than `image_gc_grace_days` (7) ago, then deletes the rest
+  through the registry's API, runs the registry's own collector, removes the empty directories it leaves and
+  restarts the registry (a running one keeps answering for layers it just removed, measured), and removes the
+  matching images from Docker's store. Every push holds a shared lock the collector waits for, and the intake
+  checks at commit that each layer it said was here still is. The same 100 deploys stay at 4.2 MB and 8 images.
+  `prune_releases` no longer deletes the release an interrupted deploy, a canary or an approval is on its way to,
+  and a destroyed preview's release directories go with it. `pctl image-gc` alone shows what would go and why the
+  rest stays; docs/image-gc.md. Acceptance T43. `tests/unit/test_image_gc.py`: 29 cases fail on the code before;
+  `tests/realistic/image_gc_e2e.py` against the real registry: 9 of 9 pass, 2 of 2 fail before.
+* **Root's minutely samples are kept where only root writes (R11-23, medium).** `pctl metrics collect` opened
+  `state/metrics.db` through sqlite, by name, in the state tree the console broker writes, and sqlite follows a
+  link there: a broker taken over could have root create a database file anywhere, or write one into any empty
+  file, every minute. The samples are now in `/var/lib/paas-metrics` (root's, the broker reads them for Bridge's
+  charts); every reader opens them read-only; the old samples are taken once, as data only, without following a
+  link, and the old file is removed. Acceptance T42. `tests/unit/test_metrics_home.py`: 13 cases fail on the code
+  before. Live 0.22.0 and 0.23.0 have it (a broker takeover first).
+* **Root uses a stored release only if it is the one its id names (B-SPECS, R11-18, medium).** Release
+  directories live in the state tree the console broker writes. Root re-checked a stored release's Compose file
+  and environment against policy but took the rest as found: a broker taken over that edited a release's bindings,
+  hosts, jobs or secrets file had root, at a rollback, a boot or a watchdog revive, give the app another app's
+  database credentials, seed a new database from any database of the service, route hostnames it named to the app,
+  decrypt secrets of its choosing into it, or run an edited job. A release id is the digest of what the release is,
+  so root now checks a stored release against its own id (and its secrets file against the digest the release
+  names, and each binding's role against the environment's own) before it uses any of it, everywhere it reads one;
+  a refused release is not revived, rolled back to or given secrets, and `pctl doctor` reports a running one
+  (high). `pctl release-integrity check` lists every stored release root would refuse. Releases written by an
+  older version under ids computed from other fields are recorded once, at this upgrade (`pctl release-integrity
+  seal-legacy`, run by bootstrap); a standby takes the primary's record over when it is promoted.
+  `tests/unit/test_release_integrity.py`: 13 cases fail on 0.23.0. Live 0.22.0 has it (a broker takeover first).
+* **Release keys (REL-KEYROTATE): rotation and revocation exercised on test releases; verify.sh judges a key when
+  the release was made (R11-17).** `tests/unit/test_key_rotation.py` takes a server through a rotation with
+  throwaway keys: the new key is learnt only from a release the old one signed, a tag the retired key signed after
+  its end is refused, anything a removed key signed is refused, and verify.sh accepts the new key's releases.
+  verify.sh judged `valid-before` at the time it ran, so after a rotation no release the old key had signed would
+  have verified (no rotation has happened yet); it now uses the time the release's provenance names. The standby
+  key that docs/release-keys.md calls for does not exist yet: the page now says so (REL-STANDBY-KEY).
+* **External validation (X-AUDIT-PREP): a brief for an independent security review.** `docs/audit-brief.md` says
+  what to look for, the six footholds to assume (the console broker, an app container, the build VM, the intake, a
+  repository, an AI client), the trusted core, where the project itself thinks the weak points are, a severity
+  scale, the rules of engagement and how to rebuild the disposable machines and rerun every adversarial test.
+  Corrected: the two reviews of 2026-12-01 were called independent in SECURITY.md and the threat model; they were
+  done for the project, like every review since, and are now named Review #1 and #2. No independent review has
+  been done.
+
 ## 0.23.0
 
 Two more reviews of the trusted core with the console broker assumed taken over (docs/threat-model.md, Reviews #10

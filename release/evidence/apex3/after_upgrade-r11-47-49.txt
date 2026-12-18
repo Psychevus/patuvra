@@ -1,0 +1,101 @@
+R11-47 (high), R11-48 (medium), R11-49 (low): what the live server showed after its upgrade from 0.22.0 to 0.23.0
+================================================================================================================
+
+Where: the live server (Ubuntu 24.04), 0.23.0 since 2026-12-16 17:40:25-17:40:31 UTC (paas-upgrade-0230), last
+booted 2026-12-14 21:42 UTC. Everything below was read only (three diagnostic scripts and one stat, run as root over
+SSH between 18:21 and 18:45 UTC; the remote MCP asked over its public endpoint). Nothing on the server was changed by
+it but the broker's own caches in /run/paas/cache, as any Bridge request changes them.
+
+R11-47: the console broker could not reach host control
+-------------------------------------------------------
+Seen: over the remote MCP, doctor, readiness, platform_context and drift_report answered "internal error (see the
+server journal)" when first asked after the upgrade (18:0x UTC), doctor again at 18:24; readiness and drift_report
+again each time later (18:30, 18:3x), while doctor answered at 18:30 and 18:3x (see below why). platform_status,
+recent_events, situation, exposure_audit and capacity_forecast answered. The broker's
+journal had nothing about it (mcpremote caught the exception and logged nothing).
+
+Two first looks ran the same tools in the broker's mount namespace and in a transient unit with all of the broker
+unit's [Service] settings: every tool answered. Neither had installed the broker's host-control client
+(hostctl.install_client(), which serve_broker calls first), so neither took the real broker's path for systemctl and
+systemd-run. The third look did, as the running broker (its mount namespace, uid 984 paas-broker, groups [973], its
+environment, cwd /), and every call through host control failed the same way:
+
+  readiness      -> pctl.readiness: run(["systemctl", "is-active", "paas-tunnel.service"]) -> hostctl.call
+                    -> s.connect("/run/paas-hostctl/ctl.sock"): PermissionError [Errno 13] Permission denied
+  drift_report   -> pctl.drift -> build_spec -> normalize_compose -> sandboxed (systemd-run as nobody) -> the same
+  doctor         -> doctor_findings: cached("edge_units", 60, systemctl is-active ...) -> the same (when the cache
+                    root's timer had written was older than its 60 s; younger, the doctor answered)
+  platform_context -> readiness -> the same
+  gitops_status, backup_status, integrations overview, edge_state, audit_cached, the proxy render: ok
+
+The modes (stat, 18:4x UTC):
+  700 root:root      directory /run/paas-hostctl
+  660 root:paas-broker socket  /run/paas-hostctl/ctl.sock
+  700 root:root      directory /run/paas-guard
+  660 root:paas-broker socket  /run/paas-guard/docker.sock
+  paas-hostctl.socket ActiveEnterTimestamp=Wed 2026-12-16 17:40:29 UTC (made again by the upgrade's bootstrap:
+  "restart paas-hostctl.socket (owner or mode changed)")
+
+Why: 0.22.0's socket units (public main 2932d8a) say SocketGroup=root SocketMode=0600 DirectoryMode=0700 (the broker
+was root); 0.23.0's say SocketGroup=paas-broker SocketMode=0660 DirectoryMode=0711. systemd makes a socket's directory
+when it is missing and leaves one that is there alone, so the upgrade made the sockets again for the broker's group in
+directories that still let only root through, until the next boot (/run is a tmpfs). The Docker guard's socket reaches
+the broker through its unit's bind onto /run/docker.sock, so Docker kept working; host control is opened by its path.
+Root's tools never use host control, and the gate's upgrade suite asked root's doctor and Bridge's front only.
+
+Two artefacts of the first looks, not of the product: the doctor at 18:30 reported "Front door is closed"
+("paas-edge.socket is ") and "Route address watcher is not running": the second look, run without the host-control
+client, had cached empty unit states for 60 s. And "Bridge cannot reach files it needs: /var/lib/paas (rw),
+/var/lib/paas/install.json (rw)" at 18:30 was root's record from before `pctl broker-access apply` (~17:5x UTC): the
+record is kept an hour, so the doctor went on naming what the apply had set right (fixed with R11-47: an apply writes
+the record again).
+
+Fixed in 0.24: `pctl broker-access apply` (bootstrap's last step, the upgrade, the installer) gives both directories
+their socket units' mode, 0711, when they are root's (never through a link, never anyone else's); `pctl broker-access
+check` and the doctor's record walk host control's socket path as the broker's group (mode bits and its ACL entry),
+and the doctor calls a failure high ("Bridge cannot reach host control"); an apply writes the doctor's record again;
+a remote MCP tool that fails is written to the journal (mcp.tool_failed, with its trace); the gate's upgrade suite
+connects to host control as paas-broker. For the live server (0.23.0): `sudo chmod 0711 /run/paas-hostctl
+/run/paas-guard` once, or its next boot.
+
+R11-48: going back after a failed upgrade took the checkout's commit
+--------------------------------------------------------------------
+Seen: /root/patuvra's reflog shows a checkout of v0.23.0 at 17:40:25 UTC, before the upgrade; the event
+upgrade.succeeded recorded from = to = 6f42ee6. The upgrade succeeded, so nothing went back; had it failed, the way
+back would have checked out 6f42ee6 again, the release that failed.
+Fixed in 0.24 (host/upgrade.sh): where the checkout is not the version root's pctl runs, the commit to go back to is
+that version's tag, which must verify against /etc/paas/release_signers and name itself; without the tag the upgrade
+stops before changing anything and asks for --from. The record of the installation (install.json, which the broker
+can write) is not used for it.
+
+R11-49: new build logs lost the broker's read
+---------------------------------------------
+Seen: root's doctor at 18:21 UTC named the logs of the next two deploys (two apps, after a site's
+release update): "needs r (0 where 4 is needed)". pctl/builder.py made each log 0600 in logs/<app>, which hands down
+the broker's read, and then chmod'ed it 0600: a chmod sets an ACL's mask to the mode's group bits, so to nothing. The
+VM builder's setup (_layout) chmod'ed records/ and logs/ 0700 the same way (not seen on a server; the live one builds
+in containers, whose setup already kept the read).
+Fixed in 0.24: both go through safefs.shared_mode. The two logs on the live server keep their mask until `pctl
+broker-access apply`.
+
+Tests (the new ones, on 7a618f8 = before, and on the fix)
+--------------------------------------------------------
+before (7a618f8 with the new tests):
+FAIL: test_check_names_it_and_apply_opens_the_directory (test_broker_access.HostControlAfterAnUpgrade)
+AssertionError: Lists differ: [] != ['connect']
+FAIL: test_pctl_broker_access_apply_writes_the_doctors_record_again (test_broker_access.HostControlAfterAnUpgrade)
+AssertionError: Lists differ: [] != [{'every': 0}]
+FAIL: test_the_doctor_calls_it_high (test_broker_access.HostControlAfterAnUpgrade)
+AssertionError: Lists differ: [] != ['high']
+FAIL: test_a_tool_that_fails_is_written_to_the_journal_it_names (test_mcp_remote.Remote)
+AssertionError: 0 != 1 : []
+FAIL: test_a_new_log_keeps_the_read_its_directory_hands_down (test_builder.LogReadableToTheBroker)
+AssertionError: 0 != 4
+FAIL: test_the_vm_setup_leaves_the_broker_its_read_of_records_and_logs (test_builder.LogReadableToTheBroker)
+AssertionError: 0 != 5 : .../build/records
+FAIL: test_a_checkout_moved_to_the_target_still_goes_back_to_what_ran (test_upgrade.Upgrade)
+FAIL: test_a_moved_checkout_without_a_tag_for_what_runs_asks_for_from (test_upgrade.Upgrade)
+FAIL: test_the_tag_of_what_runs_must_verify_too (test_upgrade.Upgrade)
+(test_a_directory_not_roots_and_a_link_are_left_alone passes before too: it keeps the fix from reaching further.)
+
+after: test_broker_access 18 OK, test_mcp_remote OK, test_builder OK, test_upgrade 23 OK; the whole suite below.

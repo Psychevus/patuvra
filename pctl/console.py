@@ -301,7 +301,7 @@ class Api:
                 limits = {"memory": self.p.services_memory(spec["compose"], spec["env_config"]),
                           "cpus": float(spec["env_config"].get("cpus") or 0) * (max(1, len(spec["compose"].get("services", {})))
                                                                          + max(0, int(spec["env_config"].get("replicas") or 1) - 1))}
-        return {**metrics.series(ctx.state / "metrics.db", scope, rng), "limits": limits}
+        return {**metrics.series(self.p.metrics_path(ctx), scope, rng), "limits": limits}
 
     def rollback(self, body, who):
         """Root does the rollback, in its own unit (rootcall.py): the broker checks the person and the confirmation."""
@@ -459,7 +459,8 @@ class Api:
         return integrations
 
     def integrations(self, q):
-        return self._ig().overview(self.ctx())
+        ctx = self.ctx()
+        return self._ig().overview(ctx, self.p.backups_judged(ctx))
 
     def ig_connect(self, body, who):
         return self._ig().connect(self.p, self.ctx(), body["provider"], body.get("fields") or {}, who)
@@ -519,7 +520,21 @@ class Api:
             return self.p.domain_action(ctx, act, body.get("domain"), body.get("emails") or [], who)
 
     def ig_verify_lock(self, body, who):
-        return self._ig().verify_r2_lock(self.p, self.ctx())
+        """Root proves the lock with backup.env's key in its own unit (Bridge keeps no key to the bucket since 0.24,
+        B-BACKUP); Bridge adds whether its Cloudflare token could change the bucket's lock rules."""
+        import rootcall
+        ig = self._ig()
+        rec = (rootcall.run(self.p, "backup-verify-lock", [], who) or {}).get("lock")
+        if not rec:
+            return {"caps": {"lock": {"state": "missing", "detail": "nothing to verify: backup.env does not send the "
+                                      "backups to R2 monthly repositories at the bucket's root (backup-restore.md)"}}}
+        un = ig.unlock_check(self.p, self.ctx(), {"provider": "Cloudflare R2", "endpoint": rec.get("endpoint"),
+                                                  "bucket": rec.get("bucket")})
+        if un.get("unlockable"):
+            return {"caps": {"lock": {"state": "missing", "unlockable": True, "epoch": rec.get("epoch"),
+                                      "detail": "the Cloudflare token on this host can change the bucket's lock rules: "
+                                                "remove R2 admin rights from it (or keep backups in a separate account)"}}}
+        return {"caps": {"lock": {k: rec.get(k) for k in ("state", "detail", "epoch")}}}
 
     def ig_github_start(self, body, who):
         """Manifest + one-time state for the browser's form POST to GitHub (valid 1 h, single use)."""
@@ -864,7 +879,8 @@ class Api:
         if not canary.load(self.p, self.ctx(), app, env):
             raise ValueError(f"{app}/{env}: no canary is running")
         import rootcall                 # the switch itself runs as root, in its own unit
-        return rootcall.run(self.p, f"canary-{action}", [app, env], who)
+        ok = action == "abort" and bool(body.get("schema_changed_ok"))
+        return rootcall.run(self.p, f"canary-{action}", [app, env], who, schema_changed_ok=ok)
 
     def retry(self, body, who):
         import autodeploy as ad
@@ -1017,11 +1033,12 @@ BODY_SCHEMA = {
     "/api/account/passkey/finish": {"id": S, "credential": D, "name": S},
     "/api/account/passkey/remove": {"id": S},
     "/api/account/password": {"current": S, "password": S},
+    "/api/account/sessions/end-others": {},
     "/api/session/logout": {},
     "/api/sessions/revoke": {"id": S},
     "/api/autodeploy/retry": {"app": S},
     "/api/jobs/run": {"app": S, "env": S, "job": S, "confirm": S},
-    "/api/canary": {"app": S, "env": S, "action": S, "confirm": S},
+    "/api/canary": {"app": S, "env": S, "action": S, "confirm": S, "schema_changed_ok": bool},
     "/api/catalog/fetch": {"id": S},
     "/api/app/settings/propose": {"app": S, "env": S, "changes": D},
     "/api/app/settings/apply": {"app": S, "env": S, "changes": D, "base": S},
@@ -1081,7 +1098,8 @@ class Broker:
              "/api/actions/confirm": "deploy", "/api/actions/dismiss": "deploy",
              "/api/mcp/decide": "read", "/api/mcp/revoke": "deploy",   # decide: approving needs deploy (mcpremote)
              "/api/account/passkey/begin": "read", "/api/account/passkey/finish": "read",
-             "/api/account/passkey/remove": "read", "/api/account/password": "read"}                 # else admin
+             "/api/account/passkey/remove": "read", "/api/account/password": "read",
+             "/api/account/sessions/end-others": "read"}                                              # else admin
     GET_NEEDS = {"/api/sessions": "admin", "/api/people": "admin"}                                  # else read
 
     def __init__(self, pctl, intel, allowed_hosts: set[str], wg_state=None, web_state=None):
@@ -1394,6 +1412,7 @@ class Broker:
     def _team_post(self, path: str, body: dict, meta: dict, host: str, claims) -> tuple[int, bytes]:
         """People (admin) and one's own account (docs/team.md)."""
         import oidc
+        import teamapi
         import users
         import webauthn
         who = f"user:{meta['user']}" if meta.get("user") else f"console:{meta['id']}"
@@ -1404,12 +1423,16 @@ class Broker:
                 return self.js(400, {"error": "passkeys and passwords belong to the web sign-in address"})
             return self.js(200, self.team.account_post(path, body, meta, host, who))
         except (users.UserError, oidc.OidcError, webauthn.WebAuthnError) as e:
-            return self.js(400, {"error": str(e)})
+            return self.js(400, {"error": str(e), **({"sign_in_again": True} if isinstance(e, teamapi.NotRecent) else {})})
 
     def _mcp_post(self, path: str, body: dict, meta: dict, host: str = "") -> tuple[int, bytes]:
         """Bridge's side of remote MCP: approve or decline a sign-in, disconnect a client, make a connection key,
         turn it on or off (admin)."""
         who = f"console:{meta['id']}"
+        import teamapi
+        if (path == "/api/mcp/key" or (path == "/api/mcp/decide" and body.get("allow"))) and not teamapi.recent(meta):
+            return self.js(400, {"error": teamapi.not_recent("making an MCP key" if path == "/api/mcp/key"
+                                                             else "letting an MCP client in"), "sign_in_again": True})  # R11-40
         try:
             if path == "/api/mcp/remote":
                 return self.js(200, self._mcp_remote(body, host, who))

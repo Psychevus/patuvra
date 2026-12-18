@@ -15,6 +15,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import relfix  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
@@ -186,6 +188,7 @@ def live(ctx, app="shop", env="production", table=None, enabled=True):
 
 class Tick(unittest.TestCase):
     def setUp(self):
+        relfix.trust(self, pctl)
         self.tmp = tempfile.TemporaryDirectory()
         self.ctx = Ctx(Path(self.tmp.name))
         self.started = []
@@ -251,8 +254,9 @@ class Tick(unittest.TestCase):
         self.assertIn("never ran", jobs.human(rows))
 
 
-class Run(unittest.TestCase):
+class RunBase(unittest.TestCase):
     def setUp(self):
+        relfix.trust(self, pctl)
         self.tmp = tempfile.TemporaryDirectory()
         self.ctx = Ctx(Path(self.tmp.name))
         self.spec = live(self.ctx)
@@ -270,6 +274,38 @@ class Run(unittest.TestCase):
         self.patch.stop()
         self.tmp.cleanup()
 
+    def runner(self, code=0, out="done\n", timeout=False, made=True):
+        """A Docker that keeps containers (no --rm since 0.24): `made` False is Compose failing before any container
+        exists (an image it cannot pull, say)."""
+        self.containers = getattr(self, "containers", {})
+
+        def run(cmd, check=False, timeout_=None, **kw):
+            self.calls.append(cmd)
+            if cmd[:2] == ["docker", "compose"]:
+                ov = Path(cmd[cmd.index("run") - 1])
+                self.override = json.loads(ov.read_text())
+                name = cmd[cmd.index("--name") + 1]
+                if made:
+                    self.containers[name] = {"Running": bool(timeout), "ExitCode": code, "OOMKilled": False}
+                if timeout:
+                    raise subprocess.TimeoutExpired(cmd, 60, output=b"half")
+            if cmd[:2] == ["docker", "stop"] and cmd[-1] in self.containers:
+                self.containers[cmd[-1]].update(Running=False, ExitCode=137)
+            if cmd[:2] == ["docker", "inspect"]:
+                if getattr(self, "docker_down", False):
+                    return subprocess.CompletedProcess(cmd, 1, "", "Cannot connect to the Docker daemon at "
+                                                                   "unix:///var/run/docker.sock")
+                st = self.containers.get(cmd[-1])
+                return subprocess.CompletedProcess(cmd, 0 if st else 1, json.dumps(st) if st else "",
+                                                   "" if st else f"Error: No such object: {cmd[-1]}")
+            if cmd[:3] == ["docker", "rm", "-f"]:
+                self.containers.pop(cmd[-1], None)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            return subprocess.CompletedProcess(cmd, code, out, "")
+        return lambda cmd, check=False, timeout=None, **kw: run(cmd, check, timeout, **kw)
+
+
+class Run(RunBase):
     def test_a_release_current_policy_refuses_runs_no_job(self):
         self.violations = ["service web: privileged is not allowed"]
         with self.assertRaisesRegex(jobs.JobError, "refused by current policy"):
@@ -281,22 +317,11 @@ class Run(unittest.TestCase):
         cmd = self.calls[0]
         self.assertEqual(cmd[cmd.index("--project-directory") + 1], str(self.staged))
 
-    def runner(self, code=0, out="done\n", timeout=False):
-        def run(cmd, check=False, timeout_=None, **kw):
-            self.calls.append(cmd)
-            if cmd[:2] == ["docker", "compose"]:
-                ov = Path(cmd[cmd.index("run") - 1])
-                self.override = json.loads(ov.read_text())
-                if timeout:
-                    raise subprocess.TimeoutExpired(cmd, 60, output=b"half")
-            return subprocess.CompletedProcess(cmd, code, out, "")
-        return lambda cmd, check=False, timeout=None, **kw: run(cmd, check, timeout, **kw)
-
     def test_argv_reaches_compose_unchanged_and_no_shell(self):
         rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100, runner=self.runner())
         cmd = self.calls[0]
         self.assertEqual(cmd[-3:], ["web", "node", "cleanup.js"])
-        self.assertIn("--rm", cmd)
+        self.assertNotIn("--rm", cmd)                   # 0.24: the exit code outlives a killed pctl
         self.assertIn("--no-deps", cmd)
         self.assertNotIn("sh", cmd)
         self.assertNotIn("-c", cmd)
@@ -318,7 +343,7 @@ class Run(unittest.TestCase):
     def test_timeout_stops_the_container(self):
         rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner(timeout=True))
         self.assertEqual((rec["result"], rec["exit"]), ("timeout", 124))
-        self.assertEqual([c[:2] for c in self.calls[1:]], [["docker", "stop"], ["docker", "rm"]])
+        self.assertEqual([c[:2] for c in self.calls[1:]], [["docker", "stop"], ["docker", "inspect"], ["docker", "rm"]])
         self.assertTrue(self.calls[1][-1].startswith("paas-job-shop-production-cleanup-"))
         self.assertTrue(self.ctx.events[0][1]["timed_out"])
 
@@ -348,7 +373,236 @@ class Run(unittest.TestCase):
         self.assertNotIn("s3cr3t-value-123", rec["output"])
 
 
+class Identity(RunBase):
+    """P0 jobs review (0.24): every run has a durable identity before it starts; a slot runs once; a run whose pctl
+    died is settled from its container or marked uncertain; only a run that never started is retried."""
+
+    def hist(self):
+        return jobs.history(pctl, self.ctx, "shop", "production", "cleanup", 100)
+
+    def test_the_start_is_on_disk_before_the_container_runs(self):
+        seen = []
+        inner = self.runner()
+
+        def runner(cmd, **kw):
+            if cmd[:2] == ["docker", "compose"]:
+                seen.append([h["result"] for h in self.hist()])
+            return inner(cmd, **kw)
+        rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100, runner=runner)
+        self.assertEqual(seen, [["started"]])
+        self.assertEqual([h["result"] for h in self.hist()], ["started", "ok"])
+        self.assertEqual(self.hist()[0]["run"], rec["run"])
+        self.assertEqual(self.containers, {})                                   # removed once recorded
+
+    def test_a_start_that_cannot_be_recorded_runs_nothing(self):
+        with mock.patch.object(pctl, "append_jsonl", side_effect=OSError(28, "No space left on device")):
+            with self.assertRaisesRegex(jobs.JobError, "cannot be recorded"):
+                jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100, runner=self.runner())
+        self.assertFalse([c for c in self.calls if c[:2] == ["docker", "compose"]])
+
+    def test_a_slot_runs_once(self):
+        """0.23: a second `jobs exec --slot` of the same slot (a tick that crashed after launching it and launched it
+        again) ran the job twice."""
+        jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100, runner=self.runner())
+        with mock.patch.object(pctl, "once_per", return_value=True):
+            rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100, runner=self.runner())
+        self.assertEqual(rec["result"], "skipped")
+        self.assertEqual(len([c for c in self.calls if c[:2] == ["docker", "compose"]]), 1)
+        self.assertIn("job.duplicate_refused", [k for k, _ in self.ctx.events])
+        jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner())   # by hand: always
+        self.assertEqual(len([c for c in self.calls if c[:2] == ["docker", "compose"]]), 2)
+
+    def test_a_failed_slot_is_not_run_again(self):
+        jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100, runner=self.runner(code=3))
+        with mock.patch.object(pctl, "once_per", return_value=True):
+            self.assertEqual(jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100,
+                                          runner=self.runner())["result"], "skipped")
+
+    def test_a_run_that_never_started_is_safe_to_try_again(self):
+        rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100,
+                           runner=self.runner(code=1, out="pull access denied", made=False))
+        self.assertEqual((rec["result"], rec["retry_safe"]), ("not_started", True))
+        self.assertEqual(jobs.retry_slot(pctl, self.ctx, "shop", "production", "cleanup", 101), 100)
+        rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100, runner=self.runner())
+        self.assertEqual(rec["result"], "ok")
+        self.assertIsNone(jobs.retry_slot(pctl, self.ctx, "shop", "production", "cleanup", 102))
+
+    def test_never_started_is_tried_at_most_twice(self):
+        for _ in range(2):
+            jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100,
+                         runner=self.runner(code=1, made=False))
+        self.assertIsNone(jobs.retry_slot(pctl, self.ctx, "shop", "production", "cleanup", 101))
+
+    def killed_mid_run(self, state):
+        """pctl SIGKILLed while the job ran: the started record is there, the final one is not."""
+        jobs._record(pctl, self.ctx, "shop", "production", "cleanup", {
+            "result": "started", "run": "0a0a0a0a", "slot": pctl.iso(100 * 60), "trigger": "schedule",
+            "release": RID, "container": "paas-job-shop-production-cleanup-0a0a0a0a"})
+        if state is not None:
+            self.containers = {"paas-job-shop-production-cleanup-0a0a0a0a": state}
+        return jobs.settle_runs(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner())
+
+    def test_a_run_whose_pctl_died_is_settled_from_its_container(self):
+        out = self.killed_mid_run({"Running": False, "ExitCode": 0})
+        self.assertEqual([r["result"] for r in out], ["ok"])
+        self.assertEqual(out[0]["settled"], "from the container's exit code (its pctl was gone)")
+        self.assertEqual(self.containers, {})
+
+    def test_a_run_with_nothing_left_is_uncertain_and_never_retried(self):
+        out = self.killed_mid_run(None)
+        self.assertEqual([r["result"] for r in out], ["uncertain"])
+        self.assertIn("job.uncertain", [k for k, _ in self.ctx.events])
+        self.assertIsNone(jobs.retry_slot(pctl, self.ctx, "shop", "production", "cleanup", 101))
+        with mock.patch.object(pctl, "once_per", return_value=True):
+            self.assertEqual(jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100,
+                                          runner=self.runner())["result"], "skipped")
+        got = jobs.findings(pctl, self.ctx, now=pctl.parse_iso(self.hist()[-1]["ts"]) + 60)
+        self.assertEqual(got[0]["severity"], "high")
+
+    def test_a_container_still_running_is_left_until_it_ends(self):
+        self.assertEqual(self.killed_mid_run({"Running": True, "ExitCode": 0}), [])
+        self.assertEqual(len(self.containers), 1)
+
+    def test_nothing_is_settled_while_a_run_holds_the_lock(self):
+        jd = self.ctx.env_dir("shop", "production") / "jobs"
+        jd.mkdir(parents=True, exist_ok=True)
+        with open(jd / ".cleanup.lock", "a") as held:
+            fcntl.flock(held, fcntl.LOCK_EX)
+            self.assertEqual(self.killed_mid_run(None), [])
+
+
+class ModelFound(RunBase):
+    """Found by tools/model/jobs_model.py (0.24) on the first version of the run identity (d5170a2)."""
+
+    def hist(self):
+        return jobs.history(pctl, self.ctx, "shop", "production", "cleanup", 100)
+
+    def test_FIX_docker_not_answering_after_a_run_is_not_never_started(self):
+        """The command ran and exited 3, then `docker inspect` failed: the run was recorded not_started
+        (retry_safe) and the slot ran a second time."""
+        inner = self.runner(code=3)
+
+        def runner(cmd, **kw):
+            r = inner(cmd, **kw)
+            if cmd[:2] == ["docker", "compose"]:
+                self.docker_down = True
+            return r
+        rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100, runner=runner)
+        self.assertEqual(rec["result"], "started")
+        self.assertTrue(rec["unsettled"])
+        self.assertEqual([h["result"] for h in self.hist()], ["started"])
+        self.assertEqual(len(self.containers), 1, "the container is kept to settle from")
+        self.assertIn("job.unsettled", [e[0] for e in self.ctx.events])
+        again = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100, runner=self.runner())
+        self.assertEqual(again["result"], "skipped")
+        self.docker_down = False
+        out = jobs.settle_runs(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner())
+        self.assertEqual([(r["result"], r["exit"]) for r in out], [("failed", 3)])
+        self.assertIsNone(jobs.retry_slot(pctl, self.ctx, "shop", "production", "cleanup", 101))
+
+    def test_FIX_settle_leaves_a_run_open_while_docker_does_not_answer(self):
+        self.runner()
+        self.containers = {}
+        jobs._record(pctl, self.ctx, "shop", "production", "cleanup",
+                     {"result": "started", "run": "0a1b2c3d", "slot": pctl.iso(6000),
+                      "container": "paas-job-shop-production-cleanup-0a1b2c3d"})
+        self.docker_down = True
+        self.assertEqual(jobs.settle_runs(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner()), [])
+        self.assertEqual([h["result"] for h in self.hist()], ["started"])
+
+    def test_FIX_a_container_made_and_never_started_did_not_run_ok(self):
+        """Compose made the container and failed to start it (exit 1): its State says ExitCode 0, and the run was
+        recorded ok although the command never ran."""
+        inner = self.runner(code=1)
+
+        def runner(cmd, **kw):
+            r = inner(cmd, **kw)
+            if cmd[:2] == ["docker", "compose"]:
+                name = cmd[cmd.index("--name") + 1]
+                self.containers[name] = {"Status": "created", "Running": False, "ExitCode": 0, "OOMKilled": False,
+                                         "StartedAt": "0001-01-01T00:00:00Z"}
+            return r
+        rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100, runner=runner)
+        self.assertEqual((rec["result"], rec["retry_safe"]), ("not_started", True))
+
+    def _retired_runner(self, running: bool):
+        """Teardown or GC retires the release while the job runs (running) or after its command exited 3 and before
+        the runner looked: note_retiring, then the container is removed; Compose exits 1 (or the command's 3)."""
+        inner = self.runner(code=1 if running else 3)
+
+        def runner(cmd, **kw):
+            r = inner(cmd, **kw)
+            if cmd[:2] == ["docker", "compose"]:
+                name = cmd[cmd.index("--name") + 1]
+                jobs.note_retiring(pctl, self.ctx, "shop", "production", {
+                    "Config": {"Labels": {"paas.job": "cleanup", "paas.job.run": name.rsplit("-", 1)[1]}},
+                    "State": {"Running": running}})
+                self.containers.pop(name, None)
+            return r
+        return runner
+
+    def test_FIX_a_container_retired_while_it_ran_is_not_never_started(self):
+        """0.24.0 gate round 1 (jobs_e2e "retire", Debian): teardown removed the running job's container, Compose
+        exited 1, the runner found no container and recorded not_started (retry_safe): the slot would run again."""
+        for running in (True, False):
+            with self.subTest(running=running):
+                rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", runner=self._retired_runner(running))
+                self.assertEqual((rec["result"], rec["retry_safe"]), ("interrupted", False))
+                self.assertIn("job.interrupted", [e[0] for e in self.ctx.events])
+                self.assertEqual(list((self.ctx.env_dir("shop", "production") / "jobs").glob(".retiring-*")), [])
+
+    def test_a_finished_run_leaves_no_note_behind(self):
+        """note_retiring for a container that stopped and whose run is already recorded writes nothing."""
+        rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner())
+        jobs.note_retiring(pctl, self.ctx, "shop", "production", {
+            "Config": {"Labels": {"paas.job": "cleanup", "paas.job.run": rec["run"]}}, "State": {"Running": False}})
+        self.assertEqual(list((self.ctx.env_dir("shop", "production") / "jobs").glob(".retiring-*")), [])
+
+    def test_the_model_finds_nothing(self):
+        import subprocess as sp
+        r = sp.run([sys.executable, str(ROOT / "tools" / "model" / "jobs_model.py"), "--depth", "5"],
+                   capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("no violation", r.stdout)
+
+
+class TickCrash(unittest.TestCase):
+    """A tick that launched a slot and crashed before it wrote its minute: the next tick neither records that slot
+    as missed nor, with catch_up, launches it again (0.23 did both)."""
+
+    def setUp(self):
+        relfix.trust(self, pctl)
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.ctx = Ctx(Path(self.tmp.name))
+        self.started = []
+
+    def test_a_launched_slot_is_not_missed_or_launched_again(self):
+        live(self.ctx, table={"nightly": {"schedule": "0 3 * * *", "command": ["x"], "timezone": "UTC",
+                                          "service": "web", "timeout": 600, "catch_up": True}})
+        jobs.tick(pctl, self.ctx, now=minute(2026, 12, 11, 2, 59) * 60 + 3, launch=lambda *a: "unit")
+        m = minute(2026, 12, 11, 3, 0)
+
+        def launch(p, app, env, job, slot, trigger, timeout):
+            self.started.append((slot, trigger))
+            jobs._record(p, self.ctx, app, env, job, {"result": "started", "run": "1b1b1b1b", "slot": p.iso(slot * 60),
+                                                      "trigger": trigger, "release": RID,
+                                                      "container": "paas-job-shop-production-nightly-1b1b1b1b"})
+        real = pctl.write_atomic
+        with mock.patch.object(pctl, "write_atomic", side_effect=OSError("killed")):
+            with self.assertRaises(OSError):
+                jobs.tick(pctl, self.ctx, now=m * 60 + 3, launch=launch)
+        del real
+        with mock.patch.object(jobs, "settle_runs", return_value=[]):
+            out = jobs.tick(pctl, self.ctx, now=(m + 1) * 60 + 3, launch=launch)
+        self.assertEqual(self.started, [(m, "schedule")])
+        self.assertEqual(out["missed"], [])
+
+
 class Doctor(unittest.TestCase):
+    def setUp(self):
+        relfix.trust(self, pctl)
+
     def test_a_failed_and_a_missed_job_become_findings(self):
         with tempfile.TemporaryDirectory() as t:
             ctx = Ctx(Path(t))

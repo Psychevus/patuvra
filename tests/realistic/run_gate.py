@@ -28,7 +28,7 @@ REPO = HERE.parents[1]
 MANIFEST = HERE / "manifest.json"
 PLACES = ("host", "poc", "none")
 NOT_TESTS = {"run_gate.py", "manifest.json", "__init__.py"}
-FIELDS = {"name", "where", "args", "timeout", "needs", "before", "after", "note", "via", "why_not", "instead"}
+FIELDS = {"name", "where", "args", "timeout", "needs", "before", "after", "note", "via", "why_not", "instead", "kind"}   # kind: "measurement" (numbers, no verdict)
 CHECK_KEYS = ("check", "case", "scenario", "sample", "name", "test")
 DEFAULT_OUT = "/var/lib/paas-test/realistic"
 

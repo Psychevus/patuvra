@@ -1,0 +1,48 @@
+# fa3ff11 (apex-0.24 before R11-28, R11-29, R11-30) with the new tests of tests/unit/test_standby.py and test_standalone.py
+# run 2026-12-16T04:05:12Z in the cloud sandbox: python3 -m unittest -v test_standby test_standalone (copies)
+test_the_key_may_only_write_into_the_incoming_folder_from_the_primary (test_standby_new.Accept.test_the_key_may_only_write_into_the_incoming_folder_from_the_primary) ... ok
+test_a_primary_that_still_serves_its_names_blocks_promote (test_standby_new.Promote.test_a_primary_that_still_serves_its_names_blocks_promote) ... ok
+0.19 audit: the 3-minute rule read the primary's own clock; ten minutes slow, it looked long gone. ... ok
+test_links_are_put_back_as_the_primary_had_them (test_standby_new.Promote.test_links_are_put_back_as_the_primary_had_them) ... ok
+test_promote_revokes_the_primarys_key_first (test_standby_new.Promote.test_promote_revokes_the_primarys_key_first) ... ok
+test_refused_while_the_primary_is_heard_from (test_standby_new.Promote.test_refused_while_the_primary_is_heard_from) ... ok
+test_the_old_primary_is_told_when_its_key_is_refused (test_standby_new.Promote.test_the_old_primary_is_told_when_its_key_is_refused) ... ok
+test_a_database_counts_as_promoted_only_when_it_says_so (test_standby_new.ResumablePromote.test_a_database_counts_as_promoted_only_when_it_says_so) ... ok
+R8-10: with a fence command stored, promote stops the old primary through it first. ... ok
+R8-8: 0.20 returned promoted: True and wrote done while every app failed to boot. ... ok
+R8-7: 0.20 told the operator to run `pctl standby warm`, which refuses once a promotion exists. ... ok
+test_an_engine_that_vanished_before_confirmation_is_not_taken_as_promoted (test_standby_new.ResumablePromote.test_an_engine_that_vanished_before_confirmation_is_not_taken_as_promoted) ... ok
+test_an_interrupted_promotion_resumes_where_it_stopped (test_standby_new.ResumablePromote.test_an_interrupted_promotion_resumes_where_it_stopped) ... ok
+test_an_unreadable_journal_stops_everything (test_standby_new.ResumablePromote.test_an_unreadable_journal_stops_everything) ... ok
+R8-9: before any engine starts on a standby, nothing else may mount its data volume. ... ok
+test_the_primarys_record_of_older_releases_is_taken_over (test_standby_new.ResumablePromote.test_the_primarys_record_of_older_releases_is_taken_over) ... ok
+test_the_warm_timer_is_turned_off_before_anything_moves (test_standby_new.ResumablePromote.test_the_warm_timer_is_turned_off_before_anything_moves) ... ok
+0.24 (R11-28): the engine restores only what its archive volume holds; warm copies there once a minute. ... FAIL
+test_late_or_failed_streams_are_findings (test_standby_new.Shipping.test_late_or_failed_streams_are_findings) ... ok
+test_rsync_line (test_standby_new.Shipping.test_rsync_line) ... ok
+test_the_record_of_older_releases_ships_alone (test_standby_new.Shipping.test_the_record_of_older_releases_ships_alone) ... ok
+test_the_engines_files_belong_to_postgres_as_the_remapped_namespace_has_it (test_standby_new.WarmUnderRemap.test_the_engines_files_belong_to_postgres_as_the_remapped_namespace_has_it) ... FAIL
+test_a_volume_of_that_name_is_not_taken_for_the_container (test_standalone_new.RegistryNamedLikeItsVolume.test_a_volume_of_that_name_is_not_taken_for_the_container) ... ERROR
+test_an_interrupted_run_continues (test_standalone_new.TestApply.test_an_interrupted_run_continues) ... {"ts": "2026-12-16T04:05:12Z", "level": "info", "msg": "setup.standalone", "steps": ["repo", "registry", "conf"], "remaining": 0}
+test_apply_then_everything_is_in_place_and_verifiable (test_standalone_new.TestApply.test_apply_then_everything_is_in_place_and_verifiable) ... {"ts": "2026-12-16T04:05:12Z", "level": "info", "msg": "setup.standalone", "steps": ["signer", "repo", "registry", "conf"], "remaining": 0}
+A host set up before `pctl setup` signs with a key elsewhere (a test signer). --move-signer creates the ... {"ts": "2026-12-16T04:05:12Z", "level": "info", "msg": "setup.standalone", "steps": ["signer"], "remaining": 2}
+test_second_apply_is_a_no_op (test_standalone_new.TestApply.test_second_apply_is_a_no_op) ... {"ts": "2026-12-16T04:05:13Z", "level": "info", "msg": "setup.standalone", "steps": ["signer", "repo", "registry", "conf"], "remaining": 0}
+test_an_owner_registry_list_is_extended_not_replaced (test_standalone_new.TestEditConf.test_an_owner_registry_list_is_extended_not_replaced) ... ok
+test_another_state_repository_is_refused (test_standalone_new.TestEditConf.test_another_state_repository_is_refused) ... ok
+test_broken_toml_is_refused (test_standalone_new.TestEditConf.test_broken_toml_is_refused) ... ok
+test_keys_after_a_later_section_stay_in_their_section (test_standalone_new.TestEditConf.test_keys_after_a_later_section_stay_in_their_section) ... ok
+test_missing_sections_and_keys_are_added (test_standalone_new.TestEditConf.test_missing_sections_and_keys_are_added) ... ok
+test_second_run_changes_nothing (test_standalone_new.TestEditConf.test_second_run_changes_nothing) ... ok
+test_template_gets_exactly_the_three_settings (test_standalone_new.TestEditConf.test_template_gets_exactly_the_three_settings) ... ok
+test_a_remote_repository_is_left_alone (test_standalone_new.TestPlan.test_a_remote_repository_is_left_alone) ... ok
+test_an_existing_registry_under_another_name_is_reused (test_standalone_new.TestPlan.test_an_existing_registry_under_another_name_is_reused) ... ok
+test_fresh_install_needs_all_four_and_says_the_tradeoff (test_standalone_new.TestPlan.test_fresh_install_needs_all_four_and_says_the_tradeoff) ... ok
+test_the_plan_changes_nothing (test_standalone_new.TestPlan.test_the_plan_changes_nothing) ... ok
+ERROR: test_a_volume_of_that_name_is_not_taken_for_the_container (test_standalone_new.RegistryNamedLikeItsVolume.test_a_volume_of_that_name_is_not_taken_for_the_container)
+pctl.PctlError: command failed (1): docker start paas-registry...: No such container: paas-registry
+FAIL: test_wal_that_arrived_after_warms_last_run_is_replayed_before_the_promotion (test_standby_new.ResumablePromote.test_wal_that_arrived_after_warms_last_run_is_replayed_before_the_promotion)
+AssertionError: Lists differ: ['000[16 chars]00008'] != ['000[16 chars]00008', '000000010000000000000009', '00000001000000000000000A']
+FAIL: test_the_engines_files_belong_to_postgres_as_the_remapped_namespace_has_it (test_standby_new.WarmUnderRemap.test_the_engines_files_belong_to_postgres_as_the_remapped_namespace_has_it)
+AssertionError: Items in the first set but not the second:
+Ran 38 tests in 0.757s
+FAILED (failures=2, errors=1)

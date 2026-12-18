@@ -12,7 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 import pctl  # noqa: E402
 
-READ = {"access devices", "access status", "actions", "ask", "audit", "autodeploy status", "automation status", "broker-access check",
+READ = {"access devices", "access status", "actions", "ask", "audit", "autodeploy status", "automation status", "broker-access check", "release-integrity check", "image-gc",
         "build log", "build recipe", "build status", "canary status", "capacity", "catalog list", "config show", "console", "context",
         "crypto", "diff", "docker-guard status", "docker-guard check", "registry-fence status", "service check", "doctor", "domain status", "drift", "events list", "explain", "guide", "ingress",
         "integrations list", "jobs history", "jobs list", "logs", "mcp", "metrics export", "net", "notify", "plan", "readiness", "releases", "release-step status", "repo check", "report", "setup",
@@ -53,7 +53,7 @@ class Roles(unittest.TestCase):
                      ["console", "--list"], ["console", "--revoke", "all"], ["console", "--role", "admin"],
                      ["ask", "engine", "off"], ["users", "sso", "set"], ["users", "sso", "off"],
                      ["build", "recipe", "shop", "--eject", "/tmp/x"], ["mcp", "remote", "on"], ["mcp", "key", "ci"],
-                     ["mcp", "remote", "something-new"]):
+                     ["mcp", "remote", "something-new"], ["image-gc", "--apply"]):
             self.assertEqual(pctl.required_role(self.ns(argv)), "admin", argv)
         for argv, role in ((["console", "--role", "deploy"], "deploy"), (["mcp", "revoke", "all"], "deploy"),
                            (["mcp", "remote"], "read"), (["mcp", "remote", "status"], "read"), (["users", "sso"], "read"),

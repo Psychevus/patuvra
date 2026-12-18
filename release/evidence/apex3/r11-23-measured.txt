@@ -1,0 +1,161 @@
+R11-23 measured in the cloud sandbox (Ubuntu userland, as root, with the group paas-broker and POSIX ACLs; not a gate
+VM): root's minutely `pctl metrics collect` (the real function; only `status`, which needs Docker, is replaced by a
+fixed host sample) after the console broker's own user, through the entries `pctl broker-access apply` gives it on
+the state tree, left a link at state/metrics.db. Trees: 897142d (apex-0.24 before the fix), 51bf47b (the 0.23.0
+release candidate) and the fixed tree. Output, then the probe's source.
+
+# 2026-12-16T01:19:53Z, as uid 0; Python 3.13.18, SQLite 3.53.1
+
+## where sqlite puts the journal of a database opened through a link (link in a/, target in b/, a write open)
+a: ['metrics.db'] b: ['x.db', 'x.db-journal']
+
+## 897142d (before)
+{
+ "tree": "this tree",
+ "metrics_path": null,
+ "cases": [
+  {
+   "case": "link to a name that does not exist, in a directory only root may enter",
+   "broker_made_link": true,
+   "error": "",
+   "rows": 5,
+   "target_before_bytes": null,
+   "target_after": {
+    "bytes": 12288,
+    "uid": 0,
+    "sqlite_header": true
+   },
+   "root_wrote_through_link": true
+  },
+  {
+   "case": "link to an existing empty file only root may read",
+   "broker_made_link": true,
+   "error": "",
+   "rows": 5,
+   "target_before_bytes": 0,
+   "target_after": {
+    "bytes": 12288,
+    "uid": 0,
+    "sqlite_header": true
+   },
+   "root_wrote_through_link": true
+  }
+ ]
+}
+
+## 51bf47b (0.23.0 candidate)
+{
+ "tree": "51bf47b worktree",
+ "metrics_path": null,
+ "cases": [
+  {
+   "case": "link to a name that does not exist, in a directory only root may enter",
+   "broker_made_link": true,
+   "error": "",
+   "rows": 5,
+   "target_before_bytes": null,
+   "target_after": {
+    "bytes": 12288,
+    "uid": 0,
+    "sqlite_header": true
+   },
+   "root_wrote_through_link": true
+  },
+  {
+   "case": "link to an existing empty file only root may read",
+   "broker_made_link": true,
+   "error": "",
+   "rows": 5,
+   "target_before_bytes": 0,
+   "target_after": {
+    "bytes": 12288,
+    "uid": 0,
+    "sqlite_header": true
+   },
+   "root_wrote_through_link": true
+  }
+ ]
+}
+
+## fixed
+{
+ "tree": "this tree",
+ "metrics_path": "/var/tmp/tmpbtvz422k/state-metrics/metrics.db",
+ "cases": [
+  {
+   "case": "link to a name that does not exist, in a directory only root may enter",
+   "broker_made_link": true,
+   "error": "",
+   "rows": 5,
+   "target_before_bytes": null,
+   "target_after": null,
+   "root_wrote_through_link": false
+  },
+  {
+   "case": "link to an existing empty file only root may read",
+   "broker_made_link": true,
+   "error": "",
+   "rows": 5,
+   "target_before_bytes": 0,
+   "target_after": {
+    "bytes": 0,
+    "uid": 0,
+    "sqlite_header": false
+   },
+   "root_wrote_through_link": false
+  }
+ ]
+}
+
+## the probe (r11-23-probe.py)
+"""R11-23 probe: does root's minutely `pctl metrics collect` follow a link the broker's user leaves at the samples
+database's name? Run as root, with the group paas-broker: python3 -I r11-23-probe.py TREE"""
+import grp, importlib.util, json, os, shutil, subprocess, sys, tempfile
+from pathlib import Path
+from unittest import mock
+
+TREE = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(TREE / "pctl"))
+spec = importlib.util.spec_from_file_location("pctl", TREE / "pctl" / "pctl.py")
+pctl = importlib.util.module_from_spec(spec); sys.modules["pctl"] = pctl; spec.loader.exec_module(pctl)
+import brokeraccess as ba
+g = grp.getgrnam("paas-broker").gr_gid
+os.umask(0o077)
+t = Path(tempfile.mkdtemp(dir="/var/tmp")); os.chmod(t, 0o711)
+state, run, build = t / "state", t / "run", t / "build"
+for d in (state, run, build / "records"):
+    d.mkdir(parents=True)
+rootonly = t / "root-only"; rootonly.mkdir(mode=0o700)
+existing = rootonly / "empty-file"; existing.write_bytes(b"")
+conf = t / "platform.toml"
+conf.write_text(f'[platform]\nstate_dir = "{state}"\nrun_dir = "{run}"\nbuild_dir = "{build}"\ngit_dir = "{t}/git"\n')
+ctx = pctl.Ctx(conf); ctx.event = lambda *a, **k: None; ctx.etc_dir = t / "etc"
+ba.apply(ctx, g)
+st = {"host": {"mem_total": 8 << 30, "mem_available": 4 << 30, "load": (0.1, 0.1, 0.1)}, "apps": []}
+out = {"tree": str(TREE), "metrics_path": None, "cases": []}
+db_name = state / "metrics.db"
+if hasattr(pctl, "metrics_path"):
+    out["metrics_path"] = str(pctl.metrics_path(ctx))
+for label, target in (("link to a name that does not exist, in a directory only root may enter", rootonly / "made-by-root.db"),
+                      ("link to an existing empty file only root may read", existing)):
+    for p in (db_name, Path(str(db_name) + "-journal")):
+        if os.path.lexists(p):
+            os.unlink(p)
+    # the broker's own user (its group; no capability) leaves the link in the tree it writes
+    r = subprocess.run(["setpriv", "--reuid=65534", f"--regid={g}", "--clear-groups", "ln", "-s", str(target), str(db_name)],
+                       capture_output=True, text=True)
+    case = {"case": label, "broker_made_link": r.returncode == 0, "error": r.stderr.strip()}
+    before = target.stat().st_size if target.exists() else None
+    with mock.patch.object(pctl, "status", return_value=st):
+        try:
+            case["rows"] = pctl.metrics_collect(ctx)
+        except Exception as e:
+            case["collect_error"] = f"{type(e).__name__}: {e}"
+    after = target.stat() if target.exists() else None
+    case["target_before_bytes"] = before
+    case["target_after"] = None if after is None else {"bytes": after.st_size, "uid": after.st_uid,
+                                                        "sqlite_header": target.read_bytes()[:15] == b"SQLite format 3"}
+    case["root_wrote_through_link"] = bool(after and after.st_size != (before or 0))
+    out["cases"].append(case)
+print(json.dumps(out, indent=1))
+shutil.rmtree(t)

@@ -175,8 +175,24 @@ async function api(path, opts = {}) {
     }
     throw new Error("unauthorized");
   }
-  if (!res.ok) { const e = new Error((body && body.error) || `HTTP ${res.status}`); e.hint = body && body.hint; e.status = res.status; e.body = body; throw e; }
+  if (!res.ok) {
+    const e = new Error((body && body.error) || `HTTP ${res.status}`); e.hint = body && body.hint; e.status = res.status; e.body = body;
+    if (body && body.sign_in_again && S.web) { e.hint = "Sign in again, then do it within 10 minutes."; offerSignInAgain(); }
+    throw e;
+  }
   return body;
+}
+// what makes a way in that outlives this session (a passkey, an invitation, single sign-on, an MCP key or client)
+// needs a sign-in less than 10 minutes old; the page stays where it is, so it can be done again right after (R11-40)
+function offerSignInAgain() {
+  if (document.querySelector(".modal.sign-in-again")) return;
+  const ok = h("button", { class: "btn primary" }, "Sign in again");
+  const close = overlay(h("div", { class: "modal sign-in-again", role: "dialog", "aria-label": "Sign in again" },
+    h("h3", null, "Sign in again to do this"),
+    h("p", null, "It makes a way in that lasts after this session, so it needs a sign-in from the last 10 minutes. You come back to this page."),
+    h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => close() }, "Not now"), ok)));
+  ok.focus();
+  ok.addEventListener("click", () => { close(); signOut().then(() => { S.notice = "Sign in again, then repeat what you were doing."; render(); }); });
 }
 
 // ------------------------------------------------------------------ toasts, modals, palette
@@ -1123,7 +1139,7 @@ function drawFlow(box, width) {
     const max = Math.max(...routes.map(rate), 0.0001);
     box.replaceChildren(routes.length ? h("ul", { class: "fl-list" }, routes.map((r) => h("li", { class: toneOf(r) },
       h("a", { href: `#/apps/${r.key}` }, r.key), h("span", { class: "fl-bar" }, h("i", { style: `width:${(100 * rate(r) / max).toFixed(1)}%` })),
-      h("b", null, rateText(rate(r))))))
+      h("b", null, TR.data ? rateText(rate(r)) : "–"))))
       : h("p", { class: "fl-none" }, "No app has a public address yet. Apps you launch with one appear here with their traffic."));
     return;
   }
@@ -1160,7 +1176,7 @@ function drawFlow(box, width) {
       svgEl("title", null, `${r.key}: ${(r.hosts || []).join(", ")}`),
       svgEl("circle", { cx: xN, cy: y, r: 4, class: `fl-end ${tone}` }),
       svgEl("text", { x: xN + 16, y: y + 4.5, class: "fl-name" }, app, svgEl("tspan", { class: "fl-env", dx: 7 }, env)),
-      svgEl("text", { x: W - 4, y: y + 4.5, class: "fl-rate", "text-anchor": "end" }, rateText(ps)));
+      svgEl("text", { x: W - 4, y: y + 4.5, class: "fl-rate", "text-anchor": "end" }, TR.data ? rateText(ps) : "–"));
     if (ps > 0) a.insertBefore(svgEl("circle", { cx: xN, cy: y, r: 4, class: `fl-beat ${tone}`, style: phase(2.8) }), a.children[1]);
     g.append(a);
     g.addEventListener("mouseenter", () => focusFlow(r.key)); g.addEventListener("mouseleave", () => focusFlow(null));
@@ -1554,17 +1570,19 @@ function canaryCard(a) {
     const act = (action) => {
       const input = h("input", { class: "input", style: "width:100%", spellcheck: "false", autocomplete: "off", "aria-label": `Type ${a.env} to confirm` });
       const ok = h("button", { class: `btn ${action === "abort" ? "danger" : "primary"}`, disabled: true }, action === "abort" ? "Retreat" : "Promote now");
+      const schemaBox = action === "abort" && c.held ? h("input", { type: "checkbox" }) : null;
       input.addEventListener("input", () => { ok.disabled = input.value !== a.env; });
       const close = overlay(h("div", { class: "modal", role: "dialog", "aria-label": action === "abort" ? "Retreat the canary" : "Promote the canary" },
         h("h3", null, action === "abort" ? `Send all of ${a.app}/${a.env} back to ${short(c.previous)}?` : `Give ${short(c.release)} all of ${a.app}/${a.env}'s traffic now?`),
         h("p", null, action === "abort" ? "The canary is removed and marked failed; the previous release keeps serving everyone."
           : "The remaining steps are skipped. The previous release is drained and stopped, as in a normal switch."),
+        schemaBox ? h("label", { class: "muted" }, schemaBox, ` The database changed since ${short(c.previous)} ran (${(c.held.changes || []).slice(0, 2).join("; ")}). It still reads this schema: retreat anyway.`) : null,
         h("label", { class: "muted" }, "Type ", h("code", null, a.env), " to confirm"), input,
         h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => close() }, "Cancel"), ok)));
       input.focus();
       ok.addEventListener("click", async () => {
         ok.disabled = true;
-        try { await api("/api/canary", { method: "POST", body: JSON.stringify({ app: a.app, env: a.env, action, confirm: a.env }) });
+        try { await api("/api/canary", { method: "POST", body: JSON.stringify({ app: a.app, env: a.env, action, confirm: a.env, ...(schemaBox && schemaBox.checked ? { schema_changed_ok: true } : {}) }) });
           close(); toast("ok", action === "abort" ? "Canary retreated" : "Canary promoted", `${a.app} · ${a.env}`); refresh();
         } catch (e) { close(); toast("bad", "That did not work", e.hint || e.message); }
       });
@@ -1578,6 +1596,7 @@ function canaryCard(a) {
         canDeploy() ? h("button", { class: "btn small", onclick: () => act("promote") }, "Promote now") : null,
         canDeploy() ? h("button", { class: "btn ghost small", onclick: () => act("abort") }, "Retreat") : null),
       h("div", { class: "meter canary-meter", "aria-hidden": "true" }, h("i", { style: `width:${c.weight}%` })),
+      c.held ? h("p", { class: "callout bad", style: "margin:8px 14px" }, `Held at ${c.weight}%: ${c.held.why}. Not retreated because the database changed since ${short(c.previous)} ran. Promote it, retreat it anyway, or deploy a fix.`) : null,
       h("p", { class: "muted", style: "padding:6px 14px 12px;margin:0" },
         `Canary: ${side(now.canary)}. Previous ${short(c.previous)}: ${side(now.stable)}. `,
         now.reason ? `${cap(now.reason)}.` : "", c.evidence.length ? ` Steps passed: ${c.evidence.map((e) => `${e.weight}%${e.thin ? " (thin evidence)" : ""}`).join(", ")}.` : "")));
@@ -2096,7 +2115,8 @@ const JOBS = { reconcile: ["Reconcile", "Applies signed Git changes", "every 60 
   maintenance: ["Maintenance window", "Docker upgrade with verification", "Sun 04:30 UTC"],
   vault: ["Vault copy", "Encrypted copy to your Telegram channel (experimental)", "after each backup, 05:40/17:40"],
   autodeploy: ["Automatic deploys", "Builds and ships new commits of connected repositories", "every 60 s"],
-  jobs: ["Scheduled jobs", "Starts the jobs each live release declares, when they are due", "every minute"] };
+  jobs: ["Scheduled jobs", "Starts the jobs each live release declares, when they are due", "every minute"],
+  "image-gc": ["Image collection", "Removes images no release needs from the registry and Docker", "daily 03:20"] };
 function automationPanel(au) {
   if (!au || !au.jobs || !au.jobs.length) return h("div", { class: "panel empty" }, "Background job state is unavailable on this host.");
   const state = (j) => j.failed ? ["bad", "failed"] : j.running ? ["accent", "running"] : j.paused ? ["warn", "paused"] : j.active ? ["ok", "on"] : ["warn", "off"];

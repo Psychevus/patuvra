@@ -8,6 +8,7 @@ import secrets
 import sys
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 from urllib.parse import parse_qs, urlencode, urlsplit
 
@@ -297,6 +298,23 @@ class Remote(unittest.TestCase):
         self.assertEqual((code, out["error"]["code"]), (400, -32020))
         code, out, _ = self.rpc(tok["access_token"], "nope", modern=True)
         self.assertEqual((code, out["error"]["code"]), (404, -32601))
+
+    def test_a_tool_that_fails_is_written_to_the_journal_it_names(self):
+        # up to 0.23.0 the answer said "see the server journal" and nothing was written there: the live server's
+        # doctor failed over the remote endpoint with no trace of why (R11-47). Fails on 7a618f8.
+        _cid, tok, _c, _v = self.sign_in()
+        logged = []
+        with mock.patch.object(pctl, "doctor_findings", side_effect=RuntimeError("boom in a probe")), \
+                mock.patch.object(pctl, "log", lambda level, msg, **kv: logged.append((level, msg, kv))):
+            code, out, _ = self.rpc(tok["access_token"], "tools/call", {"name": "doctor", "arguments": {}})
+        self.assertEqual(code, 200, out)
+        self.assertTrue(out["result"]["isError"])
+        self.assertEqual(out["result"]["content"][0]["text"], "internal error (see the server journal)")
+        rec = [kv for level, msg, kv in logged if msg == "mcp.tool_failed"]
+        self.assertEqual(len(rec), 1, logged)
+        self.assertEqual(rec[0]["tool"], "doctor")
+        self.assertIn("RuntimeError: boom in a probe", rec[0]["error"])
+        self.assertIn("doctor_findings", rec[0]["trace"])
 
     def test_connection_keys(self):
         c, k = self.bridge("/api/mcp/key", "POST", {"name": "Laptop", "role": "read", "days": 30})

@@ -1,0 +1,11 @@
+# B-BACKUP: a local backup repository below the console broker's state tree; python3 /home/user/work/bexpo/probe.py TREE, sandbox with the real paas-broker user, 2026-12-16T08:20:41Z
+## before (42cd394)
+tree: 42cd394
+root's record of the target: {"kind": "local", "where": "this host", "exposed": null, "does_not_protect_against": ["disk failure or loss of this host", "root compromise or ransomware (root can delete the repository)"]}
+doctor: ['medium: Backups never leave this host']
+as paas-broker: mv state/restic state/gone -> 0 done | repository still there: False
+## fixed
+tree: 42cd394 with the change (working tree)
+root's record of the target: {"kind": "local", "where": "this host", "exposed": "/tmp/bexpo-sztll4i7/state/restic is below /tmp/bexpo-sztll4i7/state, which the console broker writes", "does_not_protect_against": ["Bridge's console broker taken over: /tmp/bexpo-sztll4i7/state/restic is below /tmp/bexpo-sztll4i7/state, which the console broker writes", "disk failure or loss of this host", "root compromise or ransomware (root can delete the repository)"]}
+doctor: ["high: Backups are kept where Bridge's console broker can delete them", 'medium: Backups never leave this host']
+as paas-broker: mv state/restic state/gone -> 0 done | repository still there: False

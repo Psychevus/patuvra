@@ -484,7 +484,7 @@ class StateCommit(unittest.TestCase):
         ctx.state.mkdir()
         ctx.run.mkdir()
         p = P({})
-        p.gitops_status = lambda ctx: {"signers": [{"principal": "ci@test", "private_key_on_host": str(key)}]}
+        p.gitops_status = lambda ctx: {"signers": [{"principal": "ci@test", "private_key_on_host": str(key), "signing_key": str(key)}]}
         sha = ad.commit_state(p, ctx, "shop", "web", LOCAL, "shop: deploy\n\nAutodeploy-Commit: x\n")
         self.assertRegex(sha, r"^[0-9a-f]{40}$")
         check = t / "check"

@@ -28,6 +28,8 @@ a deploy.
 
 ## Before a rollback
 
+A rollback goes only to a release as root wrote it. A release's id is the digest of what the release is, and the release directories live in the state tree the console writes, so root checks a stored release against its id before it uses any of it; one that no longer matches (or whose secrets file is not the one it names, or whose binding names another environment's role) is refused, for a rollback as for a revive or a boot, and `pctl doctor` shows it (`release-integrity`; `pctl release-integrity check` lists every stored one). Deploying the same commit again from Git writes it anew. Releases written before 0.24 are recorded once, at the upgrade.
+
 The database as it is now is compared with what the target release saw the last time it ran:
 
 | Result | Rollback by a person | Automatic rollback (watchdog) |
@@ -81,10 +83,11 @@ a person is never held by this setting; it asks for `--schema-changed-ok` when t
 
 ### Canary releases record the database too
 
-A promoted canary records the database as a plain deploy does, so a later rollback past it can compare. A canary
-that retreats compares the previous release's record with now; when the canary's migrations changed the schema,
-the retreat says so and raises `deploy.schema_changed`, because the previous release now runs on the canary's
-schema.
+A promoted canary records the database as a plain deploy does, so a later rollback past it can compare. A canary's
+retreat is a rollback of code and follows the same rule (0.24): the database is compared **before** any route
+changes or any container is removed; when it changed, the watchdog holds the canary and a person needs
+`--schema-changed-ok` ([canary.md](canary.md), "A retreat the database does not allow"). A rollback while a canary
+runs retreats the canary under that rule first.
 
 ## A release that fails after migrating
 
@@ -109,6 +112,13 @@ When a migration cannot be undone and the older code cannot live with it, fix fo
 release. If the data itself is damaged, restore a backup: `pctl service backup NAME` before a risky deploy,
 `pctl service drill NAME` proves the backup restores, and [the restore runbook](runbooks/backup-restore.md)
 covers bringing one back.
+
+## How far back
+
+A rollback needs the release's directory and its images. `keep_releases` (default 5) rollback targets keep their
+directory; root also keeps the images of the last `keep_releases` + 1 releases that ran in each environment. The
+daily image collection removes the rest once they are older than `image_gc_grace_days` ([image-gc.md](image-gc.md)).
+To go further back, deploy that commit again from Git: it builds and pushes the image anew.
 
 ## Volumes
 

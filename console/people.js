@@ -110,7 +110,7 @@ function accountPanel() {
       k.last_used ? [" · last used ", timeTag(isoOf(k.last_used))] : " · not used yet", k.synced ? " · synced across your devices" : "")),
     h("button", { class: "btn ghost", "aria-label": `Remove the passkey ${k.name}`, onclick: () => confirmPlain(`Remove “${k.name}”?`,
       "That device can no longer sign in to this account. Your other ways in keep working.", "Remove",
-      () => teamCall("/api/account/passkey/remove", { id: k.id }, () => toast("ok", "Passkey removed", k.name))) }, "Remove")));
+      () => teamCall("/api/account/passkey/remove", { id: k.id }, (r) => toast("ok", "Passkey removed", k.name + endedNote(r.sessions_ended)))) }, "Remove")));
   return h("section", { class: "panel account", "aria-label": "Your account" },
     h("div", { class: "row panel-head" }, h("b", null, "Your account"), h("span", { class: "muted" }, u.email || "the owner account"),
       h("span", { class: "grow" }), h("span", { class: "pill accent" }, ROLE_NAME[u.role])),
@@ -119,8 +119,14 @@ function accountPanel() {
       keys.length ? h("ul", { class: "pk-list" }, keys) : h("p", { class: "muted" }, "No passkey yet. A passkey is quicker than a password and cannot be phished."),
       h("div", { class: "actions start" },
         passkeysWork() ? h("button", { class: "btn", onclick: addPasskey }, icon("plus"), "Add a passkey") : null,
-        u.ways.includes("password") ? h("button", { class: "btn ghost", onclick: changePassword }, "Change password") : null)));
+        u.ways.includes("password") ? h("button", { class: "btn ghost", onclick: changePassword }, "Change password") : null,
+        h("button", { class: "btn ghost", onclick: () => confirmPlain("Sign out your other sessions?",
+          "Every other browser signed in to this account must sign in again. This one stays signed in.", "Sign out others",
+          () => teamCall("/api/account/sessions/end-others", {}, (r) => toast("ok", "Other sessions ended", plural(r.ended, "session")))) },
+          "Sign out other sessions"))));
 }
+// removing a passkey or changing the password ends the account's other sessions (R11-38)
+const endedNote = (n) => n ? ` · ${plural(n, "other session")} ended` : "";
 async function addPasskey() {
   try {
     const beg = await api("/api/account/passkey/begin", { method: "POST", body: "{}" });
@@ -134,7 +140,8 @@ function changePassword() {
   const ok = h("button", { class: "btn primary", type: "submit" }, "Change password");
   const close = overlay(h("form", { class: "modal", role: "dialog", "aria-label": "Change password", onsubmit: async (e) => {
     e.preventDefault(); ok.disabled = true;
-    if (await teamCall("/api/account/password", { current: cur.value, password: next.value })) { close(); toast("ok", "Password changed", "Your authenticator code stays the same."); }
+    const r = await teamCall("/api/account/password", { current: cur.value, password: next.value });
+    if (r) { close(); toast("ok", "Password changed", "Your authenticator code stays the same." + endedNote(r.sessions_ended)); }
     else ok.disabled = false;
   } }, h("h3", null, "Change password"),
     h("div", { class: "field" }, h("label", null, "Current password"), cur),

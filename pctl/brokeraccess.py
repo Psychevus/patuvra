@@ -13,8 +13,9 @@ say so. They do, through POSIX ACLs on the trees it shares with root:
   it writes in these trees (owner bits copied to the group), and the directories pctl chmods there get 0770, not
   0700 (a 0700 there would shut the broker out again: `check` finds those).
 * the files it only reads (platform.toml, the signers, the integration store's identity, the web sign-in's settings,
-  the build records and logs, the state repository root applies and a standalone server's own one it clones from)
-  get a named-group read entry, and /etc/paas, root's git home and /srv/git a traverse-only one.
+  the build records and logs, the state repository root applies and a standalone server's own one it clones from,
+  root's minutely samples) get a named-group read entry, and /etc/paas, root's git home and /srv/git a traverse-only
+  one.
 
 The ACLs are stored as the kernel's extended attributes (system.posix_acl_access, system.posix_acl_default),
 written here with os.setxattr: no acl package is needed. ext4, xfs, btrfs and the tmpfs of /run (Ubuntu's and
@@ -146,7 +147,9 @@ def plan(ctx) -> list[tuple[Path, str, bool]]:
            (state / "caddy" / "live", "r", True), (state / "www", "r", True),
            (build, "x", False), (build / "records", "r", True), (build / "logs", "r", True),
            (build / "queue", "r", True), (EDGE_LOGS, "r", True)]
-    return out + repo_plan(ctx) + list(etc_plan(Path(getattr(ctx, "etc_dir", None) or ETC)))
+    md = getattr(ctx, "metrics_dir", None)          # root's samples (R11-23): Bridge's charts read them
+    return out + ([(Path(os.path.abspath(md)), "r", True)] if md else []) + repo_plan(ctx) \
+        + list(etc_plan(Path(getattr(ctx, "etc_dir", None) or ETC)))
 
 
 # a standalone server's own state repository (= standalone.STATE_REPO, `pctl setup`): root's, 0700, below /srv/git
@@ -182,6 +185,43 @@ def shared_trees(ctx) -> set[Path]:
 def readable_trees(ctx) -> set[Path]:
     """The trees whose new files safefs makes readable to the broker."""
     return {p for p, how, below in plan(ctx) if how == "r" and below}
+
+
+def uid() -> int | None:
+    """The broker's own user id, or None where it does not exist."""
+    import pwd
+    try:
+        return pwd.getpwnam(USER).pw_uid
+    except KeyError:
+        return None
+
+
+def changeable_by_broker(path, g: int | None = None, u: int | None = None) -> Path | None:
+    """The first directory on the way to `path` (itself included, links resolved) whose entries the broker's own user
+    can change: it owns it, its owning group or its named-group entry has write, or anyone may write it without the
+    sticky bit. Whoever holds the broker can then rename or remove whatever is below it (a local backup repository
+    there, B-BACKUP). None when no directory on the way lets it."""
+    g = gid() if g is None else g
+    u = uid() if u is None else u
+    p = Path(os.path.realpath(path))
+    for d in [p, *p.parents]:
+        try:
+            st = os.stat(d)
+        except OSError:
+            continue                                   # not made yet: whoever may change its parent decides
+        if not stat.S_ISDIR(st.st_mode):
+            continue
+        if u is not None and st.st_uid == u:
+            return d
+        if st.st_mode & stat.S_IWOTH and not st.st_mode & stat.S_ISVTX:
+            return d
+        if g is not None:
+            if st.st_gid == g and st.st_mode & stat.S_IWGRP:
+                return d
+            with contextlib.suppress(OSError, ValueError):
+                if (group_perm(str(d), g) or 0) & 2:
+                    return d
+    return None
 
 
 def excluded(ctx) -> dict[Path, str]:
@@ -355,6 +395,8 @@ def apply(ctx, g: int | None = None) -> dict:
                     unsupported.append(str(root))
                     break
                 raise
+    for sock in (*SOCKETS, GUARD_SOCKET):
+        changed += open_socket_dir(sock)
     return {"applied": True, "changed": changed, "unsupported": sorted(set(unsupported)), "left_alone": deep[:20]}
 
 
@@ -363,7 +405,8 @@ def check(ctx, g: int | None = None, limit: int = 50) -> list[dict]:
     g = gid() if g is None else g
     if g is None:
         return []
-    out = []
+    out = [{"path": str(sock), "needs": "connect", "why": why} for sock in SOCKETS
+           for why in [connect_problem(sock, g)] if why]
     excl = frozenset(excluded(ctx))
     trees = _roots(ctx)
     entries = plan(ctx)
@@ -385,6 +428,65 @@ def check(ctx, g: int | None = None, limit: int = 50) -> list[dict]:
                 if len(out) >= limit:
                     return out
     return out
+
+
+# The sockets the broker opens by their path (its unit binds the Docker guard's onto /run/docker.sock, so it never walks
+# /run/paas-guard): every directory on the way must let its group through, and the socket must be its group's to write.
+# systemd makes the directory once per boot with the socket unit's DirectoryMode and leaves one that is there alone, so
+# an upgrade from 0.22 (DirectoryMode=0700, the broker was root) kept /run/paas-hostctl 0700 until the next boot: every
+# systemctl, systemd-run and log read of Bridge failed with "permission denied" (R11-47).
+SOCKETS = (Path("/run/paas-hostctl/ctl.sock"),)
+# the Docker guard's directory was kept 0700 from 0.22 in the same way (seen on the live server); the broker reaches that
+# socket through its unit's bind, so it is only given its unit's mode again, not checked
+GUARD_SOCKET = Path("/run/paas-guard/docker.sock")
+
+
+def _may(path: Path, g: int, need: int) -> tuple[bool, os.stat_result]:
+    st = os.stat(path, follow_symlinks=False)
+    try:
+        got = group_perm(str(path), g)
+    except OSError:
+        got = None
+    if got is None:
+        got = (st.st_mode >> 3) & 7 if st.st_gid == g else st.st_mode & 7
+    return got & need == need, st
+
+
+def connect_problem(sock: Path, g: int) -> str | None:
+    """Why the broker's group cannot connect to `sock` by its path; None when it can, or when nothing is there yet
+    (a socket unit not started: nothing to judge)."""
+    if not os.path.lexists(sock):
+        return None
+    for path, need, what in [*((d, 1, "pass through") for d in reversed(sock.parents)), (sock, 2, "connect to")]:
+        try:
+            ok, st = _may(path, g, need)
+        except OSError as e:
+            return f"{path}: {e.strerror}"
+        if stat.S_ISLNK(st.st_mode):
+            return f"{path} is a symbolic link"
+        if not ok:
+            return (f"{path} is {stat.S_IMODE(st.st_mode):04o} (uid {st.st_uid}, gid {st.st_gid}): "
+                    f"the broker's group may not {what} it")
+    return None
+
+
+def open_socket_dir(sock: Path) -> int:
+    """Root: give the directory of `sock` the socket unit's DirectoryMode (0711) when it is root's and shut to the
+    others (an upgrade from 0.22); never through a link, never anyone else's directory. 1 when it changed."""
+    if os.geteuid() != 0:
+        return 0
+    try:
+        fd = os.open(sock.parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return 0
+    try:
+        st = os.fstat(fd)
+        if st.st_uid != 0 or st.st_mode & 0o001:
+            return 0
+        os.fchmod(fd, 0o711)
+        return 1
+    finally:
+        os.close(fd)
 
 
 RECORD = "broker-access.json"     # in the state tree: what root's last check found, for the doctor in Bridge
@@ -424,8 +526,16 @@ def findings(ctx, now: float) -> list[dict]:
                  "action": "sudo host/bootstrap.sh (it makes the user), then " + fix}]
     probs = [p for p in rec.get("problems") or [] if isinstance(p, dict)]
     leaks = [p for p in probs if p.get("needs") == "none"]
-    lacks = [p for p in probs if p.get("needs") != "none"]
+    conns = [p for p in probs if p.get("needs") == "connect"]
+    lacks = [p for p in probs if p.get("needs") not in ("none", "connect")]
     out = []
+    if conns:
+        out.append({"severity": "high", "title": "Bridge cannot reach host control",
+                    "observations": [str(p.get("why"))[:200] for p in conns[:2]] +
+                                    ["every systemctl, systemd-run and log read of Bridge's fails: its doctor, "
+                                     "readiness and drift (the remote MCP answers \"internal error\"), the apps' "
+                                     "logs, and what root's units do for it (a rollback, a backup run, a reconcile)"],
+                    "action": fix + " (it opens the directory, 0711, as systemd makes it at boot)"})
     if leaks:
         out.append({"severity": "high", "title": "The console broker can reach files kept from it",
                     "observations": [f"{len(leaks)} path(s) with an entry for {USER} where none belongs: "

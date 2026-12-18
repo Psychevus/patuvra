@@ -11,6 +11,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import relfix  # noqa: E402
 spec_ = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec_)
 spec_.loader.exec_module(pctl)
@@ -82,6 +84,7 @@ class Ctx:
 
 class Life(unittest.TestCase):
     def setUp(self):
+        relfix.trust(self, pctl)
         self.tmp = tempfile.TemporaryDirectory()
         self.ctx = Ctx(Path(self.tmp.name))
         self.t = 1_800_000_000.0
@@ -103,9 +106,11 @@ class Life(unittest.TestCase):
             teardown=lambda ctx, app, env, rid, project=None: self.calls.append(("teardown", rid)),
             stop_release=lambda ctx, app, env, rid: self.calls.append(("stop", rid)),
             load_release=lambda ctx, app, env, rid: self.spec(rid),
+            stored_spec=lambda ctx, app, env, rid: pctl.read_json(ctx.release_dir(app, env, rid) / "spec.json"),
             prune_releases=lambda ctx, app, env: None,
             routes_table=lambda ctx: {"shop/prod": {"hosts": [HOST]}},
-            signals_store=lambda ctx, minutes: intel.fold_requests({"m": {}}, self.reqs))
+            signals_store=lambda ctx, minutes: intel.fold_requests({"m": {}}, self.reqs),
+            RollbackHeld=pctl.RollbackHeld)
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -285,17 +290,67 @@ class Life(unittest.TestCase):
         hist = self.ctx.history("shop", "prod")
         self.assertEqual((hist[-1]["result"], hist[-1]["data"]), ("active", db))
 
-    def test_a_retreat_says_when_the_canary_changed_the_database(self):
+    def changed_database(self):
         then = {"db": {"service": "pg", "database": "shop_prod", "schema": "s1", "sections": {"columns": [1, "a"]},
                        "ledgers": {}}}
         pctl.record(self.ctx, self.spec(OLD), "active", source="git", data=then)
         self.with_database({"db": {**then["db"], "schema": "s2", "sections": {"columns": [2, "b"]}}})
         self.start()
-        out = canary.abort(self.p, self.ctx, "shop", "prod", "regression", by="watchdog")
+        self.calls.clear()
+
+    def test_the_watchdog_holds_a_canary_whose_release_changed_the_database(self):
+        """P0 canary review: 0.23 routed every request back to the previous release and removed the canary, then
+        compared the database. With a migrated schema the older code served a schema it never ran on and the newer
+        code was gone. The database is compared first; the watchdog does not retreat onto a changed schema (the
+        rule rollbacks already had), it holds the canary as it is."""
+        self.changed_database()
+        with self.assertRaises(pctl.RollbackHeld) as cm:
+            canary.abort(self.p, self.ctx, "shop", "prod", "regression", by="watchdog")
+        self.assertEqual(cm.exception.check["state"], "changed")
+        self.assertEqual(self.calls, [])                                  # no route changed, nothing removed
+        st = self.state()
+        self.assertEqual((st["weight"], st["held"]["state"]), (10, "changed"))
+        self.assertFalse((self.ctx.env_dir("shop", "prod") / "failed" / NEW).exists())
+        self.assertEqual([k for k, _ in self.ctx.events].count("deploy.canary_held"), 1)
+        self.healthy = False                                              # a held canary is not judged again
+        self.assertIsNone(canary.judge(self.p, self.ctx, "shop", "prod", self.state()))
+        self.assertEqual(self.calls, [])
+
+    def test_the_watchdog_tick_reports_a_hold(self):
+        self.changed_database()
+        self.healthy = False
+        out = canary.tick(self.p, self.ctx)
+        self.assertIn("HELD", out[0])
+        self.assertTrue(self.state()["held"])
+
+    def test_a_person_may_retreat_onto_a_changed_schema_explicitly(self):
+        self.changed_database()
+        with self.assertRaises(pctl.RollbackHeld):                         # by hand too, without the flag
+            canary.abort(self.p, self.ctx, "shop", "prod", "stopped", by="owner", automatic=False)
+        out = canary.abort(self.p, self.ctx, "shop", "prod", "stopped", by="owner", automatic=False,
+                           schema_changed_ok=True)
         self.assertEqual(out["database"]["state"], "changed")
+        self.assertEqual([c[0] for c in self.calls], ["routes", "teardown"])
         ev = dict(self.ctx.events)["deploy.schema_changed"]
-        self.assertEqual((ev["during"], ev["serving"]), ("canary", OLD))
+        self.assertEqual((ev["during"], ev["serving"], ev["accepted"]), ("canary", OLD, True))
         self.assertIn("schema_changed", self.ctx.history("shop", "prod")[-1])
+
+    def test_a_newer_release_replaces_a_canary_on_a_changed_schema(self):
+        """Superseded (reconcile deploys a fix): a step forward, so not held; still compared first and reported."""
+        self.changed_database()
+        out = canary.abort(self.p, self.ctx, "shop", "prod", "superseded", by="reconcile", mark_failed=False,
+                           superseded=True)
+        self.assertEqual(out["database"]["state"], "changed")
+        self.assertEqual(dict(self.ctx.events)["deploy.schema_changed"]["superseded"], True)
+
+    def test_the_failed_mark_is_written_before_the_routes_change(self):
+        self.start()
+        order = []
+        real = self.p.apply_routes
+        self.p.apply_routes = lambda ctx, routes: (order.append(
+            (self.ctx.env_dir("shop", "prod") / "failed" / NEW).exists()), real(ctx, routes))
+        canary.abort(self.p, self.ctx, "shop", "prod", "regression", by="watchdog")
+        self.assertEqual(order, [True])
 
     def test_status(self):
         self.start()

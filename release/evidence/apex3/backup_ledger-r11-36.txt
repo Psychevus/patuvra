@@ -1,0 +1,51 @@
+R11-36: root's doctor judged the backups from files the console broker writes
+Measured 2026-12-16 in the sandbox with each tree's own pctl and intel modules (no restic, no Docker: the record and
+the doctor only). Root wrote a recovery kit, then a successful backup whose time is set to 50 hours ago; the owner
+rotated the restic password afterwards (no new kit). Then, as a broker taken over could: backup/status.json in the
+state tree gets a kit record with the current key digests (root's backup/facts.json, which the broker reads, shows
+them) and a fresh run, and events.jsonl gets a backup.succeeded event.
+"before" = tree 89b0d55; "fixed" = this tree (root's record in the ledger directory, the age from it and from the
+newest snapshot restic lists).
+
+before: {"keys_escrowed": true, "keys_changed_since_kit": false, "backup_age_h": 0.0, "findings": {}}
+fixed:  {"keys_escrowed": false, "keys_changed_since_kit": true, "backup_age_h": 50.0, "findings": {"Last backup is 50 h old": "high", "Restore keys changed since the last recovery kit": "high"}}
+
+The probe, as run (python3 -I probe.py TREE):
+    """R11-36 probe: what root's doctor concludes when the broker's writable files say backups are fine.
+    Run: python3 -I probe.py TREE. Keys rotated after the last kit; the last real backup 50 h ago; the broker plants a kit
+    record with the current digests (facts.json shows them) and a backup.succeeded event."""
+    import importlib.util, json, os, sys, tempfile, time
+    from pathlib import Path
+    from unittest import mock
+    tree = Path(sys.argv[1]); sys.path.insert(0, str(tree / "pctl"))
+    spec = importlib.util.spec_from_file_location("pctl", tree / "pctl" / "pctl.py"); pctl = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(pctl)
+    import intel
+    os.environ.pop("PAAS_SANDBOXED", None)
+    t = Path(tempfile.mkdtemp()); (t / "state").mkdir(); (t / "keys").mkdir()
+    for n in ("restic.pass", "host.agekey"): (t / "keys" / n).write_text("old " + n)
+    (t / "backup.env").write_text("RESTIC_REPOSITORY=s3:https://example.r2.cloudflarestorage.com/b\n")
+    (t / "platform.toml").write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\nrepo_dir = "{t}/repo"\n'
+        f'memory_budget = "1g"\ndomain = "poc.test"\nbackup_env = "{t}/backup.env"\nage_identity = "{t}/keys/host.agekey"\n'
+        f'ledger_dir = "{t}/ledger"\n')
+    ctx = pctl.Ctx(t / "platform.toml")
+    with mock.patch.object(pctl, "record_backup_facts", lambda c: {}), mock.patch.object(pctl, "run", side_effect=OSError("x")):
+        pctl.backup_note(ctx, "kit", digests=pctl.recovery_key_digests(ctx), encrypted_to="passphrase")   # root, before rotation
+        pctl.backup_note(ctx, "run", ok=True, snapshot="real")
+        for f in [t / "ledger" / "backup-status.json", t / "state" / "backup" / "status.json"]:       # the real run: 50 h ago
+            if f.exists():
+                d = json.loads(f.read_text()); d["run"]["ts"] = pctl.iso(time.time() - 50 * 3600); f.write_text(json.dumps(d))
+        (t / "keys" / "restic.pass").write_text("rotated")
+        # the broker: a kit record with the current digests, a fresh run, a success event (all in the state tree)
+        sf = t / "state" / "backup" / "status.json"; d = json.loads(sf.read_text())
+        d["kit"] = {"ts": pctl.iso(), "digests": pctl.recovery_key_digests(ctx)}; d["run"] = {"ts": pctl.iso(), "ok": True}
+        sf.write_text(json.dumps(d))
+        ctx.event("backup.succeeded", snapshot="planted")
+        bk = pctl.backup_status(ctx)
+        events = pctl.read_events(ctx)
+        age = pctl.backup_age_h(ctx, events) if hasattr(pctl, "backup_age_h") else pctl.last_backup_age_h(events)
+    st = {"proxy": True, "apps": []}
+    found = {f["title"]: f["severity"] for f in intel.doctor(st, {"findings": []}, {"issues": []}, {}, {}, [], age, None, None, bk)}
+    print(json.dumps({"keys_escrowed": bk["keys_escrowed"], "keys_changed_since_kit": bk["keys_changed_since_kit"],
+                      "backup_age_h": round(age, 1) if age is not None else None,
+                      "findings": {k: v for k, v in found.items() if "kit" in k or "backup" in k.lower() or "keys" in k}}))

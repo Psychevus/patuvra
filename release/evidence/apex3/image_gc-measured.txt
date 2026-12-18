@@ -1,0 +1,372 @@
+B-GC: what was measured before the collector was written (2026-12-16, cloud sandbox; Docker 29.9.3 with userns-remap,
+docker.io/library/registry:3@sha256:82f6ff4a7f98..., the pin standalone.REGISTRY_IMAGE names; each probe imports pctl/
+from a worktree of c4a9921 and starts its own registry on another port and name, so the installed one is not touched).
+
+1. measure_before.py: a registry started with the arguments standalone._start_registry uses keeps every image pushed.
+   100 pushes of a 256 KiB image: 5.27 MB after 20, 26.36 MB after 100 (linear). Nothing in pctl/ or host/ deletes a
+   manifest or runs the registry's collector (the only grep hit, pctl/intel.py, is the hint text "garbage-collected").
+   registry:3's own config enables deletes: DELETE of the oldest manifest answers 202, and `registry garbage-collect`
+   (rc 0) then frees its blobs (26.36 -> 26.10 MB). So a collector needs no change to the registry's configuration.
+
+   output:
+   {
+    "tree": "c4a9921",
+    "registry_image": "docker.io/library/registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c",
+    "start_registry_env": [
+     "if pctl.run([\"docker\", \"inspect\", REGISTRY_NAME], check=False).returncode == 0:",
+     "pctl.run([\"docker\", \"start\", REGISTRY_NAME])",
+     "pctl.run([\"docker\", \"run\", \"-d\", \"--name\", REGISTRY_NAME, \"--restart\", \"unless-stopped\", \"-p\", f\"{REGISTRY}:5000\",",
+     "\"--label\", \"paas.platform=true\", \"--log-driver\", \"journald\", \"-v\", f\"{REGISTRY_NAME}:/var/lib/registry\", REGISTRY_IMAGE])"
+    ],
+    "delete_oldest": {
+     "http": 202,
+     "body": ""
+    },
+    "garbage_collect": {
+     "rc": 0,
+     "eligible_lines": 6
+    },
+    "after_gc_bytes": 26096214,
+    "series": [
+     {
+      "pushed": 20,
+      "bytes": 5272092
+     },
+     {
+      "pushed": 40,
+      "bytes": 10544037
+     },
+     {
+      "pushed": 60,
+      "bytes": 15815959
+     },
+     {
+      "pushed": 80,
+      "bytes": 21087885
+     },
+     {
+      "pushed": 100,
+      "bytes": 26359809
+     }
+    ],
+    "code_that_collects": [
+     "pctl/intel.py"
+    ]
+   }
+
+2. cache_probe.py: after `registry garbage-collect` in a RUNNING registry, the registry still answers 200 to HEAD and
+   GET for the blobs it just swept (its in-memory blob descriptor cache). A second push that asks has() for each blob
+   (as intake's begin() does) sends none of them, the manifest PUT is accepted (201), and after a restart those
+   blobs are 404: a manifest the registry accepted can no longer be pulled. So the collector restarts the registry
+   after its collector runs, and holds every push out until it has (the registry lock pushes share).
+
+   output:
+   {
+    "delete": 202,
+    "gc_rc": 0,
+    "after_gc_head": {
+     "sha256:88ce81d2e3bf": 200,
+     "sha256:6238962ab3ef": 200
+    },
+    "after_gc_get": {
+     "sha256:88ce81d2e3bf": 200,
+     "sha256:6238962ab3ef": 200
+    },
+    "push_again_missing": 0,
+    "push_again_manifest": 201,
+    "pull_layers_after": {
+     "sha256:88ce81d2e3bf": 200,
+     "sha256:6238962ab3ef": 200
+    },
+    "after_restart_head": {
+     "sha256:88ce81d2e3bf": 404,
+     "sha256:6238962ab3ef": 404
+    }
+   }
+
+3. empty_dirs_probe.py: `registry garbage-collect` leaves the directories of what it removed. 20 pushes, 19 manifests
+   deleted, collector run: 107 of the 135 directories left are empty (19 revisions, 38 layer links, 49 blob
+   directories, 1 other), 428 of the 584 KiB on disk. They are never reused (each is named by a digest), so they grow
+   with every deploy. imagegc.tidy removes empty revision, layer-link and blob directories (and dangling layer links)
+   after the collector, inside the registry container with its own BusyBox find/rmdir.
+
+   output:
+   {
+    "after_20_pushes": {
+     "empty_dirs": 1,
+     "dirs": 287,
+     "kib": 1876
+    },
+    "deletes": [
+     202,
+     202,
+     202,
+     202,
+     202,
+     202,
+     202,
+     202,
+     202,
+     202,
+     202,
+     202,
+     202,
+     202,
+     202,
+     202,
+     202,
+     202,
+     202
+    ],
+    "gc_rc": 0,
+    "after_gc": {
+     "empty_dirs": 107,
+     "dirs": 135,
+     "kib": 584
+    },
+    "empty_by_kind": {
+     "layer links": 38,
+     "revisions": 19,
+     "other": 1,
+     "blobs": 49
+    },
+    "dangling_layer_links": 0
+   }
+
+4. untagged_probe.py: an image pulled by digest only (the way a release's compose file names an image) has no
+   RepoTags. Docker 29.9.3 leaves it out of `docker image ls -q` and lists it under `docker image ls -a -q` and under
+   `--filter dangling=true`. So a plain `docker image prune` would remove images running releases were pulled from
+   (it does not stop a container, but a recreate then pulls again), and a collector that reads `docker image ls`
+   without -a sees none of them. imagegc reads `docker image ls -a` and removes an image only when no container uses
+   it, it has no tag, every RepoDigest is the loopback registry's, and no kept reference names it.
+
+   output:
+   {
+    "docker": "29.9.3",
+    "pull": 0,
+    "inspect": {
+     "RepoTags": [],
+     "RepoDigests": [
+      "127.0.0.1:5097/probe@sha256:ded2c129717d8c9e3f9b797248ce3e15ecaee49546a629d31487c73ba9f45c31"
+     ]
+    },
+    "in_image_ls_q": false,
+    "in_image_ls_a_q": true,
+    "in_dangling_filter": true
+   }
+
+Probe sources (helpers imgmake.py first):
+
+---- imgmake.py
+"""Small OCI images for registry tests: a shared base layer plus one unique layer of SIZE random bytes."""
+import gzip, hashlib, io, json, os, tarfile, tempfile
+from pathlib import Path
+
+def _tar_gz(name: str, data: bytes) -> bytes:
+    raw = io.BytesIO()
+    with tarfile.open(fileobj=raw, mode="w") as t:
+        ti = tarfile.TarInfo(name); ti.size = len(data); ti.mtime = 0
+        t.addfile(ti, io.BytesIO(data))
+    return gzip.compress(raw.getvalue(), mtime=0), hashlib.sha256(raw.getvalue()).hexdigest()
+
+def make(work: Path, label: str, size: int, base: bytes = b"base" * 4096):
+    """-> (manifest bytes, media type, {digest: path})"""
+    blobs = {}
+    def put(b: bytes) -> str:
+        d = "sha256:" + hashlib.sha256(b).hexdigest()
+        p = work / d[7:]
+        if not p.exists():
+            p.write_bytes(b)
+        blobs[d] = p
+        return d
+    l0, diff0 = _tar_gz("base", base)
+    l1, diff1 = _tar_gz(f"app-{label}", os.urandom(size))
+    cfg = json.dumps({"architecture": "amd64", "os": "linux", "config": {"Labels": {"t": label}},
+                      "rootfs": {"type": "layers", "diff_ids": [f"sha256:{diff0}", f"sha256:{diff1}"]}}).encode()
+    m = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+         "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": put(cfg), "size": len(cfg)},
+         "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": put(l0), "size": len(l0)},
+                    {"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": put(l1), "size": len(l1)}]}
+    body = json.dumps(m).encode()
+    return body, m["mediaType"], blobs
+
+def push(reg, repo: str, tag: str, body: bytes, media: str, blobs: dict) -> str:
+    for d, p in blobs.items():
+        if not reg.has(repo, d):
+            reg.push_blob(repo, d, p)
+    return reg.put_manifest(repo, tag, body, media)
+
+---- measure_before.py
+"""B-GC hypothesis on the unfixed tree: a registry started as `pctl setup` starts it keeps every image pushed.
+Usage: python3 measure_before.py TREE  (TREE = a checkout; its pctl/ is imported)"""
+import json, subprocess, sys, tempfile, time
+from pathlib import Path
+tree = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(tree / "pctl")); sys.path.insert(0, str(Path(__file__).parent))
+import intake, standalone, imgmake
+
+NAME, VOL, PORT = "gc-measure-reg", "gc-measure-reg", 5099
+def sh(*a, check=True): return subprocess.run(a, capture_output=True, text=True, check=check)
+sh("docker", "rm", "-f", NAME, check=False); sh("docker", "volume", "rm", "-f", VOL, check=False)
+# the same arguments as standalone._start_registry, on another port and name
+argv = ["docker", "run", "-d", "--name", NAME, "--restart", "unless-stopped", "-p", f"127.0.0.1:{PORT}:5000",
+        "--label", "paas.platform=true", "-v", f"{VOL}:/var/lib/registry", standalone.REGISTRY_IMAGE]
+sh(*argv)
+src = (tree / "pctl" / "standalone.py").read_text()
+start = src[src.index("def _start_registry"):][:900]
+out = {"tree": sh("git", "-C", str(tree), "rev-parse", "--short=7", "HEAD").stdout.strip(),
+       "registry_image": standalone.REGISTRY_IMAGE, "start_registry_env": [l.strip() for l in start.splitlines() if "-e" in l.split() or "REGISTRY_" in l]}
+reg = intake.Registry(f"127.0.0.1:{PORT}")
+for _ in range(50):
+    try:
+        if reg._req("GET", "/v2/")[0] == 200: break
+    except OSError: pass
+    time.sleep(0.2)
+mp = json.loads(sh("docker", "volume", "inspect", VOL).stdout)[0]["Mountpoint"]
+def du(): return int(sh("du", "-sb", mp).stdout.split()[0])
+series, digests = [], []
+with tempfile.TemporaryDirectory() as w:
+    for i in range(1, 101):
+        body, media, blobs = imgmake.make(Path(w), str(i), 256 * 1024)
+        digests.append(imgmake.push(reg, "web", f"ci-{i:04d}", body, media, blobs))
+        for p in blobs.values():
+            if "base" not in p.name: pass
+        if i % 20 == 0:
+            series.append({"pushed": i, "bytes": du()})
+code, _, body = reg._req("DELETE", f"/v2/web/manifests/{digests[0]}")
+out["delete_oldest"] = {"http": code, "body": body[:160].decode(errors="replace")}
+gc = sh("docker", "exec", NAME, "registry", "garbage-collect", "/etc/distribution/config.yml", check=False)
+out["garbage_collect"] = {"rc": gc.returncode, "eligible_lines": sum("eligible for deletion" in l for l in (gc.stdout + gc.stderr).splitlines())}
+out["after_gc_bytes"] = du()
+out["series"] = series
+greps = {}
+for pat in ("garbage-collect", "/manifests/\" , \"DELETE", "image prune", "REGISTRY_STORAGE_DELETE"):
+    pass
+r = sh("grep", "-rlE", r"garbage-collect|DELETE.*manifests|image\", \"prune|image prune|STORAGE_DELETE", str(tree / "pctl"), str(tree / "host"), check=False)
+out["code_that_collects"] = [x.replace(str(tree) + "/", "") for x in r.stdout.split()]
+sh("docker", "rm", "-f", NAME, check=False); sh("docker", "volume", "rm", "-f", VOL, check=False)
+print(json.dumps(out, indent=1))
+
+---- cache_probe.py
+"""After `registry garbage-collect` in a running registry:3, does the registry still answer for swept blobs?"""
+import json, subprocess, sys, tempfile, time
+from pathlib import Path
+tree = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(tree / "pctl")); sys.path.insert(0, str(Path(__file__).parent))
+import intake, standalone, imgmake
+NAME, VOL, PORT = "gc-cache-reg", "gc-cache-reg", 5098
+def sh(*a, check=True): return subprocess.run(a, capture_output=True, text=True, check=check)
+sh("docker", "rm", "-f", NAME, check=False); sh("docker", "volume", "rm", "-f", VOL, check=False)
+sh("docker", "run", "-d", "--name", NAME, "-p", f"127.0.0.1:{PORT}:5000", "-v", f"{VOL}:/var/lib/registry", standalone.REGISTRY_IMAGE)
+reg = intake.Registry(f"127.0.0.1:{PORT}")
+for _ in range(50):
+    try:
+        if reg._req("GET", "/v2/")[0] == 200: break
+    except OSError: pass
+    time.sleep(0.2)
+out = {}
+with tempfile.TemporaryDirectory() as w:
+    body, media, blobs = imgmake.make(Path(w), "a", 64 * 1024)
+    d = imgmake.push(reg, "web", "ci-a", body, media, blobs)
+    uniq = [b for b in blobs if b != json.loads(body)["layers"][0]["digest"]]
+    for b in uniq: reg.has("web", b)            # warm the cache the way intake's begin() does
+    out["delete"] = reg._req("DELETE", f"/v2/web/manifests/{d}")[0]
+    gc = sh("docker", "exec", NAME, "registry", "garbage-collect", "/etc/distribution/config.yml", check=False)
+    out["gc_rc"] = gc.returncode
+    out["after_gc_head"] = {b[:19]: reg._req("HEAD", f"/v2/web/blobs/{b}")[0] for b in uniq}
+    out["after_gc_get"] = {b[:19]: reg._req("GET", f"/v2/web/blobs/{b}")[0] for b in uniq}
+    # a second push of the same image, the way intake does it: only blobs has() says are missing
+    missing = [b for b in blobs if not reg.has("web", b)]
+    out["push_again_missing"] = len(missing)
+    for b in missing: reg.push_blob("web", b, blobs[b])
+    code, h, resp = reg._req("PUT", "/v2/web/manifests/ci-a2", body, {"Content-Type": media}, length=len(body))
+    out["push_again_manifest"] = code
+    out["pull_layers_after"] = {b[:19]: reg._req("GET", f"/v2/web/blobs/{b}")[0] for b in uniq}
+    sh("docker", "restart", NAME)
+    for _ in range(50):
+        try:
+            if reg._req("GET", "/v2/")[0] == 200: break
+        except OSError: pass
+        time.sleep(0.2)
+    out["after_restart_head"] = {b[:19]: reg._req("HEAD", f"/v2/web/blobs/{b}")[0] for b in uniq}
+sh("docker", "rm", "-f", NAME, check=False); sh("docker", "volume", "rm", "-f", VOL, check=False)
+print(json.dumps(out, indent=1))
+
+---- empty_dirs_probe.py
+"""What `registry garbage-collect` leaves behind after manifests are deleted: empty directories.
+Usage: python3 empty_dirs_probe.py TREE"""
+import json, subprocess, sys, tempfile, time
+from pathlib import Path
+tree = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(tree / "pctl")); sys.path.insert(0, str(Path(__file__).parent))
+import intake, standalone, imgmake
+NAME, VOL, PORT = "gc-empty-reg", "gc-empty-reg", 5096
+def sh(*a, check=True): return subprocess.run(a, capture_output=True, text=True, check=check)
+sh("docker", "rm", "-f", NAME, check=False); sh("docker", "volume", "rm", "-f", VOL, check=False)
+sh("docker", "run", "-d", "--name", NAME, "-p", f"127.0.0.1:{PORT}:5000", "-v", f"{VOL}:/var/lib/registry", standalone.REGISTRY_IMAGE)
+reg = intake.Registry(f"127.0.0.1:{PORT}")
+for _ in range(50):
+    try:
+        if reg._req("GET", "/v2/")[0] == 200: break
+    except OSError: pass
+    time.sleep(0.2)
+B = "/var/lib/registry/docker/registry/v2"
+def ex(*a): return sh("docker", "exec", NAME, *a, check=False).stdout
+def count():
+    return {"empty_dirs": len(ex("find", B, "-type", "d", "-empty").split()),
+            "dirs": len(ex("find", B, "-type", "d").split()), "kib": int(ex("du", "-sk", B).split()[0])}
+out = {}
+with tempfile.TemporaryDirectory() as w:
+    digests = []
+    for i in range(20):
+        body, media, blobs = imgmake.make(Path(w), f"e{i}", 4096)
+        digests.append(imgmake.push(reg, "web", f"ci-{i}", body, media, blobs))
+    out["after_20_pushes"] = count()
+    out["deletes"] = [reg._req("DELETE", f"/v2/web/manifests/{d}")[0] for d in digests[:19]]
+    out["gc_rc"] = sh("docker", "exec", NAME, "registry", "garbage-collect", "/etc/distribution/config.yml", check=False).returncode
+    out["after_gc"] = count()
+    empty = ex("find", B, "-type", "d", "-empty").split()
+    kinds = {}
+    for p in empty:
+        k = ("revisions" if "/_manifests/revisions/" in p else "layer links" if "/_layers/" in p
+             else "blobs" if p.startswith(B + "/blobs/") else "other")
+        kinds[k] = kinds.get(k, 0) + 1
+    out["empty_by_kind"] = kinds
+    out["dangling_layer_links"] = sum(1 for l in ex("find", B + "/repositories", "-path", "*/_layers/*/link").split()
+                                      if ex("cat", l).strip() and not ex("ls", B + "/blobs/sha256/" + ex("cat", l).strip()[7:9] + "/" + ex("cat", l).strip()[7:]))
+sh("docker", "rm", "-f", NAME, check=False); sh("docker", "volume", "rm", "-f", VOL, check=False)
+print(json.dumps(out, indent=1))
+
+---- untagged_probe.py
+"""Docker's view of an image pulled by digest only (the way a release's compose file names it): which listings show it?
+Usage: python3 untagged_probe.py TREE"""
+import json, subprocess, sys, tempfile, time
+from pathlib import Path
+tree = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(tree / "pctl")); sys.path.insert(0, str(Path(__file__).parent))
+import intake, standalone, imgmake
+NAME, VOL, PORT = "gc-untagged-reg", "gc-untagged-reg", 5097
+def sh(*a, check=True): return subprocess.run(a, capture_output=True, text=True, check=check)
+sh("docker", "rm", "-f", NAME, check=False); sh("docker", "volume", "rm", "-f", VOL, check=False)
+sh("docker", "run", "-d", "--name", NAME, "-p", f"127.0.0.1:{PORT}:5000", "-v", f"{VOL}:/var/lib/registry", standalone.REGISTRY_IMAGE)
+reg = intake.Registry(f"127.0.0.1:{PORT}")
+for _ in range(50):
+    try:
+        if reg._req("GET", "/v2/")[0] == 200: break
+    except OSError: pass
+    time.sleep(0.2)
+with tempfile.TemporaryDirectory() as w:
+    body, media, blobs = imgmake.make(Path(w), "untagged", 1024)
+    d = imgmake.push(reg, "probe", "t1", body, media, blobs)
+ref = f"127.0.0.1:{PORT}/probe@{d}"
+out = {"docker": sh("docker", "version", "--format", "{{.Server.Version}}").stdout.strip(),
+       "pull": sh("docker", "pull", ref, check=False).returncode}
+iid = sh("docker", "image", "inspect", "--format", "{{.Id}}", ref).stdout.strip()
+insp = json.loads(sh("docker", "image", "inspect", ref).stdout)[0]
+out["inspect"] = {"RepoTags": insp.get("RepoTags"), "RepoDigests": insp.get("RepoDigests")}
+out["in_image_ls_q"] = iid in sh("docker", "image", "ls", "-q", "--no-trunc").stdout.split()
+out["in_image_ls_a_q"] = iid in sh("docker", "image", "ls", "-a", "-q", "--no-trunc").stdout.split()
+out["in_dangling_filter"] = iid in sh("docker", "image", "ls", "-q", "--no-trunc", "--filter", "dangling=true").stdout.split()
+sh("docker", "image", "rm", ref, check=False)
+sh("docker", "rm", "-f", NAME, check=False); sh("docker", "volume", "rm", "-f", VOL, check=False)
+print(json.dumps(out, indent=1))

@@ -23,13 +23,14 @@ class Hygiene(unittest.TestCase):
         self.assertIn("public IPv4", kinds(b"ssh root@" + b".".join([b"5", b"6", b"7", b"8"])))
         self.assertIn("e-mail", kinds(b"maintainer: someone" + b"@" + b"mail.example-isp.de"))
         self.assertIn("personal path", kinds(b"D:" + b"\\" + b"Users" + b"\\" + b"someone"))
+        self.assertIn("personal path", kinds(b"/home/" + b"someone/.ssh"))
         self.assertIn("denied word", kinds(b"host = shop.mycompany.de", deny=["mycompany"]))
 
     def test_expected_values_are_not_findings(self):
         quiet = (b"127.0.0.1 10.0.0.1 192.168.1.1 172.30.0.1 192.0.2.10 1.1.1.1 9.9.9.9 104.16.0.0/13 224.0.0.0/3 "
                  b"you@example.com x@shop.test y@db.internal ci@poc.test 1+name@users.noreply.github.com "
                  b"https://user@github.com/Acme/shop.git AKIAIOSFODNN7EXAMPLE postgres:17.6.1.136 v1.2.3.4 "
-                 b'"version": "17.6.1.136" /home/user/patuvra')
+                 b'"version": "17.6.1.136" /home/user/patuvra /home/paas-envprobe/.ssh')     # paas-*: the platform's own test users
         self.assertEqual(hygiene.scan_blob(quiet, []), [])
         self.assertEqual(hygiene.scan_blob(b"\0binary " + b".".join([b"5", b"6", b"7", b"8"]), []), [])
 

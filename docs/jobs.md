@@ -37,14 +37,28 @@ not in `compose.yaml`) is a policy violation: the release is refused with the re
 A job runs on the release that is **live when its slot comes**: the same image digest, configuration, secrets,
 service bindings, network and limits as the service it names, with three differences. Its container has no health
 check (a job is not a server), is never restarted, and carries the label `paas.job`, so the watchdog, drift and the
-container counts leave it alone. It starts with `docker compose run --rm --no-deps` and is removed when it ends.
+container counts leave it alone. It starts with `docker compose run --no-deps` and is removed once its outcome is recorded (not with `--rm`: the
+container and its exit code must outlive a pctl that is killed).
 
 - **No shell.** `command` is handed to the container as its argument list. Nothing on the host or in the platform
   interprets it, so `;`, `&&`, `$(...)` and `>` in an argument are just characters. When you need a shell, say so
   explicitly in the image's own terms: `command = ["sh", "-c", "..."]` runs a shell *inside the container*, as the
   app's user, without any of the host's privileges.
-- **One at a time.** If a run is still going when the next slot comes, that slot is skipped and recorded as
-  `skipped`, never started twice.
+- **One at a time, each slot once.** If a run is still going when the next slot comes, that slot is skipped and
+  recorded as `skipped`, never started twice. Every run is recorded as `started` (run id, slot, container name)
+  before its container exists; if that record cannot be written, nothing runs. A slot with a `started` or
+  finished run is never started again by the platform, whoever asks (`job.duplicate_refused`); a run you start by
+  hand (`pctl jobs run`) has no slot and always runs.
+- **What a nonzero exit means.** A run that exited non-zero ran: its side effects may have happened, so it is
+  `failed` and never retried by the platform. Only a run whose command never started (Compose failed before
+  making the container, an image it could not pull; or made it and failed to start it, its state `created`) is
+  `not_started` (`retry_safe: true`) and tried again by the next ticks, at most twice in all, within an hour of its
+  slot. When Docker does not answer after a run that did not exit 0, the run stays `started` (`job.unsettled`) and
+  the next tick settles it from its container: "Docker did not answer" is never taken for "no container".
+- **A pctl that died.** If pctl is killed, or the host stops, while a job runs, the next tick settles the run from
+  its container's exit code; a container that still runs is left until it ends. With no container left the run is
+  `uncertain` (`job.uncertain`, a high finding): whether it ran, and how far, cannot be told, and the platform never
+  runs it again.
 - **Timeouts.** A run longer than `timeout` is stopped (SIGTERM, then removed) and recorded as `timeout`.
 - **Releases.** A changed schedule or command is a new release, deployed like any other (blue/green, no downtime).
   A rollback brings back the jobs of the older release with its code. When a deploy retires the release a job is
@@ -52,6 +66,10 @@ container counts leave it alone. It starts with `docker compose run --rm --no-de
   `recreate`; also by teardown and GC). That run is recorded as `interrupted` with a `why`, raises
   `job.interrupted` (not `job.failed`) and is not run again: what it had done before the stop is not known, so a
   job that must not run twice is the job's to make idempotent. 0.21.0 recorded such a run as `failed` (R9-3).
+  Teardown and GC leave a note for every job container they remove whose run is still open, running or not: the
+  runner then finds no container, and without the note took that for "never made" and recorded `not_started`, the
+  one outcome that is tried again (the first 0.24.0 release gate, `jobs_e2e` "retire" on Debian). A container
+  removed by hand (root, `docker rm -f`) while it runs leaves no note and is still taken for never made.
 - **Previews never run jobs**, just as they never receive production secrets.
 
 `paas-jobs.timer` runs `pctl jobs tick` every minute. The tick is idempotent per minute and starts each due run as
@@ -91,7 +109,9 @@ timeout = "10m"            # optional, 10s .. 1h
 - **Once per release, recorded.** Every run is written to a ledger (`state/release-steps.jsonl`, fsynced):
   started, done, failed or interrupted (timed out, out of memory, 137/143: held for a person, never recorded as a
   plain failure that a redeploy would run again). Retiring a release whose command container is still there settles
-  the ledger from that container first. A release whose command finished is never run again, not by a rollback to it, a
+  the ledger from that container first; when that outcome cannot be written (a full disk, an unreadable ledger), the
+  container is kept, never removed with the only evidence of what the command did (`teardown.evidence_kept`,
+  `release_step.evidence_kept`), and the next teardown or GC tries again (0.24). A release whose command finished is never run again, not by a rollback to it, a
   redeploy or reconcile. A release that was already active before the ledger existed counts as done. A failed one
   runs again only when you deploy it again.
 - **Witnessed where the console cannot write** (0.23, R10-2). The ledger file is in the state tree, which the console
@@ -134,18 +154,30 @@ The schedule is read in wall-clock time of `timezone`. On the night clocks go fo
 (02:30 in most of Europe) does not run that night; on the night they go back, a time that occurs twice runs twice.
 UTC (the default) has neither. Schedule critical jobs in UTC, or away from 01:00-03:00 local time.
 
+`tools/model/jobs_model.py` checks these rules on the real code: one slot launched again and again, with every
+Docker outcome (ran ok, exited 3, never made, made and never started, pctl killed before, during and after, Docker
+gone after the run, its container removed by teardown while it ran or after it exited) and settles with Docker answering or not. Its invariants: the slot's command starts at most once;
+`ok` only for a command that started and exited 0, `not_started` only for one that never started; a settle leaves
+no run without an outcome. 0.23 (68261d5) ran a slot launched twice twice; the first version of the run identity
+recorded a run whose Docker stopped answering as `not_started` and one made but never started as `ok`, and the
+frozen 0.24.0 candidate (536b9bd) one whose container teardown removed as `not_started`
+(release/evidence/apex3/jobs_model-*.txt).
+
 ## Evidence
 
 Every slot is accounted for in the job's history (`/var/lib/paas/apps/<app>/<env>/jobs/<job>.jsonl`):
 
 | Result | Meaning |
 |---|---|
-| `ok`, `failed`, `timeout` | it ran: exit code, seconds, the release, what started it (`schedule`, `catch-up`, `manual:<who>`) and the last 4 KB of its output, with secrets redacted |
+| `started` | the run's identity, written before its container exists: run id, slot, trigger, release, container |
+| `ok`, `failed`, `timeout`, `interrupted` | it ran: exit code, seconds, the release, what started it (`schedule`, `catch-up`, `retry`, `manual:<who>`) and the last 4 KB of its output, with secrets redacted; `settled` when the next tick read the exit code because pctl was gone |
+| `not_started` | no container was made, or it was made and never started; nothing ran (`retry_safe`) |
+| `uncertain` | it started, then pctl and its container were both gone: the outcome cannot be known |
 | `skipped` | the previous run was still going |
 | `missed` | the server was down (or the timer stopped) when its slots came: how many, the first and the last |
 
 The full output is in the journal with the app's other logs (`journalctl -t paas/<app>/<env>/<service>`).
-`job.failed` and `job.missed` are events and reach your notifications ([notifications.md](notifications.md)).
+`job.failed`, `job.missed`, `job.uncertain` and `job.duplicate_refused` are events and reach your notifications ([notifications.md](notifications.md)).
 
 ## Commands
 

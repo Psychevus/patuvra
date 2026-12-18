@@ -132,7 +132,7 @@ class ProposeAndApply(unittest.TestCase):
         self.origin, self.runs, self.events = origin, [], []
         saved = {k: getattr(pctl, k) for k in ("gitops_status", "build_spec", "status", "run")}
         self.addCleanup(lambda: [setattr(pctl, k, v) for k, v in saved.items()])
-        signers = [{"principal": "host@test", "private_key_on_host": str(self.key)}]
+        signers = [{"principal": "host@test", "private_key_on_host": str(self.key), "signing_key": str(self.key)}]
         pctl.gitops_status = lambda ctx: {"repo": {"kind": "local path"}, "signers": signers, "reconcile_paused": False}
         pctl.status = lambda ctx: {"host": {"memory_budget": 2 << 30, "committed_app_memory": 512 << 20}, "apps": []}
         real_run = saved["run"]

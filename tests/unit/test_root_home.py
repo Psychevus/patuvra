@@ -110,7 +110,9 @@ class TheirEnvironment(unittest.TestCase):
     def test_only_reviewed_variables_and_no_path_the_broker_writes(self):
         trees = broker_trees()
         for u, text in root_units():
-            self.assertNotRegex(text, r"(?m)^EnvironmentFile=", u.name)
+            # nothing but the unit's own list: no file, no variable passed on from the service manager's
+            # environment (B-ENV; whoever ran `systemctl set-environment` is root already, but the list is the review)
+            self.assertNotRegex(text, r"(?m)^(EnvironmentFile|PassEnvironment|ImportEnvironment)=", u.name)
             for k, v in unit_env(text).items():
                 with self.subTest(unit=u.name, var=k):
                     self.assertIn(k, self.REVIEWED)

@@ -446,6 +446,12 @@ def finding(severity: str, title: str, observations: list[str], hypotheses: list
             "hypotheses": hypotheses or [], "actions": actions or []}
 
 
+# where the backups go is backup.env's, root's file: connecting R2 in Bridge only checks a bucket, and until 0.24 both
+# backup findings said that alone would do (R11-37)
+R2_TARGET = ("write /etc/paas/backup.env for an R2 bucket with monthly repositories (docs/runbooks/backup-restore.md), "
+             "then sudo pctl backup run")
+
+
 def act(cmd: str, risk: str = "safe", why: str = "") -> dict:
     return {"command": cmd, "risk": risk, "why": why}
 
@@ -565,13 +571,19 @@ def doctor(st: dict, audit: dict, drift: dict, cap: dict, history: dict[str, lis
                                [{"text": "A trend is an extrapolation: a one-off import or log burst can look like growth",
                                  "confidence": conf}],
                                [act("pctl capacity")]))
+    exposed = ((backup or {}).get("target") or {}).get("exposed")
+    if exposed:                       # a local repository the console broker can remove (B-BACKUP)
+        out.append(finding("high", "Backups are kept where Bridge's console broker can delete them",
+                           [exposed, "whoever takes the broker over can rename or remove the repository, and with it "
+                            "every snapshot"],
+                           actions=[act("move the repository to a directory only root writes (for example "
+                                        "/var/backups/paas, 0700) and set RESTIC_REPOSITORY in /etc/paas/backup.env",
+                                        "changes-state", "owner"), act(R2_TARGET, "changes-state", "owner")]))
     if backup_age_h is None and (backup or {}).get("configured") is False:
         out.append(finding("medium", "Backups are not configured",
                            ["no backup target (backup_env, /etc/paas/backup.env by default): the nightly backup "
                             "skips itself until one is set"],
-                           actions=[act("connect Cloudflare R2 in Bridge > Integrations", "changes-state", "owner"),
-                                    act("write /etc/paas/backup.env (docs/runbooks/backup-restore.md), then "
-                                        "pctl backup run", "changes-state", "owner")]))
+                           actions=[act(R2_TARGET, "changes-state", "owner")]))
     elif backup_age_h is None:
         out.append(finding("medium", "No successful backup recorded", ["no backup.succeeded event"],
                            actions=[act("pctl backup run", "changes-state")]))
@@ -662,7 +674,7 @@ def doctor(st: dict, audit: dict, drift: dict, cap: dict, history: dict[str, lis
                            + [f"not protected against: {x}" for x in tgt.get("does_not_protect_against", [])],
                            [{"text": "Fine for synthetic workloads; real data needs an off-server copy with deletion protection",
                              "confidence": "high"}],
-                           [act("connect Cloudflare R2 in Bridge > Integrations", "changes-state", "owner")]))
+                           [act(R2_TARGET, "changes-state", "owner")]))
     if bk.get("configured") and not bk.get("keys_escrowed"):
         changed = bk.get("keys_changed_since_kit")
         out.append(finding("high" if changed else "medium",

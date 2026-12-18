@@ -4,7 +4,9 @@ Run as root on a filesystem with POSIX ACLs (ext4, the gate VM's tmpfs): the che
 (setpriv to nobody:nogroup, whose group stands for paas-broker here) on files root wrote the way pctl writes them,
 umask 0077 and 0600 modes included. Without root or ACLs the functional part is skipped and says why.
 """
+import contextlib
 import importlib.util
+import io
 import os
 import shutil
 import stat
@@ -14,6 +16,7 @@ import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
+from contextlib import redirect_stdout
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -116,6 +119,11 @@ class AsAnotherUser(unittest.TestCase):
         self.outside.write_text("root's\n")
         os.symlink(self.outside, self.ctx.state / "link")                     # never followed
         os.mkfifo(self.ctx.state / "fifo")
+        # the host's own hostctl socket (gate guests have one) is not part of this tree
+        for name, value in (("SOCKETS", ()), ("GUARD_SOCKET", self.tmp / "no-guard" / "docker.sock")):
+            patch = mock.patch.object(ba, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
         self.r = ba.apply(self.ctx, NOBODY)
 
     def tearDown(self):
@@ -204,6 +212,97 @@ class AsAnotherUser(unittest.TestCase):
         d.mkdir()
         st = os.stat(d)
         self.assertEqual(stat.S_IMODE(st.st_mode) & 0o007, 0, "the default entry gives others nothing")
+
+
+class HostControlAfterAnUpgrade(unittest.TestCase):
+    """R11-47: systemd makes a socket's directory once per boot and leaves one that is there alone. 0.22's host control
+    socket lived in a 0700 directory (the broker was root); the upgrade to 0.23.0 made the socket again for the broker's
+    group, but /run/paas-hostctl stayed 0700, so the broker's user could not reach it by its path until the next boot:
+    on the live server every systemctl, systemd-run and log read of Bridge failed with "permission denied", and the
+    remote MCP's doctor, readiness, platform_context and drift_report answered "internal error". Fails on 7a618f8."""
+
+    def setUp(self):
+        import socket
+        import threading
+        if os.geteuid() != 0 or not shutil.which("setpriv"):
+            self.skipTest("needs root and setpriv (the check acts as another user)")
+        self.tmp = Path(tempfile.mkdtemp(dir="/var/tmp"))
+        os.chmod(self.tmp, 0o711)
+        self.ctx = SimpleNamespace(state=self.tmp / "state", run=self.tmp / "run", build_root=self.tmp / "build",
+                                   etc_dir=self.tmp / "etc")
+        for d in (self.ctx.state, self.ctx.run, self.ctx.build_root, self.ctx.etc_dir):
+            d.mkdir()
+        self.dir = self.tmp / "paas-hostctl"
+        self.dir.mkdir(mode=0o700)                             # as 0.22's socket unit made it (DirectoryMode=0700)
+        os.chmod(self.dir, 0o700)
+        self.sock = self.dir / "ctl.sock"
+        self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.srv.bind(str(self.sock))
+        self.srv.listen(4)
+        os.chown(self.sock, 0, NOBODY)                         # as 0.23's unit makes it: root, the broker's group, 0660
+        os.chmod(self.sock, 0o660)
+        threading.Thread(target=self._serve, daemon=True).start()
+        self.patch = mock.patch.object(ba, "SOCKETS", (self.sock,), create=True)
+        self.patch.start()
+
+    def _serve(self):
+        with contextlib.suppress(OSError):
+            while True:
+                c, _ = self.srv.accept()
+                c.close()
+
+    def tearDown(self):
+        self.patch.stop()
+        self.srv.close()
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def connects(self) -> bool:
+        return as_other(sys.executable, "-I", "-c", "import socket, sys; s = socket.socket(socket.AF_UNIX); "
+                                                     "s.connect(sys.argv[1])", str(self.sock))
+
+    def test_check_names_it_and_apply_opens_the_directory(self):
+        self.assertFalse(self.connects(), "0.22's directory shuts the broker's group out")
+        miss = [m for m in ba.check(self.ctx, NOBODY) if m["path"] == str(self.sock)]
+        self.assertEqual([m["needs"] for m in miss], ["connect"], ba.check(self.ctx, NOBODY))
+        self.assertIn(str(self.dir), miss[0]["why"])
+        guard = self.tmp / "paas-guard"                        # the Docker guard's, kept 0700 from 0.22 the same way
+        guard.mkdir(mode=0o700)
+        os.chmod(guard, 0o700)
+        with mock.patch.object(ba, "GUARD_SOCKET", guard / "docker.sock", create=True):
+            ba.apply(self.ctx, NOBODY)
+        self.assertEqual(stat.S_IMODE(os.stat(self.dir).st_mode), 0o711, "the socket unit's own DirectoryMode")
+        self.assertEqual(stat.S_IMODE(os.stat(guard).st_mode), 0o711)
+        self.assertTrue(self.connects())
+        self.assertEqual([m for m in ba.check(self.ctx, NOBODY) if m["needs"] == "connect"], [])
+
+    def test_the_doctor_calls_it_high(self):
+        ba.record(self.ctx, lambda p, data: Path(p).write_text(data), 1000.0, every=0)
+        got = [f for f in ba.findings(self.ctx, 1000.0) if f["title"] == "Bridge cannot reach host control"]
+        self.assertEqual([f["severity"] for f in got], ["high"], ba.findings(self.ctx, 1000.0))
+        self.assertIn("pctl broker-access apply", got[0]["action"])
+
+    def test_a_directory_not_roots_and_a_link_are_left_alone(self):
+        os.chown(self.dir, 1234, 1234)
+        ba.apply(self.ctx, NOBODY)
+        self.assertEqual(stat.S_IMODE(os.stat(self.dir).st_mode), 0o700, "someone else's directory: only said")
+        os.chown(self.dir, 0, 0)
+        link = self.tmp / "hostctl-link"
+        os.symlink(self.dir, link)
+        with mock.patch.object(ba, "SOCKETS", (link / "ctl.sock",)):
+            ba.apply(self.ctx, NOBODY)
+        self.assertEqual(stat.S_IMODE(os.stat(self.dir).st_mode), 0o700, "never through a link")
+
+    def test_pctl_broker_access_apply_writes_the_doctors_record_again(self):
+        # the record is kept an hour: after the apply that set things right, the doctor went on naming them
+        import pctl
+        for name in ("SHARED", "READABLE", "UNTRUSTED", "EXCLUDED"):     # pctl's Ctx registers its trees there
+            tree, saved = getattr(safefs, name), set(getattr(safefs, name))
+            self.addCleanup(lambda t=tree, v=saved: (t.clear(), t.update(v)))
+        calls = []
+        with mock.patch.object(ba, "apply", lambda ctx: {"applied": True, "changed": 1, "unsupported": []}), \
+                mock.patch.object(ba, "record", lambda *a, **k: calls.append(k)), redirect_stdout(io.StringIO()):
+            self.assertEqual(pctl.main(["--json", "broker-access", "apply"]), 0)
+        self.assertEqual(calls, [{"every": 0}])
 
 
 if __name__ == "__main__":

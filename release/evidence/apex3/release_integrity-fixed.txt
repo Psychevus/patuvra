@@ -1,0 +1,32 @@
+# tests/unit/test_release_integrity.py on the fixed tree (apex-0.24), 2026-12-15T23:52:57Z
+test_export_writes_the_checked_spec_it_read (test_release_integrity.EveryRootRead.test_export_writes_the_checked_spec_it_read) ... ok
+test_root_reads_a_stored_spec_only_through_the_check (test_release_integrity.EveryRootRead.test_root_reads_a_stored_spec_only_through_the_check) ... ok
+test_the_check_covers_every_field_root_stores (test_release_integrity.EveryRootRead.test_the_check_covers_every_field_root_stores) ... ok
+test_a_recorded_release_edited_afterwards_is_refused (test_release_integrity.OlderReleases.test_a_recorded_release_edited_afterwards_is_refused) ... ok
+test_a_release_with_its_real_id_is_never_recorded (test_release_integrity.OlderReleases.test_a_release_with_its_real_id_is_never_recorded) ... ok
+test_an_older_release_is_refused_until_recorded_then_used (test_release_integrity.OlderReleases.test_an_older_release_is_refused_until_recorded_then_used) ... ok
+test_check_lists_what_root_would_refuse (test_release_integrity.OlderReleases.test_check_lists_what_root_would_refuse) ... ok
+test_persist_release_writes_only_a_spec_that_matches_its_id (test_release_integrity.OlderReleases.test_persist_release_writes_only_a_spec_that_matches_its_id) ... ok
+test_sealing_is_once_what_comes_later_is_not_recorded (test_release_integrity.OlderReleases.test_sealing_is_once_what_comes_later_is_not_recorded) ... ok
+test_the_broker_cannot_seal (test_release_integrity.OlderReleases.test_the_broker_cannot_seal) ... ok
+test_FIX_a_service_bound_by_a_refused_release_counts_as_bound (test_release_integrity.WhatRootTakes.test_FIX_a_service_bound_by_a_refused_release_counts_as_bound) ... ok
+test_FIX_a_spec_naming_another_project_is_refused_at_once (test_release_integrity.WhatRootTakes.test_FIX_a_spec_naming_another_project_is_refused_at_once) ... ok
+test_FIX_the_doctor_says_a_running_release_is_refused (test_release_integrity.WhatRootTakes.test_FIX_the_doctor_says_a_running_release_is_refused) ... ok
+test_VULN_a_binding_edited_to_another_apps_role_and_database_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_binding_edited_to_another_apps_role_and_database_is_refused) ... ok
+test_VULN_a_binding_edited_to_the_superuser_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_binding_edited_to_the_superuser_is_refused) ... ok
+test_VULN_a_release_made_up_whole_with_another_role_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_release_made_up_whole_with_another_role_is_refused) ... ok
+test_VULN_a_replaced_secrets_file_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_replaced_secrets_file_is_refused) ... ok
+test_VULN_a_seed_added_to_a_binding_is_refused (test_release_integrity.WhatRootTakes.test_VULN_a_seed_added_to_a_binding_is_refused) ... ok
+test_VULN_an_edited_compose_file_that_policy_allows_is_refused (test_release_integrity.WhatRootTakes.test_VULN_an_edited_compose_file_that_policy_allows_is_refused) ... ok
+test_VULN_an_edited_job_is_refused (test_release_integrity.WhatRootTakes.test_VULN_an_edited_job_is_refused) ... ok
+test_VULN_routes_and_memory_are_not_taken_from_an_edited_release (test_release_integrity.WhatRootTakes.test_VULN_routes_and_memory_are_not_taken_from_an_edited_release) ... ok
+test_VULN_secrets_are_not_restored_from_an_edited_release (test_release_integrity.WhatRootTakes.test_VULN_secrets_are_not_restored_from_an_edited_release) ... {"ts": "2026-12-15T23:49:54Z", "level": "error", "msg": "secrets-restore incomplete", "failed": ["shop/production: shop/production: release 9f2505b2d124 is refused: its spec is not the one its id was computed from (it was changed after root wrote it)"]}
+ok
+test_VULN_the_watchdog_does_not_revive_an_edited_release (test_release_integrity.WhatRootTakes.test_VULN_the_watchdog_does_not_revive_an_edited_release) ... ok
+test_control_a_release_as_root_wrote_it_is_used (test_release_integrity.WhatRootTakes.test_control_a_release_as_root_wrote_it_is_used) ... ok
+test_control_the_ids_written_by_build_spec_are_the_ones_checked (test_release_integrity.WhatRootTakes.test_control_the_ids_written_by_build_spec_are_the_ones_checked) ... ok
+
+----------------------------------------------------------------------
+Ran 25 tests in 1.741s
+
+OK

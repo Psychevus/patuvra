@@ -51,7 +51,8 @@ class Snapshot(unittest.TestCase):
         reqs = [{"host": "shop.example.com", "release": REL, "ts": now - 30, "status": 500 if i < 3 else 200, "ms": 20 + i}
                 for i in range(100)]
         self.p = types.SimpleNamespace(
-            VERSION="9.9.9", dt=dt, read_json=pctl.read_json, BACKUP_STATUS="backup/status.json",
+            VERSION="9.9.9", dt=dt, read_json=pctl.read_json,
+            backup_record=lambda ctx: pctl.read_json(ctx.state / "backup" / "status.json", {}),
             status=lambda ctx: {"host": {"mem_total": 8 << 30, "mem_available": 5 << 30, "disk_total": 100 << 30,
                                          "disk_free": 60 << 30, "load": (0.5, 0.4, 0.3), "committed_app_memory": 1 << 30,
                                          "memory_budget": 6 << 30},

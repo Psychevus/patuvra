@@ -4,6 +4,11 @@ Configuration: `/etc/paas/backup.env` (root 0600): RESTIC_REPOSITORY, RESTIC_PAS
 and for R2: AWS_ACCESS_KEY_ID / AWS_SECRET_ACCESS_KEY of a token limited to object read/write
 on the backup bucket (no bucket-config permission). The restic password and the age recovery
 identity are also stored offline (password manager). `/etc/paas/keys` is never backed up.
+A local repository (a path in RESTIC_REPOSITORY) belongs in a directory only root writes, such as
+`/var/backups/paas` (0700): never below `/var/lib/paas` or `/run/paas`, which the console broker writes, nor below
+a directory its user or anyone may change. There, whoever takes the broker over removes the repository with one
+rename; restic's password keeps snapshots from being read or forged, not from being deleted. The doctor reports such
+a repository (high) and names the directory.
 
 What is backed up: `/var/lib/paas` (release specs, history, routes, metrics), `/etc/paas`
 (minus keys), and every Docker volume labelled `paas.backup=true` (from `[backup] volumes` in
@@ -76,15 +81,23 @@ history, and decryption of every age-encrypted secret in it. 2026-12-02: all che
      and `RESTIC_EPOCH=monthly`. Each calendar month writes to a fresh repository `epoch-YYYY-MM/`, so a
      snapshot only references objects uploaded in its own month (the first backup of a month is a full one).
    * `pctl backup lock-rules --lock-days 45 --months 24` prints the R2 rules: one age-based lock per
-     monthly prefix (`config`, `keys/`, `data/`, `index/`, `snapshots/`), one for `lockprobe/`, and a
-     lifecycle rule that deletes a month after lock days + 35. Apply them once from your computer with
+     monthly prefix (`config`, `keys/`, `data/`, `index/`, `snapshots/`, and the month's own `lockprobe`
+     object beside its repository, which restic never reads), one for the `lockprobe/` of versions before 0.24,
+     and a lifecycle rule that deletes a month after lock days + 35. Rules made before 0.24 have no month's
+     probe: make and apply them again. Apply them once from your computer with
      an admin token (`wrangler r2 bucket lock set BUCKET --file rules.json`), then regenerate before the
      printed date. `locks/` is never locked, and there is never a bucket-wide rule.
    * Bounded storage: at most about (lock days + 35) / 30 full copies plus daily changes. No prune is
      ever needed. An epoch can still be removed early by you (lift its rule with the admin token), never
      by the host.
-3. Host token: Object Read & Write limited to the bucket. Connect it in Bridge > Integrations and run
-   "Verify deletion protection" (a delete must be refused with 409).
+3. Host token: Object Read & Write limited to the bucket (the AWS_* keys of `backup.env`). After each backup root
+   writes this month's `epoch-YYYY-MM/lockprobe` with that key and tries to delete it: the delete must be refused
+   (409). `sudo pctl backup verify-lock` does the same at once, and so does Bridge's "Verify deletion protection"
+   (it asks root, in root's own unit). This key is in `backup.env` only: since 0.24 Bridge keeps none (up to 0.23
+   its R2 connection held one in the store its broker decrypts; remove it with `sudo pctl integrations disconnect
+   r2`, and revoke it in Cloudflare unless `backup.env` uses the same one).
+   Bridge says "Backups cannot be deleted from this host" only for this month's repository in the bucket the backups
+   write to (R11-37: until 0.24 any refused delete in `lockprobe/` of the connected bucket counted).
 4. Escrow off the host: the repository password (the recovery kit), a read-only token, this runbook.
 5. After a suspected compromise: rebuild the host, start NEW repositories with a new password (the old
    one was known to the host), and let the old months expire on their own.

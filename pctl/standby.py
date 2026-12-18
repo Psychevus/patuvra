@@ -23,12 +23,14 @@ import os
 import re
 import shutil
 import socket
+import stat
 import subprocess
 import time
 from pathlib import Path
 import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
 
 INCOMING = Path("/var/lib/paas-standby/incoming")
+LEGACY = "legacy-releases.json"            # pctl.legacy_releases_path: which older releases root took as it wrote them
 MUNGED = "/rsyncd-munged/"
 HOST_RE = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
 KEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]{68}(={0,2})( [A-Za-z0-9@._-]{1,64})?$")
@@ -139,6 +141,10 @@ def streams(p, ctx) -> list[dict]:
                 "exclude": ["/keys/standby/", "/standby.json"]})
     out.append({"name": "state", "src": str(ctx.state), "every": BULK_EVERY, "delete": True,
                 "exclude": ["/repo/", "/cache/", "/metrics.db", "/metrics.db-*", "/standby/"]})
+    import jobs
+    if (jobs.mirror_dir(ctx) / LEGACY).is_file():      # root's record of older releases (pctl release-integrity, R11-18)
+        out.append({"name": "ledger", "src": str(jobs.mirror_dir(ctx)), "every": BULK_EVERY, "delete": True,
+                    "include": ["/" + LEGACY], "exclude": ["*"]})
     return out
 
 
@@ -147,6 +153,8 @@ def rsync_argv(stream: dict, dest: str, ssh: list[str] | None) -> list[str]:
     a = ["rsync", "-a", "--numeric-ids", "--partial", "--delay-updates", "--mkpath", "--sparse"]
     if stream.get("delete"):
         a.append("--delete-after")
+    for x in stream.get("include") or []:              # before the excludes: rsync takes the first rule that matches
+        a.append(f"--include={x}")
     for x in stream.get("exclude") or []:
         a.append(f"--exclude={x}")
     if ssh:
@@ -185,10 +193,11 @@ def ship(p, ctx, force: bool = False, now: float | None = None) -> dict:
     import fencing
     beat = {"primary_time": p.iso(), "epoch": now, "version": getattr(p, "VERSION", None), "streams": {k: {x: v.get(x) for x in ("ok", "ts")}
                                                                                         for k, v in st.items()},
-            "hosts": _public_hosts(p, ctx), "lease_seconds": fencing.lease_seconds(conf)}
+            "hosts": _public_hosts(p, ctx), "lease_seconds": fencing.lease_seconds(conf), "remap_base": _remap(ctx)}
     hb = ctx.state / "standby" / "heartbeat"
     hb.mkdir(parents=True, exist_ok=True)
     p.write_atomic(hb / "heartbeat.json", json.dumps(beat))
+    sent = fencing.stamp()                          # the lease runs from here, not from when rsync returned
     r = p.run(rsync_argv({"name": "heartbeat", "src": str(hb)}, dest, ssh), check=False, timeout=120)
     st["heartbeat"] = {"ok": r.returncode == 0, "epoch": now if r.returncode == 0 else (st.get("heartbeat") or {}).get("epoch"),
                        "ts": p.iso(), **({} if r.returncode == 0 else {"error": (r.stderr or "")[-300:]})}
@@ -198,7 +207,7 @@ def ship(p, ctx, force: bool = False, now: float | None = None) -> dict:
     fence = None
     if fencing.lease_seconds(conf):
         if r.returncode == 0 and not fencing.fenced(ctx):
-            fencing.renewed(p, ctx)                 # the standby took the heartbeat: this server may go on writing
+            fencing.renewed(p, ctx, sent=sent)      # the standby took the heartbeat: this server may go on writing
         fence = fencing.check(p, ctx)               # R8-10: a lease not renewed in time stops this server's writes
     return {"shipped": shipped, "failed": failed, "heartbeat": r.returncode == 0, **({"fenced": fence} if fence else {})}
 
@@ -212,7 +221,7 @@ def _public_hosts(p, ctx, limit: int = 6) -> list[dict]:
             if not r or r.get("gate") or r.get("private"):
                 continue
             app, _, env = key.partition("/")
-            spec = p.read_json(ctx.release_dir(app, env, r.get("release", "-")) / "spec.json") or {}
+            spec = p.stored_spec(ctx, app, env, r.get("release", "-")) or {}
             for h in (r.get("hosts") or [])[:1]:
                 out.append({"host": h, "path": (spec.get("meta") or {}).get("health_path") or "/"})
             if len(out) >= limit:
@@ -366,8 +375,64 @@ def warm_name(svc: str) -> str:
     return f"paas-standby-{svc}"
 
 
-def _sync_archive(src: Path, dst: str) -> int:
-    """New WAL files from the incoming folder into the warm engine's archive volume (complete files only, atomically)."""
+PG_UID = 70                         # postgres in the image; on the host ctx.host_uid(PG_UID) under userns-remap
+REMAP_SPAN = 65536                  # the ids Docker's userns-remap gives the containers (dockremap's one range)
+
+
+def _remap(ctx):
+    """Where Docker's remapped ids start on this server (None: no userns-remap), or "unknown" when daemon.json names a
+    user /etc/subuid does not list (Docker does not start then either): told to the standby with every heartbeat."""
+    try:
+        return ctx.remap_base()
+    except Exception:
+        return "unknown"
+
+
+def owner_shift(hb: dict | None, ctx) -> dict:
+    """How the numeric owners of the shipped volumes map onto this server. Under userns-remap a container's uid N is
+    host uid base+N, and rsync keeps the primary's numbers: with another base here (another /etc/subuid range), every
+    file of a restored volume would belong to nobody in the containers (R11-30's residual). ``move``: (the primary's
+    base, this server's) when they differ; ``known``: False for a primary that did not say (before 0.24)."""
+    there = (hb or {}).get("remap_base", "missing")
+    here = _remap(ctx)
+    ok = lambda b: b is None or (isinstance(b, int) and not isinstance(b, bool) and b >= 0)
+    if not ok(there) or not ok(here):
+        return {"known": False, "primary": None if there == "missing" else there, "here": here, "move": None}
+    return {"known": True, "primary": there, "here": here, "move": None if (there or 0) == (here or 0) else
+            (there or 0, here or 0)}
+
+
+def shift_owners(root: str, there: int, here: int, span: int = REMAP_SPAN) -> int:
+    """Each entry of a restored volume (the volume's own directory included) whose owner or group is one of the
+    primary's remapped ids, [there, there+span), gets the same id in this server's range. On descriptors, links never
+    followed; set-id bits, which a change of owner clears, are put back. Returns how many entries changed."""
+    def moved(i):
+        return i - there + here if there <= i < there + span else i
+
+    def one(name, dfd):
+        st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        u, g = moved(st.st_uid), moved(st.st_gid)
+        if (u, g) == (st.st_uid, st.st_gid):
+            return 0
+        os.chown(name, u, g, dir_fd=dfd, follow_symlinks=False)
+        if not stat.S_ISLNK(st.st_mode) and st.st_mode & (stat.S_ISUID | stat.S_ISGID):
+            os.chmod(name, stat.S_IMODE(st.st_mode), dir_fd=dfd)
+        return 1
+    n = 0
+    top = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    try:
+        n += one(".", top)
+    finally:
+        os.close(top)
+    for _base, dirs, files, dfd in os.fwalk(root, follow_symlinks=False):
+        for name in dirs + files:
+            n += one(name, dfd)
+    return n
+
+
+def _sync_archive(src: Path, dst: str, uid: int = PG_UID) -> int:
+    """New WAL files from the incoming folder into the warm engine's archive volume (complete files only, atomically),
+    owned by the engine's user as the host sees it (`uid`: Docker's remapped uid of postgres, R11-30)."""
     n = 0
     os.makedirs(dst, exist_ok=True)
     have = set(os.listdir(dst))
@@ -378,7 +443,7 @@ def _sync_archive(src: Path, dst: str) -> int:
             tmp = os.path.join(dst, f".{e.name}.tmp")
             shutil.copyfile(e.path, tmp)
             os.chmod(tmp, 0o600)
-            os.chown(tmp, 70, 70)
+            os.chown(tmp, uid, uid)
             os.replace(tmp, os.path.join(dst, e.name))
             n += 1
     return n
@@ -408,14 +473,17 @@ def warm(svcmod, p, ctx, incoming: Path = INCOMING) -> dict:
         if p.run(["docker", "volume", "inspect", arch], check=False).returncode != 0:
             p.run(["docker", "volume", "create", *labels, arch])
         amp = json.loads(p.run(["docker", "volume", "inspect", arch]).stdout)[0]["Mountpoint"]
-        os.chown(amp, 70, 70)
-        copied = _sync_archive(wal_in / pitr.ARCHIVE_DIR, amp)
+        # R11-30: the engine runs as postgres (70) inside Docker's remapped user namespace, which the installer
+        # configures: on the host that is ctx.host_uid(70). 0.23 gave host uid 70, which the engine cannot write
+        pg = ctx.host_uid(PG_UID)
+        os.chown(amp, pg, pg)
+        copied = _sync_archive(wal_in / pitr.ARCHIVE_DIR, amp, pg)
         if p.run(["docker", "volume", "inspect", data], check=False).returncode != 0:
             b = bases[-1]
             p.run(["docker", "volume", "create", "--label", "paas.platform=true", "--label", "paas.stateful=postgres",
                    "--label", f"paas.service-name={name}", data])
             dmp = json.loads(p.run(["docker", "volume", "inspect", data]).stdout)[0]["Mountpoint"]
-            os.chown(dmp, 70, 70)
+            os.chown(dmp, pg, pg)
             os.chmod(dmp, 0o700)
             shutil.copyfile(wal_in / pitr.BASE_DIR / b["id"] / "base.tar.gz", os.path.join(amp, f".base-{b['id']}.tar.gz"))
             # a base made with "-X stream" (R9-7) keeps the WAL written during it in pg_wal.tar.gz, beside the base
@@ -431,7 +499,7 @@ def warm(svcmod, p, ctx, incoming: Path = INCOMING) -> dict:
                    f"{unwal} && touch /var/lib/postgresql/data/standby.signal && rm -f /var/lib/postgresql/data/postmaster.pid"],
                   timeout=6 * 3600)
             created = True
-        running = p.run(["docker", "inspect", "-f", "{{.State.Running}}", cname], check=False).stdout.strip()
+        running = p.run(["docker", "inspect", "--type", "container", "-f", "{{.State.Running}}", cname], check=False).stdout.strip()
         if running != "true":
             try:
                 start_recovering_engine(svcmod, p, rec)
@@ -470,6 +538,22 @@ def start_recovering_engine(svcmod, p, rec: dict) -> str:
            "-v", f"{data}:/var/lib/postgresql/data", "-v", f"{arch}:/archive:ro", rec["image"], "postgres",
            *[x for k, v in settings.items() for x in ("-c", f"{k}={v}")]])
     return cname
+
+
+def catch_up(p, ctx, name: str, incoming: Path = INCOMING) -> int:
+    """Every WAL file that has reached this server, into the recovering engine's archive, before it leaves recovery.
+
+    The engine restores only what its archive volume holds, and warm copies there once a minute. A promotion soon
+    after a shipment (with --force, or a fence command, well inside the 3 minutes promote otherwise waits) ended
+    recovery without the WAL that had arrived since warm's last run: up to a minute of the primary's committed
+    writes, received here and then thrown away (R11-28, measured with tests/realistic/standby_e2e.py). PostgreSQL
+    restores every segment its archive holds before a promotion takes effect, so copying them first is enough."""
+    import pitr
+    r = p.run(["docker", "volume", "inspect", f"paas-standby-{name}-archive"], check=False)
+    if r.returncode != 0:
+        return 0                                    # no engine was ever built here: promote's own checks name it
+    amp = json.loads(r.stdout)[0]["Mountpoint"]
+    return _sync_archive(incoming / "wal" / name / pitr.ARCHIVE_DIR, amp, ctx.host_uid(PG_UID))
 
 
 def replay(svcmod, p, name: str) -> dict:
@@ -513,12 +597,19 @@ def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False,
     steps, blockers = [], []
     import fencing
     need = fencing.required_silence(hb, STALE_HEARTBEAT)
+    overridden = []                     # what --force goes past: recorded in the journal and the event, never silent
+    if age < need and force:
+        overridden.append(f"promoted {round(age)} s after the primary was last heard, before the {need} s "
+                          + ("its lease and margin need (the lease no longer proves it stopped writing)"
+                             if need > STALE_HEARTBEAT else "the witness rule needs"))
     if age < need and not force:
         blockers.append(f"the primary was heard from {round(age)} s ago (promote waits {need} s"
                         + (f": its lease is {hb.get('lease_seconds')} s" if need > STALE_HEARTBEAT else "") +
                         "): it is probably still serving. Two servers serving "
                         f"the same names split the data. Stop it first, or --force when you know it is down for good")
     alive = serving_elsewhere(hb.get("hosts") or [], probe) if probe is not False else []
+    if alive and force:
+        overridden.append("the primary's names were still answered by this platform's edge: " + "; ".join(alive[:3]))
     if alive and not force:  # a silent heartbeat proves only that shipping stopped, not that the primary did
         blockers.append("the primary's names are still served by this platform's edge (" + "; ".join(alive[:3]) + "): the "
                         "primary, or something in front of it, is up. Fence it first (stop its apps and edge, or its "
@@ -530,9 +621,18 @@ def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False,
         steps.append(f"promote {name} (replayed until {r.get('replayed_until')})")
     if not st["services"] and not st["volumes"] and not (incoming / "state").is_dir():
         blockers.append("no state, volume or database has been received yet")
+    remap = owner_shift(hb, ctx)
+    owners = []
+    if st["volumes"] and remap["move"]:
+        owners = [f"give the volumes' files this server's remapped ids: Docker's range starts at {remap['move'][1]} "
+                  f"here, at {remap['move'][0]} on the primary"]
+    elif st["volumes"] and not remap["known"]:
+        owners = [f"the volumes keep the primary's numeric owners: it did not say where Docker's remapped ids start "
+                  f"there ({remap['primary'] or 'before 0.24'}); check that /etc/subuid gives Docker the same range on "
+                  f"both servers (here: {remap['here']})"]
     steps += [f"put {incoming}/etc in place of /etc/paas (this server's own copy kept)",
               f"put {incoming}/state in place of the platform state",
-              *[f"restore volume {v}" for v in st["volumes"]],
+              *[f"restore volume {v}" for v in st["volumes"]], *owners,
               "start the services and the apps (boot), then reconcile",
               "point DNS or the tunnel here; keep the old primary off for good (it would serve old data)"]
     steps.append("revoke the primary's shipping key here, so a primary that comes back cannot write into this "
@@ -541,7 +641,7 @@ def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False,
     if lvl == "stonith":
         steps.insert(0, "fence the old primary with the stored fence command (and its check), before anything moves")
     return {"heartbeat_age": round(age), "steps": steps, "blockers": blockers, "not_covered": st["not_covered"],
-            "served_elsewhere": alive, "fencing": lvl, "required_silence": need,
+            "served_elsewhere": alive, "fencing": lvl, "required_silence": need, "overridden": overridden,
             "fencing_means": {"stonith": "the old primary is stopped by the stored provider command before anything moves",
                               "lease": f"the old primary stopped its own writes within about {fencing.LEASE_MARGIN} s "
                                        "past its lease, if its timers ran (not a proof of exclusive writes)",
@@ -667,17 +767,34 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
     # never again a recovering engine here, whatever the timer thinks: it would open the promoted data a second time
     p.run(["systemctl", "disable", "--now", "paas-standby-warm.timer"], check=False)
     fconf = fencing.fence_conf(ctx, etc)
+    if not resuming and plan.get("overridden"):
+        j.setdefault("override", {"by": who, "at": p.iso(), "risks": []})["risks"] += plan["overridden"]
     if fconf:                                       # R8-10: the old primary stopped by the provider, before any data moves
         def fence():
             try:
-                return fencing.fence_other(p, ctx, fconf)
+                r = fencing.fence_other(p, ctx, fconf)
             except fencing.FenceError as e:
+                j["fence"] = {"outcome": "failed", "error": str(e)[:200], "at": p.iso()}
                 if not force:
                     raise StandbyError(f"{e}; nothing was moved (--force only when you know the old primary is off)") from e
                 j["fence_skipped"] = str(e)[:200]
+                j.setdefault("override", {"by": who, "at": p.iso(), "risks": []})["risks"].append(
+                    f"the fence command failed and the promotion was forced past it ({str(e)[:120]}): nothing "
+                    "stopped the old primary")
                 return None
+            j["fence"] = {"outcome": r["outcome"], "at": p.iso()}
+            if r["outcome"] != "confirmed":
+                log.append("the fence command exited 0 but no check command confirmed that the old primary stopped "
+                           "(pctl standby fence-command -- ARGV --check ...)")
+            return r
         step("fence", fence, "the old primary was fenced by the stored fence command")
-    j["fencing"] = fencing.level(ctx, heartbeat(incoming), etc)
+    j["fencing"] = fencing.outcome_level((j.get("fence") or {}).get("outcome"),
+                                         fencing.level(ctx, heartbeat(incoming), etc))
+    if j.get("override") and not j["override"].get("reported"):
+        # a forced promotion says what it went past: once, as its own (critical) event, and in the journal
+        ctx.event("standby.unsafe_override", by=who, risks=j["override"]["risks"][:5], fencing=j["fencing"])
+        j["override"]["reported"] = True
+        save()
     # first, before any data moves: the old primary can no longer write here (its next ship fails and says why)
     step("revoke", lambda: revoke_primary(p, authorized), "the primary's shipping key is revoked here")
     step("generation", lambda: p.write_atomic(incoming.parent / "promoted.json", json.dumps(
@@ -686,14 +803,15 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
     for name in services:
         def end_recovery(name=name):
             if f"db:{name}:left-recovery" not in done_ids:
+                caught = catch_up(p, ctx, name, incoming)     # R11-28: what arrived since warm's last run, replayed too
                 r = replay(svcmod, p, name)
                 if r["in_recovery"] is None:
                     # R8-7: 0.20 said "start it with `pctl standby warm`", which refuses once a promotion exists (R7-7).
                     # Promote starts the one engine itself, after checking that nothing else mounts the data volume,
                     # and waits for it to answer; the database counts only once it says it left recovery.
                     rec = next((x for x in shipped_services(incoming) if x.get("name") == name), None)
-                    if not rec or p.run(["docker", "inspect", warm_name(name)], check=False).returncode == 0 and \
-                            p.run(["docker", "inspect", "-f", "{{.State.Running}}", warm_name(name)],
+                    if not rec or p.run(["docker", "inspect", "--type", "container", warm_name(name)], check=False).returncode == 0 and \
+                            p.run(["docker", "inspect", "--type", "container", "-f", "{{.State.Running}}", warm_name(name)],
                                   check=False).stdout.strip() == "true":
                         raise StandbyError(f"{name}: the recovering engine {warm_name(name)} does not answer and its "
                                            "promotion was never confirmed; it is still running: look at it "
@@ -708,15 +826,17 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
                                            f"paas-svc-{name}-data is untouched since the last replay: see docker logs "
                                            f"{warm_name(name)}, then run promote again (it resumes from this step)")
                 if r["in_recovery"]:
+                    caught += catch_up(p, ctx, name, incoming)    # a shipment that finished while the engine came back
                     svcmod._exec(p, {"container": warm_name(name), "kind": "postgres"},
                                  "SELECT pg_promote(wait => true, wait_seconds => 300);", timeout=330)
                     if replay(svcmod, p, name)["in_recovery"] is not False:
                         raise StandbyError(f"{name}: pg_promote returned but the engine still says it is in recovery")
+                j.setdefault("wal_caught_up", {})[name] = caught
                 done_ids.append(f"db:{name}:left-recovery")
                 save()
             p.run(["docker", "stop", "-t", "120", warm_name(name)], check=False)
             p.run(["docker", "rm", "-f", warm_name(name)], check=False)
-            if p.run(["docker", "inspect", warm_name(name)], check=False).returncode == 0:
+            if p.run(["docker", "inspect", "--type", "container", warm_name(name)], check=False).returncode == 0:
                 raise StandbyError(f"{name}: {warm_name(name)} could not be removed")
         step(f"db:{name}", end_recovery, f"promoted {name}")
     etc = etc or etc_dir(ctx)
@@ -730,7 +850,20 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
     step("etc", lambda: _copy_tree(p, str(incoming / "etc"), str(etc)))
     step("state", lambda: _copy_tree(p, str(incoming / "state"), str(ctx.state)),
          f"configuration and state in place (this server's own kept in {j.get('keep')})")
+
+    def ledger():
+        # the primary's record of the releases an older version wrote: without it, root here would refuse those
+        # releases (their ids were computed from other fields). Written by the primary's root, never by a broker.
+        import jobs
+        rec = p.read_json(incoming / "ledger" / LEGACY)
+        if isinstance(rec, dict) and isinstance(rec.get("releases"), dict):
+            dst = jobs.mirror_dir(ctx) / LEGACY
+            dst.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+            p.write_atomic(dst, json.dumps(rec, indent=1, sort_keys=True), mode=0o600)
+    step("ledger", ledger)
     vols = incoming / "volumes"
+    remap = owner_shift(heartbeat(incoming), ctx)
+    j["remap"] = {k: remap[k] for k in ("primary", "here", "known")}
     with contextlib.suppress(FileNotFoundError):
         for d in sorted(vols.iterdir()):
             if not d.is_dir():
@@ -745,6 +878,8 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
                     p.run(["docker", "volume", "create", *labels, d.name])
                 mp = json.loads(p.run(["docker", "volume", "inspect", d.name]).stdout)[0]["Mountpoint"]
                 _copy_tree(p, str(d), mp)
+                if remap["move"]:                   # rsync put the primary's numbers back: move them every time
+                    j.setdefault("owners_moved", {})[d.name] = shift_owners(mp, *remap["move"])
             step(f"vol:{d.name}", restore_volume, f"volume {d.name}")
     import standalone
     if (incoming / "git").is_dir():
@@ -801,7 +936,8 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
     ctx.event("standby.promoted" if complete else "standby.promotion_incomplete", heartbeat_age=j.get("heartbeat_age"),
               by=who, steps=len(done_ids), generation=j["generation"], resumed=j["resumed"], ready=ready)
     return {"promoted": "complete" if complete else "data", "complete": complete, "ready": ready,
-            "fencing": j.get("fencing"), "generation": j["generation"], "resumed": bool(resuming), "steps": log,
+            "fencing": j.get("fencing"), "fence": j.get("fence"), "override": j.get("override"),
+            "generation": j["generation"], "resumed": bool(resuming), "steps": log,
             "done": done_ids, "seconds": round(time.time() - t0, 1), "boot": booted,
             "next": (["pctl reconcile (and pctl doctor)"] if complete else
                      ["the data is promoted but the platform is not serving everything: " +

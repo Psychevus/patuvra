@@ -188,8 +188,25 @@ class TheGateRunsThem(unittest.TestCase):
 class TheEvidence(unittest.TestCase):
     def passed(self) -> dict:
         tests = rg.manifest()
-        return {run: [{"test": t["name"], "ok": True} for t in tests if t["where"] == place]
+        return {run: [{"test": t["name"], "ok": True, "rc": 0, "lines": 3, "checks": 2, "failed": [], "skipped": []}
+                      for t in tests if t["where"] == place]
                 for place, runs in ev.REALISTIC_RUNS.items() for run in runs}
+
+    def test_ok_is_judged_again_from_the_fields(self):
+        """0.24: the sealed "ok" was taken at its word; a record that says ok with a failure or no output is refused."""
+        for change in ({"rc": 1}, {"failed": ["x"]}, {"skipped": ["no restic"]}, {"lines": 0}):
+            with self.subTest(change):
+                got = self.passed()
+                got["host-ubuntu"][0].update(change)
+                self.assertTrue(ev.realistic_problems({"realistic": got}, ROOT))
+
+    def test_a_test_with_no_check_is_not_a_verification(self):
+        got = self.passed()
+        for r in got["host-ubuntu"]:
+            r["checks"] = 0
+        bad = ev.realistic_problems({"realistic": got}, ROOT)
+        self.assertTrue(any("made no check" in b for b in bad))
+        self.assertFalse(any("pq_tls_e2e.py made no check" in b for b in bad))     # a measurement, by the manifest
 
     def test_every_placed_test_passed_everywhere(self):
         self.assertEqual(ev.realistic_problems({"realistic": self.passed()}, ROOT), [])

@@ -548,7 +548,7 @@ class ImportEndToEnd(unittest.TestCase):
         self.origin, self.ident, self.runs, self.events = origin, ident, [], []
         saved = {k: getattr(pctl, k) for k in ("gitops_status", "status", "run", "sandboxed")}
         self.addCleanup(lambda: [setattr(pctl, k, v) for k, v in saved.items()])
-        signers = [{"principal": "host@test", "private_key_on_host": str(key)}]
+        signers = [{"principal": "host@test", "private_key_on_host": str(key), "signing_key": str(key)}]
         pctl.gitops_status = lambda ctx: {"repo": {"kind": "local path"}, "signers": signers, "reconcile_paused": False}
         pctl.status = lambda ctx: {"host": {"memory_budget": 4 << 30, "committed_app_memory": 0}, "apps": []}
         real_run = saved["run"]

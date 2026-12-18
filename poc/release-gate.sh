@@ -39,6 +39,9 @@ install -d -m 0700 "$EV"
 echo "release gate for $VERSION (tree ${DIGEST:0:12}); results in $EV"
 
 export PAAS_POC_DIR=/var/lib/paas-install-test PAAS_POC_UNIT=paas-install-test-vm PAAS_POC_SSH_PORT=47222
+# the acceptance suite's console tests (T35, T37, T40) need the console: before 0.24 the gate bootstrapped without it
+# and those tests passed as "skipped" (now SKIP, which the evidence refuses)
+export E2E_CONSOLE=1
 
 quiet_host() {   # wait while this host builds its own apps: the build VM needs the memory
   local waited=0
@@ -73,7 +76,7 @@ group() {   # group NAME OS-SUFFIX ARGS...
   rec "install-$os" "$(rc_of "$EV/install-$os.log")" "$EV/install-$os.log"
   local tgz; tgz=$(newest install-test.tgz "$since")        # the footprint, as measured
   install -d -m 0700 "$EV/measure"
-  local f; for f in footprint footprint-bridge startup; do       # at rest, Bridge open, starting a command (P-MEM-1)
+  local f; for f in footprint footprint-bridge startup deploy-latency unit-memory; do  # P-MEM-1, P-BENCH, units
     [[ -n $tgz ]] && tar -xzf "$tgz" -O "install/$f.json" > "$EV/measure/$f-$os.json" 2>/dev/null \
       || rm -f "$EV/measure/$f-$os.json"
   done

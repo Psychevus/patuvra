@@ -165,9 +165,9 @@ class MetricsDatabase(Installed):
         with mock.patch.object(pctl, "status", side_effect=RuntimeError("stop after the database is made")):
             with self.assertRaises(RuntimeError):
                 pctl.metrics_collect(self.ctx)
-        db = self.state / "metrics.db"
+        db = pctl.metrics_path(self.ctx)                  # root's own directory since R11-23, read for the broker
         self.assertTrue(db.is_file())
-        self.assertEqual(ba.group_perm(db, self.g), 6, "sqlite's 0644 left the broker read only (T39)")
+        self.assertEqual(ba.group_perm(db, self.g), 4, "sqlite's 0644 left the broker no entry of its plan (T39)")
         self.assertNotIn(str(db), [m["path"] for m in ba.check(self.ctx, self.g)])
         con = sqlite3.connect(db)
         con.execute("CREATE TABLE IF NOT EXISTS samples (ts INTEGER, scope TEXT, key TEXT, value REAL)")
@@ -181,7 +181,7 @@ class MetricsDatabase(Installed):
         target = self.t / "elsewhere"
         target.write_text("root's\n")
         os.symlink(target, self.state / "metrics.db")
-        pctl.metrics_db(self.ctx)                         # O_EXCL: the name is taken, nothing opened through it
+        pctl.metrics_db(self.ctx)                         # the old name: not opened through (R11-23 for sqlite's open)
         self.assertEqual(target.read_text(), "root's\n")
         self.assertEqual(ba._get(target, ba.ACCESS), [])
 

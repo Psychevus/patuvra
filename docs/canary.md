@@ -71,10 +71,37 @@ Any browser with the cookie `paas_canary=always` gets the canary on every reques
 
 * `pctl canary status [APP]` lists running canaries: share, step, time left, and the live comparison.
 * `pctl canary promote APP ENV` skips the remaining steps (deploy role).
-* `pctl canary abort APP ENV --reason "..."` retreats now (deploy role).
+* `pctl canary abort APP ENV --reason "..." [--schema-changed-ok]` retreats now (deploy role); see below for a
+  database that changed.
 * In Bridge, the environment's Overview shows a canary card with **Promote now** and **Retreat**. You confirm by
   typing the environment's name.
 * The API routes are `GET /api/canary` and `POST /api/canary` ([api.md](api.md)).
+
+## A retreat the database does not allow
+
+A retreat puts the previous release's code back in front of every request. If the canary's release command (or
+the canary itself) changed the database's schema since the previous release went live, that older code meets a
+schema it never ran on. Before anything changes, the retreat compares the database with what the previous release
+saw, under the same rule as a rollback (`datastate.retreat_decision`, [rollback.md](rollback.md)):
+
+| the database | the watchdog (regression, unhealthy canary) | a person (`pctl canary abort`, Bridge's **Retreat**) |
+|---|---|---|
+| the same, or no PostgreSQL binding | retreats | retreats |
+| changed | **holds** the canary | refused unless `--schema-changed-ok` (Bridge: the box) |
+| could not be compared | holds, unless `recovery = "availability"` | retreats, and says so |
+
+A held canary keeps its containers and its share of traffic, stops stepping, and is not judged again;
+`deploy.canary_held` is sent (urgent) and `pctl canary status` and Bridge show why. You decide: promote it (the
+schema moved forward with it), retreat anyway if the older code reads the new schema, or deploy a fix (a newer
+release replaces the canary; that is a step forward and is never held, but the comparison is still reported).
+
+Order of a retreat that goes ahead: the database decision, then the failed mark (a crash after it retreats again
+and never redeploys the canary), then the routes, then the canary's containers, then the history and the events.
+0.23 changed the routes and removed the canary first and compared the database last.
+
+To make retreats safe on purpose, use expand/contract migrations: a release only adds (columns, tables, indexes)
+and the release after it, once nothing older can come back, removes. The platform cannot tell an addition from a
+removal by the fingerprint alone, so a changed schema always needs a person's word.
 
 ## Limits
 

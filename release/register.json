@@ -1,7 +1,7 @@
 {
  "schema": 1,
- "updated": "2026-12-16",
- "product_version": "0.23.0",
+ "updated": "2026-12-18",
+ "product_version": "0.24.0",
  "statuses": {
   "verified": "implemented and verified by the evidence listed (tests in this repository, measured runs)",
   "implemented": "implemented; its verification is still to run",
@@ -143,7 +143,7 @@
     "tests/unit/test_standby.py"
    ],
    "severity": "high",
-   "residual": "a frozen primary that resumes, and Docker restarts at daemon start, are not covered by the lease; only a provider fence gives exclusive writes; not exercised on two real servers",
+   "residual": "0.24 (R11-50): a fence is recorded requested/attempted/confirmed/failed from a second listing, and promote reports stonith-unconfirmed or stonith-failed when the provider check did not confirm; a frozen primary that resumes, and Docker restarts at daemon start, are still not covered by the lease; only a provider fence gives exclusive writes; not exercised on two real servers",
    "blocking": "1.0",
    "needs": "two separate servers and a provider API for a real fence test",
    "acceptance": "a primary paused mid-promotion and then resumed never accepts a write after the standby's promotion: 0 of 20 trials on two real hosts with a provider fence, writes counted by a monotonic write log; without a provider fence the result is reported as not exclusive",
@@ -697,7 +697,7 @@
     "release/evidence/apex3/record_parse_cost-fixed.txt"
    ],
    "severity": "medium",
-   "residual": "needs the broker taken over first; it costs root time and memory, it does not give the broker anything. Measured on 80a9321: a 64 MB planted history cost root 2,698 MB and 25.9 s (22 million records), the 200 newest events 1,244 MB, a 60 MB JSON array 1,386 MB; with the fix 8 MB and 0.03 s, 20 MB and 0.01 s, refused with no added memory. Line records are read from their end (4 MiB of history, 20,000 lines; 8 MiB of events) and a strict reader refuses a file with more lines than root ever writes; a JSON file over 1 MiB is refused before parsing when it could make more than 2 million values (the signals store and the Supabase baseline name larger budgets); nesting too deep is a ValueError. Root's timers still have no MemoryMax: a bound from the measured unit peaks is for the 0.23 VM gate. test_record_parse_cost finds a json.loads whose argument reads anything (a file, a socket, a tar member), each listed with why it is bounded or not root's; it found the doctor's parse of the desired-state-failed mark (now 64 KiB at most) and the build archive's (R11-15). Not caught: a value read in one statement and parsed in a later one, and subprocess output (reviewed by reading). The live server (0.22.0) has this code until it is upgraded"
+   "residual": "needs the broker taken over first; it costs root time and memory, it does not give the broker anything. Measured on 80a9321: a 64 MB planted history cost root 2,698 MB and 25.9 s (22 million records), the 200 newest events 1,244 MB, a 60 MB JSON array 1,386 MB; with the fix 8 MB and 0.03 s, 20 MB and 0.01 s, refused with no added memory. Line records are read from their end (4 MiB of history, 20,000 lines; 8 MiB of events) and a strict reader refuses a file with more lines than root ever writes; a JSON file over 1 MiB is refused before parsing when it could make more than 2 million values (the signals store and the Supabase baseline name larger budgets); nesting too deep is a ValueError. Root's timers still have no MemoryMax: the 0.23 VM gate measured no unit peaks; from 0.24 the install test records each platform unit's peak as systemd logs it (tools/bench/unit_memory.py, systemd 255 and later; Debian 12's 252 logs none), and the bound is set from the next gate's figures. test_record_parse_cost finds a json.loads whose argument reads anything (a file, a socket, a tar member), each listed with why it is bounded or not root's; it found the doctor's parse of the desired-state-failed mark (now 64 KiB at most) and the build archive's (R11-15). Not caught: a value read in one statement and parsed in a later one, and subprocess output (reviewed by reading). The live server (0.22.0) has this code until it is upgraded"
   },
   {
    "id": "R11-14",
@@ -753,25 +753,6 @@
    "residual": "needs control of the repository the server or get.sh fetches from (the project's account, a mirror given with --repo, a checkout's origin); the release it installs is genuinely signed, with the bugs a newer release fixed. Measured on 3fe9371: get.sh with a moved name, get.sh with the newest tag dropped, and the upgrade with a moved name each installed 0.1.0 over 0.2.0. A signed tag must now name itself and its release must state the version its tag names; the upgrade refuses a release older than the one running and get.sh one older than its FLOOR (the release it comes from; test_release_rollback.Floor keeps it equal to pctl's VERSION) unless --allow-older, and a moved name is refused even then. Not covered: a mirror that holds back newer releases (freeze): neither script can know that a newer release exists, and get.sh's floor is only as new as the copy run; --unsigned skips all of it"
   },
   {
-   "id": "R11-19",
-   "area": "Security",
-   "priority": "P1",
-   "title": "One app's own paas.toml reached another app's databases on a shared PostgreSQL service: a binding's database is <database>_<env> and `database` is the app's to choose; root granted the binding's role CONNECT on an existing database of that name whoever owned it, recorded it as the new role's, and seeded a new database from <database>_<seed env> whoever owned that, so a preview or new environment could start as a copy of another app's production database (no broker takeover needed)",
-   "status": "verified",
-   "evidence": [
-    "pctl/services.py",
-    "pctl/pitr.py",
-    "tests/unit/test_binding_owner.py",
-    "tests/realistic/binding_owner_e2e.py",
-    "release/evidence/apex3/binding_owner-004c876.txt",
-    "release/evidence/apex3/binding_owner-fixed.txt",
-    "release/evidence/apex3/binding_owner_e2e-004c876.jsonl",
-    "release/evidence/apex3/binding_owner_e2e-fixed.jsonl"
-   ],
-   "severity": "high",
-   "residual": "measured on PostgreSQL 17 against 0.23.0 (blog's role connected to shop's production database, the service record named blog's role for it, blog's preview held all of shop's rows). Root now asks PostgreSQL's catalogue who owns a database before granting or seeding: an existing database goes only to its owner, a seed only from a database one of the same app's environments owns, and a point-in-time copy back only to the database's owner. Live 0.22.0 has it. That closing a preview would also have dropped the other app's preview database is read in the code, not measured. A database owned by another role (made by hand) now stops that binding's deploy with the reason; whether the live server has one is not known until its first deploy after the upgrade (or a look at pg_database)"
-  },
-  {
    "id": "R11-20",
    "area": "Release integrity",
    "priority": "P0",
@@ -823,7 +804,29 @@
     "release/evidence/apex3/installed_layout-fixed.txt"
    ],
    "severity": "low",
-   "residual": "Bridge only reads it, so no page failed; root still opens metrics.db through sqlite by name after making it with O_EXCL, and sqlite follows a link the broker leaves there (R11-23, medium, found after this release's freeze: fixed for 0.24 by moving the database to root's own directory); files other tools make in the shared trees are found by `pctl broker-access check` (hourly record, doctor), not prevented",
+   "residual": "Bridge only reads it, so no page failed; root's sqlite open by name after the O_EXCL make still followed a link the broker left there: R11-23 (the database moved to root's own directory); files other tools make in the shared trees are found by `pctl broker-access check` (hourly record, doctor), not prevented",
+   "ref": "docs/threat-model.md#review-11"
+  },
+  {
+   "id": "R11-23",
+   "area": "Security",
+   "priority": "P0",
+   "title": "Root's minutely metrics collect opened state/metrics.db through sqlite by name in the state tree the console broker writes; sqlite follows a link at a database's name and makes its journal beside what it names, so a link the broker left made root create a database file anywhere (a root-only directory too) or write one into any empty file, every minute; the R11-22 fix's O_EXCL make came before sqlite's own open",
+   "status": "verified",
+   "evidence": [
+    "pctl/pctl.py",
+    "pctl/brokeraccess.py",
+    "pctl/situation.py",
+    "pctl/console.py",
+    "host/bootstrap.sh",
+    "tests/acceptance/run.sh",
+    "tests/unit/test_metrics_home.py",
+    "release/evidence/apex3/r11-23-measured.txt",
+    "release/evidence/apex3/metrics_home-897142d.txt",
+    "release/evidence/apex3/metrics_home-fixed.txt"
+   ],
+   "severity": "medium",
+   "residual": "needs the broker taken over first; live 0.22.0 has it (its broker, root in a sandbox, writes /var/lib/paas) and 0.23.0 ships with it (found after its freeze; fixed for 0.24). The samples are in /var/lib/paas-metrics (root's, 0700, the broker's read entry, outside its unit's ReadWritePaths); every reader opens it read-only; the old file's samples are taken once as four typed columns (schema, triggers and views not kept, bounded in time), only from a regular file with one name and at most 1 GiB. The import still lets sqlite parse a file the broker could have written, once, in root's process (it did so every minute before). Acceptance T42 is checked on a real systemd host only in the 0.24 VM gate (not yet run); a standby starts its samples afresh, as before (never shipped)",
    "ref": "docs/threat-model.md#review-11"
   },
   {
@@ -882,6 +885,191 @@
    ],
    "severity": "low",
    "residual": "read entry on the repository (the clone root makes of it the broker reads already, R11-20); given by bootstrap, by setup when it makes the repository and by a standby's promotion; a repository made by hand afterwards waits for the next bootstrap, and the doctor reports it meanwhile",
+   "ref": "docs/threat-model.md#review-11"
+  },
+  {
+   "id": "R11-27",
+   "area": "Security",
+   "priority": "P1",
+   "title": "The intake could delete any app's images: registry:3's own configuration allows deletes, pctl setup started the registry with it, and the registry fence lets the intake's uid in for its uploads; a manifest it deleted could no longer be pulled by a rollback, a standby or a recreated container",
+   "status": "verified",
+   "evidence": [
+    "pctl/standalone.py",
+    "pctl/imagegc.py",
+    "tests/unit/test_image_gc.py",
+    "tests/realistic/registry_fence_e2e.py",
+    "tests/realistic/image_gc_e2e.py",
+    "release/evidence/apex3/r11-27-measured.txt",
+    "release/evidence/apex3/registry_delete-0.22.0.jsonl",
+    "release/evidence/apex3/registry_delete-b9c11ea.jsonl",
+    "release/evidence/apex3/registry_delete-fixed.jsonl",
+    "release/evidence/apex3/image_gc-b9c11ea.jsonl",
+    "release/evidence/apex3/image_gc_unit-b9c11ea.txt"
+   ],
+   "severity": "low",
+   "residual": "the registry refuses deletes from every client (REGISTRY_STORAGE_DELETE_ENABLED=false); one started before 0.24 is created again on its volume by bootstrap (pctl image-gc --settle) or the next collection; a registry the owner started under another name or on a bind mount is left as it is and reported; the intake still reads and pushes every repository (B-REGISTRY)"
+  },
+  {
+   "id": "R11-30",
+   "area": "Reliability",
+   "priority": "P0",
+   "title": "A warm standby never became warm on a real installation: the installer runs Docker with userns-remap, so the recovering engine's postgres (uid 70 in the image) is uid base+70 on the host, and warm gave its archive volume, its data volume and every WAL file it copied host uid 70; the engine could not remove the base it unpacked, warm failed at every run, and promote refused for want of a recovering engine",
+   "status": "verified",
+   "evidence": [
+    "pctl/standby.py",
+    "tests/unit/test_standby.py",
+    "tests/realistic/standby_e2e.py",
+    "release/evidence/apex3/standby_promote-fa3ff11.txt",
+    "release/evidence/apex3/standby_e2e-fa3ff11-remap.jsonl",
+    "release/evidence/apex3/standby_e2e-fixed.jsonl"
+   ],
+   "severity": "medium",
+   "residual": "found by preparing the takeover harness: standby_e2e had only run between daemons without userns-remap, where host uid 70 is postgres; between two remapped daemons (as installed) warm fails on 0.23 at the base it unpacked. The ownership now comes from ctx.host_uid(70), as the proxy's and Supabase's already did. Volumes copied at promote kept the primary's numeric owners, which assumed both servers had the same remap base: checked since, and fixed (R11-35). No live server runs a standby"
+  },
+  {
+   "id": "R11-28",
+   "area": "Reliability",
+   "priority": "P1",
+   "title": "A promotion soon after a shipment ended recovery without WAL that had already reached the standby: the recovering engine restores only its archive volume, which warm fills once a minute, so a promotion with --force (or a fence command) within that minute dropped up to a minute of the primary's committed writes that were on the standby",
+   "status": "verified",
+   "evidence": [
+    "pctl/standby.py",
+    "tests/unit/test_standby.py",
+    "tests/realistic/standby_e2e.py",
+    "release/evidence/apex3/standby_promote-fa3ff11.txt",
+    "release/evidence/apex3/standby_e2e-without-r11-28.jsonl",
+    "release/evidence/apex3/standby_e2e-fixed.jsonl"
+   ],
+   "severity": "low",
+   "residual": "found by preparing the takeover harness (X-STANDBY-PREP): standby_e2e's tail check sets the case up (a segment in incoming only) and its promote check needs every row; 0.23 promoted with 420 of 421 rows. Promote now copies what arrived before the engine leaves recovery, twice (before a restarted engine and just before pg_promote); a shipment still in flight when promote revoked the primary's key and copied is not waited for. A promotion without --force waits 3 minutes after the last heartbeat, by which time warm had copied everything: that path lost nothing before either"
+  },
+  {
+   "id": "R11-29",
+   "area": "Reliability",
+   "priority": "P2",
+   "title": "`docker inspect paas-registry` answers for the registry's volume when no container has the name: a standby without a registry container (the volume shipped and put in place by the promotion), or a server whose registry container was removed, had promote and pctl setup take the volume for the container, run docker start and fail, at every rerun",
+   "status": "verified",
+   "evidence": [
+    "pctl/standalone.py",
+    "pctl/imagegc.py",
+    "pctl/standby.py",
+    "pctl/regfence.py",
+    "tests/unit/test_standalone.py",
+    "tests/realistic/standby_e2e.py",
+    "release/evidence/apex3/standby_e2e-fa3ff11.jsonl",
+    "release/evidence/apex3/standby_promote-fa3ff11.txt",
+    "release/evidence/apex3/standby_e2e-fixed.jsonl"
+   ],
+   "severity": "low",
+   "residual": "every existence check by name in pctl/ now says --type container (a service's network has its container's name too); checks with a template on .State already failed closed on another object and are unchanged"
+  },
+  {
+   "id": "R11-35",
+   "area": "Reliability",
+   "priority": "P1",
+   "title": "A promotion restored each shipped volume with the primary's numeric owners: under userns-remap a container's uid N is host uid base+N, and when the standby's /etc/subuid gave Docker another range (useradd gives the first ordinary user 100000, dockremap then the next), every restored file belonged to nobody in the containers and an app could not write its own files",
+   "status": "verified",
+   "evidence": [
+    "pctl/standby.py",
+    "tests/unit/test_standby.py",
+    "tests/realistic/standby_e2e.py",
+    "release/evidence/apex3/standby_remap_ranges.txt",
+    "release/evidence/apex3/standby_e2e-remap-ranges-89b0d55.jsonl",
+    "release/evidence/apex3/standby_e2e-remap-ranges-fixed.jsonl",
+    "docs/standby.md"
+   ],
+   "severity": "low",
+   "residual": "found by checking R11-30's residual; measured between two sandbox daemons with ranges 100000 and 231072 (uid 70 cannot append before, appends after shift_owners), and promote's own path in test_standby.py with real rsync and chown (4 of 5 fail on 89b0d55, the control passes); and the whole takeover in standby_e2e.py --standby-remap-base between daemons with 100000 and 231072 (89b0d55: promote fails, the app's file is 65534's and cannot be written; fixed: 10 of 10). A primary before 0.24 sends no base: the plan says so and nothing is moved. Named-uid ACL entries and file capabilities inside a volume keep the primary's ids"
+  },
+  {
+   "id": "R11-36",
+   "area": "Security",
+   "priority": "P1",
+   "title": "Root's doctor judged the backups from files the console broker writes: the age of the last backup from events.jsonl, the recovery kit's key digests, the last check and restore test from backup/status.json; a broker taken over could silence \"Restore keys changed since the last recovery kit\" and \"Last backup is N h old\" (both high) and set the backup metric",
+   "status": "verified",
+   "evidence": [
+    "pctl/pctl.py",
+    "pctl/openmetrics.py",
+    "tests/unit/test_backup_ledger.py",
+    "release/evidence/apex3/backup_ledger-r11-36.txt"
+   ],
+   "severity": "low",
+   "residual": "needs the broker taken over first; a failing backup still notified when it failed and its failed unit still showed. Root's record is in the ledger directory (0700); the first write after an upgrade takes over the kit, restore test and drill from the old copy once (trust on first use: they have no other source and decide only reminders). Bridge still shows the copy in the state tree, which the broker can rewrite for itself, and the event log stays the broker's to write (journald keeps the copy it cannot rewrite, docs/audit.md)",
+   "ref": "docs/threat-model.md#review-11"
+  },
+  {
+   "id": "R11-38",
+   "area": "Security",
+   "priority": "P1",
+   "title": "Removing a passkey or changing the password ended no session: the session the removed passkey had opened, or one opened with the old password, went on until it expired (up to 12 hours), and an account below admin could not end its other sessions",
+   "status": "verified",
+   "evidence": [
+    "pctl/teamapi.py",
+    "pctl/console.py",
+    "console/people.js",
+    "tests/unit/test_session_credentials.py",
+    "release/evidence/apex3/session_credentials-r11-38-39.txt",
+    "docs/team.md"
+   ],
+   "severity": "low",
+   "residual": "found re-reviewing sessions and revocation (C-AUTH); needs a stolen passkey, password or session first. Both changes now end every other session of the account and any account ends its own; a reset, a disabled or removed account and a change of app limits already ended them. Measured with the real broker and a software authenticator, not in a browser",
+   "ref": "docs/threat-model.md#review-11"
+  },
+  {
+   "id": "R11-40",
+   "area": "Security",
+   "priority": "P1",
+   "title": "After R11-39 an old web session could still make a way in that outlives it: an admin's session (an hour long) invited an account or reset one and was handed the link, set up single sign-on with a provider of its choosing whose people joined by domain as admin, gave an account more access, or made an MCP connection key (deploy, up to a year); a deploy session (4 hours) let an MCP client in, a refresh token each use renews",
+   "status": "verified",
+   "evidence": [
+    "pctl/teamapi.py",
+    "pctl/console.py",
+    "console/app.js",
+    "tests/unit/test_session_credentials.py",
+    "release/evidence/apex3/session_credentials-r11-40.txt",
+    "docs/team.md",
+    "docs/mcp.md"
+   ],
+   "severity": "medium",
+   "residual": "needs a session first; each of these from a web session now needs a sign-in less than 10 minutes old (lowering, turning off, removing and declining never wait), so a session stolen in its first 10 minutes still can; sessions through WireGuard or Cloudflare Access and SSH's loopback ones are not held to it (their identity is proved again at every request)",
+   "ref": "docs/threat-model.md#review-11"
+  },
+  {
+   "id": "R11-39",
+   "area": "Security",
+   "priority": "P1",
+   "title": "Any web session could register a passkey on its account for its whole life (1 to 12 hours), so whoever held a session token added a passkey of their own and signed in as that person afterwards, after the session had expired or been ended",
+   "status": "verified",
+   "evidence": [
+    "pctl/teamapi.py",
+    "tests/unit/test_session_credentials.py",
+    "release/evidence/apex3/session_credentials-r11-38-39.txt",
+    "docs/team.md"
+   ],
+   "severity": "medium",
+   "residual": "needs a session first (an unlocked browser, a token read out of the page); adding a passkey now needs a sign-in less than 10 minutes old, so a session stolen in its first 10 minutes still can (a step-up with an existing passkey, or the password and code, would close that); the account's passkey list and user.passkey_added show an added one",
+   "ref": "docs/threat-model.md#review-11"
+  },
+  {
+   "id": "R11-37",
+   "area": "Security",
+   "priority": "P1",
+   "title": "Bridge's readiness said \"Backups cannot be deleted from this host\" whenever its R2 connection had seen a delete refused in lockprobe/ of the connected bucket, whatever the backups did (a local directory, another bucket, a single repository, nowhere, or a month whose lock rules had run out); and the documented off-server layout (RESTIC_REPOSITORY_BASE + RESTIC_EPOCH=monthly) was read as a local directory on this host by root's record, readiness, the recovery view, the doctor and the recovery kit",
+   "status": "verified",
+   "evidence": [
+    "pctl/pctl.py",
+    "pctl/integrations.py",
+    "pctl/intel.py",
+    "pctl/cli.py",
+    "pctl/console.py",
+    "tests/unit/test_backup_target.py",
+    "tests/unit/test_integrations.py",
+    "release/evidence/apex3/backup_target-r11-37.txt",
+    "docs/runbooks/backup-restore.md",
+    "docs/runbooks/disaster-recovery.md"
+   ],
+   "severity": "medium",
+   "residual": "no attacker needed: a protection was claimed that did not exist (verified in 6 of 6 measured cases on 41f978e, true in 1). The claim now needs this month's repository at the root of the bucket the backups write to and a delete refused in that month's own lockprobe, checked by root after each backup with backup.env's key (pctl backup verify-lock) or by Bridge's check of the same bucket and month. Measured with fake R2 (the test's S3 mock) and real restic 0.16.4 for the probe object beside a repository (local backend: init, backup, check --read-data and prune ignore it), not against R2 itself. Rules made before 0.24 lock no month's probe: the item stays open until they are made again. Bridge's copy of root's record stays broker-writable (B-BACKUP)",
    "ref": "docs/threat-model.md#review-11"
   },
   {
@@ -1016,6 +1204,24 @@
    "ref": "docs/threat-model.md#review-11"
   },
   {
+   "id": "R11-44",
+   "area": "P0 privilege boundary",
+   "priority": "P2",
+   "title": "Root's search for an allowed signer's private key on the host (every doctor, readiness and situation, and the audit timer) globbed every home under /home and read each *.pub by name: a local user's link had root read a root-only file and keep its second word as a key in the cache the console broker reads, and a public key file holding an allowed signer's key (public) beside any file made root report that signer's private key as on this host and sign its own commits (automatic deploys, launches, imports) with the user's file (found by the B-ENV harness: root's readiness opened /etc/shadow through ~/.ssh/id_ed25519.pub)",
+   "status": "verified",
+   "evidence": [
+    "pctl/pctl.py",
+    "pctl/autodeploy.py",
+    "tests/unit/test_signer_scan.py",
+    "tests/realistic/hostile_env_e2e.py",
+    "release/evidence/apex3/signer_scan-r11-44.txt",
+    "release/evidence/apex3/hostile_env-sudo.txt"
+   ],
+   "severity": "low",
+   "residual": "needs a shell account on the server (no platform group); what a link could take is the second word of a file, which for the root files checked (/etc/shadow, an OpenSSH private key, an age identity) is no secret. A key file in a user's home is still reported as on this host (whoever has that home could sign with it, if it is real; the scan cannot tell a planted public key from a real pair without using it), but root signs only with a key in its own directories. A home of more than 200,000 entries is cut and the check shown as unknown",
+   "ref": "docs/threat-model.md#review-11"
+  },
+  {
    "id": "R11-45",
    "area": "Operator experience",
    "priority": "P2",
@@ -1030,6 +1236,74 @@
    ],
    "severity": "low",
    "residual": "the rate takes the share of the minute before that the minute in progress does not cover yet as if its requests came evenly; the per-minute series stay complete minutes, so the picture's last column still lags by up to a minute; checked on the store fold_requests keeps, and on a real server by the gate's browser check in round 6 (release/evidence/apex3/gate-0.23.0-r6.txt)",
+   "ref": "docs/threat-model.md#review-11"
+  },
+  {
+   "id": "R11-46",
+   "area": "Operations",
+   "priority": "P1",
+   "title": "Every upgrade left the console broker without write access to the state tree (the record written after bootstrap set the broker's entries: install -d -m 0755 set the tree's ACL mask to r-x, and the new install.json had no write entry), and the proxy kept the previous version's configuration until a deploy changed a route (0.23.0's access log mode stayed unapplied); the gate's upgrade suite failed only on high findings, so neither could fail it (found on the live server after its upgrade to 0.23.0)",
+   "status": "verified",
+   "evidence": [
+    "host/upgrade.sh",
+    "install.sh",
+    "pctl/pctl.py",
+    "poc/upgrade-test-guest.sh",
+    "tests/unit/test_upgrade.py",
+    "tests/unit/test_deploy_recovery.py",
+    "release/evidence/apex3/upgrade_leftovers-r11-46.txt"
+   ],
+   "severity": "medium",
+   "residual": "the live server (0.23.0) was given its entries by hand (pctl broker-access apply) and its proxy configuration by the next deploy; the upgrade suite's new check (nothing new of medium or more four minutes after the upgrade) runs on a real machine only in the next gate round, and it compares findings by severity and title, so a finding the new version words differently fails it too (read before calling it the upgrade's)",
+   "ref": "docs/threat-model.md#review-11"
+  },
+  {
+   "id": "R11-47",
+   "area": "Operations",
+   "priority": "P1",
+   "title": "After an upgrade from 0.22 the console broker could not reach host control until the next boot: systemd makes a socket's directory once per boot and leaves one that is there alone, and 0.22 had made /run/paas-hostctl 0700 (the broker was root), so every systemctl, systemd-run and log read of Bridge's failed with permission denied (its doctor, readiness and drift, the apps' logs, a rollback or backup run through root's units); the remote MCP's readiness, platform_context and drift_report answered internal error with nothing in the journal, and neither root's doctor nor the gate's upgrade suite could see it (found on the live server after its upgrade to 0.23.0)",
+   "status": "verified",
+   "evidence": [
+    "pctl/brokeraccess.py",
+    "pctl/cli.py",
+    "pctl/mcpremote.py",
+    "poc/upgrade-test-guest.sh",
+    "tests/unit/test_broker_access.py",
+    "tests/unit/test_mcp_remote.py",
+    "release/evidence/apex3/after_upgrade-r11-47-49.txt"
+   ],
+   "severity": "high",
+   "residual": "the live server (0.23.0) keeps the 0700 directory until its next boot or a sudo chmod 0711 /run/paas-hostctl /run/paas-guard (the owner's to run); the upgrade suite's new connect check runs on a real machine only in the next gate round; the check walks the socket's path by mode bits and the broker group's ACL entry, not by a connect as that user (pctl check runs as root) Confirmed on the live 0.23.0 server 2026-12-18 (Bridge's /api/overview PermissionError), remedied there by hand; the fix ships with 0.24.",
+   "ref": "docs/threat-model.md#review-11"
+  },
+  {
+   "id": "R11-48",
+   "area": "Operations",
+   "priority": "P1",
+   "title": "A failed upgrade went back to the commit the checkout was at, so one moved to the new tag before the upgrade (git checkout v0.23.0, as on the live server, whose upgrade recorded from = to) would have gone back to the release that had failed",
+   "status": "verified",
+   "evidence": [
+    "host/upgrade.sh",
+    "tests/unit/test_upgrade.py",
+    "release/evidence/apex3/after_upgrade-r11-47-49.txt"
+   ],
+   "severity": "medium",
+   "residual": "where the checkout is not the version that runs, the way back is that version's signed tag (or --from); a server that runs a version with no signed tag in the checkout must name --from",
+   "ref": "docs/threat-model.md#review-11"
+  },
+  {
+   "id": "R11-49",
+   "area": "Operations",
+   "priority": "P2",
+   "title": "A build chmod'ed its new log 0600 in a directory that hands down the console broker's read, which set the log's ACL mask to nothing (the live server's doctor named the logs of its next two deploys), and the VM builder's setup chmod'ed the records and logs directories 0700 the same way",
+   "status": "verified",
+   "evidence": [
+    "pctl/builder.py",
+    "tests/unit/test_builder.py",
+    "release/evidence/apex3/after_upgrade-r11-47-49.txt"
+   ],
+   "severity": "low",
+   "residual": "the two logs already written on the live server keep their mask until pctl broker-access apply; the VM builder's part was not seen on a server (the live one builds in containers)",
    "ref": "docs/threat-model.md#review-11"
   },
   {
@@ -1122,11 +1396,15 @@
    "area": "P0 privilege boundary",
    "priority": "P0",
    "title": "Root reads release specs from the broker-writable tree, re-checked against policy",
-   "status": "partial",
+   "status": "verified",
    "evidence": [
-    "tests/unit/test_review7.py"
+    "tests/unit/test_review7.py",
+    "tests/unit/test_release_integrity.py",
+    "pctl/pctl.py",
+    "release/evidence/apex3/release_integrity-004c876.txt",
+    "release/evidence/apex3/release_integrity-fixed.txt"
    ],
-   "residual": "a broker can choose among policy-compliant releases; it can already deploy those through Bridge",
+   "residual": "R11-18: re-checking against policy left the meta out (bindings, jobs, hosts, the secrets file). Since 0.24 every field root stores is covered by the release's own id (a release id is the digest of what it is): root uses a stored release only if its spec recomputes to its id, its secrets file is the one it names, its project is the one its id gives and each binding's role is the environment's own; test_release_integrity.py lists what the id does not cover (the id and the project, each checked by name), fails when a field added to the meta, environment or Compose file leaves the id unchanged, and an AST check fails when a root module reads a stored spec.json other than through the check. What stays: a broker chooses which of the releases root wrote is active or rolled back to (it can deploy those through Bridge anyway); releases an older version wrote are taken as they are at the upgrade to 0.24 (pctl release-integrity seal-legacy, once: trust on first use)",
    "acceptance": "a test lists every field root reads from a broker-written release spec and fails when one is used without being re-derived or checked against policy (a new field fails it); choosing among compliant releases stays allowed, stated"
   },
   {
@@ -1150,9 +1428,13 @@
     "tests/unit/test_entrypoints.py",
     "tests/unit/test_root_home.py",
     "tests/unit/test_hostctl.py",
-    "release/evidence/apex3/r11-14-measured.txt"
+    "tests/unit/test_root_programs.py",
+    "tests/unit/test_sudo_boundary.py",
+    "tests/realistic/hostile_env_e2e.py",
+    "release/evidence/apex3/r11-14-measured.txt",
+    "release/evidence/apex3/hostile_env-sudo.txt"
    ],
-   "residual": "R11-14: the earlier review by reading missed that root's units had the broker's state tree as HOME; a harness now runs ufw, curl, rsync and git with each root unit's environment and a home the broker planted (all fired on 3fe9371, none now), every root unit's variables are a reviewed list with no path the broker writes, and host control gives Bridge's root commands only root's home. Open: the other tools root runs (37 more names found by a search of pctl, among them docker, restic, age, ssh, openssl, systemctl, qemu-img, certbot, wg and nft) are covered by the home being root's, not each by a test; an operator's shell (HOME=/root) is outside this",
+   "residual": "R11-14: the earlier review by reading missed that root's units had the broker's state tree as HOME; a harness now runs ufw, curl, rsync and git with each root unit's environment and a home the broker planted (all fired on 3fe9371, none now), every root unit's variables are a reviewed list with no path the broker writes, and host control gives Bridge's root commands only root's home. Since 0.24 every program pctl starts from a literal argument list (39: docker, restic, age, ssh, openssl, systemctl, qemu-img, certbot, wg, nft, ...) is in a reviewed table with what it reads besides its arguments (configuration under /etc, $HOME, variables) and why none of it is the broker's (tests/unit/test_root_programs.py: a new program, or one no longer started, fails it; curl always -q). The sudo door is now measured: tests/realistic/hostile_env_e2e.py gives a paas-ops user 111 hostile variables (PYTHON*, LD_*, GIT_*, DOCKER_*, SSH_*, proxies, every PAAS_* pctl reads, SUDO_UID=0), a planted home and a hostile working directory, and traces root's pctl and every program it starts for 11 read commands: sudo refused -E, --preserve-env and each variable, root's process had root's HOME and the caller's uid, no program it started got a variable or touched the bait (release/evidence/apex3/hostile_env-sudo.txt; a control with setenv carried 90 variables in, PAAS_CONF among them), and it found R11-44; tests/unit/test_sudo_boundary.py keeps the sudoers file and pctl's -I as they were measured, and root's git and findmnt run from / (not the caller's directory); root units may take no EnvironmentFile, PassEnvironment or ImportEnvironment (test_root_home.py). Open: it ran in the sandbox, not yet on an installed guest (manifest: the gate runs it with --installed); argument lists built at run time (126 calls) are covered there only for the commands traced; units are covered by their reviewed variables, not run with a hostile set (systemd gives them nothing else); an operator's shell (HOME=/root) is outside this",
    "acceptance": "a harness runs every root entry point (each unit's ExecStart, each root subprocess pctl starts) with a hostile environment and HOME (PYTHON*, GIT_*, DOCKER_*, LD_*, SSH_*, planted ~/.gitconfig, ~/.docker/config.json, ~/.ssh/config) and shows none of them is used"
   },
   {
@@ -1165,7 +1447,7 @@
     "tests/unit/test_regfence.py",
     "release/evidence/review9/registry_fence_e2e-fixed.jsonl"
    ],
-   "residual": "R9-1: other accounts and containers are fenced off; the intake still reads every app's repositories (no per-repository accounts without a token server)",
+   "residual": "R9-1: other accounts and containers are fenced off; the intake still reads every app's repositories (no per-repository accounts without a token server), but it can no longer delete them (R11-27: the registry refuses deletes; root's image collection removes in the storage)",
    "acceptance": "per-repository authorization at the registry: the intake and each app's pulls reach only their own repositories, shown by a realistic test against the real registry; a read of another app's image is refused"
   },
   {
@@ -1184,7 +1466,7 @@
     "release/evidence/apex3/record_parse_cost-80a9321.txt",
     "release/evidence/apex3/record_parse_cost-fixed.txt"
    ],
-   "residual": "R8-15, R9-5, R9-6, R11-12 and R11-13: every read by name below the broker's trees goes through safefs (test_no_raw_reads fails on a new one), every JSON file root parses goes through a value budget (test_record_parse_cost fails on a new direct parse), line records are read from their end, and each of root's 8 record readers answers a FIFO, a sparse 1 GiB file, nesting 10,000 deep and a device link within 5 s without crashing. Not covered: a value read in one statement and parsed in a later one, and subprocess output (reviewed by reading); root's timers have no MemoryMax yet (to be set from the 0.23 VM gate's measured unit peaks). R11-15 bounds what the build VM hands the build worker",
+   "residual": "R8-15, R9-5, R9-6, R11-12 and R11-13: every read by name below the broker's trees goes through safefs (test_no_raw_reads fails on a new one), every JSON file root parses goes through a value budget (test_record_parse_cost fails on a new direct parse), line records are read from their end, and each of root's 8 record readers answers a FIFO, a sparse 1 GiB file, nesting 10,000 deep and a device link within 5 s without crashing. Not covered: a value read in one statement and parsed in a later one, and subprocess output (reviewed by reading); root's timers have no MemoryMax yet (to be set from the unit peaks the 0.24 gate records: tools/bench/unit_memory.py). R11-15 bounds what the build VM hands the build worker",
    "acceptance": "a static check covers reads as well as writes: every read of a broker-writable path in root's code goes through a bounded reader (a new unbounded read fails the suite), and each reader is run against a FIFO, a 1 GiB file and nesting 10,000 deep"
   },
   {
@@ -1211,9 +1493,15 @@
    "status": "partial",
    "evidence": [
     "tests/unit/test_backup_manifest.py",
-    "release/evidence/review9/backup_manifest_e2e-fixed.jsonl"
+    "release/evidence/review9/backup_manifest_e2e-fixed.jsonl",
+    "tests/unit/test_integrations.py",
+    "tests/unit/test_backup_target.py",
+    "tests/unit/test_rootcall.py",
+    "release/evidence/apex3/backup_key_out_of_bridge.txt",
+    "tests/unit/test_backup_exposure.py",
+    "release/evidence/apex3/backup_exposure.txt"
    ],
-   "residual": "R9-2, R10-5 and R10-8 fixed: backups and the vault's push run in root's units, the broker cannot read the password, backup.env or the vault's signing key, and a vault restore names its signer; open: with R2 connected the broker can decrypt credentials that delete the bucket's objects (the bucket lock is the protection), a local repository below a broker tree is deletable by it, status records and root's record of the backups are broker-writable (they mislead only what it shows)",
+   "residual": "R9-2, R10-5 and R10-8 fixed: backups and the vault's push run in root's units, the broker cannot read the password, backup.env or the vault's signing key, and a vault restore names its signer. Since 0.24 Bridge keeps no key to the R2 bucket (up to 0.23 the broker decrypted the bucket-scoped key Bridge kept and could delete what no lock rule covered: an older month's pack, 204 on the S3 mock): the key is backup.env's alone, root proves the month's lock with it (rootcall backup-verify-lock, and after each backup), and a key kept before is named by the doctor until removed. A local repository below a broker tree, or below a directory the broker's own user can change, is named by root's record and the doctor (high) with the way out (release/evidence/apex3/backup_exposure.txt: the broker user's mv of root's 0700 repository succeeded); it is named, not refused (refusing would stop the nightly backup), and the broker can still remove it until the owner moves it. Open: Bridge's copy of the backups' status and of root's record of them is broker-writable (it misleads only what Bridge shows; root judges from its own ledger since R11-36); not yet shown against a real S3-compatible server with object lock",
    "acceptance": "with R2 connected, a broker taken over cannot delete or overwrite a snapshot: the credentials it can decrypt cannot delete (or are hidden from it), shown by a realistic test against an S3-compatible server with object lock; a local repository is outside every broker tree",
    "depends": [
     "A-BROKER-UID"
@@ -1224,12 +1512,22 @@
    "area": "P0 release correctness",
    "priority": "P0",
    "title": "GC against the release ledger, recovery and teardown (no removal of evidence still needed)",
-   "status": "partial",
+   "status": "verified",
    "evidence": [
     "tests/unit/test_job_retire.py",
-    "release/evidence/review9/jobs_e2e-fixed.jsonl"
+    "release/evidence/review9/jobs_e2e-fixed.jsonl",
+    "tests/unit/test_image_gc.py",
+    "tests/realistic/image_gc_e2e.py",
+    "release/evidence/apex3/image_gc-measured.txt",
+    "release/evidence/apex3/image_gc-c4a9921.jsonl",
+    "release/evidence/apex3/image_gc-fixed.jsonl",
+    "release/evidence/apex3/image_gc_unit-c4a9921.txt",
+    "pctl/imagegc.py",
+    "docs/image-gc.md",
+    "release/evidence/apex3/gate-0.24.0-r1.txt"
    ],
-   "residual": "R9-3 fixed (jobs and release commands settled before removal); open: registry blobs and old release directories are never collected (disk), images of rollback targets are kept by nothing but the absence of a pruner",
+   "disposition": "validated 2026-12-16: release directories were already pruned after each deploy (the register's 'never collected' was wrong for them), but prune_releases could delete an interrupted deploy's or an approval's release (test_image_gc Releases fails on c4a9921) and a destroyed preview kept its releases; registry and Docker store grew linearly (image_gc-c4a9921.jsonl). Two hazards found while building it, both measured: a running registry answers for layers its collector removed (restart needed), and Docker 29 hides digest-pulled images from `docker image ls` (a plain prune removes them)",
+   "residual": "R9-3 fixed (jobs and release commands settled before removal). Images: pctl image-gc (daily timer) keeps what a stored release, root's own record of the last keep_releases + 1 releases that ran, the desired state, the catalog, a container or an upload in progress names, and anything first seen less than 7 days ago; 100 deploys stay at 4.2 MB and 8 images (34 MB and 100 before). prune_releases keeps in-flight releases; a destroyed preview's release directories go. Open: images from other registries in Docker's store are not collected; a destroyed regular environment keeps its release directories (and images) until they are removed; a release older than what is kept needs a rebuild to roll back to; measured in the cloud sandbox (Docker 29.9.3, registry:3), the 0.24 VM gate runs image_gc_e2e on both installed systems The broker's doctor read root's image record and was refused (0.24.0 gate round 1, broker_user_e2e): root now publishes the last collection's time, outcome and error in the state tree for it (cache/image-gc.json).",
    "acceptance": "registry blobs and release directories no release, rollback target or ledger entry needs are collected; a test shows a rollback target's image survives collection and an unreferenced one goes; disk use stays bounded over 100 deploys"
   },
   {
@@ -1361,9 +1659,11 @@
    "title": "WebAuthn, OIDC, JOSE/COSE verifiers with differential tests (R6-11)",
    "status": "partial",
    "evidence": [
-    "tests/unit/test_crypto_vectors.py"
+    "tests/unit/test_crypto_vectors.py",
+    "tests/unit/test_team.py",
+    "tests/unit/test_session_credentials.py"
    ],
-   "residual": "not re-reviewed in 0.21",
+   "residual": "re-reviewed for 0.24 (2026-12-16): the verifiers (ES256 range and curve checks, RS256 compared as a whole encoding, Ed25519, CBOR and COSE bounds), WebAuthn's client and authenticator data and counter, OIDC (algorithm bound to the key type, issuer, audience and azp, expiry, nonce, discovery's issuer, Entra's tenant, joining by domain), sessions, revocation and reset: R11-38, R11-39 and R11-40 found and fixed, nothing else; the owner's recovery over SSH (pctl users reset, which clears every way in, ends the sessions and gives a one-use link) read and sound. Open: a session in its first 10 minutes still makes a lasting way in (R11-39, R11-40; a step-up with an existing passkey would close it); the Wycheproof and differential suites run with the unit tests, not as a step of their own in the VM gate",
    "acceptance": "passkeys, OIDC, sessions, recovery and revocation re-reviewed since 0.21 with every finding fixed and tested; the Wycheproof and differential suites run in the release gate"
   },
   {
@@ -1658,10 +1958,12 @@
     "tools/bench/guard_overhead.py",
     "tools/bench/pitr_restore.py",
     "release/evidence/bench/guard_overhead-sandbox-run2.jsonl",
-    "release/evidence/bench/pitr_restore-sandbox.jsonl"
+    "release/evidence/bench/pitr_restore-sandbox.jsonl",
+    "tools/bench/deploy_latency.py",
+    "tests/unit/test_deploy_latency.py"
    ],
    "disposition": "next: deploy latency with a fixed reference app, and guard and restore figures on the VM gate's machine",
-   "residual": "footprint is measured and judged against release/footprint-budget.json in every VM gate from 0.23 (P-MEM-1); guard overhead (~0.23 ms per request) and PITR restore time (to 1.3 GiB) are measured in a sandbox only; deploy latency is not measured",
+   "residual": "footprint is measured and judged against release/footprint-budget.json in every VM gate from 0.23 (P-MEM-1); guard overhead (~0.23 ms per request) and PITR restore time (to 1.3 GiB) are measured in a sandbox only; deploy latency (five signed commits of poc/testapp, push to the new version answering, reconcile started at once) is measured by the install test from 0.24 (tools/bench/deploy_latency.py), not yet run by a gate, and no budget judges it",
    "acceptance": "deploy latency (push to serving) with a fixed reference app, guard overhead and PITR restore time measured on the gate's machine, each with a budget the gate judges"
   },
   {
@@ -1720,8 +2022,14 @@
    "priority": "P1",
    "title": "Long-running soak: memory, files and failed requests over days of traffic and deploys",
    "status": "open",
-   "evidence": [],
-   "disposition": "next: a 72 h soak on a disposable VM on the VPS (his sentence), with synthetic traffic and a deploy every hour",
+   "evidence": [
+    "tools/soak/soak.py",
+    "poc/soak.sh",
+    "poc/vm/ssh-config.sh",
+    "tests/unit/test_soak.py",
+    "docs/soak.md"
+   ],
+   "disposition": "harness ready (2026-12-16): tools/soak/soak.py samples and judges, poc/soak.sh runs it in a disposable VM of its own; test_soak shows the judge fails each criterion on a made-up run that breaks it and holds the records to the code's own bounds; run for 2 minutes in the cloud sandbox for its mechanics only (not evidence). Next: the 72 h run on a disposable VM on the VPS (the owner's go-ahead)",
    "acceptance": "72 hours on a disposable VM with synthetic traffic and a deploy every hour: resident services' memory within 5 % of the first hour's, every record file within its bound, failed requests within the canary's budget",
    "depends": [
     "V-VMGATE-0.23"
@@ -1748,20 +2056,226 @@
    "area": "Release integrity",
    "priority": "P1",
    "title": "Release signing key rotation and revocation exercised",
+   "status": "verified",
+   "evidence": [
+    "tools/release/verify.sh",
+    "host/upgrade.sh",
+    "tests/unit/test_key_rotation.py",
+    "tests/unit/test_release_signing.py",
+    "release/evidence/apex3/key_rotation-fixed.txt"
+   ],
+   "residual": "shown with throwaway keys on test releases (tests/unit/test_key_rotation.py): a server learns a new key only from a release the old key signed (skipping that release, the next one does not verify), a tag the retired key signed after its end is refused and one inside its term still installs, anything a removed key signed is refused; verify.sh accepts the files of a release by the new key once listed, still accepts what the retired key signed before its end (R11-17) and refuses what a removed key signed. valid-before limits mistakes, not a thief: the signer chooses the time a tag or a provenance states. The project's own standby key does not exist yet (REL-STANDBY-KEY)",
+   "acceptance": "verify.sh accepts a release signed by a new key that the old one introduced, refuses one signed by a revoked key; both shown on test releases"
+  },
+  {
+   "id": "REL-STANDBY-KEY",
+   "area": "Release integrity",
+   "priority": "P1",
+   "title": "A standby release key, kept offline, listed in release-signers beside the signing key",
    "status": "open",
    "evidence": [],
-   "disposition": "next: a second, offline release key (his), rotation and revocation shown by verify.sh on test releases",
-   "needs": "a second key made by the owner on his own machine",
-   "acceptance": "verify.sh accepts a release signed by a new key that the old one introduced, refuses one signed by a revoked key; both shown on test releases"
+   "disposition": "next: the owner makes it on their own machine (an Ed25519 SSH key with the principal patuvra-release, on a hardware key or encrypted and never on a networked machine) and its public line goes into release-signers in the next release, signed by the current key; until then losing the signing key strands every installation (docs/release-keys.md)",
+   "needs": "a key only the owner can make and keep",
+   "acceptance": "release-signers of a published release lists two keys with the principal patuvra-release, the second never used to sign until the first is retired; docs/release-keys.md says where each is kept"
+  },
+  {
+   "id": "R11-17",
+   "area": "Release integrity",
+   "priority": "P2",
+   "title": "verify.sh judged a release key's valid-before at the time it ran, not the time the release was made: after a rotation's first step (the old key given its end), no release the old key had signed before its end verified against the current key list, so checking an older release failed closed for everyone (OpenSSH 9.6: ssh-keygen -Y verify without verify-time; a signature carries no time of its own)",
+   "status": "verified",
+   "evidence": [
+    "tools/release/verify.sh",
+    "tests/unit/test_key_rotation.py",
+    "release/evidence/apex3/key_rotation-3fe9371.txt",
+    "release/evidence/apex3/key_rotation-fixed.txt"
+   ],
+   "severity": "low",
+   "residual": "found while exercising REL-KEYROTATE; no rotation has happened yet, so no published release was affected. verify.sh now checks the signature at the time the release's provenance names (startedOn, the release commit's time), taken only from a provenance SHA256SUMS lists, so a changed time fails the checksums; a key removed from the list verifies nothing at any time. Without a provenance that SHA256SUMS lists it checks at the time it runs, as before"
+  },
+  {
+   "id": "R11-18",
+   "area": "Security",
+   "priority": "P1",
+   "title": "Root used a stored release as it found it: a stored spec's Compose file and environment were re-checked against policy, its bindings, jobs, hosts and secrets file were not. A broker taken over that edited a release (or wrote one whole) had root, at a rollback to it, a boot or a watchdog revive, give the app another app's database credentials, seed a new database from any database of the service, route hostnames it named to the app, decrypt secrets of its choosing into the app, run an edited job, and create a sealed .age file where a role name with ../ pointed; the superuser's password could be set but not used (pg_hba refuses it over the network)",
+   "status": "verified",
+   "evidence": [
+    "pctl/pctl.py",
+    "pctl/services.py",
+    "pctl/jobs.py",
+    "host/bootstrap.sh",
+    "tests/unit/test_release_integrity.py",
+    "release/evidence/apex3/release_integrity-004c876.txt",
+    "release/evidence/apex3/release_integrity-fixed.txt"
+   ],
+   "severity": "medium",
+   "residual": "needs a broker taken over first; reading another app's secrets was already open to one through docker exec (R4-1 residual), the routes, the secrets substitution and the file were not. Live 0.22.0 has it. Fixed by checking a stored release against its own id before using any of it (B-SPECS); a refused running release is a high doctor finding and keeps its service counted as bound. test_release_integrity.py: 13 cases fail on 004c876, 2 controls pass, 10 cases of the fix's own parts skip there"
+  },
+  {
+   "id": "R11-19",
+   "area": "Security",
+   "priority": "P1",
+   "title": "One app's own paas.toml reached another app's databases on a shared PostgreSQL service: a binding's database is <database>_<env> and `database` is the app's to choose; root granted the binding's role CONNECT on an existing database of that name whoever owned it, recorded it as the new role's, and seeded a new database from <database>_<seed env> whoever owned that, so a preview or new environment could start as a copy of another app's production database (no broker takeover needed)",
+   "status": "verified",
+   "evidence": [
+    "pctl/services.py",
+    "pctl/pitr.py",
+    "tests/unit/test_binding_owner.py",
+    "tests/realistic/binding_owner_e2e.py",
+    "release/evidence/apex3/binding_owner-004c876.txt",
+    "release/evidence/apex3/binding_owner-fixed.txt",
+    "release/evidence/apex3/binding_owner_e2e-004c876.jsonl",
+    "release/evidence/apex3/binding_owner_e2e-fixed.jsonl"
+   ],
+   "severity": "high",
+   "residual": "measured on PostgreSQL 17 against 0.23.0 (blog's role connected to shop's production database, the service record named blog's role for it, blog's preview held all of shop's rows). Root now asks PostgreSQL's catalogue who owns a database before granting or seeding: an existing database goes only to its owner, a seed only from a database one of the same app's environments owns, and a point-in-time copy back only to the database's owner. Live 0.22.0 has it. That closing a preview would also have dropped the other app's preview database is read in the code, not measured. A database owned by another role (made by hand) now stops that binding's deploy with the reason; whether the live server has one is not known until its first deploy after the upgrade (or a look at pg_database)"
+  },
+  {
+   "id": "R11-50",
+   "area": "P0 standby",
+   "priority": "P0",
+   "severity": "high",
+   "title": "A fence was recorded as done without checking that the containers stopped: a failed or empty `docker ps` counted as nothing running, a container Docker restarted (restart policy, dockerd restart) after the kill was never seen, promote reported a STONITH fence as done when its check had not confirmed it, and pctl.fenced_now answered \"not fenced\" when the fence state could not be read",
+   "status": "verified",
+   "evidence": [
+    "pctl/fencing.py",
+    "pctl/standby.py",
+    "tests/unit/test_fencing.py",
+    "tests/unit/test_standby.py",
+    "release/evidence/apex3/fencing-r11-50.txt",
+    "docs/standby.md"
+   ],
+   "residual": "the fence record now says requested, attempted, confirmed or failed, from a second listing after the kill (restart policy set to no first); confirmed means that listing showed nothing running at that moment, not that the old primary can never write again: a frozen primary that resumes still needs a provider fence (R8-10)",
+   "ref": "docs/standby.md"
+  },
+  {
+   "id": "R11-51",
+   "area": "P0 deploy",
+   "priority": "P0",
+   "severity": "medium",
+   "title": "A canary abort (the watchdog's, a person's, a rollback's) retreated to the previous release after the canary had changed the database schema, without the admission rule rollback uses, and marked the canary failed only after its routes and containers were gone (an abort cut off between left no failed mark)",
+   "status": "verified",
+   "evidence": [
+    "pctl/canary.py",
+    "pctl/datastate.py",
+    "tests/unit/test_canary.py",
+    "tests/unit/test_datastate.py",
+    "release/evidence/apex3/canary_schema-r11-51.txt",
+    "docs/canary.md"
+   ],
+   "residual": "a changed schema now holds the canary (deploy.canary_held) until a person retreats with --schema-changed-ok or promotes; an unknown schema holds automatic aborts only (recovery integrity); a superseding deploy still retreats (its own deploy checks the schema)",
+   "ref": "docs/canary.md"
+  },
+  {
+   "id": "R11-52",
+   "area": "P0 evidence",
+   "priority": "P0",
+   "severity": "medium",
+   "title": "Teardown and GC removed a release command's container even when its outcome could not be written to the ledger (settle_before_removal swallowed every error): with a full disk the exit code of a migration, the only evidence of what it did, was destroyed",
+   "status": "verified",
+   "evidence": [
+    "pctl/jobs.py",
+    "pctl/pctl.py",
+    "tests/unit/test_release_step.py",
+    "tests/unit/test_job_retire.py",
+    "release/evidence/apex3/evidence_kept-r11-52.txt"
+   ],
+   "residual": "the container is kept (stopped) and release_step.evidence_kept / teardown.evidence_kept are raised; a person removes it once the outcome is recorded",
+   "ref": "docs/jobs.md"
+  },
+  {
+   "id": "R11-53",
+   "area": "P0 jobs",
+   "priority": "P0",
+   "severity": "high",
+   "title": "Scheduled jobs had no durable run identity: a run was recorded only after it ended and ran with --rm, so a pctl killed mid-run left no record and lost the exit code; a slot launched again (a tick that crashed after launching, `jobs exec --slot` twice) ran again; a nonzero exit was the only failure class",
+   "status": "verified",
+   "evidence": [
+    "pctl/jobs.py",
+    "tests/unit/test_jobs.py",
+    "tools/model/jobs_model.py",
+    "release/evidence/apex3/job_identity-r11-53.txt",
+    "release/evidence/apex3/jobs_model-68261d5.txt",
+    "release/evidence/apex3/jobs_model-d5170a2.txt",
+    "release/evidence/apex3/jobs_model-fixed-d8.txt",
+    "docs/jobs.md",
+    "release/evidence/apex3/jobs_model-536b9bd-retired.txt",
+    "release/evidence/apex3/jobs_model-retired-fixed-d8.txt",
+    "release/evidence/apex3/gate-0.24.0-r1.txt"
+   ],
+   "residual": "each slot's command starts at most once (model J1 to J3, depth 8, with teardown removing the container while it runs or after it exited); a run whose pctl and container are both gone is uncertain and never retried, so a job whose effect must happen exactly once still has to be idempotent itself. The first version took a container teardown had removed for one never made (not_started, retried): found by the 0.24.0 gate round 1 (jobs_e2e retire, Debian), then by the model, fixed. A container root removes by hand while it runs leaves no note and is still taken for never made",
+   "ref": "docs/jobs.md"
+  },
+  {
+   "id": "R11-54",
+   "area": "Release integrity",
+   "priority": "P0",
+   "severity": "medium",
+   "title": "The release gate sealed T35, T37 and T40 (the console's broker-boundary tests) as passed in the 0.19.0 to 0.23.0 evidence: the gate VM has no console, so they printed \"PASS ... (skipped)\"; evidence.py trusted each suite's ok flag, a realistic test with zero checks counted as verified, and `register.py check --previous` treated an unresolvable ref (a shallow clone) as no previous register",
+   "status": "partial",
+   "evidence": [
+    "tools/release/evidence.py",
+    "tests/acceptance/run.sh",
+    "poc/release-gate.sh",
+    "poc/e2e.sh",
+    "tools/register.py",
+    "tests/unit/test_release_evidence.py",
+    "tests/unit/test_realistic_gate.py",
+    "tests/unit/test_register.py",
+    "release/evidence/apex3/release_evidence-r11-54.txt",
+    "release/evidence/apex3/gate-0.24.0-r1.txt"
+   ],
+   "residual": "evidence is judged again from its fields (format 2), SKIP is not a pass, every T-number of run.sh must have passed; the gate runs the acceptance VM with the console (E2E_CONSOLE=1). Gate round 1 on 0.24.0 (2026-12-18): T37 and T40 passed with the console on Ubuntu and Debian; T35 measured every value right and failed on its own quoting (fixed); round 2 has to seal all three",
+   "needs": "the next VM release gate on the 0.24 tree (the owner's approval to run it on the VPS)",
+   "acceptance": "a VM gate on this tree seals acceptance with T35, T37 and T40 passed (not skipped) on Ubuntu and Debian",
+   "ref": "docs/release-gate.md"
+  },
+  {
+   "id": "R11-55",
+   "area": "Security",
+   "priority": "P0",
+   "severity": "medium",
+   "title": "Root ran a request an agent prepared (MCP, Ask Bridge) as the broker wrote it in the broker's state tree: names never validated again, any release string, a KeyError traceback for a missing key, its own timestamp as the time limit (dated in the future, never expired); root actions left no record tied to their unit; the broker could start a root pctl in a working directory it chose",
+   "status": "verified",
+   "evidence": [
+    "pctl/pctl.py",
+    "pctl/rootcall.py",
+    "pctl/hostctl.py",
+    "tests/unit/test_action_confirm.py",
+    "tests/unit/test_hostctl.py",
+    "release/evidence/apex3/root_requests-r11-55.txt",
+    "docs/audit.md"
+   ],
+   "residual": "root still cannot check which person the broker says asked (asserted_by): the broker authenticates people; a broker taken over can still ask for any of these changes, as before (a root-verified step-up such as a passkey assertion checked by root would close it)",
+   "ref": "docs/audit.md"
+  },
+  {
+   "id": "V-MODEL-JOBS",
+   "area": "Verification",
+   "priority": "P1",
+   "title": "Model checking of scheduled job runs (slot once, honest outcome, settle) on the real code",
+   "status": "verified",
+   "evidence": [
+    "tools/model/jobs_model.py",
+    "tests/unit/test_jobs.py",
+    "release/evidence/apex3/jobs_model-fixed-d8.txt",
+    "release/evidence/apex3/jobs_model-retired-fixed-d8.txt"
+   ],
+   "residual": "one job and one slot, Docker as a table; ticks' catch-up and the cron are tested by unit tests, not by the model; fencing and promotion are not model-checked yet"
   },
   {
    "id": "X-AUDIT-PREP",
    "area": "External validation",
    "priority": "P1",
    "title": "Everything an independent reviewer needs: scope, trusted core, how to rebuild the disposable test infrastructure and rerun every adversarial test",
-   "status": "open",
-   "evidence": [],
-   "disposition": "next: a brief for the reviewer (a new page in docs/, audit-brief.md) and one script that runs every realistic test on a fresh VM",
+   "status": "partial",
+   "evidence": [
+    "docs/audit-brief.md",
+    "poc/release-gate.sh",
+    "tests/realistic/manifest.json",
+    "tests/realistic/run_gate.py"
+   ],
+   "residual": "docs/audit-brief.md gives the scope, the six footholds to assume, the trusted core, the project's own list of weak points, the severity scale, the rules of engagement and how to rebuild the machines; the one script is the release gate (poc/release-gate.sh), which installs on fresh VMs and runs every host adversarial test the manifest places there. Verified once a gate has run all of them green on the tree the brief describes (0.23.0 r1 is the first to run them); no reviewer has been asked yet (X-AUDIT)",
    "acceptance": "a brief for the reviewer in docs/ (audit-brief.md: scope, trusted core, threat model, residuals) and one script that builds the disposable infrastructure and reruns every adversarial test green on a fresh VM",
    "depends": [
     "V-REALISTIC-GATE"
@@ -1772,9 +2286,18 @@
    "area": "External validation",
    "priority": "P1",
    "title": "Two-host disaster-recovery test: the harness that measures RPO and RTO, ready for two real servers",
-   "status": "open",
-   "evidence": [],
-   "disposition": "next: tools/dr/ harness; exercised on two disposable VMs for its own correctness only (never as X-STANDBY-2HOST's evidence)",
+   "status": "partial",
+   "evidence": [
+    "tools/dr/dr.py",
+    "tools/dr/server/dr-write.sh",
+    "tools/dr/server/dr-read.sh",
+    "tools/dr/server/dr-setup.sh",
+    "poc/dr.sh",
+    "tests/unit/test_dr.py",
+    "docs/dr-test.md"
+   ],
+   "disposition": "next: poc/dr.sh crash, partition and pause trials on the VPS (the owner's go-ahead), for the harness's own correctness only; X-STANDBY-2HOST then needs two real servers",
+   "residual": "built (2026-12-16): tools/dr/dr.py writes with a token each, makes the failure, promotes, reads back, and reports rpo_writes, rpo_seconds, holes, rto (write, serve, public), split brain and standby_lost; a trial that measured nothing is an error. test_dr.py runs whole trials against a fake pair whose losses are known (crash, partition, pause resumed, counter mode) and works out the arithmetic by hand; poc/dr.sh makes two VMs with a private link between their QEMU processes for crash, partition and pause trials. Not yet run on two VMs (the VPS, the owner's go-ahead); preparing it found R11-28, R11-29 and R11-30",
    "acceptance": "tools/dr/ measures RPO and RTO between two hosts under traffic, run on two disposable VMs for its own correctness; its output is never counted as X-STANDBY-2HOST"
   },
   {
@@ -1784,9 +2307,13 @@
    "title": "The beta programme ready for outside operators: onboarding, a report command, consent, support route",
    "status": "partial",
    "evidence": [
-    "docs/beta.md"
+    "docs/beta.md",
+    "docs/beta-checklist.md",
+    ".github/SUPPORT.md",
+    ".github/ISSUE_TEMPLATE/beta_report.yml",
+    "tests/unit/test_cli_layer.py"
    ],
-   "residual": "docs/beta.md and pctl report exist (0.17); no support route, no consent text for what a report sends, never followed by someone outside",
+   "residual": "written (2026-12-16): what a report holds field by field and what a tester agrees to by posting it (docs/beta.md, checked against pctl report's fields by test_cli_layer), a required consent in the Beta report form, the support route (.github/SUPPORT.md: doctor and explain, the runbooks, Discussions, issues, SECURITY.md) and each scenario's steps, done-when and what to paste (docs/beta-checklist.md). Open: never followed by someone outside the project; issues and Discussions reach outsiders only once the public repository is public with Discussions on (the owner's settings)",
    "acceptance": "an outside operator can install, report and get help from the documents alone: consent text for what pctl report sends, a support route, a checklist"
   },
   {

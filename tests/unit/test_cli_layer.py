@@ -95,6 +95,15 @@ class Report(unittest.TestCase):
         self.assertNotIn("/etc/paas", text)
         self.assertTrue(all(isinstance(v, int) for v in r["doctor"].values()))
 
+    def test_the_consent_text_lists_every_field(self):
+        """docs/beta.md says, field by field, what a tester agrees to publish (X-BETA-PREP): no field it leaves out."""
+        import re
+        from pathlib import Path
+        doc = (Path(__file__).resolve().parents[2] / "docs" / "beta.md").read_text()
+        table = doc[doc.index("### What the report holds"):doc.index("### What you agree to by posting")]
+        named = set(re.findall(r"`([a-z_]+)`", "\n".join(l.split("|")[1] for l in table.splitlines() if l.startswith("| `"))))
+        self.assertEqual(named, self.KEYS)
+
 
 if __name__ == "__main__":
     unittest.main()

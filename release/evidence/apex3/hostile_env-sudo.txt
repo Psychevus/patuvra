@@ -1,0 +1,40 @@
+B-ENV: root's pctl reached through sudo by a platform user with a hostile environment, home and directory
+==========================================================================================================
+
+Harness: tests/realistic/hostile_env_e2e.py (sandbox, Ubuntu 24.04.5, sudo 1.9.15p5, strace, root). It links
+/usr/local/sbin/pctl to the tree's entry point, installs the tree's host/files/sudoers-patuvra for the run, makes a
+user paas-envprobe in paas-ops and gives it 111 hostile variables (PYTHON*, LD_*, GIT_*, DOCKER_*, SSH_*, proxies,
+OPENSSL_CONF, BASH_ENV, TMPDIR, XDG_*, RESTIC_*, PAGER/EDITOR, SUDO_UID=0, a PATH of look-alike programs first, and
+the 40 PAAS_*/VAULT_* names pctl/*.py reads), a home with ~/.gitconfig, ~/.config/git/config, ~/.docker/config.json,
+~/.ssh/config, ~/.curlrc, ~/.popt, ~/.netrc, ~/.bashrc, ~/.profile, user sites, and a link
+~/.ssh/id_ed25519.pub -> /etc/shadow, and a working directory with a .git whose config runs a command, a paas.toml,
+a Dockerfile, a compose file and a .env. Recording sockets stand in for Docker, the SSH agent and a proxy. Then, as
+that user, sudo -n with -E, with --preserve-env naming all 111, with each variable on the command line, and for 11
+read commands (version, status, doctor, validate, plan, repo check, crypto, readiness, situation, docker-guard check,
+service check) with the environment inherited, under strace -f -y run by root.
+
+Fixed tree (579977a + R11-44): hostile_env-sudo-fixed.jsonl, PASS, 15 checks
+  sudo refused -E ("sorry, you are not allowed to preserve the environment"), --preserve-env, and all 111 variables
+  on the command line; nothing ran while it refused (no marker, no socket reached).
+  Every command: the root process sudo started had HOME=/root, SUDO_UID = the caller's uid (not 0), none of the 111;
+  no program pctl started (age, docker, findmnt, openssl, restic, ssh, sshd, systemctl: up
+  to 36 processes for one command) was given one of them; nothing touched the bait, the caller's directory, or the
+  caller's home but pctl itself walking it as data (18 names for readiness and situation: directories, and files
+  opened without following a link) in its search for signers' keys; no marker written, no recording socket reached.
+
+42cd394 (the code 0.23.0 has here): hostile_env-sudo-42cd394.jsonl, FAILED, 2 of 15
+  pctl readiness, pctl situation: "openat /home/paas-envprobe/.ssh/id_ed25519.pub -> 3</etc/shadow>": root opened
+  /etc/shadow through the caller's link (R11-44, signer_scan-r11-44.txt). readiness also had findmnt resolve this
+  sandbox's root mount source (not a path) against the caller's directory; findmnt runs from / now. On a server
+  whose root is a block device findmnt names it by its full path.
+
+Control (the same sudoers file with setenv for !setenv, sandbox only): hostile_env-sudo-control.jsonl, FAILED, 224
+of 232: sudo -E then carried 90 of the variables into root's pctl, PAAS_CONF and DOCKER_HOST among them, HOME was the
+caller's, and every program pctl started got them: the harness sees what it is there to see.
+
+What this does not cover: root's units (their environment is the unit's own reviewed list,
+tests/unit/test_entrypoints.py; HOME is root's, tests/unit/test_root_home.py), the root calls Bridge asks host
+control for (only root's home may be set, tests/unit/test_hostctl.py), an operator who is root already, and commands
+that change state (the harness asks for read commands only; a deploy role's commands start the same programs with
+the same environment). In the release gate it runs on the installed guest with --installed (manifest.json): the
+installed pctl and sudoers, a real platform to read.

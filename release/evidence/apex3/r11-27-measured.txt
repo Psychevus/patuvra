@@ -1,0 +1,101 @@
+R11-27: what a client the registry fence lets in can delete (2026-12-16, cloud sandbox, Docker 29.9.3, the registry:3
+image standalone.REGISTRY_IMAGE pins; nodelete_probe.py imports pctl/ from the tree named and runs its own registry
+on another port and name).
+
+registry:3's own configuration (/etc/distribution/config.yml) enables storage deletes, and pctl setup started the
+registry with it. The fence (R3-3, R9-1) lets root and the intake's uid in. So a client of the intake's uid could
+DELETE any app's manifest and any repository's link to a layer: tests/realistic/registry_fence_e2e.py, check
+intake_delete, as the intake's uid with the fence loaded: 202 and the manifest gone (404) on 0.22.0 (live) and on
+b9c11ea (registry_delete-0.22.0.jsonl, registry_delete-b9c11ea.jsonl; 0.23.0 starts the registry the same way).
+A release whose manifest is gone cannot be pulled again: a rollback to it, a standby that pulls it, or a container
+recreated after its image left Docker's store fails until the app is built again.
+
+With REGISTRY_STORAGE_DELETE_ENABLED=false (the fix, standalone.REGISTRY_ENV): manifest DELETE 405, blob DELETE 405,
+an upload's cancel (DELETE of an upload session) still 204, and `registry garbage-collect` still frees a manifest
+whose revision link and tag were removed in the storage (after a restart its layer and manifest are 404, another
+manifest of the repository still 200). That is how root's image collection now removes (imagegc.unlink_manifest).
+
+nodelete_probe.py output:
+   {
+    "default": {
+     "upload_cancel": 204,
+     "manifest_delete": 202,
+     "blob_delete": 202,
+     "after_api_get": 404,
+     "gc_rc": 0,
+     "gc_deleting_lines": 7,
+     "after_gc_restart_layer_b": 404,
+     "after_gc_restart_manifest_b": 404,
+     "tag_b": 404,
+     "manifest_a_still": 404
+    },
+    "delete_off": {
+     "upload_cancel": 204,
+     "manifest_delete": 405,
+     "blob_delete": 405,
+     "after_api_get": 200,
+     "gc_rc": 0,
+     "gc_deleting_lines": 3,
+     "after_gc_restart_layer_b": 404,
+     "after_gc_restart_manifest_b": 404,
+     "tag_b": 404,
+     "manifest_a_still": 200
+    }
+   }
+
+---- nodelete_probe.py (imgmake.py: see image_gc-measured.txt)
+"""registry:3 started with REGISTRY_STORAGE_DELETE_ENABLED=false: what a client can still do, and whether the
+registry's collector still frees a manifest whose links were removed in storage. Usage: python3 nodelete_probe.py TREE"""
+import json, subprocess, sys, tempfile, time
+from pathlib import Path
+tree = Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(tree / "pctl")); sys.path.insert(0, str(Path(__file__).parent))
+import intake, standalone, imgmake
+NAME, VOL, PORT = "gc-nodel-reg", "gc-nodel-reg", 5095
+def sh(*a, check=True): return subprocess.run(a, capture_output=True, text=True, check=check)
+def ex(*a): return sh("docker", "exec", NAME, *a, check=False)
+B = "/var/lib/registry/docker/registry/v2"
+out = {}
+for mode in ("default", "delete_off"):
+    sh("docker", "rm", "-f", NAME, check=False); sh("docker", "volume", "rm", "-f", VOL, check=False)
+    env = ["-e", "REGISTRY_STORAGE_DELETE_ENABLED=false"] if mode == "delete_off" else []
+    sh("docker", "run", "-d", "--name", NAME, "-p", f"127.0.0.1:{PORT}:5000", *env, "-v", f"{VOL}:/var/lib/registry", standalone.REGISTRY_IMAGE)
+    reg = intake.Registry(f"127.0.0.1:{PORT}")
+    for _ in range(50):
+        try:
+            if reg._req("GET", "/v2/")[0] == 200: break
+        except OSError: pass
+        time.sleep(0.2)
+    r = {}
+    with tempfile.TemporaryDirectory() as w:
+        body, media, blobs = imgmake.make(Path(w), "a" + mode, 8192)
+        d = imgmake.push(reg, "web", "ci-a", body, media, blobs)
+        body2, media2, blobs2 = imgmake.make(Path(w), "b" + mode, 8192)
+        d2 = imgmake.push(reg, "web", "ci-b", body2, media2, blobs2)
+        code, h, _ = reg._req("POST", "/v2/web/blobs/uploads/")
+        loc = h.get("location") or h.get("Location") or ""
+        r["upload_cancel"] = reg._req("DELETE", reg._path(loc))[0] if loc else None
+        r["manifest_delete"] = reg._req("DELETE", f"/v2/web/manifests/{d}")[0]
+        r["blob_delete"] = reg._req("DELETE", f"/v2/web/blobs/{json.loads(body)['layers'][-1]['digest']}")[0]
+        r["after_api_get"] = reg._req("GET", f"/v2/web/manifests/{d}", None, {"Accept": media})[0]
+        # remove the links of the second manifest in storage, the way the collector does with deletes off
+        hexd = d2.split(":", 1)[1]
+        ex("rm", "-f", "--", f"{B}/repositories/web/_manifests/revisions/sha256/{hexd}/link")
+        ex("rm", "-rf", "--", f"{B}/repositories/web/_manifests/tags/ci-b")
+        gc = ex("registry", "garbage-collect", "/etc/distribution/config.yml")
+        r["gc_rc"] = gc.returncode
+        r["gc_deleting_lines"] = sum("blob eligible for deletion" in l for l in (gc.stdout + gc.stderr).splitlines())
+        sh("docker", "restart", NAME)
+        for _ in range(50):
+            try:
+                if reg._req("GET", "/v2/")[0] == 200: break
+            except OSError: pass
+            time.sleep(0.2)
+        own2 = json.loads(body2)["layers"][-1]["digest"]
+        r["after_gc_restart_layer_b"] = reg._req("HEAD", f"/v2/web/blobs/{own2}")[0]
+        r["after_gc_restart_manifest_b"] = reg._req("GET", f"/v2/web/manifests/{d2}", None, {"Accept": media2})[0]
+        r["tag_b"] = reg._req("GET", "/v2/web/manifests/ci-b", None, {"Accept": media2})[0]
+        r["manifest_a_still"] = reg._req("GET", f"/v2/web/manifests/{d}", None, {"Accept": media})[0]
+    out[mode] = r
+sh("docker", "rm", "-f", NAME, check=False); sh("docker", "volume", "rm", "-f", VOL, check=False)
+print(json.dumps(out, indent=1))

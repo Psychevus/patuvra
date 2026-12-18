@@ -228,6 +228,8 @@ os.replace(tmp, sys.argv[5])' \
     "$HERE" "$commit" "$(git -C "$HERE" describe --tags --exact-match HEAD 2>/dev/null || echo "${commit:0:12}")" \
     "$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "$HERE/pctl/pctl.py" | head -1)" /var/lib/paas/install.json || true
 fi
+# the console broker's entries on that record, a new file made after bootstrap set them (R11-46): last of root's writes
+ba=$(/usr/local/sbin/pctl broker-access apply 2>&1) || say "  warn  the console broker's access was not set: $ba"
 
 step "Installed"
 /usr/local/sbin/pctl version || true

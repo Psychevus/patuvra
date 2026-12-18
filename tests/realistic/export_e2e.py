@@ -124,11 +124,14 @@ def main() -> int:
         (repo / "paas.toml").write_text('[app]\nname = "shop"\n')
         sh("git", "-C", str(repo), "-c", "user.name=e2e", "-c", "user.email=e2e@example.test", "add", "paas.toml", check=True)
         sh("git", "-C", str(repo), "-c", "user.name=e2e", "-c", "user.email=e2e@example.test", "commit", "-qm", "state", check=True)
-        rid = "c" * 64
+        # a release whose id is the digest of what it is (since 0.24 root checks a stored release against its id)
+        spec = {"render": pctl.RENDER_VERSION, "app": "shop", "env": "production"}
+        rid = hashlib.sha256(pctl.canonical(spec).encode()).hexdigest()
+        spec.update(release=rid, project=f"shop-production-{rid[:12]}")
         ed = ctx.env_dir("shop", "production")
         (ed / "releases" / rid).mkdir(parents=True)
-        (ed / "active.json").write_text(json.dumps({"release": rid, "project": "p"}))
-        (ctx.release_dir("shop", "production", rid) / "spec.json").write_text(json.dumps({"app": "shop", "release": rid}))
+        (ed / "active.json").write_text(json.dumps({"release": rid, "project": spec["project"]}))
+        (ctx.release_dir("shop", "production", rid) / "spec.json").write_text(json.dumps(spec))
 
         # refusals first: nothing may be written
         taken = tmp / "taken"

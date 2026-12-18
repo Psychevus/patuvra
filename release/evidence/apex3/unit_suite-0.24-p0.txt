@@ -1,0 +1,9 @@
+# python3 -m unittest discover -s tests/unit, sandbox, 2026-12-18T09:42:57Z, tree a74597a + docs
+ERROR: test_FIX_the_doctor_says_a_running_release_is_refused (test_release_integrity.WhatRootTakes.test_FIX_the_doctor_says_a_running_release_is_refused)
+Ran 1938 tests in 695.873s
+FAILED (errors=1, skipped=54)
+
+real	11m39.894s
+user	7m57.667s
+sys	0m39.786s
+# the one error also errors on 68261d5 (this sandbox has no Docker daemon for audit's docker calls)

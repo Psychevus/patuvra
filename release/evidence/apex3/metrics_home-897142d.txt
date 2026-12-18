@@ -1,0 +1,179 @@
+test_a_link_a_hard_link_or_a_large_file_is_not_taken (test_metrics_home.OldSamples.test_a_link_a_hard_link_or_a_large_file_is_not_taken) ... ERROR
+test_a_view_named_samples_is_not_run (test_metrics_home.OldSamples.test_a_view_named_samples_is_not_run) ... ERROR
+test_only_the_samples_typed_columns_are_taken (test_metrics_home.OldSamples.test_only_the_samples_typed_columns_are_taken) ... ERROR
+test_sqlite_s_work_on_it_is_bounded (test_metrics_home.OldSamples.test_sqlite_s_work_on_it_is_bounded) ... ERROR
+test_the_samples_are_taken_once_and_the_old_name_removed (test_metrics_home.OldSamples.test_the_samples_are_taken_once_and_the_old_name_removed) ... ERROR
+test_a_metrics_dir_below_a_broker_tree_is_not_used (test_metrics_home.Readers.test_a_metrics_dir_below_a_broker_tree_is_not_used) ... ERROR
+test_no_reader_names_the_state_tree_s_file (test_metrics_home.Readers.test_no_reader_names_the_state_tree_s_file) ... FAIL
+test_the_forecast_reads_root_s_directory (test_metrics_home.Readers.test_the_forecast_reads_root_s_directory) ... ERROR
+test_a_directory_others_may_write_is_refused (test_metrics_home.SamplesHome.test_a_directory_others_may_write_is_refused) ... ERROR
+test_a_link_at_root_s_directory_is_refused (test_metrics_home.SamplesHome.test_a_link_at_root_s_directory_is_refused) ... ERROR
+test_a_link_the_broker_leaves_at_the_old_name_is_not_followed (test_metrics_home.SamplesHome.test_a_link_the_broker_leaves_at_the_old_name_is_not_followed) ... FAIL
+test_root_s_directory_is_outside_every_tree_the_broker_writes (test_metrics_home.SamplesHome.test_root_s_directory_is_outside_every_tree_the_broker_writes) ... ERROR
+test_the_broker_reads_the_samples (test_metrics_home.SamplesHome.test_the_broker_reads_the_samples) ... ERROR
+
+======================================================================
+ERROR: test_a_link_a_hard_link_or_a_large_file_is_not_taken (test_metrics_home.OldSamples.test_a_link_a_hard_link_or_a_large_file_is_not_taken)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_metrics_home.py", line 173, in test_a_link_a_hard_link_or_a_large_file_is_not_taken
+    self.assertEqual(self.rows(), [])
+                     ~~~~~~~~~^^
+  File "./tests/unit/test_metrics_home.py", line 114, in rows
+    con = sqlite3.connect(pctl.metrics_path(self.ctx))
+                          ^^^^^^^^^^^^^^^^^
+  File "./pctl/pctl.py", line 6972, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'metrics_path'. Did you mean: 'metrics_db'?
+
+======================================================================
+ERROR: test_a_view_named_samples_is_not_run (test_metrics_home.OldSamples.test_a_view_named_samples_is_not_run)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_metrics_home.py", line 158, in test_a_view_named_samples_is_not_run
+    self.assertEqual(self.rows(), [])
+                     ~~~~~~~~~^^
+  File "./tests/unit/test_metrics_home.py", line 114, in rows
+    con = sqlite3.connect(pctl.metrics_path(self.ctx))
+                          ^^^^^^^^^^^^^^^^^
+  File "./pctl/pctl.py", line 6972, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'metrics_path'. Did you mean: 'metrics_db'?
+
+======================================================================
+ERROR: test_only_the_samples_typed_columns_are_taken (test_metrics_home.OldSamples.test_only_the_samples_typed_columns_are_taken)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_metrics_home.py", line 140, in test_only_the_samples_typed_columns_are_taken
+    self.assertEqual(self.rows(), [(self.now - 60, "host", "mem_used", 2.0)])
+                     ~~~~~~~~~^^
+  File "./tests/unit/test_metrics_home.py", line 114, in rows
+    con = sqlite3.connect(pctl.metrics_path(self.ctx))
+                          ^^^^^^^^^^^^^^^^^
+  File "./pctl/pctl.py", line 6972, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'metrics_path'. Did you mean: 'metrics_db'?
+
+======================================================================
+ERROR: test_sqlite_s_work_on_it_is_bounded (test_metrics_home.OldSamples.test_sqlite_s_work_on_it_is_bounded)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_metrics_home.py", line 162, in test_sqlite_s_work_on_it_is_bounded
+    with mock.patch.object(pctl, "METRICS_IMPORT_SECONDS", -1):
+         ~~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1503, in __enter__
+    original, local = self.get_original()
+                      ~~~~~~~~~~~~~~~~~^^
+  File "/usr/local/lib/python3.13/unittest/mock.py", line 1473, in get_original
+    raise AttributeError(
+        "%s does not have the attribute %r" % (target, name)
+    )
+AttributeError: <module 'pctl' from './pctl/pctl.py'> does not have the attribute 'METRICS_IMPORT_SECONDS'
+
+======================================================================
+ERROR: test_the_samples_are_taken_once_and_the_old_name_removed (test_metrics_home.OldSamples.test_the_samples_are_taken_once_and_the_old_name_removed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_metrics_home.py", line 126, in test_the_samples_are_taken_once_and_the_old_name_removed
+    self.assertEqual([r[3] for r in self.rows()], [3.0, 2.0], "the last 35 days")
+                                    ~~~~~~~~~^^
+  File "./tests/unit/test_metrics_home.py", line 114, in rows
+    con = sqlite3.connect(pctl.metrics_path(self.ctx))
+                          ^^^^^^^^^^^^^^^^^
+  File "./pctl/pctl.py", line 6972, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'metrics_path'. Did you mean: 'metrics_db'?
+
+======================================================================
+ERROR: test_a_metrics_dir_below_a_broker_tree_is_not_used (test_metrics_home.Readers.test_a_metrics_dir_below_a_broker_tree_is_not_used)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_metrics_home.py", line 234, in test_a_metrics_dir_below_a_broker_tree_is_not_used
+    self.assertEqual(pctl.Ctx(conf).metrics_dir, Path(f"{t}/state-metrics"))
+                     ^^^^^^^^^^^^^^^^^^^^^^^^^^
+AttributeError: 'Ctx' object has no attribute 'metrics_dir'
+
+======================================================================
+ERROR: test_the_forecast_reads_root_s_directory (test_metrics_home.Readers.test_the_forecast_reads_root_s_directory)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_metrics_home.py", line 217, in test_the_forecast_reads_root_s_directory
+    self.assertEqual(pctl.metrics_path(ctx), Path(f"{t}/state-metrics/metrics.db"))
+                     ^^^^^^^^^^^^^^^^^
+  File "./pctl/pctl.py", line 6972, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'metrics_path'. Did you mean: 'metrics_db'?
+
+======================================================================
+ERROR: test_a_directory_others_may_write_is_refused (test_metrics_home.SamplesHome.test_a_directory_others_may_write_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_metrics_home.py", line 96, in test_a_directory_others_may_write_is_refused
+    d = pctl.metrics_path(self.ctx).parent
+        ^^^^^^^^^^^^^^^^^
+  File "./pctl/pctl.py", line 6972, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'metrics_path'. Did you mean: 'metrics_db'?
+
+======================================================================
+ERROR: test_a_link_at_root_s_directory_is_refused (test_metrics_home.SamplesHome.test_a_link_at_root_s_directory_is_refused)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_metrics_home.py", line 87, in test_a_link_at_root_s_directory_is_refused
+    d = pctl.metrics_path(self.ctx).parent
+        ^^^^^^^^^^^^^^^^^
+  File "./pctl/pctl.py", line 6972, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'metrics_path'. Did you mean: 'metrics_db'?
+
+======================================================================
+ERROR: test_root_s_directory_is_outside_every_tree_the_broker_writes (test_metrics_home.SamplesHome.test_root_s_directory_is_outside_every_tree_the_broker_writes)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_metrics_home.py", line 68, in test_root_s_directory_is_outside_every_tree_the_broker_writes
+    d = pctl.metrics_path(self.ctx).parent
+        ^^^^^^^^^^^^^^^^^
+  File "./pctl/pctl.py", line 6972, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'metrics_path'. Did you mean: 'metrics_db'?
+
+======================================================================
+ERROR: test_the_broker_reads_the_samples (test_metrics_home.SamplesHome.test_the_broker_reads_the_samples)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_metrics_home.py", line 79, in test_the_broker_reads_the_samples
+    db = pctl.metrics_path(self.ctx)
+         ^^^^^^^^^^^^^^^^^
+  File "./pctl/pctl.py", line 6972, in __getattr__
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+AttributeError: module 'pctl' has no attribute 'metrics_path'. Did you mean: 'metrics_db'?
+
+======================================================================
+FAIL: test_no_reader_names_the_state_tree_s_file (test_metrics_home.Readers.test_no_reader_names_the_state_tree_s_file)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_metrics_home.py", line 205, in test_no_reader_names_the_state_tree_s_file
+    self.assertEqual(seen, self.ALLOWED)
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^
+AssertionError: Items in the first set but not the second:
+('pctl/pctl.py', 'dbp = ctx.state / "metrics.db"')
+('pctl/situation.py', 'db = sqlite3.connect(ctx.state / "metrics.db")')
+('pctl/pctl.py', 'path = ctx.state / "metrics.db"')
+('pctl/pctl.py', 'mdb = sqlite3.connect(f"file:{ctx.state / \'metrics.db\'}?mode=ro", uri=True)')
+('pctl/console.py', 'return {**metrics.series(ctx.state / "metrics.db", scope, rng), "limits": limits}')
+Items in the second set but not the first:
+('pctl/pctl.py', 'METRICS_DB = "metrics.db"')
+
+======================================================================
+FAIL: test_a_link_the_broker_leaves_at_the_old_name_is_not_followed (test_metrics_home.SamplesHome.test_a_link_the_broker_leaves_at_the_old_name_is_not_followed)
+----------------------------------------------------------------------
+Traceback (most recent call last):
+  File "./tests/unit/test_metrics_home.py", line 59, in test_a_link_the_broker_leaves_at_the_old_name_is_not_followed
+    self.assertFalse(made.exists(), "root's sqlite made a database where the broker's link pointed")
+    ~~~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+AssertionError: True is not false : root's sqlite made a database where the broker's link pointed
+
+----------------------------------------------------------------------
+Ran 13 tests in 0.568s
+
+FAILED (failures=2, errors=11)

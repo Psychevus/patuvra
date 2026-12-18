@@ -40,6 +40,13 @@ The export needs admin (`sudo`). `pctl events` (the list) still needs read.
 * Root can rewrite the journal. To detect that, turn on Forward Secure Sealing (`journalctl --setup-keys`, then
   `journalctl --verify`). The platform does not turn it on for you, because the verification key must be kept off the
   server.
+* A change Bridge asks root for (a rollback, a canary step, a confirmed request, a backup, a service, a commit to
+  the desired state) runs as its own root unit and leaves one `bridge.root_action` event (0.24): the action, its
+  names, whether it was done, and `asserted_by`, the person the broker says asked. Root cannot check that name: the
+  broker authenticated the person, and a broker taken over can name anyone. What it cannot forge is the unit: `unit`
+  is systemd's INVOCATION_ID for the root unit that ran, and the journal copy carries the sender's real unit. A
+  request an agent prepared (MCP, Ask Bridge) is read back from the broker's state tree, so root checks every field
+  of it again before a confirmation runs it (`pctl.pending_action_checked`).
 
 Proof: `tests/unit/test_auditlog.py`, and `tests/realistic/audit_journal_e2e.py` against a real systemd-journald,
 4 of 4 (`release/evidence/sovereignty/audit_journal_e2e.jsonl`). Three events sent by pctl's own `Ctx.event` arrived with

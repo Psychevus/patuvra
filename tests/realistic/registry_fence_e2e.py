@@ -15,9 +15,10 @@ default bridge), pushes two apps' images into it as root, then tries it from eve
   root_pull           dockerd pulls an app image by name (what a deploy does)
   root_catalog        root lists the repositories (the builder's and importers' client)
   intake_push         the intake's uid starts a blob upload (its uploads)
+  intake_delete       the intake's uid asks the registry to delete an app's manifest (refused: 405, R11-27)
   fence_status        `regfence.status` reports the fence as loaded and current
 
-"ok" means the boundary holds: the first five are refused, the last four work. With --no-fence (or on a tree
+"ok" means the boundary holds: the first five are refused, the next four work, and the intake's delete is refused. With --no-fence (or on a tree
 without pctl/regfence.py, i.e. 0.21.0 and earlier) nothing is loaded, which shows what those releases allow.
 One line of JSON per check; exit 1 on any failure.
 """
@@ -25,6 +26,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -35,6 +37,7 @@ try:
     import regfence  # noqa: E402
 except ImportError:          # 0.21.0 and earlier: no fence at all
     regfence = None
+import standalone  # noqa: E402
 
 REG = "paas-registry-e2e"
 NET = "paas-e2e-app"
@@ -103,8 +106,9 @@ def main() -> int:
         cfg = json.loads(sh("docker", "info", "--format", "{{json .}}").stdout)
         print(json.dumps({"docker": cfg.get("ServerVersion"), "fence": fence,
                           "tree": "with pctl/regfence.py" if regfence else "without pctl/regfence.py"}), flush=True)
+        env = [x for e in getattr(standalone, "REGISTRY_ENV", ()) for x in ("-e", e)]   # 0.23: none (deletes on)
         sh("docker", "run", "-d", "--name", REG, "--restart", "unless-stopped", "-p", "127.0.0.1:5000:5000",
-           "--label", "paas.platform=true", IMAGE)
+           "--label", "paas.platform=true", *env, IMAGE)
         regip = sh("docker", "inspect", "--format", "{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}", REG).stdout.strip()
         bridge = sh("docker", "network", "inspect", "--format", '{{index .Options "com.docker.network.bridge.name"}}',
                     "bridge").stdout.strip() or "docker0"
@@ -112,9 +116,11 @@ def main() -> int:
             if as_uid(0, "http://127.0.0.1:5000/v2/").get("status") == 200:
                 break
             subprocess.run(["sleep", "0.2"])
+        digests = {}
         for app in ("appa", "appb"):
             sh("docker", "tag", BUSYBOX, f"127.0.0.1:5000/{app}/web:1")
-            sh("docker", "push", f"127.0.0.1:5000/{app}/web:1")
+            out = sh("docker", "push", f"127.0.0.1:5000/{app}/web:1").stdout
+            digests[app] = (re.findall(r"digest: (sha256:[0-9a-f]{64})", out) or [""])[-1]
         if fence:
             print(json.dumps({"fence": regfence.apply([0, INTAKE_UID], bridge)}), flush=True)
 
@@ -140,6 +146,12 @@ def main() -> int:
         check("root_catalog", r.get("status") == 200 and "appa/web" in r.get("body", ""), answer=r)
         r = as_uid(INTAKE_UID, "http://127.0.0.1:5000/v2/appb/web/blobs/uploads/", "POST")
         check("intake_push", r.get("status") == 202, answer={k: v for k, v in r.items() if k != "body"})
+        # the intake gets through the fence for its uploads, but the registry refuses it a delete (R11-27): on 0.23
+        # a taken-over intake removed any app's manifest (202) and with it every release that pulls it
+        r = as_uid(INTAKE_UID, f"http://127.0.0.1:5000/v2/appb/web/manifests/{digests['appb']}", "DELETE")
+        left = as_uid(0, f"http://127.0.0.1:5000/v2/appb/web/manifests/{digests['appb']}", "HEAD")
+        check("intake_delete", r.get("status") == 405 and left.get("status") == 200,
+              answer={k: v for k, v in r.items() if k != "body"}, after=left.get("status"))
         if regfence:
             st = regfence.status([0, INTAKE_UID], bridge)
             check("fence_status", bool(st["current"]) == fence, status=st)

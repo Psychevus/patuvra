@@ -112,6 +112,31 @@ def recorded(history: list[dict], release: str) -> dict | None:
     return None
 
 
+def retreat_decision(check: dict, *, automatic: bool, accepted: bool = False,
+                     recovery: str = "integrity") -> dict:
+    """The one admission rule for putting older code back on a database (0.24, P0 deployment review). Every path that
+    does it asks here: a rollback by hand or by the watchdog, a canary's retreat by the watchdog or a person.
+    `check` is compare(what the older release saw, the database now).
+
+    {"go": bool, "state", "why"}:
+    * same / none: go.
+    * changed: hold unless a person accepted it (--schema-changed-ok, Bridge's box). Never automatic: older code on a
+      newer schema can fail or write wrong data, and only the app's authors know which.
+    * unknown: a person goes ahead (they see that it could not be compared); the watchdog holds unless the environment
+      chose recovery = "availability".
+    0.23 applied this to rollbacks only; a canary's retreat (the watchdog's, and Bridge's) routed every request back to
+    the previous release and removed the canary before it looked at the database at all."""
+    state = (check or {}).get("state") or "unknown"
+    if state in ("same", "none") or accepted:
+        return {"go": True, "state": state, "why": None}
+    if state == "changed":
+        return {"go": False, "state": state, "why": "the database changed since the older release ran"}
+    if automatic and recovery == "integrity":
+        return {"go": False, "state": state, "why": "the database could not be compared with what the older release "
+                                                     "ran on"}
+    return {"go": True, "state": state, "why": None}
+
+
 def compare(then: dict | None, now: dict | None) -> dict:
     """{'state': 'same' | 'changed' | 'unknown' | 'none', 'changes': [plain sentences]}."""
     def schema(d):

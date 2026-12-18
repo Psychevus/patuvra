@@ -1,0 +1,5 @@
+# full unit suite on the round-2 candidate (sandbox, root, no Docker daemon), 2026-12-18
+ERROR: test_FIX_the_doctor_says_a_running_release_is_refused (test_release_integrity.WhatRootTakes.test_FIX_the_doctor_says_a_running_release_is_refused)
+Ran 1941 tests in 652.585s
+FAILED (errors=1, skipped=54)
+# the one error is the sandbox's: no Docker daemon (same error on 68261d5 and 536b9bd)

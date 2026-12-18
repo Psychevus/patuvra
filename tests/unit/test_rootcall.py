@@ -399,6 +399,7 @@ class HostctlShapes(unittest.TestCase):
                      self.rc.argv("canary-abort", ["shop", "staging"], "console:0a1b2c3d"),
                      self.rc.argv("confirm", ["0123456789"], "console:0a1b2c3d"),
                      self.rc.argv("backup-run", [], "user:kim"), self.rc.argv("backup-verify", [], "user:kim"),
+                     self.rc.argv("backup-verify-lock", [], "user:kim"),
                      self.rc.argv("service-create", ["postgres", "db1"], "user:kim"),
                      self.rc.argv("service-create", ["valkey", "cache-2"], "user:kim", memory="96m"),
                      self.rc.argv("service-backup", ["db1"], "user:kim"),
@@ -531,6 +532,10 @@ class RootSide(Base):
         env = self.rc.execute(pctl, ctx, "backup-verify", [], "user:kim", {})     # not configured here
         self.assertEqual(env["ok"], False)
         self.assertIn("backup not configured", env["error"])
+        with mock.patch.object(pctl, "backup_lock_check", lambda c: {"state": "granted", "epoch": "epoch-2026-12"}):
+            env = self.rc.execute(pctl, ctx, "backup-verify-lock", [], "user:kim", {})   # root's probe, backup.env's key
+        self.assertEqual(env["result"], {"lock": {"state": "granted", "epoch": "epoch-2026-12"}})
+        self.assertEqual(self.rc.lock_name("backup-verify-lock", []), "backup")
 
     def test_the_state_changes_run_here_with_the_request(self):
         ctx = pctl.Ctx()

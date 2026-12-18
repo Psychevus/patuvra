@@ -1,0 +1,62 @@
+R11-35: volumes restored by a promotion between two userns-remapped Docker daemons with different /etc/subuid ranges
+Measured 2026-12-16 in the sandbox: daemon A (the primary) userns-remap "default" = dockremap 100000:65536;
+daemon B (the standby) userns-remap "dremap2" = 231072:65536 (the range a second user gets from useradd).
+A container on A writes /v/uploads/a.txt as uid 70; the volume is copied the way promote's _copy_tree does
+(rsync -a --numeric-ids --delete); a container on B appends to the file as uid 70.
+"before" = tree 89b0d55 (no shift_owners: promote leaves the primary's numbers); "with the fix" runs
+standby.shift_owners(mountpoint, 100000, 231072), which promote now runs after each volume's copy when the
+heartbeat's remap_base differs from this server's.
+
+The probe, as run:
+    #!/bin/sh
+    # Volumes restored between two userns-remapped Docker daemons with different /etc/subuid ranges (R11-30 residual).
+    # A = the primary (dockremap 100000), B = the standby (dremap2 231072). TREE: the Patuvra tree whose standby.py runs.
+    set -u
+    TREE=${1:?tree}
+    A="docker"; B="docker -H unix:///tmp/d3/docker.sock"; IMG=mirror.gcr.io/library/busybox:1.37
+    $B image inspect $IMG >/dev/null 2>&1 || docker save $IMG | $B load -q >/dev/null
+    $A volume rm -f probe-a >/dev/null 2>&1; $B volume rm -f probe-b >/dev/null 2>&1
+    $A volume create probe-a >/dev/null; $B volume create probe-b >/dev/null
+    $A run --rm --network none -v probe-a:/v $IMG sh -c 'mkdir /v/uploads && chown 70:70 /v/uploads && echo one > /v/uploads/a.txt && chown 70:70 /v/uploads/a.txt'
+    MA=$($A volume inspect -f '{{.Mountpoint}}' probe-a); MB=$($B volume inspect -f '{{.Mountpoint}}' probe-b)
+    echo "primary host owners:"; ls -ln "$MA/uploads" | sed 1d
+    rsync -a --numeric-ids --delete "$MA/" "$MB/"            # what promote's _copy_tree does
+    echo "standby, as restored (rsync --numeric-ids):"; ls -ln "$MB/uploads" | sed 1d
+    echo "standby container, uid 70 appends:"; $B run --rm --network none --user 70:70 -v probe-b:/v $IMG sh -c 'echo two >> /v/uploads/a.txt && echo written; ls -ln /v/uploads' 2>&1
+    if python3 -I -c "import sys; sys.path.insert(0, '$TREE/pctl'); import standby; sys.exit(0 if hasattr(standby, 'shift_owners') else 1)"; then
+      python3 -I -c "import sys; sys.path.insert(0, '$TREE/pctl'); import standby; print('owners moved:', standby.shift_owners('$MB', 100000, 231072))"
+      echo "standby, after shift_owners:"; ls -ln "$MB/uploads" | sed 1d
+      echo "standby container, uid 70 appends:"; $B run --rm --network none --user 70:70 -v probe-b:/v $IMG sh -c 'echo two >> /v/uploads/a.txt && echo written; cat /v/uploads/a.txt' 2>&1
+    else
+      echo "this tree has no shift_owners: promote leaves the primary's numbers"
+    fi
+    $A volume rm -f probe-a >/dev/null; $B volume rm -f probe-b >/dev/null
+
+Output:
+    # tree 89b0d55 (before)
+    primary host owners:
+    -rw-r--r-- 1 100070 100070 4 Dec 16 05:14 a.txt
+    standby, as restored (rsync --numeric-ids):
+    -rw-r--r-- 1 100070 100070 4 Dec 16 05:14 a.txt
+    standby container, uid 70 appends:
+    sh: can't create /v/uploads/a.txt: Permission denied
+    total 4
+    -rw-r--r--    1 65534    65534            4 Dec 16 05:14 a.txt
+    this tree has no shift_owners: promote leaves the primary's numbers
+    
+    # tree with the fix
+    primary host owners:
+    -rw-r--r-- 1 100070 100070 4 Dec 16 05:14 a.txt
+    standby, as restored (rsync --numeric-ids):
+    -rw-r--r-- 1 100070 100070 4 Dec 16 05:14 a.txt
+    standby container, uid 70 appends:
+    sh: can't create /v/uploads/a.txt: Permission denied
+    total 4
+    -rw-r--r--    1 65534    65534            4 Dec 16 05:14 a.txt
+    owners moved: 3
+    standby, after shift_owners:
+    -rw-r--r-- 1 231142 231142 4 Dec 16 05:14 a.txt
+    standby container, uid 70 appends:
+    written
+    one
+    two

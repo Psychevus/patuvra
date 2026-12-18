@@ -97,7 +97,7 @@
     "missing": [
      {
       "cap": "write",
-      "label": "Write new backups",
+      "label": "Nightly backups land there",
       "provider": "r2",
       "provider_name": "Cloudflare R2"
      }
@@ -111,13 +111,13 @@
     "missing": [
      {
       "cap": "write",
-      "label": "Write new backups",
+      "label": "Nightly backups land there",
       "provider": "r2",
       "provider_name": "Cloudflare R2"
      },
      {
       "cap": "lock",
-      "label": "Deletion protection (bucket lock) verified",
+      "label": "Deletion protection (bucket lock) verified by root",
       "provider": "r2",
       "provider_name": "Cloudflare R2"
      }
@@ -325,51 +325,35 @@
    },
    {
     "caps": {
-     "lock": "Deletion protection (bucket lock) verified",
-     "read": "List and read backup objects",
-     "write": "Write new backups"
+     "lock": "Deletion protection (bucket lock) verified by root",
+     "read": "Backups go to this bucket (root's record)",
+     "write": "Nightly backups land there"
     },
     "check": null,
     "connected": false,
     "connected_at": null,
-    "credential": "Bucket-scoped S3 key (object read/write)",
+    "credential": "The backups' own key in /etc/paas/backup.env, read by root; Bridge keeps none",
     "docs": null,
-    "fields": [
-     {
-      "key": "account_id",
-      "label": "Account ID"
-     },
-     {
-      "key": "bucket",
-      "label": "Bucket"
-     },
-     {
-      "key": "access_key_id",
-      "label": "Access key ID"
-     },
-     {
-      "key": "secret_access_key",
-      "label": "Secret access key",
-      "secret": true
-     }
-    ],
+    "fields": [],
     "group": "Backups",
     "id": "r2",
+    "legacy_key": false,
     "link": "https://dash.cloudflare.com/?to=/:account/r2/api-tokens",
     "meta": {},
     "name": "Cloudflare R2",
     "never": [
+     "keep a key to the bucket (root reads backup.env)",
      "change bucket settings or lock rules",
      "delete locked backups",
      "touch other buckets"
     ],
-    "setup": "token",
+    "setup": "root",
     "status": null,
     "steps": [
      "Best: a separate Cloudflare account just for backups (hardware-key 2FA). This server must never hold a token with R2 admin rights: such a token can remove lock rules and then delete everything.",
      "Create a bucket (for example paas-backups). Backups go to one restic repository per month (RESTIC_EPOCH=monthly), so a time-limited lock covers every object the newest snapshot needs. Apply the rules from 'Patuvra backup lock-rules' (one age-based lock per monthly prefix, plus a lifecycle rule that expires old months): storage stays bounded and nothing is locked forever. Never lock locks/.",
-     "Create an R2 API token with 'Object Read & Write' limited to that bucket only and paste its S3 credentials.",
-     "Run 'Verify deletion protection': Patuvra writes lockprobe/paas-probe and must fail to delete it (409).",
+     "Create an R2 API token with 'Object Read & Write' limited to that bucket only, and put its S3 key in /etc/paas/backup.env on the server: RESTIC_REPOSITORY_BASE=s3:https://<account>.r2.cloudflarestorage.com/<bucket>, RESTIC_EPOCH=monthly, AWS_ACCESS_KEY_ID, AWS_SECRET_ACCESS_KEY (docs/runbooks/backup-restore.md). Bridge never sees it.",
+     "Run 'Verify deletion protection' here or 'sudo Patuvra backup verify-lock' (root does it after each backup too): root writes epoch-YYYY-MM/lockprobe with that key and must fail to delete it (409).",
      "Pruning old backups happens only from your own computer with a short-lived admin token (docs/runbooks/backup-restore.md), never from this server."
     ]
    },

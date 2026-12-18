@@ -33,6 +33,7 @@ import secrets
 import socket
 import ssl
 import time
+import traceback
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
@@ -663,9 +664,13 @@ class Remote:
                 data = tools[name][2](args)
                 text = self.pctl.redact(json.dumps(data, default=str, indent=1))
                 err = isinstance(data, dict) and "error" in data
-            except Exception as e:      # the agent sees the message, never a traceback
-                text, err = self.pctl.redact(str(e) if isinstance(e, (self.pctl.PctlError, KeyError, ValueError))
-                                             else "internal error (see the server journal)"), True
+            except Exception as e:      # the agent sees the message, never a traceback; the journal gets it
+                known = isinstance(e, (self.pctl.PctlError, KeyError, ValueError))
+                if not known:           # up to 0.23.0 the answer named the journal and nothing was written there
+                    self.pctl.log("error", "mcp.tool_failed", tool=name, grant=g["id"],
+                                  error=f"{type(e).__name__}: {str(e)[:300]}",
+                                  trace=traceback.format_exc(limit=10)[-3000:])
+                text, err = self.pctl.redact(str(e) if known else "internal error (see the server journal)"), True
             if name == "rollback":
                 self.pctl.Ctx().event("mcp.call", tool=name, grant=g["id"], client=g["client"], error=err)
             return self._rpc_ok(mid, {**done, "content": [{"type": "text", "text": text}], "isError": err})

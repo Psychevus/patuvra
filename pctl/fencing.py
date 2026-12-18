@@ -108,8 +108,20 @@ def set_lease(p, ctx, seconds: int | None) -> dict:
             if seconds else "lease off: the standby is a witness, not a fence"}
 
 
-def renewed(p, ctx, now: float | None = None) -> None:
-    _write(p, lease_path(ctx), {"boot": _boot_id(), "boottime": _boottime(), "wall": time.time() if now is None else now})
+def renewed(p, ctx, now: float | None = None, sent: tuple[str, float] | None = None) -> None:
+    """The lease renewed. `sent` is (boot id, CLOCK_BOOTTIME) read BEFORE the heartbeat left: the standby starts
+    counting no earlier than the heartbeat landed, so the primary's lease must start no later than it was sent. 0.23
+    took the time after rsync returned, which can be up to its 120 s timeout after the landing: the primary then went
+    on writing for up to that long after the standby's wait (lease + LEASE_MARGIN) had already run out."""
+    boot, bt = sent if sent else (_boot_id(), _boottime())
+    if boot != _boot_id():
+        return                                     # sent in an earlier boot: that time is not on this boot's clock
+    _write(p, lease_path(ctx), {"boot": boot, "boottime": bt, "wall": time.time() if now is None else now})
+
+
+def stamp() -> tuple[str, float]:
+    """(boot id, CLOCK_BOOTTIME) now: taken just before a heartbeat is sent (see renewed)."""
+    return _boot_id(), _boottime()
 
 
 def lease_state(ctx, conf: dict | None = None) -> dict:
@@ -135,32 +147,107 @@ def fenced(ctx) -> dict | None:
     return _read(fenced_path(ctx))
 
 
-def fence_self(p, ctx, why: str) -> dict:
-    """Stop writing now: every app and service container is killed (no grace: a grace period is time to write) and
-    its restart policy turned off, so that dockerd does not bring it back either. Idempotent."""
-    _write(p, fenced_path(ctx), {**(fenced(ctx) or {"at": p.iso(), "why": why}), "checked": p.iso()})
+# What the fence record says happened (0.24, P0 fencing review). The marker alone was "fenced" before the containers
+# were even listed: a Docker that did not answer left a record that said fenced, with 0 containers, and every later
+# check returned the record without looking again, so a container that dockerd or a person started afterwards wrote on.
+#   requested  the decision is on disk (written first: a crash after it still stops watchdog, boot and deploy)
+#   attempted  restart policies turned off and the kill sent, but whether anything still runs could not be read
+#   failed     after the kill, containers of apps or services still run (their ids are in "running")
+#   confirmed  Docker lists no running app or service container, read after the kill
+# Every check() on a fenced server enforces again (idempotent): one `docker ps`, and the kill only when something runs.
+FENCE_STATES = ("requested", "attempted", "failed", "confirmed")
+FENCE_LABELS = ("paas.app", "paas.stateful")
+
+
+def _ids(p, *extra) -> tuple[set[str], str | None]:
+    """The ids of app and service containers (with `extra` docker ps filters), or (set(), why) when Docker did not
+    answer. A listing that fails is never taken for "nothing runs"."""
     ids: set[str] = set()
-    for label in ("paas.app", "paas.stateful"):
-        r = p.run(["docker", "ps", "-aq", "--no-trunc", "--filter", f"label={label}"], check=False)
+    for label in FENCE_LABELS:
+        try:
+            r = p.run(["docker", "ps", "-aq", "--no-trunc", "--filter", f"label={label}", *extra], check=False, timeout=60)
+        except Exception as e:  # noqa: BLE001 - a hung or missing docker is an unknown, not an empty list
+            return set(), f"docker ps did not finish: {str(e)[:160]}"
+        if getattr(r, "returncode", 1) != 0:
+            return set(), f"docker ps exited {getattr(r, 'returncode', '?')}: {(getattr(r, 'stderr', '') or '')[-160:]}"
         ids |= set((getattr(r, "stdout", "") or "").split())
-    ids = sorted(ids)
-    if ids:
-        p.run(["docker", "update", "--restart", "no", *ids], check=False, timeout=120)
-        p.run(["docker", "kill", *ids], check=False, timeout=120)
-    ctx.event("standby.fenced", why=why, containers=len(ids))
-    return {"fenced": True, "why": why, "containers": len(ids)}
+    return ids, None
+
+
+def enforce(p, ctx, why: str) -> dict:
+    """Stop writing now, and say what is known afterwards: every app and service container is killed (no grace: a
+    grace period is time to write) and its restart policy turned off, so that dockerd does not bring it back; then
+    Docker is asked again what runs. Idempotent: run again by every check while the server is fenced."""
+    prev = fenced(ctx)
+    rec = dict(prev or {"at": p.iso(), "why": why})
+    if not prev:
+        rec["state"] = "requested"
+        _write(p, fenced_path(ctx), rec)            # the decision first: whatever happens next, nothing starts again
+    every, err = _ids(p)
+    killed = 0
+    if not err:
+        if every:
+            _ok = lambda a: getattr(p.run(a, check=False, timeout=120), "returncode", 1) == 0  # noqa: E731
+            try:
+                _ok(["docker", "update", "--restart", "no", *sorted(every)])
+            except Exception:  # noqa: BLE001 - the listing after the kill decides what is known
+                pass
+        running, err = _ids(p, "--filter", "status=running")
+        restarting, err2 = _ids(p, "--filter", "status=restarting")
+        err = err or err2
+        live = running | restarting
+        if not err and live:
+            killed = len(live)
+            try:
+                p.run(["docker", "kill", *sorted(live)], check=False, timeout=120)
+            except Exception:  # noqa: BLE001
+                pass
+            left, err = _ids(p, "--filter", "status=running")
+            left2, err2 = _ids(p, "--filter", "status=restarting")
+            err = err or err2
+            live = left | left2
+    if err:
+        state, rec["error"] = "attempted", err
+        rec.pop("running", None)
+    elif live:
+        state, rec["running"] = "failed", sorted(live)[:50]
+        rec.pop("error", None)
+    else:
+        state = "confirmed"
+        rec.pop("error", None)
+        rec.pop("running", None)
+        rec.setdefault("confirmed_at", p.iso())
+    was = (prev or {}).get("state")
+    rec["state"], rec["checked"] = state, p.iso()
+    rec["attempts"] = int((prev or {}).get("attempts") or 0) + 1
+    if state != "confirmed":
+        rec.pop("confirmed_at", None)
+    _write(p, fenced_path(ctx), rec)
+    if state != was or killed:
+        if state == "confirmed":
+            ctx.event("standby.fenced", why=rec.get("why"), containers=len(every), killed=killed, state=state)
+        else:
+            ctx.event("standby.fence_unconfirmed", why=rec.get("why"), state=state,
+                      detail=(rec.get("error") or f"{len(rec.get('running') or [])} container(s) still run")[:200])
+    return rec
+
+
+def fence_self(p, ctx, why: str) -> dict:
+    """The primary stops its own writes (see enforce()); {"fenced": True, "state", "containers"}."""
+    rec = enforce(p, ctx, why)
+    return {"fenced": True, "why": rec.get("why"), "state": rec["state"], "containers": len(rec.get("running") or [])
+            if rec["state"] == "failed" else None, "error": rec.get("error")}
 
 
 def check(p, ctx) -> dict | None:
     """The primary's lease, enforced: called after every ship and at the start of every watchdog and boot run. Returns
-    the fenced record when this server must not write, else None."""
-    cur = fenced(ctx)
-    if cur:
-        return cur
+    the fenced record when this server must not write, else None. A server that is fenced is fenced again each time
+    (a container that dockerd or a person started since is killed), so the record never says more than was seen."""
+    if fenced(ctx) or fenced_path(ctx).exists():
+        return enforce(p, ctx, (fenced(ctx) or {}).get("why") or "fence record unreadable")
     st = lease_state(ctx)
     if st.get("on") and not st.get("valid"):
-        fence_self(p, ctx, st.get("why") or "lease expired")
-        return fenced(ctx)
+        return enforce(p, ctx, st.get("why") or "lease expired")
     return None
 
 
@@ -169,7 +256,7 @@ def unfence(p, ctx, confirm: str, ship=None) -> dict:
     that was promoted has revoked this server's key, so the ship fails and the fence stays)."""
     if confirm != UNFENCE:
         raise FenceError(f"type {UNFENCE} to confirm (--confirm {UNFENCE})")
-    if not fenced(ctx) and lease_state(ctx).get("valid", True):
+    if not fenced_path(ctx).exists() and lease_state(ctx).get("valid", True):
         return {"fenced": False, "note": "not fenced"}
     import standby
     r = (ship or (lambda: standby.ship(p, ctx, force=False)))()
@@ -216,7 +303,12 @@ def set_fence_command(p, ctx, command: list[str], check_cmd: list[str] | None = 
 
 
 def fence_other(p, ctx, conf: dict | None = None) -> dict:
-    """Run the stored fence command (and its check). Raises FenceError unless both exit 0."""
+    """Run the stored fence command (and its check). Raises FenceError unless both exit 0.
+
+    {"fenced": True, "outcome": "confirmed" | "unconfirmed"}: "confirmed" only when a separate check command ran after
+    the fence command and exited 0 (the postcondition was read); a fence command alone that exits 0 said it sent the
+    request, which is "unconfirmed" (0.23 reported both as "stonith"). The commands must be idempotent: an
+    interrupted promotion runs them again."""
     conf = conf or fence_conf(ctx)
     if not conf:
         raise FenceError("no fence command is set here (pctl standby fence-command -- ARGV...)")
@@ -233,7 +325,15 @@ def fence_other(p, ctx, conf: dict | None = None) -> dict:
         out[what] = {"exit": r.returncode, "output": ((r.stdout or "") + (r.stderr or ""))[-300:]}
         if r.returncode != 0:
             raise FenceError(f"the fence {what} exited {r.returncode}: {out[what]['output'][-200:]}")
-    return {"fenced": True, **out}
+    return {"fenced": True, "outcome": "confirmed" if conf.get("check") else "unconfirmed", **out}
+
+
+def outcome_level(outcome: str | None, configured: str) -> str:
+    """What a promotion may say about the old primary, from what its fence step saw (never from the configuration
+    alone): stonith (confirmed by the check), stonith-unconfirmed (the command exited 0, nothing checked it),
+    stonith-failed (it failed and the promotion was forced past it), else the configured lease or none."""
+    return {"confirmed": "stonith", "unconfirmed": "stonith-unconfirmed", "failed": "stonith-failed"}.get(
+        outcome or "", configured if configured != "stonith" else "stonith-unconfirmed")
 
 
 def required_silence(hb: dict | None, stale: int) -> int:

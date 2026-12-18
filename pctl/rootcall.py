@@ -49,10 +49,11 @@ SIZE = r"[0-9]{1,6}(?:\.[0-9]{1,3})?[kmgKMG]?(?:i?[bB])?"
 SHAPES = {
     "rollback": ((NAME, NAME), (("--to", RID), ("--schema-changed-ok", None))),
     "canary-promote": ((NAME, NAME), ()),
-    "canary-abort": ((NAME, NAME), ()),
+    "canary-abort": ((NAME, NAME), (("--schema-changed-ok", None),)),
     "confirm": ((AID,), ()),
     "backup-run": ((), ()),
     "backup-verify": ((), ()),
+    "backup-verify-lock": ((), ()),           # root proves this month's bucket lock with backup.env's key (B-BACKUP)
     "service-create": ((KIND, SVC), (("--memory", SIZE),)),
     "service-backup": ((SVC,), ()),
     "service-drill": ((SVC,), ()),
@@ -254,15 +255,33 @@ def execute(p, ctx, action: str, words: list[str], who: str, flags: dict, payloa
         payload = check_payload(action, payload)
     ctx.actor = who
     lock = lock_name(action, words)
+    out = {"ok": False, "error": "the root unit stopped before it answered"}
     try:
         with p.locked(ctx, lock, blocking=False) if lock else contextlib.nullcontext():
-            return {"ok": True, "result": _do(p, ctx, action, words, who, flags, payload)}
+            out = {"ok": True, "result": _do(p, ctx, action, words, who, flags, payload)}
     except BlockingIOError:
-        return {"ok": False, "busy": True, "error": "another operation is in progress - retry in a moment"}
+        out = {"ok": False, "busy": True, "error": "another operation is in progress - retry in a moment"}
     except p.RollbackHeld as e:
-        return {"ok": False, "error": str(e), "hint": e.hint, "schema": e.check}
+        out = {"ok": False, "error": str(e), "hint": e.hint, "schema": e.check}
     except (p.PctlError, ValueError) as e:
-        return {"ok": False, "error": str(e), "hint": getattr(e, "hint", None)}
+        out = {"ok": False, "error": str(e), "hint": getattr(e, "hint", None)}
+    finally:
+        audit(ctx, action, words, who, out)
+    return out
+
+
+def audit(ctx, action: str, words: list[str], who: str, out: dict) -> None:
+    """One record per root action, whatever it did (0.24, P0 audit correlation). ``who`` is what the broker says:
+    root has no way to check it (the broker authenticated the person), so the record calls it ``asserted_by`` and
+    names the unit that ran (systemd's INVOCATION_ID, which the broker does not choose), so that a broker that lies
+    about the person is still tied to the root unit it started and the time it ran."""
+    try:
+        ctx.event("bridge.root_action", action=action, words=list(words)[:4], asserted_by=who,
+                  via="paas-broker", unit=os.environ.get("INVOCATION_ID", "")[:32] or None,
+                  ok=bool(out.get("ok")), busy=bool(out.get("busy")), held=bool(out.get("schema")),
+                  error=(str(out.get("error"))[:200] if not out.get("ok") else None))
+    except Exception:                    # the record must never change the answer
+        pass
 
 
 def _do(p, ctx, action: str, words: list[str], who: str, flags: dict, payload: dict | None = None):
@@ -284,7 +303,8 @@ def _do(p, ctx, action: str, words: list[str], who: str, flags: dict, payload: d
     if not st:
         raise ValueError(f"{app}/{env}: no canary is running")
     if action == "canary-abort":
-        return canary.abort(p, ctx, app, env, f"stopped in Bridge by {who}", by=who)
+        return canary.abort(p, ctx, app, env, f"stopped in Bridge by {who}", by=who, automatic=False,
+                            schema_changed_ok=bool(flags.get("schema_changed_ok")))
     ev = canary.evidence(p, ctx, app, env, st)
     return {"promoted": st["release"], "result": canary.advance(p, ctx, app, env, st, ev, by=who, forced=True)}
 
@@ -303,6 +323,8 @@ def _data(p, ctx, action: str, words: list[str], who: str, flags: dict):
             ctx.event("backup.verify" if ok else "backup.failed", stage="verify")
             p.backup_note(ctx, "verify", ok=ok, read_data_subset="10%")
             return {"ok": ok}
+        if action == "backup-verify-lock":
+            return {"lock": p.backup_lock_check(ctx)}
         if action == "service-create":
             svc = sv.create(p, ctx, words[0], words[1], flags.get("memory") or None, who=who)
             return {"created": svc["name"], "kind": svc["kind"], "ip": svc["ip"]}

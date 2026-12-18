@@ -30,12 +30,12 @@ CMD_ROLE = {"version": "none", "init": "none", "convert": "none", "status": "rea
             "automation": "read", "recovery-kit": "admin", "export": "admin", "integrations": "read", "readiness": "read", "domain": "read", "context": "read", "situation": "read",
             "access": "read", "vault": "read", "crypto": "read", "autodeploy": "read", "build": "read", "setup": "read",
             "ingress": "read", "guide": "read", "notify": "read", "ask": "read", "catalog": "read", "config": "read", "import": "admin",
-            "repo": "read", "users": "read", "report": "read", "jobs": "read", "bridge": "admin"}
+            "repo": "read", "users": "read", "report": "read", "jobs": "read", "bridge": "admin", "image-gc": "read"}
 
 
 # A command whose actions need different roles lists them here; an action that is not listed needs admin, so a new
 # action is closed until someone decides otherwise (tests/unit/test_roles.py keeps the whole table in view).
-ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "broker-access": {"check": "read"}, "vault": {"status": "read"}, "events": {"list": "read"},
+ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "broker-access": {"check": "read"}, "release-integrity": {"check": "read"}, "vault": {"status": "read"}, "events": {"list": "read"},
                "domain": {"status": "read"}, "integrations": {"list": "read"}, "automation": {"status": "read"},
                "autodeploy": {"status": "read", "run": "deploy"},
                "build": {"status": "read", "log": "read", "recipe": "read", "run": "deploy", "work": "deploy",
@@ -68,7 +68,8 @@ def required_role(args) -> str:
              "notify": c == "notify" and bool(args.set or args.off or args.test),
              "setup": c == "setup" and bool(args.apply or args.move_signer),
              "console": c == "console" and bool(args.list or args.revoke),
-             "ask": c == "ask" and bool(args.words) and args.words[0] == "engine"}
+             "ask": c == "ask" and bool(args.words) and args.words[0] == "engine",
+             "image-gc": c == "image-gc" and bool(args.apply or args.grace_days is not None or args.settle)}
     if flags.get(c):
         need = "admin"
     if c == "console" and ROLES[args.role] > ROLES[need]:

@@ -27,9 +27,14 @@ function providerCard(p) {
   const st = p.status || {}, caps = st.caps || {};
   const busy = IG.busy[p.id];
   const act = (label, fn, cls = "btn", extra = {}) => h("button", { class: cls, disabled: !isAdmin() || busy, title: isAdmin() ? null : needAdmin, onclick: fn, ...extra }, label);
-  const actions = p.connected
-    ? [act("Check now", () => igAction(p, "check")), p.id === "r2" ? act("Verify deletion protection", () => igAction(p, "verify-lock"), "btn primary") : null,
-       act("Disconnect", () => igDisconnect(p), "btn ghost danger")]
+  // root's own (R2 since 0.24): the key is in backup.env on the server and Bridge keeps none; Bridge asks root to
+  // verify, and removes a key it kept before
+  const actions = p.setup === "root"
+    ? [p.meta && p.meta.bucket ? act("Verify deletion protection", () => igAction(p, "verify-lock"), "btn primary")
+         : h("small", { class: "muted" }, "Set in /etc/paas/backup.env on the server (see the steps)"),
+       p.legacy_key ? act("Remove the old key", () => igDisconnect(p), "btn ghost danger") : null]
+    : p.connected
+    ? [act("Check now", () => igAction(p, "check")), act("Disconnect", () => igDisconnect(p), "btn ghost danger")]
     : [act(p.setup === "manifest" ? "Create GitHub App" : "Connect", () => (p.setup === "manifest" ? githubStart() : connectFlow(p)), "btn primary")];
   return h("article", { class: "provider", id: `ig-${p.id}` },
     h("header", null, h("div", null, h("span", { class: "eyebrow" }, p.group), h("h3", null, p.name), h("small", null, p.credential)), providerStatus(p)),
@@ -38,6 +43,8 @@ function providerCard(p) {
     h("ul", { class: "caps" }, Object.entries(p.caps).map(([k, label]) => capRow(label, p.connected ? caps[k] : null))),
     (st.actions || []).length ? h("div", { class: "todo" }, (st.actions || []).map((a) => h("div", null, icon("chev"), a.link ? h("a", { href: a.link, target: "_blank", rel: "noopener noreferrer" }, a.text) : a.text))) : null,
     (st.notes || []).length ? h("div", { class: "notes muted" }, st.notes.map((n) => h("div", null, n))) : null,
+    p.setup === "root" && (p.steps || []).length ? h("details", { class: "never" }, h("summary", null, "How to set it up"),
+      h("ol", { class: "steps" }, p.steps.map((n) => h("li", null, n)))) : null,
     h("details", { class: "never" }, h("summary", null, `What ${PN()} can never do with it`), h("ul", null, p.never.map((n) => h("li", null, n)))),
     h("footer", null, actions, isAdmin() ? null : h("small", { class: "muted" }, "Admin session needed")));
 }

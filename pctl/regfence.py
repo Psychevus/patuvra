@@ -24,7 +24,8 @@ by `pctl boot` and `pctl setup --apply`:
 
 Root keeps the registry: dockerd's pulls, the docker-proxy, the builder's, importers' and catalog's pushes all run
 as uid 0. The intake keeps it for its uploads. What stays (docs/threat-model.md): the intake can still read every
-app's images, because the registry has no per-repository accounts; and between Docker starting the registry and
+app's images, because the registry has no per-repository accounts (it cannot delete them: the registry refuses
+deletes, R11-27, standalone.REGISTRY_ENV); and between Docker starting the registry and
 the fence unit, nothing is open, because the unit runs before docker.service.
 """
 from __future__ import annotations
@@ -184,7 +185,7 @@ def expected_shape(uids: list[int], bridge: str, port: int = PORT) -> list[tuple
 def finding(ctx=None, registry_present: bool | None = None) -> dict | None:
     """For `pctl audit`: a registry with no fence is readable by every account on this server."""
     if registry_present is None:
-        p = subprocess.run(["docker", "inspect", "--format", "{{.State.Running}}", "paas-registry"],
+        p = subprocess.run(["docker", "inspect", "--type", "container", "--format", "{{.State.Running}}", "paas-registry"],
                            capture_output=True, text=True, timeout=30)
         registry_present = p.returncode == 0 and p.stdout.strip() == "true"
     if not registry_present:

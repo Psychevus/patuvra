@@ -33,10 +33,11 @@ import tempfile
 import threading
 import time
 import tomllib
+import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.23.0"
+VERSION = "0.24.0"
 RENDER_VERSION = 2  # bump when override rendering changes semantics (2: init, stop_grace_period, 12-hex projects)
 CONF_PATH = Path(os.environ.get("PAAS_CONF", "/etc/paas/platform.toml"))
 
@@ -66,6 +67,8 @@ DEFAULT_CONF = {
         "notify_format": "",
         "auto_rollback_window": 1800,
         "keep_releases": 5,
+        "image_gc": True,                    # paas-image-gc.timer removes images no release needs (pctl image-gc)
+        "image_gc_grace_days": 7,            # never an image first seen less than this many days ago
         "allowed_public_ports": [22],
         "direct_https": False,               # TLS on 80/443 of this server instead of (or beside) the tunnel: pctl ingress
         "direct_https_bind": [],             # addresses the ingress listens on; empty = every interface
@@ -515,6 +518,12 @@ class Ctx:
             self.repo_ignored, repo = repo, home / "repo"
         self.repo = repo
         self.etc_dir = Path(os.path.abspath(str(p.get("age_identity") or "/etc/paas/keys/host.agekey"))).parent.parent
+        # R11-23: the minutely samples' database, which root opens through sqlite (by name: sqlite follows a link at
+        # it), lives in root's own directory beside the state tree, where the broker only reads
+        mdir = Path(os.path.abspath(str(p.get("metrics_dir") or (str(self.state).rstrip("/") + "-metrics"))))
+        if any(mdir == t or t in mdir.parents or mdir in t.parents for t in trees):
+            mdir = Path(str(self.state).rstrip("/") + "-metrics")
+        self.metrics_dir = mdir
         import brokeraccess                    # the trees the broker's own user shares with root (A-BROKER-UID step 3)
         if os.environ.get("PAAS_SANDBOXED") != "1":
             # and the /etc/paas directories it writes (its unit's ReadWritePaths and BindPaths): root's writes and
@@ -727,7 +736,7 @@ def preview_link(ctx: Ctx, app: str, env: str) -> str:
     """A link that opens a live private environment (a preview, or `private = true`) in the browser: it sets the
     pass cookie, then shows the app."""
     act = ctx.active(app, env)
-    spec = read_json(ctx.release_dir(app, env, act["release"]) / "spec.json") if act else None
+    spec = stored_spec(ctx, app, env, act["release"]) if act else None
     if not spec or not is_private(spec["env_config"]):
         raise PctlError(f"{app}/{env} is not a live private environment (a preview, or private = true)")
     if not spec["env_config"].get("hosts"):
@@ -2275,14 +2284,14 @@ def committed_memory(ctx: Ctx, exclude: tuple[str, str] | None = None) -> int:
         act = ctx.active(app, env)
         if not act:          # removed concurrently (destroy/gc) since all_active() listed it
             continue
-        spec = read_json(ctx.release_dir(app, env, act["release"]) / "spec.json")
+        spec = stored_spec(ctx, app, env, act["release"])
         if spec:
             total += services_memory(spec["compose"], spec["env_config"])
     import canary as _canary                     # a canary runs beside its previous release
     for app, env, st in (_canary.all_running(_SELF, ctx) if ctx is not None else []):
         if exclude and (app, env) == exclude:
             continue
-        spec = read_json(ctx.release_dir(app, env, st["release"]) / "spec.json")
+        spec = stored_spec(ctx, app, env, st["release"])
         if spec:
             total += services_memory(spec["compose"], spec["env_config"])
     return total
@@ -2303,7 +2312,7 @@ def capacity_check(ctx: Ctx, spec: dict, active_spec: dict | None) -> dict:
         for a, e in all_active(ctx):
             if PREVIEW_RE.match(e) and (a, e) != (spec["app"], spec["env"]):
                 act_ = ctx.active(a, e)
-                ps = read_json(ctx.release_dir(a, e, act_["release"]) / "spec.json") if act_ else None
+                ps = stored_spec(ctx, a, e, act_["release"]) if act_ else None
                 pused += services_memory(ps["compose"], ps["env_config"]) if ps else 0
         if pused + new > pbudget:
             ok, reason = False, f"preview budget exhausted: {fmt_bytes(pused + new)} > {fmt_bytes(pbudget)}"
@@ -2329,10 +2338,16 @@ def persist_release(ctx: Ctx, spec: dict, override: dict) -> Path:
     rdir.mkdir(parents=True, exist_ok=True)
     write_atomic(rdir / "compose.json", json.dumps(spec["compose"], indent=2))
     write_atomic(rdir / "override.json", json.dumps(override, indent=2))
-    public = {k: v for k, v in spec.items() if not k.startswith("_")}
-    write_atomic(rdir / "spec.json", json.dumps(public, indent=2, default=str))
-    if spec.get("_secrets_ct"):
-        write_atomic(rdir / "secrets.env.age", spec["_secrets_ct"], mode=0o600)
+    identity = release_identity(spec)
+    if id_of(spec) == spec["release"]:
+        public = {**identity, "release": spec["release"], "project": spec["project"]}
+        write_atomic(rdir / "spec.json", json.dumps(public, indent=2, default=str))
+        if spec.get("_secrets_ct"):
+            write_atomic(rdir / "secrets.env.age", spec["_secrets_ct"], mode=0o600)
+    elif not (rdir / "spec.json").exists():
+        # only a stored release (a rollback, a revive) differs from its id: in memory, root fills in what it
+        # re-derives (this host's directory grants); the stored files stay as root first wrote them (R11-18)
+        raise PctlError(f"{spec['app']}/{spec['env']}: release {spec['release'][:12]} does not match its id")
     return rdir
 
 
@@ -2405,6 +2420,152 @@ def unstage_release(ctx: Ctx, project: str) -> None:
         shutil.rmtree(exec_root(ctx) / project, ignore_errors=True)
 
 
+# ---- what root takes from a stored release (B-SPECS, R11-18) ----
+# A release directory lives in the state tree, which the console broker writes. A release's id is the digest of what
+# it is (build_spec: the render, the Compose file, the environment, the meta, the secrets' digest), so root checks
+# every stored release against its own id before using any of it: a spec edited after root wrote it no longer
+# matches its id, nor a secrets file its digest. Up to 0.23.0 root used a stored spec as found, re-checking the
+# Compose file and the environment against policy but not the meta: a broker taken over that edited a previously
+# active release's bindings and asked for a rollback had root run ALTER ROLE <any role> PASSWORD and hand that role's
+# new password to the app (the PostgreSQL superuser's, or another app's role), and seed a fresh database from any
+# database of the service; at every boot root decrypted the named role's credentials into the app's files.
+# A release made up whole (a new id, consistent with itself) still passes the id check, so what the renderer always
+# derives is checked as well: each binding's role is the environment's own. Which database a role may have and seed
+# from is decided where it takes effect, from PostgreSQL's own catalogue (services.ensure_binding, R11-19).
+# Releases written by a version whose id covered other fields than today's are recorded once, at the upgrade, by
+# `pctl releases seal-legacy` (bootstrap), in root's own directory beside the ledger's mirror.
+def release_identity(spec: dict) -> dict:
+    """What a release id is the digest of: everything persist_release stores but the id, the project and a verdict."""
+    return {k: v for k, v in spec.items() if k not in ("release", "project", "violations") and not str(k).startswith("_")}
+
+
+def id_of(spec: dict) -> str:
+    """The id a release's contents give it (build_spec computes it the same way)."""
+    return sha256_hex(canonical(release_identity(spec)))
+
+
+def legacy_releases_path(ctx: Ctx) -> Path:
+    """Root's own record (beside the ledger's mirror, outside the broker's paths); a standby receives the primary's."""
+    import jobs as _jobs
+    return _jobs.mirror_dir(ctx) / "legacy-releases.json"
+
+
+def stored_release_problems(ctx: Ctx, app: str, env: str, rid: str, spec: dict, ct: bytes | None) -> list[str]:
+    """Why a stored release is not one root wrote (empty: it is)."""
+    bad = []
+    if (spec.get("app"), spec.get("env"), spec.get("release")) != (app, env, rid):
+        return ["its spec does not match its location"]
+    if spec.get("project") != f"{app}-{env}-{rid[:12]}":           # the one stored field its id does not cover
+        return ["its spec names another Compose project"]
+    digest = id_of(spec)
+    if digest != rid and in_broker():
+        pass        # the console broker cannot read root's list of older releases, nor needs to: it writes this tree
+    elif digest != rid:
+        legacy = ((read_json(legacy_releases_path(ctx)) or {}).get("releases") or {}).get(f"{app}/{env}/{rid}")
+        if not (isinstance(legacy, dict) and legacy.get("spec") == sha256_hex(canonical(spec))
+                and legacy.get("secrets") == (sha256_hex(ct) if ct else None)):
+            return ["its spec is not the one its id was computed from (it was changed after root wrote it)"]
+    elif spec.get("secrets_sha256") != (sha256_hex(ct) if ct else None):
+        return ["its secrets file is not the one the release names"]
+    import services as _svc
+    role = _svc.role_name(app, env)
+    for name, b in ((spec.get("meta") or {}).get("bindings") or {}).items():
+        if not isinstance(b, dict):
+            bad.append(f"binding {name} is not a table")
+            continue
+        if b.get("role") != role:
+            bad.append(f"binding {name} names the role {b.get('role')!r}, not this environment's ({role})")
+    return bad
+
+
+def all_stored_releases(ctx: Ctx) -> list[tuple[str, str, str]]:
+    """(app, env, release id) of every release directory in the state tree, links and odd names left out."""
+    out, base = [], ctx.state / "apps"
+    if base.is_symlink() or not base.is_dir():
+        return out
+    for a in sorted(base.iterdir()):
+        if not NAME_RE.match(a.name) or a.is_symlink() or not a.is_dir():
+            continue
+        for e in sorted(a.iterdir()):
+            r = e / "releases"
+            if not (ENV_RE.match(e.name) or PREVIEW_RE.match(e.name)) or e.is_symlink() or r.is_symlink() or not r.is_dir():
+                continue
+            out += [(a.name, e.name, d.name) for d in sorted(r.iterdir())
+                    if RID_RE.match(d.name) and not d.is_symlink() and d.is_dir()]
+    return out
+
+
+def _stored(ctx: Ctx, app: str, env: str, rid: str) -> tuple[dict | None, bytes | None]:
+    rdir = ctx.release_dir(app, env, rid)
+    spec = read_json(rdir / "spec.json")
+    ct = rdir / "secrets.env.age"
+    try:
+        ctb = safefs.read_bytes(ct) if ct.exists() else None
+    except OSError:
+        ctb = b""
+    return (spec if isinstance(spec, dict) else None), ctb
+
+
+def release_integrity(ctx: Ctx) -> dict:
+    """`pctl release-integrity check`: every stored release root would refuse, and why."""
+    refused, n = [], 0
+    for app, env, rid in all_stored_releases(ctx):
+        spec, ct = _stored(ctx, app, env, rid)
+        if spec is None:
+            continue
+        n += 1
+        bad = stored_release_problems(ctx, app, env, rid, spec, ct)
+        if bad:
+            refused.append({"app": app, "env": env, "release": rid, "why": bad})
+    legacy = read_json(legacy_releases_path(ctx)) if not in_broker() else None
+    return {"releases": n, "refused": refused,
+            "legacy": {"sealed_at": legacy.get("sealed_at"), "count": len(legacy.get("releases") or {})}
+            if isinstance(legacy, dict) else None}
+
+
+def seal_legacy(ctx: Ctx, again: bool = False) -> dict:
+    """`pctl release-integrity seal-legacy` (root; bootstrap runs it): record, once, the stored releases whose ids were
+    computed by an older version from other fields than today's, as they are now, so that root keeps using them. Run
+    at the upgrade that brings the check: what the tree holds then is taken as root wrote it (trust on first use);
+    every release written since is checked against its own id. `--again` records what is there now, after a person has
+    looked at what `pctl release-integrity check` lists (a release restored from another host, say)."""
+    if in_broker():
+        raise PctlError("pctl release-integrity seal-legacy runs as root, outside the broker")
+    path = legacy_releases_path(ctx)
+    cur = read_json(path)
+    if isinstance(cur, dict) and not again:
+        return {"sealed": 0, "count": len(cur.get("releases") or {}), "sealed_at": cur.get("sealed_at"),
+                "why": "sealed once already"}
+    out = {}
+    for app, env, rid in all_stored_releases(ctx):
+        spec, ct = _stored(ctx, app, env, rid)
+        key = f"{app}/{env}/{rid}"
+        if spec is None or (spec.get("app"), spec.get("env"), spec.get("release")) != (app, env, rid) or id_of(spec) == rid:
+            continue
+        out[key] = {"spec": sha256_hex(canonical(spec)), "secrets": sha256_hex(ct) if ct else None, "at": iso()}
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_atomic(path, json.dumps({"sealed_at": iso(), "version": VERSION, "releases": out}, indent=1, sort_keys=True),
+                 mode=0o600)
+    ctx.event("release.legacy_sealed", count=len(out), again=again)
+    return {"sealed": len(out), "count": len(out), "sealed_at": iso(), "why": None}
+
+
+def stored_spec(ctx: Ctx, app: str, env: str, rid: str) -> dict | None:
+    """A stored release's spec for what root reads of it outside a deploy (routes, memory, jobs' timetable, a canary's
+    judgement): None when it is missing or is not one root wrote (an event says why)."""
+    if not RID_RE.match(rid or ""):
+        return None
+    spec, ctb = _stored(ctx, app, env, rid)
+    if spec is None:
+        return None
+    bad = stored_release_problems(ctx, app, env, rid, spec, ctb)
+    if bad:
+        if once_per(ctx, app, env, f"release-refused:{rid[:12]}", 3600):
+            ctx.event("release.refused", app=app, env=env, release=rid, why="; ".join(bad[:3]))
+        return None
+    return spec
+
+
 def load_release(ctx: Ctx, app: str, env: str, rid: str) -> dict:
     validate_target(app, env)
     if not RID_RE.match(rid or ""):  # review H5: no paths, only release ids
@@ -2417,6 +2578,13 @@ def load_release(ctx: Ctx, app: str, env: str, rid: str) -> dict:
         raise PctlError(f"{app}/{env}: release {rid} spec does not match its location")
     ct = rdir / "secrets.env.age"
     spec["_secrets_ct"] = safefs.read_bytes(ct) if ct.exists() else None
+    bad = stored_release_problems(ctx, app, env, rid, {k: v for k, v in spec.items() if k != "_secrets_ct"},
+                                  spec["_secrets_ct"])
+    if bad:                     # nothing of it is used: not its Compose file, its meta, nor its secrets (R11-18)
+        if once_per(ctx, app, env, f"release-refused:{rid[:12]}", 3600):
+            ctx.event("release.refused", app=app, env=env, release=rid, why="; ".join(bad[:3]))
+        raise PctlError(f"{app}/{env}: release {rid[:12]} is refused: " + "; ".join(bad[:3]),
+                        hint="a stored release changed after root wrote it, or was not written by root: pctl doctor")
     # stored specs are re-checked against *current* policy (a stored release is not trusted
     # just because it once passed; policy may have tightened since)
     meta = spec["meta"]
@@ -2478,6 +2646,9 @@ def record(ctx: Ctx, spec: dict, result: str, **kv) -> None:
     rotate_history(path)
     append_jsonl(path, {"ts": iso(), "release": spec["release"], "project": spec["project"], "result": result,
                         **({"actor": ctx.actor} if ctx.actor else {}), **kv})
+    if result == "active":                        # root's own record of what ran, for image-gc (B-GC)
+        import imagegc
+        imagegc.note_active(_SELF, ctx, spec)
 
 
 def once_per(ctx: Ctx, app: str, env: str, key: str, window: int = 3600) -> bool:
@@ -2513,7 +2684,7 @@ def routes_from_state(ctx: Ctx, override: dict | None = None) -> dict:
     routes = {}
     for app, env in all_active(ctx):
         act = ctx.active(app, env)
-        spec = read_json(ctx.release_dir(app, env, act["release"]) / "spec.json") if act else None
+        spec = stored_spec(ctx, app, env, act["release"]) if act else None
         if spec and spec["env_config"].get("hosts"):
             routes[f"{app}/{env}"] = {"hosts": spec["env_config"]["hosts"], "upstream": upstream_for(spec),
                                       "release": act["release"], **route_gate(ctx, spec)}
@@ -2600,7 +2771,7 @@ def refresh_live(ctx: Ctx) -> list[str]:
             continue
         app, env = name.split(".", 1)
         rid = (read_text(rel_file) or "").strip()
-        spec = read_json(ctx.release_dir(app, env, rid) / "spec.json") if re.fullmatch(r"[0-9a-f]{64}", rid) else None
+        spec = stored_spec(ctx, app, env, rid) if re.fullmatch(r"[0-9a-f]{64}", rid) else None
         if not spec:
             continue
         want = with_addresses(ctx, {f"{app}/{env}": {"upstream": upstream_for(spec), "release": rid}})[f"{app}/{env}"]["upstream"]
@@ -2626,23 +2797,32 @@ def teardown(ctx: Ctx, app: str, env: str, rid: str, project: str | None = None)
     project = project or f"{app}-{env}-{rid[:12]}"
     if not re.fullmatch(r"[a-z0-9][a-z0-9_-]{0,80}", project):
         raise PctlError(f"invalid Compose project {project!r}")
-    t = max(1, min(int(release_stop_timeout(read_json(ctx.release_dir(app, env, rid) / "spec.json"))), 600))
+    t = max(1, min(int(release_stop_timeout(stored_spec(ctx, app, env, rid))), 600))
     seen: dict[str, dict] = {}
     for filters in ([f"paas.app={app}", f"paas.env={env}", f"paas.release={rid}"],
                     [f"com.docker.compose.project={project}"]):
         for c in containers(filters, jobs=True):
             seen[c["Id"]] = c
     import jobs as _jobs
+    kept = []
     for cid, c in seen.items():
         labels = (c.get("Config") or {}).get("Labels") or {}
+        keep = False
         if labels.get("paas.job") == "release":
-            _jobs.settle_before_removal(_SELF, ctx, app, env, rid, c)      # R8-4: the outcome first, then the container
+            # R8-4: the outcome first, then the container; an outcome that could not be written keeps the container
+            # (its exit code is the only evidence left of what the command did: P0 evidence review)
+            keep = not _jobs.settle_before_removal(_SELF, ctx, app, env, rid, c)
         elif "paas.job" in labels:
             _jobs.note_retiring(_SELF, ctx, app, env, c)                    # R9-3: a running job is interrupted, not failed
         grace = 10 if "paas.job" in labels else t
         if (c.get("State") or {}).get("Running"):
             run(["docker", "stop", "--time", str(grace), cid], check=False, timeout=grace + 110)
+        if keep:
+            kept.append(str(c.get("Name") or cid).lstrip("/"))
+            continue
         run(["docker", "rm", "-f", cid], check=False)
+    if kept:
+        ctx.event("teardown.evidence_kept", app=app, env=env, release=rid, containers=kept[:10])
     for n in run(["docker", "network", "ls", "-q", "--filter", f"label=com.docker.compose.project={project}"],
                  check=False).stdout.split():
         run(["docker", "network", "rm", n], check=False)
@@ -2651,7 +2831,7 @@ def teardown(ctx: Ctx, app: str, env: str, rid: str, project: str | None = None)
 
 
 def stop_release(ctx: Ctx, app: str, env: str, rid: str) -> None:
-    spec = read_json(ctx.release_dir(app, env, rid) / "spec.json") or {}
+    spec = stored_spec(ctx, app, env, rid) or {}
     teardown(ctx, app, env, rid, spec.get("project"))
 
 
@@ -2681,7 +2861,7 @@ def recover(ctx: Ctx) -> list[str]:
             j = read_json(jpath) or {}
             rid, phase, prev = j.get("release", ""), j.get("phase"), j.get("previous")
             act = ctx.active(app, env)
-            spec = read_json(ctx.release_dir(app, env, rid) / "spec.json") or {}
+            spec = stored_spec(ctx, app, env, rid) or {}
             n = expected_containers(spec) if spec else 1
             if phase == "committed" or (act and act.get("release") == rid):
                 if prev and prev != rid:
@@ -2738,21 +2918,31 @@ def converge_routes(ctx: Ctx) -> list[str]:
     """The watchdog, under the lock (no switch is in flight): every live route names the release active.json names.
     Up to 0.22.0 a recovery that ran while the proxy was down left the route on a release it had just torn down, and
     refresh_live, anchored on the route's own file, kept it there, or moved a route to such a release (R10-6, found by
-    tools/model/deploy_model.py). The routes derived from active.json are applied again when they differ."""
-    if not live_routing(ctx):
-        return []
-    d = ctx.state / "caddy" / "live"
-    want = {live_name(k): r["release"] for k, r in routes_from_state(ctx).items()}
-    have = {}
-    for f in sorted(d.glob("*.rel")) if d.is_dir() else []:
-        name = f.name[:-4]
-        if LIVE_NAME_RE.match(name):
-            have[name] = (read_text(f) or "").strip() if read_text(d / f"{name}.up") is not None else None
-    if have == want:
-        return []
-    changed = sorted(f"{n}: {(have.get(n) or '-')[:12]} -> {(want.get(n) or '-')[:12]}" for n in set(have) | set(want)
-                     if have.get(n) != want.get(n))
-    apply_routes(ctx, routes_from_state(ctx))
+    tools/model/deploy_model.py). The routes derived from active.json are applied again when they differ.
+
+    So is the proxy's configuration when the one on disk is not what this version renders from them: an upgrade
+    replaces render_caddy (0.23.0's access log is written 0640, so that Bridge can read it), and up to 0.23.0 nothing
+    applied the new one until a deploy changed a route; the doctor said "on-disk config differs from rendered routes"
+    after every upgrade, and the live server kept the older configuration in the meantime (R11-46)."""
+    live = live_routing(ctx)
+    routes = routes_from_state(ctx)
+    changed: list[str] = []
+    if live:
+        d = ctx.state / "caddy" / "live"
+        want = {live_name(k): r["release"] for k, r in routes.items()}
+        have = {}
+        for f in sorted(d.glob("*.rel")) if d.is_dir() else []:
+            name = f.name[:-4]
+            if LIVE_NAME_RE.match(name):
+                have[name] = (read_text(f) or "").strip() if read_text(d / f"{name}.up") is not None else None
+        changed = sorted(f"{n}: {(have.get(n) or '-')[:12]} -> {(want.get(n) or '-')[:12]}" for n in set(have) | set(want)
+                         if have.get(n) != want.get(n))
+    if not changed:
+        on_disk = read_text(ctx.state / "caddy" / "caddy.json")     # none yet: the first deploy writes it
+        if on_disk is None or on_disk == canonical(render_caddy(ctx, routes, live=live)):
+            return []
+        changed = ["proxy configuration: rendered again (the one on disk is not what this version renders)"]
+    apply_routes(ctx, routes)
     ctx.event("routes.converged", changes=changed[:20])
     return changed
 
@@ -2783,7 +2973,8 @@ def gc(ctx: Ctx) -> list[str]:
             app_, env_ = str(lab.get("paas.app") or ""), str(lab.get("paas.env") or "")
             if NAME_RE.match(app_) and (ENV_RE.match(env_) or PREVIEW_RE.match(env_)):
                 if lab.get("paas.job") == "release":                      # R8-4, R9-3: the outcome before the removal
-                    _jobs.settle_before_removal(_SELF, ctx, app_, env_, str(lab.get("paas.release") or ""), c)
+                    if not _jobs.settle_before_removal(_SELF, ctx, app_, env_, str(lab.get("paas.release") or ""), c):
+                        continue                  # kept: its outcome is not in the ledger yet (next GC tries again)
                 elif "paas.job" in lab:
                     _jobs.note_retiring(_SELF, ctx, app_, env_, c)
             run(["docker", "rm", "-f", c["Id"]], check=False)
@@ -2835,7 +3026,7 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
         return "canary"                  # the watchdog judges it; nothing to do until it is promoted or retreats
     if running:                          # a newer release while a canary runs: the canary makes room for it
         _canary.abort(_SELF, ctx, app, env, f"superseded by release {rid[:12]}", by="reconcile",
-                      mark_failed=False)
+                      mark_failed=False, superseded=True)
     active_spec = load_release(ctx, app, env, active["release"]) if active else None
     # hostname ownership (review H3): a host may belong to exactly one app/env
     for key, r in routes_from_state(ctx).items():
@@ -3087,12 +3278,30 @@ def prune_releases(ctx: Ctx, app: str, env: str) -> None:
     for rec in reversed(ctx.history(app, env)):
         if rec.get("result") == "active" and rec.get("release") not in good:
             good.append(rec["release"])
-    keep_set = set(good[:max(keep, 2)])
+    keep_set = set(good[:max(keep, 2)]) | releases_in_flight(ctx, app, env)
     rbase = ctx.env_dir(app, env) / "releases"
     if rbase.is_dir():
         for d in rbase.iterdir():
             if d.name not in keep_set and not d.is_symlink() and (now() - d.stat().st_mtime) > 3600:
                 shutil.rmtree(d, ignore_errors=True)
+
+
+def releases_in_flight(ctx: Ctx, app: str, env: str) -> set[str]:
+    """Releases an environment is still on its way to: an interrupted deploy's, a canary's, one waiting for approval.
+    prune_releases keeps their directories whatever their age (image-gc reads them as what is still needed)."""
+    edir = ctx.env_dir(app, env)
+    out = set()
+    for f in (JOURNAL, "pending.json"):
+        with contextlib.suppress(Exception):
+            r = (read_json(edir / f) or {}).get("release")
+            if isinstance(r, str) and RID_RE.match(r):
+                out.add(r)
+    with contextlib.suppress(Exception):
+        import canary as _canary
+        st = _canary.load(_SELF, ctx, app, env) or {}
+        if isinstance(st.get("release"), str):
+            out.add(st["release"])
+    return out
 
 
 def resolve_rid(ctx: Ctx, app: str, env: str, ref: str) -> str:
@@ -3125,7 +3334,7 @@ def schema_check(ctx: Ctx, app: str, env: str, spec: dict) -> dict:
 def active_spec_env(ctx: Ctx, app: str, env: str) -> dict:
     """The live release's environment settings (what the owner chose for it), or {}."""
     act = ctx.active(app, env) or {}
-    return (read_json(ctx.release_dir(app, env, act.get("release", "-")) / "spec.json") or {}).get("env_config") or {}
+    return (stored_spec(ctx, app, env, act.get("release", "-")) or {}).get("env_config") or {}
 
 
 def rollback(ctx: Ctx, app: str, env: str, to: str | None = None, reason: str = "manual",
@@ -3135,10 +3344,11 @@ def rollback(ctx: Ctx, app: str, env: str, to: str | None = None, reason: str = 
         raise PctlError(f"{app}/{env}: nothing deployed")
     import canary as _canary
     if _canary.load(_SELF, ctx, app, env):   # a canary is the newest thing: rolling back retreats it
-        r = _canary.abort(_SELF, ctx, app, env, f"rolled back ({reason})", by=ctx.actor or reason)
+        # the same admission rule as below (datastate.retreat_decision): RollbackHeld when the database changed
+        _canary.abort(_SELF, ctx, app, env, f"rolled back ({reason})", by=ctx.actor or reason,
+                      automatic=reason == "watchdog", schema_changed_ok=schema_changed_ok)
         if not to or resolve_rid(ctx, app, env, to) == active["release"]:
             return active["release"]
-        del r
     failed = {p.name for p in (ctx.env_dir(app, env) / "failed").glob("*")} if (ctx.env_dir(app, env) / "failed").is_dir() else set()
     good = [r["release"] for r in reversed(ctx.history(app, env)) if r.get("result") == "active"]
     if to:
@@ -3157,14 +3367,16 @@ def rollback(ctx: Ctx, app: str, env: str, to: str | None = None, reason: str = 
     if check["state"] != "none":
         ctx.event("rollback.schema", app=app, env=env, release=target, state=check["state"], changes=check["changes"][:10],
                   accepted=bool(schema_changed_ok))
-    if check["state"] == "unknown" and reason == "watchdog" and not schema_changed_ok and \
-            (active_spec_env(ctx, app, env).get("recovery", "integrity") == "integrity"):
+    import datastate
+    decision = datastate.retreat_decision(check, automatic=reason == "watchdog", accepted=schema_changed_ok,
+                                          recovery=active_spec_env(ctx, app, env).get("recovery", "integrity"))
+    if not decision["go"] and check["state"] == "unknown":
         what = "; ".join(check["changes"][:3])
         raise RollbackHeld(f"{app}/{env}: not rolled back to {target[:12]} automatically: the database could not be "
                            f"compared with what it ran on ({what})", check,
                            hint=f"decide: pctl rollback {app} {env} (a person sees the comparison), or fix forward; "
                                 f"recovery = \"availability\" in paas.toml lets the watchdog go ahead (docs/rollback.md)")
-    if check["state"] == "changed" and not schema_changed_ok:
+    if not decision["go"]:
         what = "; ".join(check["changes"][:5])
         if reason == "watchdog":
             raise RollbackHeld(f"{app}/{env}: not rolled back to {target[:12]} automatically: the database changed since "
@@ -3199,10 +3411,16 @@ def destroy(ctx: Ctx, app: str, env: str, purge_volumes: bool = False) -> None:
         if own.match(d.name) and not d.is_symlink():
             shutil.rmtree(d, ignore_errors=True)
     dropped = []
+    import imagegc
+    imagegc.forget(_SELF, ctx, app, env)          # root no longer keeps its images for it (B-GC)
     if PREVIEW_RE.match(env):
-        # a preview leaves nothing behind: its databases and role go with it, and its pass stops opening anything
+        # a preview leaves nothing behind: its databases and role go with it, and its pass stops opening anything;
+        # its stored releases go too, so image-gc can collect what only they named
         with contextlib.suppress(FileNotFoundError):
             (edir / "preview-pass").unlink()
+        rbase = edir / "releases"
+        if rbase.is_dir() and not rbase.is_symlink():
+            shutil.rmtree(rbase, ignore_errors=True)
         import services as _svc
         try:
             dropped = _svc.drop_env_databases(_SELF, ctx, app, env)
@@ -3240,7 +3458,9 @@ def git(ctx: Ctx, *args: str, check: bool = True, timeout: int = 300) -> subproc
         gittrust.check(ctx, args)
     except gittrust.GitTrustError as e:
         raise PctlError(str(e)) from e
-    return run(base + list(args), check=check, timeout=timeout, env=env)
+    # from /: a git called without -C must not find the caller's directory's repository (under sudo the working
+    # directory is the caller's; git's own ownership check refuses another user's, this does not rely on it)
+    return run(base + list(args), check=check, timeout=timeout, env=env, cwd="/")
 
 
 def commit_signature(body: str) -> str | None:
@@ -3312,7 +3532,65 @@ def commit_trust(ctx: Ctx, repo: Path, rev: str, last: str = "", depth: int = 0)
 
 
 KEY_SEARCH = ("/etc/paas/keys", "/root/.poc", "/root/.ssh", "/home")
+USER_HOMES = ("/home",)         # other users' homes: a signer's key found there is reported, never signed with (R11-44)
+KEY_SCAN_MAX = 200_000          # directory entries one search base may cost a scan; a deeper tree is cut (R11-44)
+KEY_TYPES = ("ssh-", "ecdsa-", "sk-")
 SIGNER_FACTS = "cache/signer-facts.json"
+
+
+def key_blob(data: bytes) -> str | None:
+    """The key of an SSH public key file (`<type> <base64> [comment]`), or None when the file is not one: the base64
+    must decode to a key of the type it names. Up to 0.24 the second word of any file named *.pub was taken for a key
+    (and kept in the cache the console reads), whatever the file was (R11-44)."""
+    parts = data.decode("ascii", "replace").split()
+    if len(parts) < 2 or not parts[0].startswith(KEY_TYPES):
+        return None
+    try:
+        raw = base64.b64decode(parts[1], validate=True)
+    except ValueError:
+        return None
+    n = int.from_bytes(raw[:4], "big")
+    return parts[1] if 0 < n <= 64 and raw[4:4 + n] == parts[0].encode() else None
+
+
+def key_pairs(base: str) -> tuple[list[tuple[str, str]], bool]:
+    """[(key, private key path)] below `base`, and whether the walk saw all of it. Each *.pub is a regular file
+    reached from `base` without a link (its directories opened one by one, safefs) and holding a public key, beside
+    a regular file of its own name, reached the same way. os.walk never descends into a linked directory, and a tree
+    of more than KEY_SCAN_MAX entries is cut, not walked to its end (R11-44: up to 0.24 every home under /home was
+    globbed and each *.pub read by name, so a user's link there had root read a file of root's)."""
+    root = Path(os.path.realpath(base))
+    if not root.is_dir():
+        return [], True
+    found, seen = [], 0
+    for dirpath, dirs, files in os.walk(root, followlinks=False):
+        seen += len(dirs) + len(files)
+        if seen > KEY_SCAN_MAX:
+            return found, False
+        for f in files:
+            if not f.endswith(".pub") or len(f) <= 4:
+                continue
+            pub = Path(dirpath) / f
+            try:
+                fd = safefs.open_read(pub, trees=(root,))
+                try:
+                    data = os.read(fd, 16385) if os.fstat(fd).st_size <= 16384 else b""
+                finally:
+                    os.close(fd)
+                blob = key_blob(data)
+                if blob is None:
+                    continue
+                os.close(safefs.open_read(pub.with_suffix(""), trees=(root,)))
+            except OSError:
+                continue
+            found.append((blob, str(pub.with_suffix(""))))
+    return found, True
+
+
+def in_user_home(path: str | None) -> bool:
+    """Whether a key path is in another user's home (USER_HOMES), where root reports a key but never signs with it."""
+    p = Path(path) if path else None
+    return bool(p) and any(Path(h) in p.parents or Path(os.path.realpath(h)) in p.parents for h in USER_HOMES)
 
 
 def signer_key_facts(ctx: Ctx) -> dict:
@@ -3331,16 +3609,18 @@ def signer_key_facts(ctx: Ctx) -> dict:
         return {"keys": data.get("keys", {}) if fresh else {}, "checked": data.get("ts"),
                 "source": "cache" if fresh else "unknown", "authorized_keys": data.get("authorized_keys") if fresh else None}
     on_host: dict[str, str] = {}
-    for base in KEY_SEARCH:
-        for pub in Path(base).glob("**/*.pub") if Path(base).is_dir() else []:
-            if pub.with_suffix("").exists():                       # a private key next to its .pub
-                with contextlib.suppress(OSError, IndexError):
-                    on_host.setdefault(safefs.read_text(pub).split()[1], str(pub.with_suffix("")))
+    complete = True
+    for base in KEY_SEARCH:                    # root's own directories first: a key found there is the one kept
+        pairs, whole = key_pairs(base)
+        complete &= whole
+        for blob, priv in pairs:
+            on_host.setdefault(blob, priv)
     ak = sum(1 for l in (read_text(Path("/root/.ssh/authorized_keys")) or "").splitlines() if l.strip() and not l.startswith("#"))
     with contextlib.suppress(OSError):
         cache.parent.mkdir(parents=True, exist_ok=True)
-        write_atomic(cache, json.dumps({"ts": iso(), "keys": on_host, "complete": True, "authorized_keys": ak}))
-    return {"keys": on_host, "checked": iso(), "source": "scan", "authorized_keys": ak}
+        # an unfinished walk is not "no key": the console then shows the check as unknown (review BR-04)
+        write_atomic(cache, json.dumps({"ts": iso(), "keys": on_host, "complete": complete, "authorized_keys": ak}))
+    return {"keys": on_host, "checked": iso(), "source": "scan" if complete else "partial scan", "authorized_keys": ak}
 
 
 def gitops_status(ctx: Ctx) -> dict:
@@ -3362,8 +3642,11 @@ def gitops_status(ctx: Ctx) -> dict:
                 continue
             blob = parts[ki + 1]
             fp = "SHA256:" + base64.b64encode(hashlib.sha256(base64.b64decode(blob + "==")).digest()).decode().rstrip("=")
+            where = on_host.get(blob)
+            # private_key_on_host: wherever on this host (the doctor and readiness report it); signing_key: only one
+            # in root's own directories, the one root signs with (a user's home holds what that user put there)
             signers.append({"principal": parts[0], "type": parts[ki], "fingerprint": fp,
-                            "private_key_on_host": on_host.get(blob)})
+                            "private_key_on_host": where, "signing_key": None if in_user_home(where) else where})
     signer_check = {"checked": facts["checked"], "source": facts["source"], "authorized_keys": facts.get("authorized_keys")}
     last = read_json(ctx.state / "last_reconcile.json", {}) or {}
     return {"repo": {"kind": kind, "host": host, "branch": ctx.p.get("repo_branch"), "synthetic": kind == "local path"},
@@ -3394,7 +3677,7 @@ def watch_paths(ctx: Ctx) -> dict:
     out = {}
     for app, env in all_active(ctx):
         act = ctx.active(app, env)
-        spec = read_json(ctx.release_dir(app, env, act["release"]) / "spec.json") if act else None
+        spec = stored_spec(ctx, app, env, act["release"]) if act else None
         wp = ((spec or {}).get("meta") or {}).get("watch_path")
         if wp and WATCH_PATH_RE.fullmatch(wp):
             for h in spec["env_config"].get("hosts") or []:
@@ -3671,8 +3954,11 @@ def readiness(ctx: Ctx) -> dict:
     true now and the single next action. Bridge shows it on the overview."""
     import integrations as ig
     go, bk = gitops_status(ctx), backup_status(ctx)
-    feats = {f["id"]: f for f in ig.overview(ctx)["features"]}
-    root_dev = run(["findmnt", "-no", "SOURCE", "/"], check=False).stdout.strip()
+    ov = ig.overview(ctx, {"target": bk.get("target"), "lock": bk.get("lock")})
+    feats = {f["id"]: f for f in ov["features"]}
+    prot = ig.protection(ctx, {"target": bk.get("target"), "lock": bk.get("lock")})
+    # from /: findmnt resolves a source that is not a path against its working directory, the caller's under sudo
+    root_dev = run(["findmnt", "-no", "SOURCE", "/"], check=False, cwd="/").stdout.strip()
     keys = go["signer_check"].get("authorized_keys") or 0           # from the facts cache (the console cannot see /root)
     unknown = go["signer_check"]["source"] == "unknown"
     drill = bk.get("last_drill") or {}
@@ -3698,9 +3984,11 @@ def readiness(ctx: Ctx) -> dict:
          "pctl automation resume reconcile (after signing is ready)"),
         ("offsite", "Backups leave this host", (bk.get("target") or {}).get("where") == "off-server" or bool(bk.get("offsite_copy")),
          (f"daily encrypted copy to {bk['offsite_copy']['where']}, last {bk['offsite_copy']['at']}" if bk.get("offsite_copy") else
-          f"{(bk.get('target') or {}).get('provider')} at {(bk.get('target') or {}).get('endpoint')}"), "connect Cloudflare R2"),
-        ("immutable", "Backups cannot be deleted from this host", feats["ransomware"]["ready"], "deletion protection " + ("verified" if feats["ransomware"]["ready"] else "not verified"),
-         "R2 time-limited bucket locks per monthly repository (pctl backup lock-rules) + Verify deletion protection"),
+          f"{(bk.get('target') or {}).get('provider')} at {(bk.get('target') or {}).get('endpoint')}" if bk.get("target") else
+          "the backups are not configured"),
+         "point /etc/paas/backup.env at an R2 bucket (docs/runbooks/backup-restore.md), then sudo pctl backup run"),
+        ("immutable", "Backups cannot be deleted from this host", prot["protected"], prot["detail"],
+         "R2 time-limited bucket locks per monthly repository (pctl backup lock-rules), then sudo pctl backup verify-lock"),
         ("escrow", "Restore keys are escrowed off this host", bk["keys_escrowed"], "recovery kit up to date" if bk["keys_escrowed"] else "no current recovery kit",
          "sudo pctl recovery-kit --passphrase, then copy it off the host"),
         ("drill", "A restore was proven on a clean machine", bool(drill.get("ok")), f"last drill {drill.get('ts', 'never')}", "poc/backup-drill.sh"),
@@ -4442,7 +4730,12 @@ def watchdog(ctx: Ctx) -> dict:
             if not act:          # removed concurrently (destroy/gc) since all_active() listed it
                 continue
             rel = act["release"]
-            spec = read_json(ctx.release_dir(app, env, rel) / "spec.json") or {}
+            spec = stored_spec(ctx, app, env, rel)
+            if spec is None and (ctx.release_dir(app, env, rel) / "spec.json").exists():
+                # changed after root wrote it, or not written by root: nothing of it is used (R11-18)
+                actions.append(f"{app}/{env}: not revived: its stored release {rel[:12]} is refused (pctl doctor)")
+                continue
+            spec = spec or {}
             expected = expected_containers(spec) if spec.get("compose") else 0
             cs = containers([f"paas.app={app}", f"paas.env={env}", f"paas.release={rel}"])
             age = now() - dt.datetime.fromisoformat(act["since"].replace("Z", "+00:00")).timestamp()
@@ -4730,7 +5023,7 @@ def drift(ctx: Ctx) -> dict:
         act = ctx.active(app, env)
         if not act:          # removed concurrently (destroy/gc) since all_active() listed it
             continue
-        rspec = read_json(ctx.release_dir(app, env, act["release"]) / "spec.json") or {}
+        rspec = stored_spec(ctx, app, env, act["release"]) or {}
         cs = containers([f"paas.app={app}", f"paas.env={env}", f"paas.release={act['release']}"])
         n_expected = expected_containers(rspec) if rspec.get("compose") else 0
         n_running = sum(1 for c in cs if c["State"]["Running"])
@@ -4755,7 +5048,8 @@ def drift(ctx: Ctx) -> dict:
 
 # ------------------------------------------------------------- status/metrics
 
-AUTOMATION_JOBS = ("reconcile", "watchdog", "metrics", "backup", "audit", "maintenance", "vault", "autodeploy", "jobs")
+AUTOMATION_JOBS = ("reconcile", "watchdog", "metrics", "backup", "audit", "maintenance", "vault", "autodeploy", "jobs",
+                   "image-gc")
 
 
 def parse_unit_show(text: str) -> dict[str, dict]:
@@ -4890,15 +5184,122 @@ def status(ctx: Ctx) -> dict:
     return out
 
 
+METRICS_DB = "metrics.db"
+METRICS_LEGACY_MAX = 1 << 30           # the state tree's database of 0.23 and older, copied once (35 days of samples)
+METRICS_IMPORT_SECONDS = 120           # what sqlite may spend taking its samples (a planted file's views are not run)
+
+
+def metrics_path(ctx) -> Path:
+    """Where the minutely samples are: root's own directory beside the state tree (/var/lib/paas-metrics), which
+    root alone writes and the broker reads through its entry (R11-23). Up to 0.23 they were in the state tree."""
+    d = getattr(ctx, "metrics_dir", None) or Path(str(ctx.state).rstrip("/") + "-metrics")
+    return Path(d) / METRICS_DB
+
+
+def metrics_ro(ctx) -> sqlite3.Connection:
+    """The samples' database opened read-only (the doctor, the capacity forecast, the situation, Bridge's charts)."""
+    return sqlite3.connect(f"file:{urllib.parse.quote(str(metrics_path(ctx)))}?mode=ro", uri=True)
+
+
 def metrics_db(ctx: Ctx) -> Path:
-    """The samples' database, made by root as every state file is (safefs: no link followed, the broker's read and
-    write entry): sqlite makes a new database 0644, which with the state tree's default ACL gave the broker read only
-    where its plan gives it read and write (release gate 0.23.0 r1, T39: `pctl broker-access check` listed it until
-    the next apply). An empty file is an empty database to sqlite."""
-    path = ctx.state / "metrics.db"
+    """The samples' database, for root's minutely collection. sqlite opens a database by name and follows a link
+    there, then makes its journal beside what the link names: up to 0.23 the database was in the state tree, which
+    the broker writes, so a link it left at state/metrics.db made root create (or write into an empty) file anywhere,
+    every minute (R11-23). Its directory is now root's own, made 0700 with the broker's read entry; a link or anything
+    but a directory there is refused. The file is made by root (O_EXCL, no link followed) with the group's read, as
+    sqlite would make it 0644 (R11-22); an empty file is an empty database to sqlite. The samples of the old
+    database are taken once (metrics_import)."""
+    path = metrics_path(ctx)
+    d = path.parent
+    with contextlib.suppress(FileExistsError):
+        os.mkdir(d, 0o700)
+    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)   # ELOOP / ENOTDIR: refused
+    try:
+        st = os.fstat(fd)
+        if os.geteuid() == 0 and (st.st_uid != 0 or st.st_mode & 0o022):
+            raise PctlError(f"{d}: not root's own directory (owner {st.st_uid}, mode {stat.S_IMODE(st.st_mode):o}): "
+                            "the samples are not written there")
+    finally:
+        os.close(fd)
+    import brokeraccess
+    brokeraccess.ensure_root(d, how="r")
+    if not os.path.lexists(path):
+        metrics_import(ctx, path)
     with contextlib.suppress(FileExistsError):
         os.close(safefs.open_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, _UNTRUSTED_TREES))
     return path
+
+
+def metrics_import(ctx: Ctx, path: Path) -> int | None:
+    """Once, when root's database does not exist yet: the samples of the state tree's database of 0.23 and older.
+    The old file is the broker's to change, so it is opened without following a link, taken only when it is a regular
+    file with one name and at most METRICS_LEGACY_MAX bytes, copied into root's directory, and only its samples' four
+    typed columns are taken into a new database (its schema, triggers and views are not; sqlite's work on it is
+    bounded in time). Then its name is removed from the state tree. Returns the rows taken; None when nothing was."""
+    old = Path(ctx.state) / METRICS_DB
+    try:
+        fd = safefs.open_file(old, os.O_RDONLY, 0, _UNTRUSTED_TREES)
+    except (FileNotFoundError, NotADirectoryError, safefs.LinkRefused):
+        return None
+    d = path.parent
+    copy, fresh = d / f".{METRICS_DB}.import", d / f".{METRICS_DB}.new"
+    for p in (copy, fresh, Path(str(fresh) + "-journal")):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(p)
+    rows = None
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > METRICS_LEGACY_MAX:
+            log("warn", "metrics: the state tree's samples were not taken", path=str(old), bytes=st.st_size,
+                links=st.st_nlink)
+            return None
+        out = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        try:
+            left = METRICS_LEGACY_MAX
+            while left > 0 and (chunk := os.read(fd, min(1 << 20, left))):
+                os.write(out, chunk)
+                left -= len(chunk)
+        finally:
+            os.close(out)
+        deadline = time.monotonic() + METRICS_IMPORT_SECONDS
+        con = sqlite3.connect(f"file:{urllib.parse.quote(str(fresh))}", uri=True)
+        try:
+            con.set_progress_handler(lambda: time.monotonic() > deadline, 10000)
+            con.execute("PRAGMA trusted_schema = OFF")
+            con.execute("PRAGMA cell_size_check = ON")
+            con.execute("CREATE TABLE samples (ts INTEGER, scope TEXT, key TEXT, value REAL)")
+            con.execute("CREATE INDEX s_idx ON samples(scope, key, ts)")
+            con.execute("ATTACH DATABASE ? AS old", (f"file:{urllib.parse.quote(str(copy))}?mode=ro&immutable=1",))
+            kind = con.execute("SELECT type FROM old.sqlite_master WHERE name = 'samples'").fetchone()
+            if kind and kind[0] == "table":
+                con.execute("INSERT INTO main.samples SELECT ts, scope, key, value FROM old.samples "
+                            "WHERE typeof(ts) = 'integer' AND typeof(scope) = 'text' AND typeof(key) = 'text' "
+                            "AND typeof(value) IN ('integer', 'real') AND length(scope) <= 256 AND length(key) <= 64 "
+                            "AND ts >= ?", (int(now()) - 35 * 86400,))
+                rows = con.execute("SELECT count(*) FROM main.samples").fetchone()[0]
+            con.commit()
+            con.execute("DETACH DATABASE old")
+        finally:
+            con.close()
+        os.replace(fresh, path)
+    except (sqlite3.Error, OSError) as e:
+        log("warn", "metrics: the state tree's samples were not taken", path=str(old), error=str(e))
+        rows = None
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(fresh)
+    finally:
+        os.close(fd)
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(copy)
+    with contextlib.suppress(OSError):             # names in the broker's tree: unlinking one never follows a link
+        dfd = safefs.open_dir(old.parent, _UNTRUSTED_TREES)
+        try:
+            for name in (METRICS_DB, METRICS_DB + "-journal"):
+                with contextlib.suppress(FileNotFoundError):
+                    os.unlink(name, dir_fd=dfd)
+        finally:
+            os.close(dfd)
+    return rows
 
 
 def metrics_collect(ctx: Ctx) -> int:
@@ -5008,13 +5409,13 @@ def linear_forecast(points: list[tuple[float, float]], limit: float) -> float | 
 
 
 def capacity(ctx: Ctx, st: dict | None = None) -> dict:
-    dbp = ctx.state / "metrics.db"
+    dbp = metrics_path(ctx)
     out = {"ts": iso(), "forecast": {}}
     st = st or status(ctx)
     out["memory"] = {"budget": st["host"]["memory_budget"], "committed": st["host"]["committed_app_memory"],
                      "available_now": st["host"]["mem_available"]}
     if dbp.exists():
-        db = sqlite3.connect(dbp)
+        db = metrics_ro(ctx)
         since = int(now()) - 7 * 86400
         for key, limit, reset in (("mem_used", st["host"]["mem_total"] * 0.9, None),          # memory falls often: no resets
                                   ("disk_used", shutil.disk_usage("/").total * 0.85, 0.1)):
@@ -5067,11 +5468,8 @@ def backup_env(ctx: Ctx) -> dict:
         raise PctlError(f"backup not configured ({path} missing)")
     env = dict(os.environ)
     vals = parse_dotenv(safefs.read_bytes(path))
-    if vals.get("RESTIC_REPOSITORY_BASE") and vals.get("RESTIC_EPOCH") == "monthly":
-        # rolling sealed epochs (backup-restore.md): a fresh repository per calendar month, so every
-        # snapshot references only objects uploaded in its own month and an age-based bucket lock
-        # covers the newest snapshot completely; old epochs simply expire, no prune is ever needed
-        vals["RESTIC_REPOSITORY"] = f"{vals['RESTIC_REPOSITORY_BASE'].rstrip('/')}/{backup_epoch()}"
+    if monthly_epochs(vals):
+        vals["RESTIC_REPOSITORY"] = backup_repository(vals)
     _KNOWN_SECRETS.update(v for k, v in vals.items() if len(v) >= 8 and re.search(r"KEY|SECRET|PASS|TOKEN|REPOSITORY", k))
     env.update(vals)
     return env
@@ -5081,21 +5479,41 @@ def backup_epoch(when: dt.datetime | None = None) -> str:
     return (when or dt.datetime.now(dt.timezone.utc)).strftime("epoch-%Y-%m")
 
 
+def monthly_epochs(vals: dict) -> bool:
+    """Rolling sealed epochs (backup-restore.md): a fresh repository per calendar month below
+    RESTIC_REPOSITORY_BASE, so every snapshot references only objects uploaded in its own month and an
+    age-based bucket lock covers the newest snapshot completely; old epochs simply expire, no prune is ever needed."""
+    return bool(vals.get("RESTIC_REPOSITORY_BASE")) and vals.get("RESTIC_EPOCH") == "monthly"
+
+
+def backup_repository(vals: dict, when: dt.datetime | None = None) -> str:
+    """The repository the backups write to now, from backup.env's values. Every reader of backup.env goes through
+    it: until 0.24 only the backup itself knew the monthly layout, and root's record, Bridge, the doctor and the
+    recovery kit read RESTIC_REPOSITORY alone, so the documented R2 setup was "a local directory on this host" (R11-37)."""
+    if monthly_epochs(vals):
+        return f"{vals['RESTIC_REPOSITORY_BASE'].rstrip('/')}/{backup_epoch(when)}"
+    return vals.get("RESTIC_REPOSITORY", "")
+
+
 def lock_rules(start: dt.date, months: int, lock_days: int) -> dict:
     """R2 bucket-lock rules for the next `months` epochs (applied once from the owner's computer with
     an admin token: `wrangler r2 bucket lock set BUCKET --file rules.json`) plus the lifecycle rule
-    that expires epochs after their lock. locks/ is never locked (restic must delete its lock files)."""
+    that expires epochs after their lock. locks/ is never locked (restic must delete its lock files).
+    Each month also locks its own `lockprobe` object, beside the repository (restic reads only its own names
+    there): 'Verify deletion protection' proves this month's rules with it, where one lockprobe/ for every month
+    stayed locked after the rules for the months ran out (R11-37)."""
     if not 31 <= lock_days <= 400 or not 1 <= months <= 120:
         raise PctlError("lock days 31..400, months 1..120")
     rules, y, m = [], start.year, start.month
     for _ in range(months):
         ep = f"epoch-{y:04d}-{m:02d}"
-        for sub in ("config", "keys/", "data/", "index/", "snapshots/"):
+        for sub in ("config", "keys/", "data/", "index/", "snapshots/", "lockprobe"):
             rules.append({"id": f"{ep}-{sub.strip('/')}", "enabled": True, "prefix": f"{ep}/{sub}",
                           "condition": {"type": "Age", "maxAgeSeconds": lock_days * 86400}})
         m += 1
         if m == 13:
             y, m = y + 1, 1
+    # the probe of versions before 0.24, kept for a host that still runs one
     rules.append({"id": "lockprobe", "enabled": True, "prefix": "lockprobe/", "condition": {"type": "Age", "maxAgeSeconds": lock_days * 86400}})
     return {"lock": {"rules": rules},
             "lifecycle": {"rules": [{"id": "expire-epochs", "enabled": True, "conditions": {"prefix": "epoch-"},
@@ -5280,35 +5698,137 @@ def backup_run(ctx: Ctx) -> dict:
             ctx.event("backup.failed", stage=f"service:{svc['name']}", error=redact(str(e))[:200])
     ctx.event("backup.succeeded", **res)
     backup_note(ctx, "run", ok=True, snapshot=res["snapshot"], files=res["files"], bytes=res["bytes"], seconds=res["seconds"])
+    try:                            # this month's deletion protection, proven with the backups' own key (R11-37)
+        res["lock"] = backup_lock_check(ctx)
+    except Exception as e:          # never turns a backup into a failure
+        log("warn", "deletion protection not checked", error=redact(str(e))[:200])
     return res
 
 
-BACKUP_STATUS = "backup/status.json"      # survives event-log rotation
+BACKUP_STATUS = "backup/status.json"      # the copy Bridge shows, in the state tree (root writes it)
+BACKUP_LEDGER = "backup-status.json"      # root's own, in the ledger directory: what root judges (R11-36)
+BACKUP_IMPORTED = ("kit", "restore_test", "drill")      # taken over once from the older copy (see backup_ledger_data)
 RECOVERY_KEYS = ("restic.pass", "host.agekey", "integrations.agekey")   # the last opens the integration store (0.23)
 
 
-def backup_note(ctx: Ctx, kind: str, **fields) -> None:
-    path = ctx.state / BACKUP_STATUS
-    data = read_json(path, {}) or {}
-    data[kind] = {"ts": iso(), **fields}
-    path.parent.mkdir(parents=True, exist_ok=True)
-    write_atomic(path, json.dumps(data, indent=1))
-    if not in_broker():                     # what Bridge shows follows every backup, check, restore test and kit
+def backup_ledger(ctx: Ctx) -> Path:
+    import jobs
+    return jobs.mirror_dir(ctx) / BACKUP_LEDGER
+
+
+def backup_ledger_data(ctx: Ctx, take_over: bool = False) -> dict:
+    """Root's record of the backups: the last run, check, restore test, drill and recovery kit, and the newest
+    snapshot restic listed. Up to 0.24 root judged them from backup/status.json in the state tree and the event log,
+    both of which the broker writes: a broker taken over could keep the doctor from saying that the restore keys
+    changed since the last kit, or that the last backup is old, and set the backup metric (R11-36). The ledger
+    directory is root's (0700, outside every broker tree).
+
+    The first time it is written (take_over: at an upgrade from 0.23 or older, by bootstrap's `pctl backup facts`) the
+    kit, restore test and drill are taken over from the older copy, once: they have no other source, and they only
+    decide reminders. Runs and checks are not: the next run says them, and the newest snapshot comes from restic
+    itself. Read before that, the ledger is empty."""
+    path = backup_ledger(ctx)
+    with contextlib.suppress(FileNotFoundError):
+        d = safefs.load_json(path, 1 << 20)
+        return d if isinstance(d, dict) else {}
+    if not take_over:
+        return {}
+    old = read_json(ctx.state / BACKUP_STATUS, {}) or {}
+    data = {k: old[k] for k in BACKUP_IMPORTED if isinstance(old, dict) and isinstance(old.get(k), dict)}
+    if data:
+        data["imported"] = {"from": str(ctx.state / BACKUP_STATUS), "at": iso(), "kinds": sorted(data)}
+    return data
+
+
+def _backup_ledger_write(ctx: Ctx, data: dict) -> None:
+    path = backup_ledger(ctx)
+    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    write_atomic(path, json.dumps(data, indent=1), mode=0o600)
+    view = ctx.state / BACKUP_STATUS                  # what Bridge shows: the same, written by root
+    view.parent.mkdir(parents=True, exist_ok=True)
+    write_atomic(view, json.dumps(data, indent=1))
+
+
+def backup_record(ctx: Ctx) -> dict:
+    """The backups' status: root's ledger as root, the copy root writes for it in the broker."""
+    if in_broker():
+        d = read_json(ctx.state / BACKUP_STATUS, {}) or {}
+        return d if isinstance(d, dict) else {}
+    return backup_ledger_data(ctx)
+
+
+def backups_judged(ctx: Ctx) -> dict:
+    """What the backup features of Bridge's integrations are judged from: where the backups write, and root's last
+    probe of this month's deletion protection (R11-37). Root's record in the broker."""
+    return {"target": backup_facts(ctx).get("target"), "lock": backup_record(ctx).get("lock")}
+
+
+def backup_lock_check(ctx: Ctx) -> dict | None:
+    """Root's own proof that this month's repository refuses a delete, with the backups' key from backup.env (no
+    integration store, nothing the broker writes), recorded in root's ledger as "lock": what the claim "Backups
+    cannot be deleted from this host" is judged from, each night after the backup (R11-37). Only R2 monthly
+    repositories at the bucket's root have rules to prove (backup-restore.md); None for anything else."""
+    if in_broker():
+        raise PctlError("deletion protection is checked by root, with the backups' own key")
+    path = Path(ctx.p["backup_env"])
+    if not path.exists():
+        return None
+    vals = parse_dotenv(safefs.read_bytes(path))
+    t = backup_target(backup_repository(vals), monthly_epochs(vals))
+    if t["provider"] != "Cloudflare R2" or not t.get("epoch") or not t.get("bucket") or t.get("prefix"):
+        return None
+    import integrations as ig
+    acct = t["endpoint"].split(".", 1)[0]
+    rec = {"ts": iso(), "epoch": t["epoch"], "endpoint": t["endpoint"], "bucket": t["bucket"]}
+    if t["endpoint"] != ig.R2_HOST.format(acct):
+        rec.update(state="unknown", detail=f"{t['endpoint']} is not probed (only <account>.r2.cloudflarestorage.com)")
+    else:
+        cfg = {"account_id": acct, "bucket": t["bucket"], "access_key_id": vals.get("AWS_ACCESS_KEY_ID", ""),
+               "secret_access_key": vals.get("AWS_SECRET_ACCESS_KEY", "")}
+        _KNOWN_SECRETS.update(v for k, v in cfg.items() if k in ("access_key_id", "secret_access_key") and len(v) >= 8)
         try:
-            record_backup_facts(ctx)
-        except Exception as e:  # the note itself is written; the record catches up with the hourly audit
-            log("warn", "backups' record not written", error=redact(str(e))[:200])
+            lock = ig.r2_verify_lock(cfg, t["epoch"])["lock"]
+        except (ig.ProbeError, KeyError, ValueError) as e:
+            lock = {"state": "unknown", "detail": f"the probe failed: {redact(str(e))[:200]}"}
+        rec.update(state=lock["state"], detail=str(lock.get("detail", ""))[:300])
+    data = backup_ledger_data(ctx, take_over=True)
+    data["lock"] = rec
+    _backup_ledger_write(ctx, data)
+    ctx.event("backup.lock_checked", epoch=rec["epoch"], state=rec["state"])
+    return rec
 
 
-def backup_target(repo: str) -> dict:
+def backup_note(ctx: Ctx, kind: str, **fields) -> None:
+    if in_broker():         # the backups, checks, restore tests and kits all run as root: nothing to keep here
+        raise PctlError("the backups' status is written by root, outside the broker")
+    data = backup_ledger_data(ctx, take_over=True)
+    data[kind] = {"ts": iso(), **fields}
+    _backup_ledger_write(ctx, data)
+    try:                                    # what Bridge shows follows every backup, check, restore test and kit
+        record_backup_facts(ctx)
+    except Exception as e:  # the note itself is written; the record catches up with the hourly audit
+        log("warn", "backups' record not written", error=redact(str(e))[:200])
+
+
+def backup_target(repo: str, monthly: bool = False) -> dict:
     """Classify a restic repository string without exposing credentials: where does it live, and what
-    does that protect against? 'off-server' never implies deletion protection on its own."""
+    does that protect against? 'off-server' never implies deletion protection on its own. For S3 it names the
+    bucket and the path inside it (no secrets: the keys are in AWS_* variables), and with monthly repositories
+    the month's epoch, which deletion protection is judged against (R11-37)."""
     r = (repo or "").strip()
+    if not r:                   # RESTIC_REPOSITORY_BASE without RESTIC_EPOCH=monthly, or nothing: restic refuses to run
+        return {"kind": "unset", "provider": "no repository", "endpoint": "backup.env", "where": "nowhere",
+                "protects_against": [], "does_not_protect_against": ["anything: no backup can be written"]}
     kind = r.split(":", 1)[0] if ":" in r and not r.startswith("/") else "local"
-    host = ""
+    host, path = "", ""
     if kind != "local":
         rest = r.split(":", 1)[1]
-        auth = rest.split("://", 1)[1].split("/", 1)[0] if "://" in rest else rest.split(":/", 1)[0]
+        if "://" in rest:
+            auth, _, path = rest.split("://", 1)[1].partition("/")
+        elif kind == "s3":                                   # s3:host/bucket/path, restic's form without a scheme
+            auth, _, path = rest.partition("/")
+        else:
+            auth = rest.split(":/", 1)[0]
         auth = auth.rsplit("@", 1)[-1]                       # never keep userinfo (credentials)
         host = auth[: auth.find("]") + 1] if auth.startswith("[") else auth.split(":")[0]
     loopback = kind == "local" or host in ("127.0.0.1", "localhost", "[::1]", "::1") or host.startswith("127.")
@@ -5326,6 +5846,12 @@ def backup_target(repo: str) -> dict:
         out["protects_against"].append("disk failure or loss of this host")
         out["does_not_protect_against"].append(
             "root compromise or ransomware, unless deletion protection (bucket lock) is configured and verified")
+    if kind == "s3":
+        parts = [x for x in path.split("?", 1)[0].split("/") if x]
+        out["bucket"] = parts[0] if parts else ""
+        out["prefix"] = "/".join(parts[1:-1] if monthly else parts[1:])   # above the month's repository
+    if monthly:
+        out["epoch"] = r.rstrip("/").rsplit("/", 1)[-1]
     return out
 
 
@@ -5364,11 +5890,12 @@ def offsite_copy(ctx: Ctx, max_age_h: float = 36) -> dict | None:
 
 
 def backup_status(ctx: Ctx) -> dict:
-    st = read_json(ctx.state / BACKUP_STATUS, {}) or {}
+    st = backup_record(ctx)
     facts = backup_facts(ctx)
     out = {"configured": bool(facts.get("configured")), "target": facts.get("target"), "last_run": st.get("run"),
            "last_verify": st.get("verify"), "last_restore_test": st.get("restore_test"), "last_drill": st.get("drill"),
-           "recovery_kit": st.get("kit"), "keys_escrowed": False, "keys_changed_since_kit": False, "protected_volumes": 0}
+           "recovery_kit": st.get("kit"), "lock": st.get("lock"), "keys_escrowed": False, "keys_changed_since_kit": False,
+           "protected_volumes": 0}
     if in_broker():
         out["recorded_at"] = facts.get("ts")        # root's record (the broker cannot read the files, R10-5)
     kit = st.get("kit") or {}
@@ -5421,8 +5948,28 @@ def backup_facts(ctx: Ctx) -> dict:
     path = Path(ctx.p["backup_env"])
     f = {"configured": path.exists(), "target": None, "key_digests": recovery_key_digests(ctx)}
     if f["configured"]:
-        f["target"] = backup_target(parse_dotenv(safefs.read_bytes(path)).get("RESTIC_REPOSITORY", ""))
+        vals = parse_dotenv(safefs.read_bytes(path))
+        repo = backup_repository(vals)
+        f["target"] = backup_target(repo, monthly_epochs(vals))
+        if f["target"]["kind"] == "local" and (exposed := backup_exposure(ctx, repo)):
+            f["target"]["exposed"] = exposed
+            f["target"]["does_not_protect_against"].insert(0, "Bridge's console broker taken over: " + exposed)
     return f
+
+
+def backup_exposure(ctx: Ctx, repo: str) -> str | None:
+    """Whether the console broker can remove a local repository: it lies in a tree the broker writes (its state and
+    run trees, the /etc/paas directories Bridge manages), or a directory on the way to it lets the broker's own user
+    change its entries. Up to 0.24 nothing said so, and the backups' "this host" meant only disk loss and root
+    (B-BACKUP). Root's view; the doctor names it (high)."""
+    import brokeraccess
+    p = Path(os.path.realpath(repo))
+    for tree in sorted(brokeraccess.shared_trees(ctx)):
+        t = Path(os.path.realpath(tree))
+        if p == t or t in p.parents:
+            return f"{repo} is below {tree}, which the console broker writes"
+    d = brokeraccess.changeable_by_broker(p)
+    return f"{repo} is below {d}, whose entries the console broker's own user can change" if d else None
 
 
 def record_backup_facts(ctx: Ctx) -> dict:
@@ -5432,6 +5979,11 @@ def record_backup_facts(ctx: Ctx) -> dict:
     f = {"ts": iso(), **backup_facts(ctx), "snapshots": _snapshots(ctx) if Path(ctx.p["backup_env"]).exists() else [],
          "offsite_status": offsite_status(ctx)}
     write_atomic(ctx.state / BACKUP_FACTS, json.dumps(f, indent=1))
+    led = backup_ledger_data(ctx, take_over=True)
+    if f["snapshots"] or not backup_ledger(ctx).exists():   # restic's own newest snapshot (R11-36); and the first time,
+        if f["snapshots"]:                                  # the ledger itself, with what it took over
+            led["snapshots"] = {"ts": f["ts"], "newest": f["snapshots"][-1].get("time"), "listed": len(f["snapshots"])}
+        _backup_ledger_write(ctx, led)
     return f
 
 
@@ -5462,14 +6014,19 @@ def kit_bytes(ctx: Ctx, readme: str | None = None) -> tuple[bytes, str]:
     digest = hashlib.sha256("".join(f"{k}:{hashlib.sha256(v).hexdigest()}\n" for k, v in blobs.items()).encode()).hexdigest()
     st = backup_status(ctx)
     inst = instance_identity(ctx.p)
+    tgt = st["target"] or {}
+    where = (f"{tgt.get('provider')} at {tgt.get('endpoint')}" + (f", bucket {tgt['bucket']}" if tgt.get("bucket") else "")
+             + f" ({tgt.get('where')})" if tgt else "not configured when this kit was made")
+    repo_step = ("set RESTIC_REPOSITORY to RESTIC_REPOSITORY_BASE from etc/backup.env + /epoch-YYYY-MM of the newest month\n"
+                 f"   (each month is its own repository; {tgt['epoch']} when this kit was made), "
+                 if tgt.get("epoch") else "set RESTIC_REPOSITORY from etc/backup.env, ")
     readme = readme or (
         f"# {PRODUCT['name']} recovery kit - instance {inst['name']}\ncreated: {iso()}\n{PRODUCT['cli']}: {VERSION}\nhost: {socket.gethostname()}\n"
-        f"backup target: {(st['target'] or {}).get('provider')} at {(st['target'] or {}).get('endpoint')} "
-        f"({(st['target'] or {}).get('where')})\n\n"
+        f"backup target: {where}\n\n"
         "Keep this file offline (password manager or encrypted drive). It is useless without your private key\n"
         "or passphrase, and the backups are useless without it.\n\n## Restore on a new machine\n"
         "1. age -d -i ~/.ssh/<your key> kit.age > kit.tgz   (or: age -d kit.age for a passphrase kit)\n"
-        "2. tar -xzf kit.tgz; set RESTIC_REPOSITORY from etc/backup.env, RESTIC_PASSWORD_FILE=keys/restic.pass\n"
+        f"2. tar -xzf kit.tgz; {repo_step}RESTIC_PASSWORD_FILE=keys/restic.pass\n"
         "   (a vault restore already rebuilt the repository: restic -r <out>/repo --password-file keys/restic.pass)\n"
         "3. restic check --read-data; restic snapshots --tag paas: a snapshot of this platform lists only its state\n"
         "   directory, /etc/paas, Docker volumes and granted host directories (pctl backup restore-test checks it);\n"
@@ -5743,13 +6300,25 @@ def fenced_now(ctx: Ctx, renew=None) -> dict | None:
     `renew` is tried first when the lease was renewed in an earlier boot (boot: one heartbeat, then the check)."""
     try:
         import fencing as _f
+        import standby as _sb
+        paired = _sb.conf_path(ctx).exists() or _f.fenced_path(ctx).exists()
+    except Exception:  # noqa: BLE001 - no platform configuration here (tests, a bare checkout): nothing to enforce
+        return None
+    if not paired:
+        return None                                 # no standby paired and never fenced: nothing to enforce
+    try:
+        if _sb.load_conf(ctx) is None and _sb.conf_path(ctx).exists():
+            raise OSError(f"{_sb.conf_path(ctx)} cannot be read")
         st = _f.lease_state(ctx)
         if renew and st.get("on") and not st.get("valid") and not _f.fenced(ctx):
             with contextlib.suppress(Exception):
                 renew()
         return _f.check(_SELF, ctx)
-    except Exception:  # noqa: BLE001 - no standby configured here, or its files unreadable: nothing to enforce
-        return None
+    except Exception as e:  # noqa: BLE001
+        # P0 fencing review: 0.23 returned None here, so a lease or fence record that could not be read (or a check that
+        # raised) let watchdog, boot and deploy start containers. A paired server whose fence state is unknown does not
+        # write: the same answer as fenced, with the reason.
+        return {"state": "unknown", "why": f"the fence state cannot be determined ({type(e).__name__}: {str(e)[:160]})"}
 
 
 def fence_registry(ctx: Ctx) -> bool:
@@ -5992,6 +6561,21 @@ def last_backup_age_h(events: list[dict]) -> float | None:
     return None
 
 
+def backup_age_h(ctx: Ctx, events: list[dict]) -> float | None:
+    """Hours since the newest backup root knows of: the last successful run in its ledger, or the newest snapshot
+    restic listed (after each backup and hourly). Up to 0.24 root took it from the event log, which the broker writes
+    (R11-36); in the broker the event log is what there is."""
+    if in_broker():
+        return last_backup_age_h(events)
+    rec, times = backup_record(ctx), []
+    run_ = rec.get("run") if isinstance(rec.get("run"), dict) else {}
+    snaps = rec.get("snapshots") if isinstance(rec.get("snapshots"), dict) else {}
+    for t in ((run_ or {}).get("ts") if (run_ or {}).get("ok") else None, (snaps or {}).get("newest")):
+        with contextlib.suppress(ValueError, TypeError, AttributeError):
+            times.append(dt.datetime.fromisoformat(str(t).replace("Z", "+00:00")).timestamp())
+    return (now() - max(times)) / 3600 if times else None
+
+
 def throttle_findings(mdb: sqlite3.Connection, apps: list[dict], t_now: float) -> list[dict]:
     """An app that keeps hitting its CPU limit stalls all its requests for the rest of each 100 ms period
     (measured with host/bench-mixed.py: 0.5 CPU, 80 req/s, 20 % of them with 10 ms of work -> stalled
@@ -6177,7 +6761,7 @@ def doctor_findings(ctx: Ctx, st: dict | None = None, cap: dict | None = None, f
         dr = {"issues": [], "pending": True}
     bk = cached(ctx, "backup_status", 60, lambda: backup_status(ctx))
     go = cached(ctx, "gitops_status", 60, lambda: gitops_status(ctx))
-    out = intel.doctor(st, aud, dr, cap, hist, events, last_backup_age_h(events), since, st.get("automation"), bk, go)
+    out = intel.doctor(st, aud, dr, cap, hist, events, backup_age_h(ctx, events), since, st.get("automation"), bk, go)
     for mark in sorted((ctx.state / "apps").glob("*/*/desired-state-failed")):
         with contextlib.suppress(OSError, ValueError, IndexError):
             body = (read_text(mark) or "").split("\n", 1)[1]
@@ -6196,6 +6780,18 @@ def doctor_findings(ctx: Ctx, st: dict | None = None, cap: dict | None = None, f
         for f in _dg.findings(ctx.state, _dg.installed() or not Path("/run/systemd/system").is_dir()):
             out.append(intel.finding(f["severity"], f["title"], f["observations"],
                                      actions=[intel.act(a, "safe") for a in f.get("actions", [])], subject=f["kind"]))
+    with contextlib.suppress(Exception):          # a key to the backups' bucket that Bridge kept up to 0.23 (B-BACKUP)
+        import integrations as _ig
+        if _ig.legacy_key(ctx):
+            out.append(intel.finding("medium", "Bridge still keeps the R2 key it was given before 0.24",
+                                     ["the integration store holds a key to the backups' bucket, and Bridge's broker can "
+                                      "decrypt it: it writes and deletes every object no lock rule covers",
+                                      "nothing uses it since 0.24: root reads the backups' key from backup.env and proves "
+                                      "the lock with it"],
+                                     actions=[intel.act("sudo pctl integrations disconnect r2 (or Bridge > Integrations > "
+                                                        "Remove the old key), then revoke it in Cloudflare if backup.env "
+                                                        "does not use the same one", "changes-state", "owner")],
+                                     subject="integrations"))
     with contextlib.suppress(Exception):          # the broker's own user: entries it lacks or must not have
         import brokeraccess as _ba
         for f in _ba.findings(ctx, now()):
@@ -6210,6 +6806,32 @@ def doctor_findings(ctx: Ctx, st: dict | None = None, cap: dict | None = None, f
                                       "the console broker can write here: look at what they hold, then remove them"],
                                      actions=[intel.act(f"ls -la {ctx.state}  (then remove what the platform did not write)", "safe")],
                                      subject="root-home"))
+    with contextlib.suppress(Exception):          # a running release that is not what root wrote (R11-18)
+        refused = []
+        for a, e in all_active(ctx):
+            rid = (ctx.active(a, e) or {}).get("release", "")
+            if RID_RE.match(rid) and (ctx.release_dir(a, e, rid) / "spec.json").exists() and stored_spec(ctx, a, e, rid) is None:
+                refused.append(f"{a}/{e}: release {rid[:12]}")
+        if refused:
+            out.append(intel.finding("high", "A running release's stored files are not the ones root wrote",
+                                     [", ".join(refused[:6]),
+                                      "its spec no longer matches its id, its secrets file its digest, or a binding names "
+                                      "another environment's role: root uses nothing of it (no revive, no rollback to it, "
+                                      "no secrets restored) until it is deployed again from Git",
+                                      "the console broker writes the state tree: look at what changed there and when"],
+                                     actions=[intel.act("pctl events -n 200 (release.refused says why); then pctl reconcile", "safe")],
+                                     subject="release-integrity"))
+    with contextlib.suppress(Exception):          # the daily image collection failed (B-GC)
+        import imagegc
+        last = imagegc.status(_SELF, ctx)
+        if last.get("error"):
+            out.append(intel.finding("medium", "Old images are not being removed",
+                                     [f"the last collection ({last.get('ts')}) failed: {last['error'][:200]}",
+                                      "images no release needs stay in the registry and in Docker's store until one "
+                                      "succeeds; the disk fills a little with every deploy"],
+                                     actions=[intel.act("pctl image-gc", "safe", "what would go and why the rest stays"),
+                                              intel.act("pctl image-gc --apply", "changes-state")],
+                                     subject="image-gc"))
     with contextlib.suppress(Exception):          # scheduled jobs: a failing or missed job (jobs.py)
         import jobs as _jobs
         out += _jobs.findings(_SELF, ctx)
@@ -6232,7 +6854,7 @@ def doctor_findings(ctx: Ctx, st: dict | None = None, cap: dict | None = None, f
                                      [], [intel.act(f["action"], "safe", "")]))
     # CPU quota: see throttle_findings()
     with contextlib.suppress(sqlite3.Error, OSError):
-        mdb = sqlite3.connect(f"file:{ctx.state / 'metrics.db'}?mode=ro", uri=True)
+        mdb = metrics_ro(ctx)
         out += throttle_findings(mdb, st.get("apps", []), now())
         mdb.close()
     # outside-in watch: what a visitor sees (results only; the metrics timer does the network part)
@@ -6367,6 +6989,40 @@ def request_action(ctx: Ctx, kind: str, app: str, env: str, to: str | None, by: 
             "confirm_with": f"sudo pctl confirm {aid}", "expires_in_s": ACTION_TTL}
 
 
+ACTION_KINDS = ("rollback",)
+ACTION_SKEW = 60
+
+
+def pending_action_checked(act, aid: str) -> dict:
+    """A request an agent prepared, as root reads it back before doing it (0.24, P0 trust boundary).
+
+    The record is written by the broker (MCP, Ask) in the broker's state tree, so a broker taken over writes any
+    of it. Root ran it as it was: the app and environment names were never checked again (rollback builds paths
+    from them), `to` was any string, a missing key was a KeyError out of the root unit, and the time limit was the
+    record's own "ts" (a request dated in the future never expired). Now every field is checked here, as if the
+    request were typed on root's command line, and anything else is refused."""
+    if not isinstance(act, dict) or act.get("id") != aid:
+        raise PctlError(f"request {aid}: the record does not name this request")
+    kind, app, env, to, by, ts = (act.get(k) for k in ("kind", "app", "env", "to", "by", "ts"))
+    if kind not in ACTION_KINDS:
+        raise PctlError(f"request {aid}: unknown kind {str(kind)[:40]!r}")
+    if not isinstance(app, str) or not isinstance(env, str):
+        raise PctlError(f"request {aid}: the app and environment must be names")
+    validate_target(app, env)
+    if to is not None and not (isinstance(to, str) and re.fullmatch(r"[0-9a-f]{4,64}", to)):
+        raise PctlError(f"request {aid}: the release it names is not a release id")
+    if not isinstance(by, str) or not re.fullmatch(r"[A-Za-z0-9_.@+:-]{1,160}", by):
+        raise PctlError(f"request {aid}: who asked is not recorded")
+    if isinstance(ts, bool) or not isinstance(ts, (int, float)):
+        raise PctlError(f"request {aid}: it has no time")
+    age = now() - ts
+    if age > ACTION_TTL:
+        raise PctlError(f"action {aid} expired")
+    if age < -ACTION_SKEW:
+        raise PctlError(f"request {aid} is dated in the future; refused")
+    return {"id": aid, "kind": kind, "app": app, "env": env, "to": to, "by": by, "ts": ts}
+
+
 def confirm_action(ctx: Ctx, aid: str) -> dict:
     if not re.fullmatch(r"[0-9a-f]{10}", aid or ""):
         raise PctlError("invalid action id")
@@ -6374,9 +7030,8 @@ def confirm_action(ctx: Ctx, aid: str) -> dict:
     act = read_json(path)
     if not act:
         raise PctlError(f"no pending action {aid}")
-    path.unlink()
-    if now() - act["ts"] > ACTION_TTL:
-        raise PctlError(f"action {aid} expired")
+    path.unlink()                       # one confirmation per request, whatever follows
+    act = pending_action_checked(act, aid)
     ctx.event("action.confirmed", app=act["app"], env=act["env"], kind=act["kind"], id=aid, requested_by=act["by"])
     if act["kind"] == "rollback":
         return {"result": rollback(ctx, act["app"], act["env"], act.get("to"), reason=f"confirmed:{act['by']}")}
@@ -6434,7 +7089,7 @@ def platform_context(ctx: Ctx, role: str = "read") -> dict:
         "recovery": {"verdict": rc["verdict"], "survives_host_loss": rc["survives_host_loss"]},
         "gitops": {"repository": go["repo"]["kind"], "signed_commits_required": go["require_signed"],
                    "signers": [{"principal": s["principal"], "fingerprint": s["fingerprint"], "private_key_on_host": bool(s["private_key_on_host"])} for s in go["signers"]]},
-        "capabilities_ready": [f["name"] for f in ig.overview(ctx)["features"] if f["ready"]],
+        "capabilities_ready": [f["name"] for f in ig.overview(ctx, backups_judged(ctx))["features"] if f["ready"]],
         "domain": {k: edge_state(ctx).get(k) for k in ("domain", "applied")} | {"verified": bool((edge_state(ctx).get("verify") or {}).get("ok"))},
         "agent_contract": {
             "read_freely": ["pctl --json status|doctor|readiness|context|drift|plan|explain|signals|audit|capacity", "MCP read tools"],
