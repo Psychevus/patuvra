@@ -157,6 +157,7 @@ class TestIntegrations(unittest.TestCase):
     def tearDownClass(cls):
         for s in cls.servers:
             s.shutdown()
+            s.server_close()
         for k in list(os.environ):
             if k.startswith("PAAS_INTEGRATION_BASE_"):
                 del os.environ[k]

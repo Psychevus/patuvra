@@ -1,7 +1,7 @@
 {
  "schema": 1,
  "updated": "2026-12-18",
- "product_version": "0.24.0",
+ "product_version": "0.25.0",
  "statuses": {
   "verified": "implemented and verified by the evidence listed (tests in this repository, measured runs)",
   "implemented": "implemented; its verification is still to run",
@@ -140,10 +140,11 @@
    "status": "partial",
    "evidence": [
     "tests/unit/test_fencing.py",
-    "tests/unit/test_standby.py"
+    "tests/unit/test_standby.py",
+    "tools/model/fencing_model.py"
    ],
    "severity": "high",
-   "residual": "0.24 (R11-50): a fence is recorded requested/attempted/confirmed/failed from a second listing, and promote reports stonith-unconfirmed or stonith-failed when the provider check did not confirm; a frozen primary that resumes, and Docker restarts at daemon start, are still not covered by the lease; only a provider fence gives exclusive writes; not exercised on two real servers",
+   "residual": "0.24 (R11-50): a fence is recorded requested/attempted/confirmed/failed from a second listing, and promote reports stonith-unconfirmed or stonith-failed when the provider check did not confirm; a frozen primary that resumes, and Docker restarts at daemon start, are still not covered by the lease; only a provider fence gives exclusive writes; not exercised on two real servers; 0.25: the lease rule is model-checked (V-MODEL-FENCING, which found R11-57), the frozen primary is its stated counterexample",
    "blocking": "1.0",
    "needs": "two separate servers and a provider API for a real fence test",
    "acceptance": "a primary paused mid-promotion and then resumed never accepts a write after the standby's promotion: 0 of 20 trials on two real hosts with a provider fence, writes counted by a monotonic write log; without a provider fence the result is reported as not exclusive",
@@ -570,12 +571,12 @@
     "release/evidence/apex3/broker_view-50de180.txt",
     "release/evidence/apex3/gate-0.24.0-r2.txt"
    ],
-   "disposition": "verified when V-VMGATE-0.23's acceptance passes T35 on a real systemd host",
+   "disposition": "verified by T35 on the 0.24.0 VM gate (V-VMGATE-0.24); it was never shown on the 0.23 tree (V-VMGATE-0.23)",
    "severity": "medium",
    "residual": "needs the broker taken over first. Since A-BROKER-UID step 2 the unit shows the broker an empty /etc/paas/keys with only the entries Bridge uses bound into it (three writable, six read-only), and hides the host's secrets outside it by name; where Bridge asked whether a private key exists it reads the public half, and the SSH posture comes from root's reading of sshd -T. The list and the code are checked against each other statically (test_broker_view.py fails on 0.22.0 and 50de180); T35 checks the running broker (a key nobody listed, a file beside the build VM's key and a listening socket beside its monitor, the password hashes and a host key: none readable or connectable; the deploy keys still writable) and passed on both systems in the 0.24.0 gate (round 2). Outside /etc/paas/keys the hiding is still a list of names: a secret a later package puts elsewhere is readable until it is named (A-BROKER-UID's own user ends that)",
    "acceptance": "acceptance T35 on the 0.23 VM gate shows the running broker's /etc/paas/keys holding only the unit's list, the password hashes, an SSH host key, a key nobody listed and a file beside the build VM's key unreadable to it, the build VM's monitor socket not connectable from it while it answers from the host, and the deploy keys still writable and the store's recipient readable; test_broker_view.py fails on 0.22.0 and passes here",
    "depends": [
-    "V-VMGATE-0.23"
+    "V-VMGATE-0.24"
    ]
   },
   {
@@ -1585,7 +1586,7 @@
    "area": "Release integrity",
    "priority": "P0",
    "title": "VM release gate on the 0.23 tree (R10-1, R10-2, R10-4, R10-5, R10-6, R10-7, R10-8, R11-2 to R11-4, R11-7, Bridge's root units, the broker without the host's age identity and with a listed view of the keys, the broker's user and its ACLs, root's own parse directory (R11-10), P-MEM-1)",
-   "status": "open",
+   "status": "excluded",
    "evidence": [],
    "disposition": "round 1 on 004c876 (tree 7779b783) stopped 2026-12-16 00:29 UTC: install 77 of 82, acceptance all but T01 and T39, faults 12 of 12, reboot passed; causes R11-20 to R11-22 and four of the gate's own tests (release/evidence/apex3/gate-0.23.0-r1.txt), fixed for round 2. Round 2 on 51bf47b (tree 0dac1f35) stopped 2026-12-16 01:22 UTC in the install suite: steps 1 to 69 but 63 passed; 63 (broker_user_e2e) found R11-24 to R11-26 (release/evidence/apex3/gate-0.23.0-r2.txt), fixed for round 3. Round 3 on 3b14e82 (tree 2db5f231) failed 2026-12-16 04:02 UTC: install-ubuntu 85 of 85, acceptance 41 of 41 on both systems, faults 12 of 12, reboot and upgrade 9 of 9 passed; install-debian 79 of 85 and realistic-ubuntu (browser journeys 76 of 84, private access 5 of 9) found R11-31 to R11-34, four stale browser checks and jq in the harness (release/evidence/apex3/gate-0.23.0-r3.txt), fixed for round 4. Round 4 on 13415b9 (tree 241084f652fd) failed 2026-12-16 06:39 UTC: install-debian 85 of 85, acceptance 41 of 41 on both systems, faults 12 of 12, reboot and upgrade 9 of 9 passed, private access 9 of 9 and the vault test on an installed server; install-ubuntu 84 of 85 and realistic-ubuntu (browser journeys 76 of 81) found R11-41 to R11-43 and two journeys that started from a finished launch (release/evidence/apex3/gate-0.23.0-r4.txt), fixed for round 5. Round 5 on 8577b32 (tree ab1e618565bc) failed 2026-12-16 10:00 UTC: install 85 of 85 and acceptance 41 of 41 on both systems, faults 12 of 12, reboot and upgrade 9 of 9 passed; realistic-ubuntu (12 of 17) found R11-45 and launches of the gate's own browser journeys left running in the test VM's memory budget, so the Compose import, the release switch and the timers' deploys had no room (release/evidence/apex3/gate-0.23.0-r5.txt), fixed for round 6. Round 6 on 2ed653a (tree bd2d20db52d8) failed 2026-12-16 12:07 UTC on two checks of the gate's own (install 85 of 85 and acceptance 41 of 41 on both systems, faults 12 of 12, reboot and upgrade 9 of 9 passed; realistic-ubuntu: the browser journeys 95 of 97, and the release switch, the timers, the vault and private access passed): the browser's check that a launch was taken off again looked for a directory destroy keeps (release/evidence/apex3/gate-0.23.0-r6.txt), fixed for round 7. Round 7 on b823c0c (tree cdd7f51fd18b) passed and was sealed 2026-12-16 14:28 UTC (all 8 suites; evidence commit 0d5e2c9), but the public commit's own checks failed 8 unit tests new in 0.23 that the job runs as root through sudo: they ran pctl as the runner's user without a role, or had another user import a module from a home it cannot enter (release/evidence/apex3/gate-0.23.0-r7.txt); fixed for round 8, so that the release's public checks pass too. Then, on the VPS: checks the mirror's directory, the journal sender rule with real units, a Bridge rollback and a backup check through the real broker, host control and paas-bridge units, that the running broker cannot read the backups' credentials or the vault's signing key (acceptance T35; T31 covers pctl serve only), and a deploy killed before its routes and recovered with the proxy stopped (T27); the footprint at rest and with Bridge open within release/footprint-budget.json, and the startup cost on each OS's Python (P-MEM-1)",
    "blocking": "0.23.0",
@@ -1594,7 +1595,22 @@
     "A-CONSOLIDATE",
     "V-REALISTIC-GATE"
    ],
-   "residual": "0.23.0 was sealed and released (round 8) while T35 was skipped on the gate VM (R11-54): this item's T35 was never shown on the 0.23 tree. The 0.24.0 gate (round 2) ran T35, T39 and T40 with the console and they passed; the 0.23 tree itself is not gated again"
+   "residual": "0.23.0 was sealed and released (round 8) while T35 was skipped on the gate VM (R11-54): this item's T35 was never shown on the 0.23 tree. The 0.24.0 gate (round 2) ran T35, T39 and T40 with the console and they passed; the 0.23 tree itself is not gated again. Excluded in 0.25 (register consistency, §11): the 0.23 tree will not be gated again; T35, T39 and T40 were shown on the 0.24.0 tree instead (V-VMGATE-0.24). Its history is kept as it happened: 0.23.0 was released with T35 sealed as passed while skipped (R11-54)"
+  },
+  {
+   "id": "V-VMGATE-0.24",
+   "area": "Release integrity",
+   "priority": "P0",
+   "title": "VM release gate on the 0.24.0 tree (the P0 hardening review: fencing, canary admission, evidence before removal, job identity, release evidence; T35, T39 and T40 run with the console)",
+   "status": "verified",
+   "evidence": [
+    "release/evidence/0.24.0.json",
+    "release/evidence/apex3/gate-0.24.0-r1.txt",
+    "release/evidence/apex3/gate-0.24.0-r2.txt",
+    "release/evidence/apex3/gate-0.24.0-r3.txt"
+   ],
+   "disposition": "round 1 failed 2026-12-18 12:12 UTC (fixed); round 2 passed and sealed 14:40 UTC; round 3 (after the public CI fix) passed and sealed 17:27 UTC, the released tree",
+   "residual": "sealed for the 0.24.0 tree only; everything after it (the review of 0.24.0, R11-56 onwards) is covered by the 0.25 gate, not this one"
   },
   {
    "id": "REL-PROTECTED",
@@ -1604,8 +1620,9 @@
    "status": "blocked-external",
    "evidence": [],
    "blocking": "1.0",
-   "needs": "GitHub settings on Psychevus/patuvra (owner only)",
-   "acceptance": "main of the public repository protected (required checks, no force push, signed tags), read back from GitHub's API by the release script, which refuses to publish otherwise"
+   "needs": "GitHub settings on Psychevus/patuvra (owner only): the exact rulesets are in tools/release/rulesets.json, with the commands in docs/governance.md",
+   "acceptance": "main of the public repository protected (required checks, no force push, signed tags), read back from GitHub's API by the release script, which refuses to publish otherwise",
+   "ref": "docs/governance.md"
   },
   {
    "id": "REL-EVIDENCE",
@@ -1628,6 +1645,20 @@
     "tools/register.py",
     "tests/unit/test_register.py"
    ]
+  },
+  {
+   "id": "REL-ONESOURCE",
+   "area": "Release integrity",
+   "priority": "P1",
+   "title": "One source for engineering status: the assessment's counts and the benchmarks' gate timings generated from the register and the release evidence; contradictions (a verified item on an unverified dependency) and moved acceptance criteria refused",
+   "status": "verified",
+   "evidence": [
+    "tools/register.py",
+    "tests/unit/test_register.py",
+    "docs/assessment.md",
+    "docs/benchmarks.md"
+   ],
+   "residual": "evidence does not expire yet when the code it covers changes: a verified item stays verified until a regression test or a gate says otherwise. Found and corrected by the check: V-VMGATE-0.23 was open while R11-7, P-MEM-1 and A-BROKER-UID, verified by the 0.24.0 gate, depended on it (now V-VMGATE-0.24)"
   },
   {
    "id": "A-CONSOLIDATE",
@@ -1946,7 +1977,7 @@
    "ref": "docs/footprint.md",
    "acceptance": "the 0.23 VM gate's footprint at rest and with Bridge open within release/footprint-budget.json on Ubuntu 24.04 and Debian 12, and the startup cost measured on each",
    "depends": [
-    "V-VMGATE-0.23"
+    "V-VMGATE-0.24"
    ]
   },
   {
@@ -2004,21 +2035,28 @@
    "acceptance": "the broker runs as its own system user with an empty capability set; acceptance T35, T39 and T40 on a real systemd host show it cannot read the host's age identity, the keys or any credential in /etc/paas, that its unit has no capability and its sockets open to its group only, that an app's logs reach Bridge redacted by root, and Bridge's suites pass through it",
    "depends": [
     "A-CONSOLIDATE",
-    "V-VMGATE-0.23"
+    "V-VMGATE-0.24"
    ]
   },
   {
    "id": "A-MODULES",
    "area": "P2 architecture",
    "priority": "P2",
-   "title": "pctl.py is one 6,500-line module: the deploy engine, the state, the data paths and the CLI's helpers in one namespace",
-   "status": "open",
-   "evidence": [],
-   "disposition": "later: after A-BROKER-UID, so the split follows the boundaries it draws",
-   "acceptance": "no module of pctl/ over 2,500 lines; every name other modules and the tests use from pctl.py still answers there; tools/arch/reach.py's figures for the broker no larger than before the split",
+   "title": "pctl.py is one large module (7,735 lines at 0.24.0): the deploy engine, the state, the data paths and the CLI's helpers in one namespace",
+   "status": "partial",
+   "evidence": [
+    "pctl/samples.py",
+    "pctl/attention.py",
+    "tests/unit/test_architecture.py",
+    "docs/architecture.md"
+   ],
+   "disposition": "continued in 0.26: the backup ledger and status, the rest of the doctor's findings, the deploy engine's phases (docs/architecture.md)",
+   "acceptance": "no module of pctl/ over 2,500 lines; moved names live in their module only, with every caller and test using them there (no alias left in pctl.py); tools/arch/reach.py's figures for the broker no larger than before each move; tests/unit/test_architecture.py's ceiling lowered with each move",
    "depends": [
     "A-BROKER-UID"
-   ]
+   ],
+   "acceptance_changed": "0.25: the old criterion kept every moved name answering in pctl.py; the review after 0.24.0 (§13) asks for transitional duplicates to be removed, so callers move with the code instead",
+   "residual": "two responsibilities moved in 0.25 (the host's samples, 306 lines, and the doctor's findings on what waits for a person): pctl.py 7,735 to 7,404 lines; the broker's reach unchanged (350 functions, 4,907 lines, tools/arch/reach.py on both trees); pctl.py is still three times the 2,500-line bound"
   },
   {
    "id": "V-SOAK",
@@ -2036,7 +2074,7 @@
    "disposition": "harness ready (2026-12-16): tools/soak/soak.py samples and judges, poc/soak.sh runs it in a disposable VM of its own; test_soak shows the judge fails each criterion on a made-up run that breaks it and holds the records to the code's own bounds; run for 2 minutes in the cloud sandbox for its mechanics only (not evidence). Next: the 72 h run on a disposable VM on the VPS (the owner's go-ahead)",
    "acceptance": "72 hours on a disposable VM with synthetic traffic and a deploy every hour: resident services' memory within 5 % of the first hour's, every record file within its bound, failed requests within the canary's budget",
    "depends": [
-    "V-VMGATE-0.23"
+    "V-VMGATE-0.24"
    ]
   },
   {
@@ -2265,7 +2303,7 @@
     "release/evidence/apex3/jobs_model-fixed-d8.txt",
     "release/evidence/apex3/jobs_model-retired-fixed-d8.txt"
    ],
-   "residual": "one job and one slot, Docker as a table; ticks' catch-up and the cron are tested by unit tests, not by the model; fencing and promotion are not model-checked yet"
+   "residual": "one job and one slot, Docker as a table; ticks' catch-up and the cron are tested by unit tests, not by the model; fencing is model-checked separately (V-MODEL-FENCING)"
   },
   {
    "id": "X-AUDIT-PREP",
@@ -2382,6 +2420,374 @@
     "X-STANDBY-2HOST",
     "A-BROKER-UID"
    ]
+  },
+  {
+   "id": "R11-56",
+   "area": "Operations",
+   "priority": "P0",
+   "severity": "medium",
+   "title": "The loopback registry was known by one name (paas-registry): on a server installed by the proof-of-concept path its registry is poc-registry and platform.toml names none, so 0.24's upgrade left it accepting deletes (R11-27 not in effect), image-gc collected nothing, nothing said so, and the standby never shipped its volume (found on the live server after its upgrade to 0.24.0)",
+   "status": "verified",
+   "evidence": [
+    "pctl/standalone.py",
+    "pctl/imagegc.py",
+    "pctl/standby.py",
+    "pctl/pctl.py",
+    "tests/unit/test_registry_name.py",
+    "release/evidence/apex3/registry_name-r11-56.txt"
+   ],
+   "residual": "the live server keeps a registry that accepts deletes until it is upgraded to a version with this fix (its settle then creates poc-registry again on its volume, seconds); not yet run on a VM gate (the gate's install path uses poc/seed.sh, whose registry already refuses deletes)",
+   "ref": "docs/threat-model.md#review-12"
+  },
+  {
+   "id": "R11-57",
+   "area": "P0 standby",
+   "priority": "P0",
+   "severity": "medium",
+   "title": "The standby counted the primary's silence on its wall clock and took the first heartbeat at its word: a step of its clock forward (NTP after drift, a person) or a primary whose clock ran behind let it promote over a primary that had just renewed its lease and still wrote, past the lease rule's guarantee (found by tools/model/fencing_model.py)",
+   "status": "verified",
+   "evidence": [
+    "pctl/standby.py",
+    "tools/model/fencing_model.py",
+    "tests/unit/test_standby.py",
+    "tests/unit/test_fencing_model.py",
+    "release/evidence/apex3/fencing_model-e3472b5-d7.txt",
+    "release/evidence/apex3/fencing_model-fixed-d8.txt"
+   ],
+   "residual": "the model checks the lease rule alone (one primary, one standby, minute steps, 600 s clock steps, one reboot of each); the names probe and the other promote blockers are not modelled; a frozen primary that resumes is a stated limit (fencing_model --freeze shows it); a standby with no observed note waits the full silence from its first look",
+   "ref": "docs/threat-model.md#review-12"
+  },
+  {
+   "id": "V-MODEL-FENCING",
+   "area": "Verification",
+   "priority": "P1",
+   "title": "Model checking of the lease fence and the standby's promote decision on the real code (F1: never promoted while the primary's apps run)",
+   "status": "verified",
+   "evidence": [
+    "tools/model/fencing_model.py",
+    "tests/unit/test_fencing_model.py",
+    "release/evidence/apex3/fencing_model-e3472b5-d7.txt",
+    "release/evidence/apex3/fencing_model-fixed-d8.txt",
+    "release/evidence/apex3/fencing_model-fixed-freeze-d7.txt"
+   ],
+   "residual": "bounded (8 events) with true time in 60 s steps; ship() is mirrored in its order, its decisions are the real code; the STONITH path, the names probe and the promotion journal are not in the model"
+  },
+  {
+   "id": "R11-58",
+   "area": "P0 privilege boundary",
+   "priority": "P0",
+   "severity": "medium",
+   "title": "The console's broker, taken over, read any app's secret values through the Docker guard (exec, attach, copy or export out, raw logs, commit, a container mounting run_dir/secrets, the inspect of an app that takes its secrets as variables): the guard held root's pctl and the broker to one floor (R4-1's residual)",
+   "status": "verified",
+   "evidence": [
+    "pctl/dockerguard.py",
+    "tests/unit/test_guard_app_secrets.py",
+    "tests/unit/test_dockerguard.py",
+    "docs/docker-guard.md"
+   ],
+   "residual": "the broker still execs in services' containers (Bridge's database reads): an app's data, and a secret an app keeps in its own database, stay reachable to a broker taken over; not yet run through the real broker on a VM gate (broker_user_e2e and console_e2e run there)",
+   "ref": "docs/threat-model.md#review-12"
+  },
+  {
+   "id": "R11-59",
+   "area": "P0 independent review of 0.24.0",
+   "priority": "P0",
+   "severity": "high",
+   "title": "A scheduled slot could run twice: a retirement note lost to a failed write let teardown or GC remove a job's container whose command had run, and the runner recorded the run not_started (retry_safe)",
+   "status": "verified",
+   "evidence": [
+    "pctl/jobs.py",
+    "pctl/pctl.py",
+    "tools/model/jobs_model.py",
+    "tests/unit/test_review_024_evidence.py",
+    "tests/unit/test_jobs.py",
+    "release/evidence/apex3/independent_review-0.24.0.txt"
+   ],
+   "residual": "exactly-once is the platform's for the slot, not for the job's external side effects (a job that must not act twice is the job's to make idempotent); a compose failure with the image on the host is now uncertain (a person decides) rather than retried; not yet run on a VM gate",
+   "ref": "docs/threat-model.md#review-13"
+  },
+  {
+   "id": "R11-60",
+   "area": "P0 independent review of 0.24.0",
+   "priority": "P0",
+   "severity": "medium",
+   "title": "A release command's container with no ledger entry of its own and unreadable witnesses was removed by teardown and GC",
+   "status": "verified",
+   "evidence": [
+    "pctl/jobs.py",
+    "tests/unit/test_review_024_evidence.py",
+    "release/evidence/apex3/independent_review-0.24.0.txt"
+   ],
+   "residual": "a container kept for evidence is reported by an event (release_step.evidence_kept, teardown.evidence_kept) but has no doctor finding of its own yet",
+   "ref": "docs/threat-model.md#review-13"
+  },
+  {
+   "id": "R11-61",
+   "area": "P0 independent review of 0.24.0",
+   "priority": "P0",
+   "severity": "high",
+   "title": "A held canary was removed for a newer release that was not admitted: deploy() aborted it first with superseded=True, which skipped the retreat rule",
+   "status": "verified",
+   "evidence": [
+    "pctl/pctl.py",
+    "pctl/canary.py",
+    "pctl/autodeploy.py",
+    "tests/unit/test_review_024_canary.py",
+    "tests/unit/test_canary.py",
+    "docs/canary.md",
+    "release/evidence/apex3/independent_review-0.24.0.txt"
+   ],
+   "residual": "no model of canary and deployment transitions with approval states yet; migration declarations (expand/contract) are not part of admission; the held canary must be resolved by a person before a newer release deploys",
+   "ref": "docs/threat-model.md#review-13"
+  },
+  {
+   "id": "R11-62",
+   "area": "P0 independent review of 0.24.0",
+   "priority": "P0",
+   "severity": "high",
+   "title": "A fence was recorded confirmed after the restart-policy update failed (dockerd could start the containers again), and fenced_now let a server write when its pairing could not be read",
+   "status": "verified",
+   "evidence": [
+    "pctl/fencing.py",
+    "pctl/pctl.py",
+    "tests/unit/test_review_024_fencing.py",
+    "tests/unit/test_fencing.py",
+    "docs/standby.md",
+    "release/evidence/apex3/independent_review-0.24.0.txt"
+   ],
+   "residual": "two nodes without a witness: an unconfirmed provider fence stays unconfirmed; no write-ownership token at a boundary that can check one; not yet run on a VM gate",
+   "ref": "docs/threat-model.md#review-13"
+  },
+  {
+   "id": "R11-63",
+   "area": "P0 independent review of 0.24.0",
+   "priority": "P0",
+   "severity": "medium",
+   "title": "A forced promotion recorded stonith-failed and said the old primary was fenced",
+   "status": "verified",
+   "evidence": [
+    "pctl/standby.py",
+    "tests/unit/test_review_024_fencing.py",
+    "release/evidence/apex3/independent_review-0.24.0.txt"
+   ],
+   "ref": "docs/threat-model.md#review-13"
+  },
+  {
+   "id": "R11-64",
+   "area": "P0 independent review of 0.24.0",
+   "priority": "P0",
+   "severity": "medium",
+   "title": "The release evidence check accepted a skip count with no skip named and an installation suite cut to one step",
+   "status": "verified",
+   "evidence": [
+    "tools/release/evidence.py",
+    "release/gate-suites.json",
+    "tests/unit/test_review_024_release_evidence.py",
+    "docs/release-gate.md",
+    "release/evidence/apex3/independent_review-0.24.0.txt"
+   ],
+   "residual": "raw gate logs are bound by digest only (the logs themselves live on the gate host and a logs branch); build provenance and the SBOM are not in the same binding",
+   "ref": "docs/threat-model.md#review-13"
+  },
+  {
+   "id": "R11-65",
+   "area": "P0 independent review of 0.24.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "A register item verified in the previous release could go back to partial or open without anyone saying why",
+   "status": "implemented",
+   "evidence": [
+    "tools/register.py",
+    "poc/release-gate.sh",
+    "tests/unit/test_register.py"
+   ],
+   "residual": "the gate passes the previous release's tree; a register checked by hand without --previous-tree compares nothing. Verified once a VM gate runs the check against the 0.25.0 tree",
+   "ref": "docs/register.md",
+   "acceptance": "a VM release gate's register step runs with --previous-tree of the previous release and its log shows the comparison (N items, 0 problems); a planted downgrade fails the step"
+  },
+  {
+   "id": "R11-66",
+   "area": "P0 independent review of 0.24.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "A container kept as evidence (its outcome could not be written down) was only logged once an hour, never named by the doctor",
+   "status": "implemented",
+   "evidence": [
+    "pctl/pctl.py",
+    "tests/unit/test_evidence_kept.py"
+   ],
+   "residual": "the list is root's file in the state directory; when that directory is the thing that cannot be written, the doctor names nothing and only the warning in the journal remains. Not yet seen on a gate VM",
+   "ref": "docs/threat-model.md#review-13",
+   "acceptance": "on a gate VM, a job container kept with its note unwritable (state full) shows in pctl doctor as high 'container(s) kept' after 10 minutes and disappears after the GC that removes it"
+  },
+  {
+   "id": "R11-67",
+   "area": "P0 independent review of 0.24.0",
+   "priority": "P0",
+   "severity": "medium",
+   "title": "Code and data had no common admission rule beyond rollbacks: no migration declarations, a restore --replace checked nothing against the running code, recovery undid a deploy after its migration silently, a failed release command on an unmeasurable database said nothing, and nothing kept a destructive migration from running under a canary",
+   "status": "implemented",
+   "evidence": [
+    "pctl/datastate.py",
+    "pctl/pctl.py",
+    "pctl/canary.py",
+    "pctl/pitr.py",
+    "pctl/services.py",
+    "tests/unit/test_migration_admission.py",
+    "tests/unit/test_datastate.py",
+    "docs/rollback.md"
+   ],
+   "acceptance": "on a gate VM with a real PostgreSQL service: a release declaring expand that drops a column raises deploy.migration_contradicted; a destructive release waits for approval and is refused under a canary; a pitr restore --replace to before a migration is refused without --schema-changed-ok",
+   "residual": "declarations are claims: the platform checks schema items and migration ledgers, not data rewritten in place. External migration runners outside the release command are seen only by what they leave in the schema and ledgers. Multiple applications sharing one database: each environment is admitted on its own measurement",
+   "ref": "docs/rollback.md#migration-declarations"
+  },
+  {
+   "id": "V-MODEL-ADMISSION",
+   "area": "Verification",
+   "priority": "P1",
+   "title": "Exhaustive check of the admission rule for code and data (D1..D7: the watchdog never goes onto a changed database on a claim alone, a destructive or irreversible release is never left without a person, a declaration never loosens an automatic step, a person is never locked out, a hard release waits for a person and never runs as a canary)",
+   "status": "verified",
+   "evidence": [
+    "tools/model/admission_model.py",
+    "tests/unit/test_admission_model.py",
+    "release/evidence/apex3/models-0.25.txt"
+   ],
+   "residual": "the decision functions only (retreat_decision, strongest, assess_risk), enumerated over their whole finite domain with up to 3 releases left; what feeds them (the measurement, kinds_left over the history) is covered by tests/unit/test_migration_admission.py, not by the model"
+  },
+  {
+   "id": "V-MODEL-CANARY",
+   "area": "Verification",
+   "priority": "P1",
+   "title": "Model checking of a canary's retreat and replacement on the real code (C1..C3: removed only when the rule allows, never touched by a newer release that is not admitted)",
+   "status": "verified",
+   "evidence": [
+    "tools/model/canary_model.py",
+    "tests/unit/test_canary_model.py",
+    "release/evidence/apex3/models-0.25.txt"
+   ],
+   "residual": "bounded (3 events, 2,394 sequences) on the unit suite's doubles (Docker and the proxy are recorded calls); promotion and stepping are not events of the model; it found R11-61 again on the 0.24.0 tree"
+  },
+  {
+   "id": "R11-68",
+   "area": "P0 independent review of 0.24.0",
+   "priority": "P0",
+   "severity": "medium",
+   "title": "What a release's database looked like when it went live was read from the release history, which the broker writes: a broker taken over could make it look like today's database, and the watchdog would roll back across a migration",
+   "status": "implemented",
+   "evidence": [
+    "pctl/datastate.py",
+    "pctl/pctl.py",
+    "pctl/canary.py",
+    "pctl/pitr.py",
+    "tests/unit/test_migration_admission.py"
+   ],
+   "acceptance": "on a gate VM: a release's measurement is in /var/lib/paas-ledger/<app>/<env>.data.json (0600 root); a history edited as the broker would makes the watchdog's rollback hold with 'differs from root's own copy'",
+   "residual": "releases that went live before 0.25 have no copy of root's: their history record is still taken as it is until they go live again",
+   "ref": "docs/threat-model.md#review-13"
+  },
+  {
+   "id": "R11-69",
+   "area": "P0 independent review of 0.24.0",
+   "priority": "P1",
+   "severity": "low",
+   "title": "Bridge's root actions were audited best effort only (the event file the broker writes, and the journal, which may drop under its rate limit)",
+   "status": "implemented",
+   "evidence": [
+    "pctl/rootcall.py",
+    "tests/unit/test_rootcall.py"
+   ],
+   "acceptance": "on a gate VM: every Bridge root action leaves an asked and an answered line in /var/lib/paas-ledger/bridge-actions.jsonl with the unit's invocation id, and a request is refused when that line cannot be written",
+   "residual": "the person is still the broker's word (asserted_by): root cannot authenticate them. Independent authorization of high-impact actions (a passkey assertion root verifies against keys it holds itself) is designed, not built: docs/tcb-review-0.25.md",
+   "ref": "docs/tcb-review-0.25.md"
+  },
+  {
+   "id": "R11-70",
+   "area": "P0 independent review of 0.24.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "A failed deploy, recovery or canary start suppressed a failure to put the edge back to the serving release: the message said \"previous release keeps serving\" while the edge could still send visitors to the release being removed",
+   "status": "implemented",
+   "evidence": [
+    "pctl/pctl.py",
+    "pctl/canary.py",
+    "tests/unit/test_silent_failures.py",
+    "docs/error-handling.md"
+   ],
+   "acceptance": "the unit regression fails on the 0.24.0 tree and passes here; on a gate VM a deploy whose proxy refuses the config reports edge.routes_not_restored and the next reconcile restores the edge",
+   "residual": "found by the §14 review of broad handlers, not on a server; the reconcile timer's re-render (R11-46) is what puts the edge back afterwards",
+   "ref": "docs/error-handling.md"
+  },
+  {
+   "id": "Q-RESOURCES",
+   "area": "Quality",
+   "priority": "P1",
+   "title": "Resource lifecycle and silent failures: every ResourceWarning of the unit suite fixed where the resource was opened (the console front, console and intake now close their listeners on an idle exit); CI fails on a new one; silent broad handlers inventoried, the critical-path ones classified, their count ratcheted",
+   "status": "implemented",
+   "evidence": [
+    "tools/unittest_clean.py",
+    "tools/excepts.py",
+    "release/broad-handlers.json",
+    "release/resource-warnings.json",
+    "tests/unit/test_resource_hygiene.py",
+    "tests/unit/test_silent_failures.py",
+    "docs/error-handling.md",
+    "pctl/console.py",
+    "pctl/intake.py"
+   ],
+   "acceptance": "the public CI's unit job green through tools/unittest_clean.py (Python 3.12) and the VM gate's unit run without a ResourceWarning",
+   "residual": "147 silent broad handlers outside the correctness-critical paths are counted, not yet reviewed one by one; the gate's guest runs the suite without the policy",
+   "ref": "docs/error-handling.md"
+  },
+  {
+   "id": "O-ATTENTION",
+   "area": "Observability",
+   "priority": "P1",
+   "title": "The doctor names what waits for a person: a canary held because the database does not allow a retreat, a release command cut off half way (its deploy waits), a migration that contradicted its declaration, a deploy undone by recovery after its migration ran, containers kept as evidence; each with the command that resolves it",
+   "status": "implemented",
+   "evidence": [
+    "pctl/attention.py",
+    "pctl/pctl.py",
+    "tests/unit/test_attention.py",
+    "tests/unit/test_evidence_kept.py",
+    "docs/runbooks/troubleshooting.md"
+   ],
+   "acceptance": "the unit regression fails on the 0.24.0 tree (no finding) and passes here; on a gate VM a canary held by a schema change and a release command cut off by a kill show in `pctl doctor` with their commands",
+   "residual": "read from the records the platform keeps; a state the platform never recorded (a database changed by hand) is not seen. Jobs with an uncertain outcome were already named by jobs.findings",
+   "ref": "docs/runbooks/troubleshooting.md"
+  },
+  {
+   "id": "O-CORRELATION",
+   "area": "Observability",
+   "priority": "P2",
+   "title": "Events carry the run that wrote them: a Bridge action's bridge.root_action event, the root unit that carried it out and every event that unit wrote share one id (the unit's invocation id), listed with `pctl events --run ID`; the journal export shows journald's own invocation id",
+   "status": "implemented",
+   "evidence": [
+    "pctl/auditlog.py",
+    "pctl/pctl.py",
+    "pctl/cli.py",
+    "tests/unit/test_correlation.py",
+    "docs/audit.md"
+   ],
+   "acceptance": "the unit regression fails on the 0.24.0 tree and passes here; on a gate VM a deploy started from Bridge shows its bridge.root_action and deploy events under one run, and the journal export's systemd_invocation_id equals it",
+   "residual": "history records, the release-command ledger and app logs do not carry the run yet; no OpenTelemetry export: not built, and §18's evaluation of an optional exporter is still open",
+   "ref": "docs/audit.md"
+  },
+  {
+   "id": "B-BACKUP-LEVELS",
+   "area": "Backup and recovery",
+   "priority": "P1",
+   "title": "Explicit backup protection levels from root's records: local, remote, remote with verified retention, independently protected immutable; and a recent restore proof beside them",
+   "status": "implemented",
+   "evidence": [
+    "pctl/backuplevels.py",
+    "pctl/pctl.py",
+    "console/pages.js",
+    "tests/unit/test_backup_levels.py",
+    "docs/runbooks/backup-restore.md"
+   ],
+   "acceptance": "on a server with an R2 bucket and its monthly lock rules: verify-lock moves the level to retention verified, a token that can change the rules moves it back to remote; a check that the backups' own key cannot change the lock rules, in a test account (level 4 is never met without it)",
+   "residual": "no R2 bucket is available to this project's gate: levels 3 and 4 are exercised on recorded answers only (external validation pending); level 4 has no check yet and reads \"not verified\"; restore with rotated keys, partial upload and interrupted restore are not exercised in 0.25",
+   "ref": "docs/runbooks/backup-restore.md"
   }
  ]
 }

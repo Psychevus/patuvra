@@ -31,6 +31,7 @@ spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 sys.modules.setdefault("pctl", pctl)
 spec.loader.exec_module(pctl)
+import samples  # noqa: E402
 import brokeraccess as ba  # noqa: E402
 
 NOBODY = 65534
@@ -164,8 +165,8 @@ class MetricsDatabase(Installed):
     def test_root_makes_it_with_the_broker_s_read_and_write_entry(self):
         with mock.patch.object(pctl, "status", side_effect=RuntimeError("stop after the database is made")):
             with self.assertRaises(RuntimeError):
-                pctl.metrics_collect(self.ctx)
-        db = pctl.metrics_path(self.ctx)                  # root's own directory since R11-23, read for the broker
+                samples.collect(pctl, self.ctx)
+        db = samples.db_path(self.ctx)                  # root's own directory since R11-23, read for the broker
         self.assertTrue(db.is_file())
         self.assertEqual(ba.group_perm(db, self.g), 4, "sqlite's 0644 left the broker no entry of its plan (T39)")
         self.assertNotIn(str(db), [m["path"] for m in ba.check(self.ctx, self.g)])
@@ -181,7 +182,7 @@ class MetricsDatabase(Installed):
         target = self.t / "elsewhere"
         target.write_text("root's\n")
         os.symlink(target, self.state / "metrics.db")
-        pctl.metrics_db(self.ctx)                         # the old name: not opened through (R11-23 for sqlite's open)
+        samples.root_db(pctl, self.ctx)                         # the old name: not opened through (R11-23 for sqlite's open)
         self.assertEqual(target.read_text(), "root's\n")
         self.assertEqual(ba._get(target, ba.ACCESS), [])
 

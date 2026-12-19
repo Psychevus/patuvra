@@ -499,6 +499,44 @@ class RootSide(Base):
         env = self.rc.execute(pctl, ctx, "canary-abort", ["shop", "production"], "user:kim", {})
         self.assertEqual((env["ok"], env["error"]), (False, "shop/production: no canary is running"))
 
+    def test_FIX_every_request_is_recorded_durably_before_root_acts(self):
+        """Section 8 of the directive that came with the independent review of 0.24.0: the audit of a root action was
+        the event file (the broker writes it) and the journal (best effort). Root's own record comes first now."""
+        import jobs
+        ctx = pctl.Ctx()
+        order = []
+        real = self.rc.record
+
+        def rec(c, r):
+            order.append(r["phase"])
+            return real(c, r)
+
+        def rb(*a, **k):
+            order.append("rollback")
+            return "deployed"
+        with mock.patch.object(self.rc, "record", rec), mock.patch.object(pctl, "rollback", rb), \
+                mock.patch.dict(os.environ, {"INVOCATION_ID": "f" * 32}):
+            env = self.rc.execute(pctl, ctx, "rollback", ["shop", "production"], "user:kim", {"schema_changed_ok": True})
+        self.assertTrue(env["ok"])
+        self.assertEqual(order, ["asked", "rollback", "answered"])
+        path = jobs.mirror_dir(ctx) / self.rc.RECORD
+        lines = [json.loads(x) for x in path.read_text().splitlines()]
+        self.assertEqual([(x["phase"], x["action"], x["unit"]) for x in lines[-2:]],
+                         [("asked", "rollback", "f" * 32), ("answered", "rollback", "f" * 32)])
+        self.assertEqual((lines[-2]["asserted_by"], lines[-2]["flags"], lines[-1]["ok"]),
+                         ("user:kim", ["schema_changed_ok"], True))
+        self.assertEqual(oct(path.stat().st_mode & 0o777), "0o600")
+
+    def test_FIX_no_record_no_change(self):
+        ctx = pctl.Ctx()
+
+        def full(c, r):
+            raise OSError(28, "No space left on device")
+        with mock.patch.object(self.rc, "record", full), mock.patch.object(pctl, "rollback", ran_in_broker):
+            env = self.rc.execute(pctl, ctx, "rollback", ["shop", "production"], "user:kim", {})
+        self.assertFalse(env["ok"])
+        self.assertIn("could not record this request durably", env["error"])
+
     def test_each_action_takes_the_lock_it_took_in_the_broker(self):
         ctx = pctl.Ctx()
         for action, words, lock in (("backup-verify", [], "backup"), ("service-create", ["postgres", "db1"], "services"),

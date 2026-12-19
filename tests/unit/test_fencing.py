@@ -43,6 +43,11 @@ class P:
             want_status = [x.split("=", 1)[1] for x in filt if x.startswith("status=")]
             out = "\n".join(i for i, c in sorted(self.c.items()) if all(c["label"] == w for w in want_label)
                             and all(c["status"] == w for w in want_status))
+        elif argv[:4] == ["docker", "inspect", "--type", "container"]:
+            known = [i for i in argv[6:] if i in self.c]
+            out = "\n".join(f"{i} {self.c[i]['restart']}" for i in known)
+            if len(known) != len(argv[6:]):
+                return types.SimpleNamespace(returncode=1, stdout=out, stderr="Error: No such object")
         elif argv[:2] == ["docker", "update"]:
             for i in argv[4:]:
                 self.c[i]["restart"] = argv[3]

@@ -1,0 +1,87 @@
+Independent review of Patuvra 0.24.0 (received 2026-12-18 19:17 UTC as Patuvra-0.24.0-Review.zip: audit/README.md,
+reproduce.sh, observed.txt, three model runs, unit-summary.txt). Probes use the repository's test doubles and scratch
+files only: no live server, Docker engine or database. Reproduced here with the review's own reproduce.sh, unchanged.
+
+== on e3472b5 (the 0.24.0 tree; identical results on ed3ec29, the first 0.25.0 freeze) ==
+Baseline jobs model
+{
+  "depth": 8,
+  "states": 250,
+  "transitions": 2574,
+  "violations": {}
+}
+Canary replacement, restart policy and release evidence
+before deploy changed
+awaiting-approval
+after deploy None [('routes', '{"shop/prod": {"hosts": ["shop.example.com"], "release": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa", "upstream": "u-old"}}'), ('teardown', 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb')]
+update failure confirmed []
+sim restart ['aaa', 'bbb', 'ccc']
+realistic []
+skipped count inconsistent []
+one install step []
+Forced fencing and job retirement
+stonith-failed ['the old primary was fenced by the stored fence command', "the primary's shipping key is revoked here"]
+retired J2: run recorded as never started (retry_safe), but its command ran not_started
+retry 29000000 29000000
+next J1: the slot's command started 2 times
+retired_after J2: run recorded as never started (retry_safe), but its command ran not_started
+retry 29000000 29000000
+next J1: the slot's command started 2 times
+Release-command cleanup with missing local entry and unavailable witnesses
+container removal requested True
+
+== on the fixed tree (R11-59..R11-64) ==
+Baseline jobs model
+{
+  "model": 2,
+  "depth": 8,
+  "events": [
+    "exec:ok",
+    "exec:fail",
+    "exec:nomake",
+    "exec:noimage",
+    "exec:created",
+    "exec:kill_before",
+    "exec:kill_running",
+    "exec:kill_after",
+    "exec:inspect_down",
+    "exec:retired",
+    "exec:retired_after",
+    "exec:retired_nonote",
+    "exec:retired_after_nonote",
+    "finish",
+    "settle",
+    "settle_down"
+  ],
+  "canonical": "run ids renamed by first appearance in the run records, then sorted",
+  "states": 267,
+  "transitions": 3408,
+  "violations": {}
+}
+Canary replacement, restart policy and release evidence
+before deploy changed
+awaiting-approval
+after deploy {'release': 'bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb', 'project': 'p-bbb', 'upstream': 'p-bbb-web-1:3000', 'previous': 'aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa', 'steps': [10, 50], 'step': 0, 'weight': 10, 'step_seconds': 300, 'min_requests': 50, 'require_traffic': False, 'slo': None, 'secret': 'e628f978d175ef5a19f6912516ed47b4', 'started': 1800000000.0, 'step_started': 1800000000.0, 'source': 'git', 'reason': 'deploy', 'risk': 'low', 't0': 1800000000.0, 'secrets': 1, 'evidence': [], 'held': {'at': '2027-01-15T08:00:00Z', 'by': 'watchdog', 'why': 'hold', 'state': 'changed', 'changes': ['db (pg/shop_prod): schema changed (tables and columns)']}} []
+update failure attempted []
+sim restart ['aaa', 'bbb', 'ccc']
+realistic []
+skipped count inconsistent ['install-ubuntu: skipped=1 but 0 skip(s) named']
+one install step ['install-ubuntu: 88 of 89 tests did not pass: installer --check changes nothing, installer on a clean server, firewall and audit follow the ssh ports, installer again, memory budget fits this machine, installer --finish refuses without a state repository, guide on a fresh install, setup shows the plan first, setup --apply: repository, signing key, registry, installer --finish switches automation on, guide after setup, Bridge answers on loopback']
+Forced fencing and job retirement
+stonith-failed ['the stored fence command FAILED and the promotion was forced past it: nothing is known to have stopped the old primary', "the primary's shipping key is revoked here"]
+retired None uncertain
+retry None 29000000
+next None
+retired_after None uncertain
+retry None 29000000
+next None
+Release-command cleanup with missing local entry and unavailable witnesses
+container removal requested False
+
+== jobs model, fixed tree, two runs at depth 8 (deterministic) ==
+run 1: model 2 depth 8 states 267 transitions 3408 violations {}
+run 2: model 2 depth 8 states 267 transitions 3408 violations {}
+
+== jobs model (version 2 events) against the e3472b5 tree, depth 5 ==
+states 112 transitions 1248
+VIOLATION J2: run recorded as never started (retry_safe), but its command ran trace: exec:retired_nonote -> J2: run recorded as never started (retry_safe), but its command ran

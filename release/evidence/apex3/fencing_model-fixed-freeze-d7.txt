@@ -1,0 +1,9 @@
+tools/model/fencing_model.py --depth 7 --freeze   (this tree; the frozen primary is docs/standby.md's stated limit: a violation is expected)
+79774 states, 149252 transitions, depth 7, with freeze
+VIOLATION F1 [primary clock +0 s, freeze, s_reboot]: primary clock +0 s -> ship_start -> hb_send -> hb_land -> wait:60 -> s_reboot -> freeze -> promote -> F1: the standby promoted while the primary's apps still ran
+VIOLATION F1 [primary clock +0 s, freeze, s_step]: primary clock +0 s -> ship_start -> hb_send -> hb_land -> wait:60 -> s_step -> freeze -> promote -> F1: the standby promoted while the primary's apps still ran
+VIOLATION F1 [primary clock +0 s, freeze]: primary clock +0 s -> ship_start -> hb_send -> hb_land -> wait:60 -> freeze -> promote -> F1: the standby promoted while the primary's apps still ran
+VIOLATION F1 [primary clock -600 s, freeze, s_reboot]: primary clock -600 s -> ship_start -> hb_send -> hb_land -> wait:60 -> s_reboot -> freeze -> promote -> F1: the standby promoted while the primary's apps still ran
+VIOLATION F1 [primary clock -600 s, freeze, s_step]: primary clock -600 s -> ship_start -> hb_send -> hb_land -> wait:60 -> s_step -> freeze -> promote -> F1: the standby promoted while the primary's apps still ran
+VIOLATION F1 [primary clock -600 s, freeze]: primary clock -600 s -> ship_start -> hb_send -> hb_land -> wait:60 -> freeze -> promote -> F1: the standby promoted while the primary's apps still ran
+exit=1

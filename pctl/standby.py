@@ -130,11 +130,13 @@ def streams(p, ctx) -> list[dict]:
                 continue                                   # shipped above, every minute
             out.append({"name": f"volumes/{v}", "src": info["Mountpoint"], "every": BULK_EVERY, "delete": True})
     import standalone
-    if p.run(["docker", "volume", "inspect", standalone.REGISTRY_NAME], check=False).returncode == 0 and \
-            f"volumes/{standalone.REGISTRY_NAME}" not in {x["name"] for x in out}:
+    reg = standalone.registry_name(p)               # poc-registry on a server the PoC path installed (R11-56)
+    if reg in standalone.REGISTRY_NAMES and \
+            p.run(["docker", "volume", "inspect", reg], check=False).returncode == 0 and \
+            f"volumes/{reg}" not in {x["name"] for x in out}:
         with contextlib.suppress(Exception):           # images built on this server: apps cannot start without them
-            mp = json.loads(p.run(["docker", "volume", "inspect", standalone.REGISTRY_NAME]).stdout)[0]["Mountpoint"]
-            out.append({"name": f"volumes/{standalone.REGISTRY_NAME}", "src": mp, "every": BULK_EVERY, "delete": True})
+            mp = json.loads(p.run(["docker", "volume", "inspect", reg]).stdout)[0]["Mountpoint"]
+            out.append({"name": f"volumes/{reg}", "src": mp, "every": BULK_EVERY, "delete": True})
     if standalone.STATE_REPO.is_dir():                  # a standalone server's desired state lives here, nowhere else
         out.append({"name": "git", "src": str(standalone.STATE_REPO), "every": BULK_EVERY, "delete": True})
     out.append({"name": "etc", "src": str(etc_dir(ctx)), "every": BULK_EVERY, "delete": True,
@@ -294,11 +296,24 @@ def heartbeat(incoming: Path = INCOMING) -> dict | None:
     return None
 
 
-def observe(incoming: Path = INCOMING, now: float | None = None) -> dict | None:
+def _own_clock() -> tuple[str, float]:
+    """(boot id, CLOCK_BOOTTIME) of this server: what the standby counts silence on (R11-57)."""
+    import fencing
+    return fencing.stamp()
+
+
+def observe(incoming: Path = INCOMING, now: float | None = None, clock=None) -> dict | None:
     """When THIS server last saw the heartbeat change, by its own clock. The heartbeat's epoch is the primary's
     clock; a primary whose clock runs minutes behind would look silent while it still ships (0.19 audit: promote's
-    3-minute rule trusted the other server's clock). Called by the warm timer every minute and by status/plan."""
+    3-minute rule trusted the other server's clock). Called by the warm timer every minute and by status/plan.
+
+    Counted on CLOCK_BOOTTIME, like the primary's lease (R11-57, found by tools/model/fencing_model.py): 0.24 kept
+    this server's wall clock, so a step forward (NTP after drift, a person) shortened the wait by as much; and it took
+    the very first heartbeat at its word (the primary's clock), so a primary whose clock ran behind could be promoted
+    over while it had just renewed its lease. A heartbeat seen here for the first time, or for the first time since
+    this server started, was seen now."""
     now = time.time() if now is None else now
+    boot, bt = (clock or _own_clock)()
     hb = heartbeat(incoming)
     if not hb:
         return None
@@ -306,11 +321,10 @@ def observe(incoming: Path = INCOMING, now: float | None = None) -> dict | None:
     seen = {}
     with contextlib.suppress(OSError, ValueError):
         seen = safefs.load_json(f)
-    if seen.get("epoch") != hb.get("epoch"):
-        # a heartbeat that changed since the last look arrived just now, whatever its own clock says; the very first
-        # one seen here is taken at its word (nothing to compare with yet)
-        first = not seen
-        seen = {"epoch": hb.get("epoch"), "seen": min(now, float(hb.get("epoch") or now)) if first else now}
+    if not isinstance(seen, dict) or seen.get("epoch") != hb.get("epoch") or not isinstance(seen.get("boottime"), (int, float)):
+        # a heartbeat that changed since the last look arrived no earlier than that look: it is taken as seen now,
+        # whatever its own clock says, and so is one never seen before (nothing says when it landed)
+        seen = {"epoch": hb.get("epoch"), "seen": now, "boot": boot, "boottime": bt}
         with contextlib.suppress(OSError):
             tmp = f.with_suffix(".tmp")
             tmp.write_text(json.dumps(seen))
@@ -318,17 +332,22 @@ def observe(incoming: Path = INCOMING, now: float | None = None) -> dict | None:
     return seen
 
 
-def heartbeat_age(incoming: Path = INCOMING, now: float | None = None) -> float | None:
-    """The shorter of the two ages: by the primary's clock and by this server's own observation."""
+def heartbeat_age(incoming: Path = INCOMING, now: float | None = None, clock=None) -> float | None:
+    """The shorter of the two ages: by the primary's clock, and by this server's CLOCK_BOOTTIME since it saw the
+    heartbeat change. When this server started since then, only the time since it started is known: the silence is at
+    least that long, so that is what counts (promote waits longer, never less)."""
     now = time.time() if now is None else now
     hb = heartbeat(incoming)
     if not hb:
         return None
+    boot, bt = (clock or _own_clock)()
     ages = [now - float(hb.get("epoch") or 0)]
-    seen = observe(incoming, now)
-    if seen and seen.get("seen"):
-        ages.append(now - float(seen["seen"]))
-    return min(ages)
+    seen = observe(incoming, now, clock=lambda: (boot, bt))
+    if seen and seen.get("boot") == boot and isinstance(seen.get("boottime"), (int, float)):
+        ages.append(bt - float(seen["boottime"]))
+    else:
+        ages.append(bt)
+    return max(min(ages), 0.0)
 
 
 def serving_elsewhere(hosts: list[dict], probe=None) -> list[str]:
@@ -760,7 +779,7 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
         j.pop("failed", None)
         save()
         if say:
-            log.append(say)
+            log.append(say(r) if callable(say) else say)      # from what the step recorded, never fixed in advance
         return r
 
     save()                                          # the journal exists before anything moves
@@ -783,11 +802,20 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
                     "stopped the old primary")
                 return None
             j["fence"] = {"outcome": r["outcome"], "at": p.iso()}
-            if r["outcome"] != "confirmed":
-                log.append("the fence command exited 0 but no check command confirmed that the old primary stopped "
-                           "(pctl standby fence-command -- ARGV --check ...)")
             return r
-        step("fence", fence, "the old primary was fenced by the stored fence command")
+
+        def fence_said(_r):
+            # R11-63 (independent review of 0.24.0): a forced promotion recorded stonith-failed and still said "the old
+            # primary was fenced". What the step says comes from the outcome it recorded
+            outcome = (j.get("fence") or {}).get("outcome")
+            if outcome == "confirmed":
+                return "the old primary was fenced by the stored fence command, and its check command confirmed it"
+            if outcome == "unconfirmed":
+                return ("the stored fence command exited 0, but no check command confirmed that the old primary "
+                        "stopped (pctl standby fence-command -- ARGV --check ...): NOT confirmed")
+            return ("the stored fence command FAILED and the promotion was forced past it: nothing is known to have "
+                    "stopped the old primary")
+        step("fence", fence, fence_said)
     j["fencing"] = fencing.outcome_level((j.get("fence") or {}).get("outcome"),
                                          fencing.level(ctx, heartbeat(incoming), etc))
     if j.get("override") and not j["override"].get("reported"):
@@ -888,8 +916,9 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
             _copy_tree(p, str(incoming / "git"), str(standalone.STATE_REPO))
             standalone.broker_entries(ctx)            # Bridge reads it (R11-26)
         step("git", git, f"state repository in {standalone.STATE_REPO}")
-    if (incoming / "volumes" / standalone.REGISTRY_NAME).is_dir():
-        step("registry", lambda: standalone._start_registry(p), "local image registry started")
+    shipped_reg = next((n for n in standalone.REGISTRY_NAMES if (incoming / "volumes" / n).is_dir()), None)
+    if shipped_reg:                                   # under the primary's own name, on the volume restored above
+        step("registry", lambda: standalone._start_registry(p, shipped_reg), f"local image registry {shipped_reg} started")
     import pitr
 
     def archives():
@@ -916,9 +945,12 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
             log.append(f"boot failed: {str(e)[:200]} (run promote again: it resumes at the boot)")
         for rec in svcmod.all_services(ctx):            # a recovery window on this server from now on
             if pitr.on(rec) and isinstance(booted, dict) and "error" not in booted:
-                with contextlib.suppress(Exception):
+                try:             # without it there is no recovery window here: say so (§14)
                     pitr.base_backup(svcmod, p, ctx, rec["name"])
                     log.append(f"first base backup of {rec['name']} here")
+                except Exception as e:  # noqa: BLE001
+                    log.append(f"first base backup of {rec['name']} FAILED ({str(e)[:200]}): no recovery window here "
+                               f"until `pctl service backup {rec['name']}` succeeds")
     # R8-8: four different facts, never one "promoted". 0.20 wrote "done" and returned promoted: True with every app
     # failing to boot. The data takeover cannot be undone and is "data"; the promotion is "done" only when the apps
     # came up too; whether the world reaches this server pctl cannot tell (both servers hold the same releases).

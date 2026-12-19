@@ -256,6 +256,15 @@ def execute(p, ctx, action: str, words: list[str], who: str, flags: dict, payloa
     ctx.actor = who
     lock = lock_name(action, words)
     out = {"ok": False, "error": "the root unit stopped before it answered"}
+    unit = os.environ.get("INVOCATION_ID", "")[:32] or None
+    try:                                 # durable before the change: no record, no change (section 8 of the directive)
+        record(ctx, {"phase": "asked", "action": action, "words": list(words)[:4], "asserted_by": who, "unit": unit,
+                     "flags": sorted(k for k, v in flags.items() if v)})
+    except OSError as e:
+        out = {"ok": False, "error": f"refused: root could not record this request durably ({e.strerror or e})",
+               "hint": "pctl doctor (the disk, /var/lib/paas-ledger)"}
+        audit(ctx, action, words, who, out)
+        return out
     try:
         with p.locked(ctx, lock, blocking=False) if lock else contextlib.nullcontext():
             out = {"ok": True, "result": _do(p, ctx, action, words, who, flags, payload)}
@@ -267,7 +276,44 @@ def execute(p, ctx, action: str, words: list[str], who: str, flags: dict, payloa
         out = {"ok": False, "error": str(e), "hint": getattr(e, "hint", None)}
     finally:
         audit(ctx, action, words, who, out)
+        with contextlib.suppress(OSError):
+            record(ctx, {"phase": "answered", "action": action, "unit": unit, "ok": bool(out.get("ok")),
+                         "busy": bool(out.get("busy")), "held": bool(out.get("schema")),
+                         "error": (str(out.get("error"))[:200] if not out.get("ok") else None)})
     return out
+
+
+RECORD = "bridge-actions.jsonl"
+RECORD_MAX = 32 << 20
+
+
+def record(ctx, rec: dict) -> None:
+    """Root's own record of Bridge's root actions: /var/lib/paas-ledger/bridge-actions.jsonl (the release-command
+    ledger's mirror directory, outside every tree the broker may write), appended and fsynced, one line per request
+    before root acts ("asked") and one after ("answered"). Up to 0.24 the only records were the event file, which the
+    broker can write, and the journal, which may drop a message under its rate limit: the audit of a change was best
+    effort. Now a request root cannot record is refused. `asserted_by` is still the broker's word; `unit` is systemd's,
+    and journald's copy of the event names the broker's unit as the sender (docs/audit.md)."""
+    import jobs
+    import time
+    d = jobs.mirror_dir(ctx)
+    jobs._own_dir(d)
+    path = d / RECORD
+    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    try:
+        st = os.fstat(fd)
+        import stat as _stat
+        if not _stat.S_ISREG(st.st_mode):
+            raise OSError(f"{path} is not a regular file")
+        if st.st_size > RECORD_MAX:                  # kept, not cut: moved aside whole, a new file begins
+            os.rename(path, path.with_name(f"{RECORD}.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"))
+            os.close(fd)
+            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        line = json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **rec}, sort_keys=True)
+        os.write(fd, (line + "\n").encode())
+        os.fsync(fd)
+    finally:
+        os.close(fd)
 
 
 def audit(ctx, action: str, words: list[str], who: str, out: dict) -> None:
@@ -280,8 +326,10 @@ def audit(ctx, action: str, words: list[str], who: str, out: dict) -> None:
                   via="paas-broker", unit=os.environ.get("INVOCATION_ID", "")[:32] or None,
                   ok=bool(out.get("ok")), busy=bool(out.get("busy")), held=bool(out.get("schema")),
                   error=(str(out.get("error"))[:200] if not out.get("ok") else None))
-    except Exception:                    # the record must never change the answer
-        pass
+    except Exception as e:  # noqa: BLE001 - the record must never change the answer, but its loss is said (§14)
+        with contextlib.suppress(Exception):         # to the unit's journal, which root's own record (R11-69) backs
+            print(json.dumps({"level": "error", "msg": "rootcall: the audit event was not written", "action": action,
+                              "error": f"{type(e).__name__}: {str(e)[:200]}"}), file=sys.stderr, flush=True)
 
 
 def _do(p, ctx, action: str, words: list[str], who: str, flags: dict, payload: dict | None = None):

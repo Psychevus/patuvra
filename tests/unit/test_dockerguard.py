@@ -160,6 +160,7 @@ class FakeDocker:
 
     def __init__(self, path):
         self.path, self.seen = path, []
+        self.answer = {"Id": "a" * 64}
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.srv.bind(path)
         self.srv.listen(16)
@@ -206,7 +207,7 @@ class FakeDocker:
         except (socket.timeout, OSError):
             pass
         self.seen.append(data)
-        body = json.dumps({"Id": "a" * 64}).encode()
+        body = json.dumps(self.answer).encode()
         try:
             c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
                       str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)

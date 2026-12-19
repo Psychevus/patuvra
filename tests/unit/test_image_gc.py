@@ -115,6 +115,7 @@ class FakeDocker:
         self.fail_gc = False
         self.fail_unlink = False
         self.registry_env = list(standalone.REGISTRY_ENV) if hasattr(standalone, "REGISTRY_ENV") else []
+        self.names = ("paas-registry", "poc-registry")        # the registry containers that exist (R11-56)
 
     def pull(self, ref: str, tags=()) -> str:
         iid = dg("img" + ref)
@@ -125,6 +126,8 @@ class FakeDocker:
         self.log.append(list(cmd))
         ok = lambda out="": subprocess.CompletedProcess(cmd, 0, out, "")  # noqa: E731
         if cmd[:2] == ["docker", "inspect"] and cmd[-1] in ("paas-registry", "poc-registry"):
+            if cmd[-1] not in self.names and "--type" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "no such container")
             if not self.registry_ok:
                 if "--type" not in cmd:          # as Docker does: the volume of that name answers (R11-29)
                     return ok(json.dumps([{"Name": cmd[-1], "Driver": "local", "Mountpoint": "/v/" + cmd[-1]}]))
@@ -438,7 +441,8 @@ class Collect(Base):
             got = imagegc.status(pctl, self.ctx)
         self.assertEqual(opened, [], "the broker never opens root's record")
         self.assertIn("could not be removed", got["error"])
-        self.assertEqual(set(got), {"ts", "ok", "error"})
+        self.assertLessEqual({"ts", "ok", "error"}, set(got))
+        self.assertLessEqual(set(got), {"ts", "ok", "error", "settled"})
 
     def test_a_failed_registry_collector_is_reported(self):
         self.reg.push("web", "a")

@@ -103,7 +103,7 @@ async function teamCall(path, body, done) {
 
 function accountPanel() {
   const u = S.account?.user;
-  if (!S.account) return h("section", { class: "panel pad" }, h("div", { class: "skeleton", style: "width:40%" }));
+  if (!S.account) return S.failed?.account ? loadFailed("Your account", S.failed.account) : h("section", { class: "panel pad" }, h("div", { class: "skeleton", style: "width:40%" }));
   if (!u) return null;
   const keys = u.passkeys.map((k) => h("li", { class: "pk" }, icon("key"),
     h("div", { class: "pk-main" }, h("b", null, k.name), h("span", { class: "muted" }, `Added ${day(k.created)}`,
@@ -152,7 +152,7 @@ function changePassword() {
 
 function peoplePanel() {
   const d = S.people;
-  if (!d) return h("section", { class: "panel pad" }, h("div", { class: "skeleton", style: "width:50%" }));
+  if (!d) return S.failed?.people ? loadFailed("People", S.failed.people) : h("section", { class: "panel pad" }, h("div", { class: "skeleton", style: "width:50%" }));
   const web = d.web || {};
   const head = h("div", { class: "row panel-head" }, h("b", null, "People"),
     h("span", { class: "muted" }, plural(d.users.filter((u) => u.status === "active").length, "active account")), h("span", { class: "grow" }),

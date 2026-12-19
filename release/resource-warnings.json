@@ -1,0 +1,4 @@
+{
+ "about": "ResourceWarnings tools/unittest_clean.py lets pass, each with the reason it is legitimate. Empty: every one is a defect to fix where the resource was opened (§14).",
+ "allowed": []
+}

@@ -85,6 +85,7 @@ class BridgeRoute(unittest.TestCase):
 
             def __init__(self):
                 self.state = state
+                self.metrics_dir = state              # samples.db_path: root's directory (R11-23)
 
             def active(self, app, env):
                 return {"release": "r1"} if spec else None
@@ -99,8 +100,7 @@ class BridgeRoute(unittest.TestCase):
         p = type("P", (), {"PctlError": Err, "Ctx": lambda s: Ctx(), "parse_size": lambda s, v: 3 << 30,
                            "validate_target": lambda s, a, e: checked.append((a, e)),
                            "read_json": lambda s, f, d=None: json.loads(f.read_text()) if f.exists() else d,
-                           "services_memory": lambda s, compose, env: 256 << 20,
-                           "metrics_path": lambda s, c: c.state / "metrics.db"})()     # root's directory (R11-23)
+                           "services_memory": lambda s, compose, env: 256 << 20})()
         return console.Api(p, None), Err, checked
 
     def test_host_limits_and_app_limits(self):

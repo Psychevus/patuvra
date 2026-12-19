@@ -50,10 +50,11 @@ container and its exit code must outlive a pctl that is killed).
   finished run is never started again by the platform, whoever asks (`job.duplicate_refused`); a run you start by
   hand (`pctl jobs run`) has no slot and always runs.
 - **What a nonzero exit means.** A run that exited non-zero ran: its side effects may have happened, so it is
-  `failed` and never retried by the platform. Only a run whose command never started (Compose failed before
-  making the container, an image it could not pull; or made it and failed to start it, its state `created`) is
+  `failed` and never retried by the platform. Only a run whose command is known never to have started is
   `not_started` (`retry_safe: true`) and tried again by the next ticks, at most twice in all, within an hour of its
-  slot. When Docker does not answer after a run that did not exit 0, the run stays `started` (`job.unsettled`) and
+  slot. Known means affirmative evidence (0.25, R11-59): the job's image is not on the host, so Compose is not run
+  at all; or Docker shows the container made and never started (its state `created`). A container that is simply
+  gone is not that evidence: with no note of its retirement (below) the run is `uncertain`, never retried. When Docker does not answer after a run that did not exit 0, the run stays `started` (`job.unsettled`) and
   the next tick settles it from its container: "Docker did not answer" is never taken for "no container".
 - **A pctl that died.** If pctl is killed, or the host stops, while a job runs, the next tick settles the run from
   its container's exit code; a container that still runs is left until it ends. With no container left the run is
@@ -68,8 +69,12 @@ container and its exit code must outlive a pctl that is killed).
   job that must not run twice is the job's to make idempotent. 0.21.0 recorded such a run as `failed` (R9-3).
   Teardown and GC leave a note for every job container they remove whose run is still open, running or not: the
   runner then finds no container, and without the note took that for "never made" and recorded `not_started`, the
-  one outcome that is tried again (the first 0.24.0 release gate, `jobs_e2e` "retire" on Debian). A container
-  removed by hand (root, `docker rm -f`) while it runs leaves no note and is still taken for never made.
+  one outcome that is tried again (the first 0.24.0 release gate, `jobs_e2e` "retire" on Debian). The note is
+  written (and synced) before the removal, or there is no removal (0.25, R11-59): when it cannot be written (a full
+  disk, a quota, an I/O error, a read-only file system), teardown and GC stop the container but keep it, raise
+  `job.evidence_kept` (high) and try again next time; the runner reads its exit code. 0.24 removed it whatever
+  happened to the note, and an independent review showed the slot then ran twice. A container removed by hand
+  (root, `docker rm -f`) while it runs leaves no note: the run is `uncertain`.
 - **Previews never run jobs**, just as they never receive production secrets.
 
 `paas-jobs.timer` runs `pctl jobs tick` every minute. The tick is idempotent per minute and starts each due run as
@@ -145,7 +150,9 @@ timeout = "10m"            # optional, 10s .. 1h
 
   (`--release ID` for another release than the newest; deploy role; recorded as `deploy.release_step_resolved`.)
 - **Write migrations that the running release survives** (add columns before using them, remove them a release
-  later): with blue/green the old release keeps serving for a few seconds on the migrated schema.
+  later): with blue/green the old release keeps serving for a few seconds on the migrated schema. Say what a
+  migration does with `[migration] kind` ([rollback.md](rollback.md), "Migration declarations"): a `destructive`
+  or `irreversible` one waits for approval and is refused under a canary.
 - Declaring, changing or removing it is a new release. Apps without `[release]` keep their release ids.
 
 ## Daylight saving time

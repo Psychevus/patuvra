@@ -71,7 +71,7 @@ RECORDS = (
     ("/var/log/paas-edge/access*.log", 16 * MiB),
 )
 # Files bounded by age, not size: (path, days kept, the size they may reach then). The judge projects each one's
-# growth over the run to that many days. metrics.db keeps 35 days of minutely samples (pctl.metrics_collect).
+# growth over the run to that many days. metrics.db keeps 35 days of minutely samples (samples.collect).
 RETAINED = (("/var/lib/paas-metrics/metrics.db", 35, 1 << 30),)
 WATCH_MIN = 256 * 1024               # files smaller than this are not listed in a sample (they cannot grow 1 MiB unseen)
 

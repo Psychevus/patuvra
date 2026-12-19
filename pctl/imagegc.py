@@ -263,12 +263,21 @@ def wanted(p, ctx, rec: dict, names: set[str] = frozenset()) -> tuple[dict, dict
 
 
 # ------------------------------------------------------------------------------------------ the registry
-def container(ctx) -> str:
-    """The registry's container: the one `pctl setup` starts, or registry_container in platform.toml (the PoC's)."""
-    name = str(ctx.p.get("registry_container") or CONTAINER)
-    if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", name):
-        raise GcError(f"registry_container {name!r} is not a container name")
-    return name
+def container(ctx, p=None) -> str:
+    """The registry's container: registry_container in platform.toml, else the one found on this server
+    (standalone.registry_name: paas-registry, or poc/seed.sh's poc-registry), else paas-registry. 0.24 read only the
+    setting, which a server installed by the PoC path before 0.24 does not have and an upgrade never adds: the
+    collection and the settle skipped its registry, which kept accepting deletes (R11-56)."""
+    name = ctx.p.get("registry_container")
+    if name:
+        name = str(name)
+        if not re.fullmatch(r"[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}", name):
+            raise GcError(f"registry_container {name!r} is not a container name")
+        return name
+    if p is None:
+        return CONTAINER
+    import standalone
+    return standalone.registry_name(p)
 
 
 def ours(p, c: str = CONTAINER) -> tuple[bool, str]:
@@ -408,7 +417,7 @@ def plan(p, ctx, reg=None, clock=None, rec: dict | None = None, only: set[str] |
     reg = reg or intake.Registry(LOCAL)
     rec = load_record(p, ctx) if rec is None else rec
     grace = float(ctx.p.get("image_gc_grace_days", GRACE_DAYS) if grace_days is None else grace_days) * 86400
-    c = container(ctx)
+    c = container(ctx, p)
     used, names = container_images(p)
     want, tags = wanted(p, ctx, rec, names)
     out = {"registry": None, "local": None, "kept": {}, "remove": [], "local_remove": [], "grace_days": grace / 86400}
@@ -505,10 +514,10 @@ def _settle(p, ctx, reg) -> dict:
     """The registry `pctl setup` started refuses deletes (standalone.REGISTRY_ENV, R11-27); one started before 0.24
     is created again on its volume. The caller holds _registry_quiet."""
     import standalone
-    c = container(ctx)
+    c = container(ctx, p)
     r = p.run(["docker", "inspect", "--type", "container", c], check=False)
     if r.returncode != 0:
-        return {"skipped": f"no registry container ({c})"}
+        return {"absent": f"no registry container ({c})"}       # a server whose images come from elsewhere
     try:
         info = json.loads(r.stdout)[0]
     except (ValueError, IndexError) as e:
@@ -521,7 +530,7 @@ def _settle(p, ctx, reg) -> dict:
     ok, why = ours(p, c)
     if not ok:
         return {"skipped": why}
-    standalone.recreate_registry(p)
+    standalone.recreate_registry(p, c)
     if not wait_ready(reg):
         raise GcError(f"{c} did not answer after it was created again")
     ctx.event("registry.settled", container=c, settings=list(standalone.REGISTRY_ENV))
@@ -534,7 +543,24 @@ def settle(p, ctx, reg=None) -> dict:
     if p.in_broker():
         raise GcError("pctl image-gc runs as root, outside the broker")
     with _registry_quiet(p, ctx):
-        return _settle(p, ctx, reg or intake.Registry(LOCAL))
+        r = _settle(p, ctx, reg or intake.Registry(LOCAL))
+    note_settled(p, ctx, r)
+    return r
+
+
+def note_settled(p, ctx, r: dict) -> None:
+    """Root's record of the last settle, published for the doctor: a registry left with its old settings (it may
+    still accept deletes) is a finding, not a line in the upgrade's log that nobody reads (R11-56)."""
+    try:
+        with p.flocked(_lock(ctx)):
+            rec = load_record(p, ctx)
+            rec["settled"] = {**{k: str(v)[:300] if isinstance(v, str) else v for k, v in r.items()}, "ts": p.iso()}
+            save_record(p, ctx, rec)
+            publish_status(p, ctx, rec.get("last") or {}, rec["settled"])
+    except Exception as e:  # noqa: BLE001 - the settle itself is done; the doctor's record of it is not (§14: said)
+        with contextlib.suppress(Exception):
+            p.log("error", "images: the record of the registry's settle was not written; the doctor cannot judge it",
+                  error=f"{type(e).__name__}: {str(e)[:200]}")
 
 
 def collect(p, ctx, apply: bool = False, reg=None, clock=None, only: set[str] | None = None,
@@ -557,8 +583,9 @@ def collect(p, ctx, apply: bool = False, reg=None, clock=None, only: set[str] | 
         with _registry_quiet(p, ctx), p.flocked(_lock(ctx)):
             res["settled"] = _settle(p, ctx, reg)
             rec = load_record(p, ctx)
+            rec["settled"] = {**res["settled"], "ts": p.iso()}
             pl = plan(p, ctx, reg=reg, clock=clock, rec=rec, only=only, grace_days=grace_days)
-            c = container(ctx)
+            c = container(ctx, p)
             res.update({"registry": pl["registry"], "local": pl["local"], "removed": [], "local_removed": [],
                         "kept": pl["kept"]})
             if pl["remove"]:
@@ -590,7 +617,7 @@ def collect(p, ctx, apply: bool = False, reg=None, clock=None, only: set[str] | 
             rec["last"] = {**{k: v for k, v in res.items() if k != "kept"}, "removed": res["removed"][:50],
                            "local_removed": res["local_removed"][:50], "seconds": round(time.time() - t0, 1)}
             save_record(p, ctx, rec)
-            publish_status(p, ctx, rec["last"])
+            publish_status(p, ctx, rec["last"], rec.get("settled"))
     except (GcError, p.PctlError, OSError, TimeoutError, http.client.HTTPException) as e:
         res["error"] = str(e)[:400]
         with contextlib.suppress(Exception), p.flocked(_lock(ctx)):
@@ -598,7 +625,7 @@ def collect(p, ctx, apply: bool = False, reg=None, clock=None, only: set[str] | 
             rec["last"] = {**{k: v for k, v in res.items() if k != "kept"}, "removed": res.get("removed", [])[:50],
                            "seconds": round(time.time() - t0, 1)}
             save_record(p, ctx, rec)
-            publish_status(p, ctx, rec["last"])
+            publish_status(p, ctx, rec["last"], rec.get("settled"))
         ctx.event("images.collect_failed", error=res["error"])
         raise GcError(res["error"]) from e
     ctx.event("images.collected", removed=len(res["removed"]), local_removed=len(res["local_removed"]),
@@ -609,13 +636,16 @@ def collect(p, ctx, apply: bool = False, reg=None, clock=None, only: set[str] | 
 STATUS = "cache/image-gc.json"      # in the state tree: when the last collection ran and how it ended, for Bridge
 
 
-def publish_status(p, ctx, last: dict) -> None:
-    """Root: what the broker's doctor may know of the last collection (its time, whether it failed and why), beside
-    root's record, which the broker cannot read. Never fails the collection."""
+def publish_status(p, ctx, last: dict, settled: dict | None = None) -> None:
+    """Root: what the broker's doctor may know of the last collection (its time, whether it failed and why) and of
+    the last settle of the registry, beside root's record, which the broker cannot read. Never fails the collection."""
     with contextlib.suppress(Exception):
         f = ctx.state / STATUS
         f.parent.mkdir(parents=True, exist_ok=True)
-        p.write_atomic(f, json.dumps({k: last.get(k) for k in ("ts", "ok", "error")}))
+        out = {k: last.get(k) for k in ("ts", "ok", "error")}
+        if isinstance(settled, dict):
+            out["settled"] = {k: settled[k] for k in ("skipped", "current", "recreated", "absent", "ts") if k in settled}
+        p.write_atomic(f, json.dumps(out))
 
 
 def status(p, ctx) -> dict:
@@ -626,5 +656,6 @@ def status(p, ctx) -> dict:
             import safefs
             r = safefs.load_json(ctx.state / STATUS, limit=4096)
             return r if isinstance(r, dict) else {}
-        return (load_record(p, ctx).get("last") or {})
+        rec = load_record(p, ctx)
+        return {**(rec.get("last") or {}), **({"settled": rec["settled"]} if isinstance(rec.get("settled"), dict) else {})}
     return {}

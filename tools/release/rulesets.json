@@ -1,0 +1,19 @@
+{
+ "about": "The GitHub rulesets the owner applies to Psychevus/patuvra (REL-PROTECTED, docs/governance.md). Applied with the owner's own token; nothing in this repository can apply them.",
+ "main": {
+  "name": "main: no rewrite, no deletion",
+  "target": "branch",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
+  "rules": [{"type": "deletion"}, {"type": "non_fast_forward"}]
+ },
+ "tags": {
+  "name": "release tags: never moved or deleted",
+  "target": "tag",
+  "enforcement": "active",
+  "bypass_actors": [],
+  "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
+  "rules": [{"type": "deletion"}, {"type": "update"}, {"type": "non_fast_forward"}]
+ }
+}

@@ -79,6 +79,9 @@ Any browser with the cookie `paas_canary=always` gets the canary on every reques
 
 ## A retreat the database does not allow
 
+A release that declares a `destructive` or `irreversible` migration ([rollback.md](rollback.md), "Migration
+declarations") is not started as a canary at all (refused at admission): a canary exists to retreat.
+
 A retreat puts the previous release's code back in front of every request. If the canary's release command (or
 the canary itself) changed the database's schema since the previous release went live, that older code meets a
 schema it never ran on. Before anything changes, the retreat compares the database with what the previous release
@@ -86,14 +89,23 @@ saw, under the same rule as a rollback (`datastate.retreat_decision`, [rollback.
 
 | the database | the watchdog (regression, unhealthy canary) | a person (`pctl canary abort`, Bridge's **Retreat**) |
 |---|---|---|
+| the canary's release declares a `destructive` or `irreversible` migration (0.25) | **holds** the canary, whatever the fingerprint shows | refused unless `--schema-changed-ok` |
 | the same, or no PostgreSQL binding | retreats | retreats |
 | changed | **holds** the canary | refused unless `--schema-changed-ok` (Bridge: the box) |
 | could not be compared | holds, unless `recovery = "availability"` | retreats, and says so |
 
 A held canary keeps its containers and its share of traffic, stops stepping, and is not judged again;
 `deploy.canary_held` is sent (urgent) and `pctl canary status` and Bridge show why. You decide: promote it (the
-schema moved forward with it), retreat anyway if the older code reads the new schema, or deploy a fix (a newer
-release replaces the canary; that is a step forward and is never held, but the comparison is still reported).
+schema moved forward with it), or retreat anyway if the older code reads the new schema.
+
+**A newer release while a canary runs** (0.25, R11-61) replaces the canary only once the newer release is admitted
+(not blocked by policy, approved or under the automatic limit), and only if the canary may retreat under the rule
+above, as the watchdog would. A held canary is never replaced: the newer release waits (`deploy.waits_for_canary`,
+reconcile lists it as waiting, autodeploy as `held`) and nothing of the canary, the routes or the newer release is
+touched. A canary whose retreat the database does not allow is held there and then. Until 0.24 a newer release
+aborted the canary first thing and skipped the rule ("a step forward"): an independent review showed a held canary
+removed and the older code given every request for a release that then only waited for approval. A previous release
+whose stored specification is missing or refused counts as "could not be compared", never as "no database".
 
 Order of a retreat that goes ahead: the database decision, then the failed mark (a crash after it retreats again
 and never redeploys the canary), then the routes, then the canary's containers, then the history and the events.
@@ -102,6 +114,12 @@ and never redeploys the canary), then the routes, then the canary's containers, 
 To make retreats safe on purpose, use expand/contract migrations: a release only adds (columns, tables, indexes)
 and the release after it, once nothing older can come back, removes. The platform cannot tell an addition from a
 removal by the fingerprint alone, so a changed schema always needs a person's word.
+
+`tools/model/canary_model.py` drives `canary.abort` and `pctl.deploy` through every sequence of up to three events
+(the watchdog's or a person's retreat with or without `--schema-changed-ok`, a newer release that waits for approval,
+is blocked or is admitted, the database changing) from a canary declared unknown, expand or destructive: the canary is
+removed only when the rule allows it, and a newer release that is not admitted touches nothing. On the 0.24.0 tree it
+finds R11-61 at depth 1 (`release/evidence/apex3/models-0.25.txt`).
 
 ## Limits
 

@@ -11,7 +11,21 @@ method as the point: run the script on your own hardware before relying on a num
 | Memory of the platform itself | `tools/bench/footprint.py` | `release/evidence/<version>.json` (`measurements`), measured in every VM release gate | measured per release (docs/footprint.md) |
 | Docker guard overhead | `tools/bench/guard_overhead.py` | `bench/guard_overhead-sandbox-run1.jsonl`, `-run2.jsonl` | sandbox |
 | Point-in-time restore time | `tools/bench/pitr_restore.py` | `bench/pitr_restore-sandbox.jsonl` | sandbox |
-| Deploy latency (push to serving) | `tools/bench/deploy_latency.py` | `release/evidence/<version>.json` (`measurements`), from the 0.24 VM release gate | **not measured yet** (the gate's install test runs it from 0.24) |
+| Deploy latency (push to serving) | `tools/bench/deploy_latency.py` | `release/evidence/<version>.json` (`measurements`), measured in every VM release gate since 0.24 | measured per release (below); no budget judges it yet (P-BENCH) |
+
+## Measured in the VM release gate
+
+<!-- generated:gate-measurements -->
+Generated from `release/evidence/0.24.0.json` (the newest sealed VM release gate before 0.25.0) by `tools/register.py render`.
+
+| Measured | Where | Runs | Median | Slowest |
+|---|---|---|---|---|
+| push of a signed commit to the new release answering, pctl reconcile started at once | fresh install, one app, debian 12 | 5 of 5 | 5.32 s | 5.52 s |
+| push of a signed commit to the new release answering, pctl reconcile started at once | fresh install, one app, ubuntu 24.04 | 5 of 5 | 4.9 s | 4.94 s |
+<!-- /generated:gate-measurements -->
+
+The reference app is `poc/testapp` (its image built before the clock starts), on the gate's fresh install, with
+`pctl reconcile` started at once: a server's reconcile timer adds up to 60 s when nothing starts it.
 
 ## Docker guard overhead
 
@@ -64,10 +78,7 @@ benchmark is what exposed R9-7: on 0.21.0 this base backup failed outright (docs
 
 ## What is not measured yet
 
-* **Deploy latency** (from a push to the new release serving): not measured yet. It depends mostly on the app's own
-  build, so the figure uses a fixed reference app (`poc/testapp`, an image built before the clock starts) on the gate's
-  fresh install: `tools/bench/deploy_latency.py` times five signed commits from `git push` to the edge answering with
-  the new version, with `pctl reconcile` started at once (a server's reconcile timer adds up to 60 s when nothing
-  starts it). The install test runs it from 0.24; no budget judges it yet (P-BENCH).
+* **Deploy latency with a real build.** The gate times a fixed reference app whose image exists before the clock
+  starts; an app's own build, which dominates a real deploy, is not timed, and no budget judges the figure (P-BENCH).
 * **Anything on the production server or across two servers.** The standby's recovery point and recovery time
   between two real servers are open (X-STANDBY-2HOST, which needs a second server).

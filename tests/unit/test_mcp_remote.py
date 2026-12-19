@@ -380,6 +380,7 @@ class Front(unittest.TestCase):
             threading.Thread(target=srv.serve_forever, daemon=True).start()
             try:
                 c = http.client.HTTPConnection("127.0.0.1", srv.server_address[1], timeout=5)
+                self.addCleanup(c.close)
                 c.request("POST", "/mcp", body="{}", headers={"Host": MCP, "Content-Type": "application/json"})
                 r = c.getresponse(); r.read()
                 self.assertEqual((r.status, r.getheader("WWW-Authenticate")), (401, "Bearer x"))
@@ -395,6 +396,7 @@ class Front(unittest.TestCase):
                 self.assertEqual((r.status, r.read()), (200, b"<html></html>"))
             finally:
                 srv.shutdown()
+                srv.server_close()
 
 
 if __name__ == "__main__":

@@ -485,6 +485,7 @@ def _human(c: str, data) -> str | None:
     if c == "events":
         return "\n".join(f"{e['ts']}  {e['event']:<26} {e.get('app', '')}{'/' if e.get('env') else ''}{e.get('env', '')}"
                          f"{'  ' + str(e.get('release', ''))[:8] if e.get('release') else ''}{'  by ' + e['actor'] if e.get('actor') else ''}"
+                         f"{'  run ' + str(e['run'])[:12] if e.get('run') else ''}"
                          for e in data) or "no events"
     if c == "signals":
         if not data["releases"]:
@@ -549,6 +550,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = cmd("events"); p.add_argument("action", nargs="?", default="list", choices=["list", "export"])
     p.add_argument("-n", type=int, default=50); p.add_argument("--since", help="export: from (journalctl time)")
     p.add_argument("--until", help="export: until"); p.add_argument("--out", help="export: a new file (0600)")
+    p.add_argument("--run", help="list: only the events of one run (a Bridge action's root unit, one pctl command)")
     cmd("actions")
     p = cmd("confirm"); p.add_argument("id", help="action id printed by an agent's request")
     p = target(cmd("destroy")); p.add_argument("--purge-volumes", action="store_true"); p.add_argument("--yes", action="store_true")
@@ -789,6 +791,8 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument("--database", help="pitr restore: copy this database back (beside the live one, or --replace it)")
     p.add_argument("--replace", action="store_true", help="pitr restore: the recovered database takes the live one's "
                    "name; the live one is kept as <db>_before_<time>")
+    p.add_argument("--schema-changed-ok", action="store_true", help="pitr restore --replace: the running release "
+                   "ran on another schema than the one recovered, and you checked that its code reads it")
     p.add_argument("--keep", action="store_true", help="pitr restore: leave the recovery engine and its volume for a look")
     p.add_argument("--keep-days", type=int, default=None, help="pitr on: days of base backups and WAL to keep (default 7)")
     p.add_argument("--purge", action="store_true", help="delete: also remove the data volume (needs a backup < 24 h)")
@@ -973,6 +977,11 @@ def main(argv: list[str] | None = None) -> int:
                     emit(auditlog.export(ctx, args.since, args.until, args.out))
                 except (RuntimeError, ValueError, FileExistsError) as e:
                     raise pctl.PctlError(str(e)) from e
+            elif args.run:                                  # one run among the last 5,000 events (12 characters do)
+                if len(args.run) < 8:
+                    raise pctl.PctlError("--run needs at least 8 characters of the id (pctl events shows 12)")
+                d = [e for e in pctl.read_events(ctx, 5000) if str(e.get("run") or "").startswith(args.run)][-args.n:]
+                emit(d, _human("events", d))
             else:
                 d = pctl.read_events(ctx, args.n)
                 emit(d, _human("events", d))
@@ -1064,7 +1073,8 @@ def main(argv: list[str] | None = None) -> int:
                                         raise pctl.PctlError(f"usage: pctl service pitr {rest[0]} restore --to 2026-12-11T20:15:00Z "
                                                              "[--database DB [--replace --confirm DB]] [--keep]")
                                     r = _pitr.restore(_svc, me, ctx, rest[0], args.to, args.database, args.replace,
-                                                      args.confirm or "", args.keep, who=by)
+                                                      args.confirm or "", args.keep, who=by,
+                                                      schema_changed_ok=bool(getattr(args, "schema_changed_ok", False)))
                                     emit(r, f"recovered {rest[0]} as of {r['target']} (base {r['base']}, last transaction "
                                             f"{r.get('replayed_until')}, {r['seconds_to_recover']} s): " +
                                          ", ".join(f"{d} {v['tables']} tables/{v['rows']} rows" for d, v in r["databases"].items()) +
@@ -1915,7 +1925,8 @@ def main(argv: list[str] | None = None) -> int:
             import openmetrics
             sys.stdout.write(openmetrics.build(pctl, ctx))
         elif c == "metrics":
-            rows = pctl.metrics_collect(ctx)
+            import samples
+            rows = samples.collect(pctl, ctx)
             with contextlib.suppress(Exception):    # the Prometheus snapshot (openmetrics.py): /run/paas-metrics/paas.prom
                 import openmetrics
                 openmetrics.write(pctl, ctx)

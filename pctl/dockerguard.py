@@ -31,6 +31,7 @@ import os
 import re
 import socket
 import stat
+import struct
 import sys
 import threading
 import time
@@ -182,9 +183,16 @@ class Quiet(Denied):
 class Policy:
     """The floor every request is held to. `bind_roots` are host directories a bind mount may come from."""
 
-    def __init__(self, bind_roots=(), inspect=None):
+    def __init__(self, bind_roots=(), inspect=None, secret_roots=("/run/paas/secrets",)):
         self.bind_roots = tuple(sorted({os.path.normpath(r) for r in bind_roots if str(r).startswith("/") and
                                         os.path.normpath(r) != "/"}))
+        # where the apps' secrets are rendered: a client other than root may not mount them (R11-58)
+        self.secret_roots = tuple(sorted({os.path.normpath(r) for r in secret_roots if str(r).startswith("/")}))
+        # the connecting process's uid (SO_PEERCRED), set by the guard for each connection: 0 is root's pctl (deploys,
+        # release commands, jobs, backups); anything else (the console's broker) does not reach into an app's
+        # container. The guard sets None when it cannot read it, which is held to the same as a client other than
+        # root. A Policy made directly (pctl's own checks, the tests of the floor) is root's.
+        self.peer_uid: int | None = 0
         self.inspect = inspect or (lambda kind, name: None)     # (kind, name) -> dict from dockerd, or None
         self.lstat = os.lstat
         self.pinned: str | None = None      # the container id target() checked: what the request is sent for (R8-3)
@@ -204,7 +212,7 @@ class Policy:
             if isinstance(g, dict) and isinstance(g.get("path"), str):
                 roots.append(g["path"])
         roots += [r for r in (conf.get("docker_guard", {}) or {}).get("bind_roots", []) if isinstance(r, str)]
-        return cls(roots, inspect)
+        return cls(roots, inspect, secret_roots=(f"{run_dir}/secrets",))
 
     # ------------------------------------------------------------------ the checks
     def allowed_path(self, src: str) -> bool:
@@ -241,6 +249,8 @@ class Policy:
         if REFUSED_ALWAYS.match(path) and method != "GET":
             kind = path.split('/')[1]
             raise (Quiet if kind in ("grpc", "session") else Denied)(f"{kind} is not available through the guard")
+        if not self.root_peer():
+            self.not_into_an_app(method, path, query)
         if method in ("GET", "HEAD") and TARGETED_READ.match(path):
             self.target(path.split("/")[2], f"{method} {path}")
             return None
@@ -256,6 +266,14 @@ class Policy:
         if path == "/containers/create":
             body = canonical(body or {}, SCHEMAS["create"])
             self.container(body)
+            if not self.root_peer():
+                hc = body.get("HostConfig") or {}
+                srcs = [str(b).split(":", 1)[0] for b in hc.get("Binds") or []]
+                srcs += [str(m.get("Source") or "") for m in hc.get("Mounts") or [] if isinstance(m, dict)
+                         and m.get("Type") == "bind"]
+                if any(self.under_secrets(x) for x in srcs):
+                    raise Denied("an app's secrets are mounted by root's pctl only: this client may not mount them "
+                                 "(R11-58)")
             return body
         # what the request itself asks is refused before dockerd is asked about its target
         if re.fullmatch(r"/containers/[^/]+/start", path) and body not in (None, {}):
@@ -298,6 +316,41 @@ class Policy:
             if src not in ("", "-"):
                 raise Denied("images/create may not fetch a URL (fromSrc); pull by name or load a file")
         return None
+
+    # ------------------------------------------------------------------ what only root reaches (R11-58)
+    def root_peer(self) -> bool:
+        return self.peer_uid == 0
+
+    def under_secrets(self, src: str) -> bool:
+        n = os.path.normpath(src) if src.startswith("/") else ""
+        return bool(n) and any(n == r or n.startswith(r + "/") for r in self.secret_roots)
+
+    def holds_secrets(self, c: dict) -> bool:
+        """An app's container (label paas.app), or any container that mounts what an app's secrets are rendered in."""
+        if "paas.app" in ((c.get("Config") or {}).get("Labels") or {}):
+            return True
+        return any(isinstance(m, dict) and self.under_secrets(str(m.get("Source") or "")) for m in c.get("Mounts") or [])
+
+    def not_into_an_app(self, method: str, path: str, query: dict) -> None:
+        """A client other than root does not read an app's secret values through Docker: no exec, attach, copy in or
+        out, export, logs or commit of an app's container (R4-1's residual: the console's broker, taken over, read any
+        app's secrets with an exec; R11-58). Root's pctl needs none of these on an app's container from the broker
+        (its jobs, release commands and logs run in root's units); a service's container stays reachable (Bridge's
+        reads of a database), and inspect answers with the environment's values hidden (Guard.relay_redacted)."""
+        m = re.fullmatch(r"/containers/([^/]+)/(exec|attach|archive|export|logs|attach/ws)", path)
+        name = m.group(1) if m else ((query.get("container") or [""])[0] if path == "/commit" and method == "POST"
+                                     else None)
+        if name is None:
+            return
+        what = f"{method} {path}"
+        c = self.inspect("container", name)
+        if c is None:
+            raise Denied(f"{what}: no container {name[:64]!r}", status=404)
+        if not isinstance(c, dict) or c is UNCHECKED:
+            raise Denied(f"{what}: container {name[:64]!r} could not be checked")
+        if self.holds_secrets(c):
+            raise Denied(f"{what}: {name[:64]!r} is an app's container; only root's pctl reaches into it (its "
+                         "secrets are the app's own, R11-58)")
 
     def target(self, name: str, what: str) -> None:
         """An operation on an existing container (start, exec, attach, copying files in or out, commit) is held to the
@@ -706,6 +759,7 @@ class Guard:
                     except ValueError:
                         raise Denied("the request body is not JSON") from None
             policy = self.policy_factory(self.inspect)
+            policy.peer_uid = peer_uid(client)
             canon = policy.check(method, path, query, body)
             if canon is not None:
                 body_raw = json.dumps(canon, separators=(",", ":")).encode()
@@ -748,6 +802,8 @@ class Guard:
                     up.sendall(rd.buf)
                     rd.buf = b""
                 _pipe_both(client, up)
+            elif method == "GET" and not policy.root_peer() and re.fullmatch(r"/containers/[^/]+/json", path):
+                relay_redacted(up, client, policy)
             else:
                 _pipe_down(up, client)
         finally:
@@ -828,6 +884,60 @@ def _relay_exact(rd: _Reader, up: socket.socket, n: int) -> None:
         rd.buf = rd.buf[len(take):]
         up.sendall(take)
         n -= len(take)
+
+
+def peer_uid(sock) -> int | None:
+    """The uid of the process at the other end of a unix socket (SO_PEERCRED), or None when it cannot be read."""
+    try:
+        _pid, uid, _gid = struct.unpack("3i", sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED,
+                                                              struct.calcsize("3i")))
+        return uid
+    except (OSError, AttributeError, struct.error):
+        return None
+
+
+INSPECT_MAX = 8 * 1024 * 1024
+HIDDEN = "(hidden by the docker guard)"
+
+
+def redact_inspect(policy, obj):
+    """A container's inspect, as a client other than root sees it: when it holds an app's secrets, every environment
+    variable's value is hidden (an app may take its secrets as variables: secrets_env, inject = "env"), names kept."""
+    if isinstance(obj, dict) and policy.holds_secrets(obj):
+        cfg = obj.get("Config")
+        if isinstance(cfg, dict) and isinstance(cfg.get("Env"), list):
+            cfg["Env"] = [f"{str(e).split('=', 1)[0]}={HIDDEN}" for e in cfg["Env"]]
+    return obj
+
+
+def relay_redacted(up: socket.socket, client: socket.socket, policy) -> None:
+    """Relay dockerd's answer to an inspect, rewritten by redact_inspect (R11-58). Read whole (the request was sent
+    with Connection: close), at most INSPECT_MAX."""
+    up.settimeout(60)
+    data = b""
+    while len(data) <= INSPECT_MAX:
+        chunk = up.recv(65536)
+        if not chunk:
+            break
+        data += chunk
+    head, sep, body = data.partition(b"\r\n\r\n")
+    if len(data) > INSPECT_MAX or not sep:
+        client.sendall(b"HTTP/1.1 502 Bad Gateway\r\nContent-Type: text/plain\r\nContent-Length: 33\r\n"
+                       b"Connection: close\r\n\r\ninspect answer could not be read\n")
+        return
+    lines = head.split(b"\r\n")
+    chunked = any(l.lower().startswith(b"transfer-encoding:") and b"chunked" in l.lower() for l in lines[1:])
+    if chunked:
+        body = _dechunk(body)
+    if lines[0].split(b" ")[1:2] == [b"200"]:
+        try:
+            body = json.dumps(redact_inspect(policy, json.loads(body)), separators=(",", ":")).encode()
+        except ValueError:
+            body = b'{"message":"inspect answer could not be read"}'
+    keep = [l for l in lines[1:] if not l.lower().startswith((b"content-length:", b"transfer-encoding:",
+                                                                b"connection:"))]
+    client.sendall(b"\r\n".join([lines[0], *keep, b"Content-Length: " + str(len(body)).encode(),
+                                   b"Connection: close"]) + b"\r\n\r\n" + body)
 
 
 def _pipe_down(up: socket.socket, client: socket.socket) -> None:

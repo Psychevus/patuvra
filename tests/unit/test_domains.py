@@ -84,7 +84,7 @@ class TestDomains(unittest.TestCase):
 
     @classmethod
     def tearDownClass(cls):
-        cls.srv.shutdown(); os.environ.pop("PAAS_INTEGRATION_BASE_CLOUDFLARE", None)
+        cls.srv.shutdown(); cls.srv.server_close(); os.environ.pop("PAAS_INTEGRATION_BASE_CLOUDFLARE", None)
 
     def test_layout_never_routes_admin_through_the_wildcard(self):
         lay = domains.layout("example.org")

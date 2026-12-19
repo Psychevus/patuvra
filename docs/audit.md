@@ -9,14 +9,30 @@ journald adds fields that the sender cannot set: the process (`_PID`, `_COMM`), 
 it runs in (`_SYSTEMD_UNIT`) and the boot. An event that the broker wrote says it came from the broker's unit, whatever
 its text claims. The journal's files are outside every tree the broker may write.
 
+## One run, one id (0.25)
+
+Every event carries `run`, the id of the process that wrote it. When root runs in a systemd unit (a Bridge action
+through rootcall, a timer) the id is the unit's invocation id: the same id the action's `bridge.root_action` event
+names as `unit`, and journald's trusted `_SYSTEMD_INVOCATION_ID`. So a person's action in Bridge, the root unit that
+carried it out and every event that unit wrote (the deploy, its health checks, its failure) share one id. Outside a
+unit, or for anyone but root, the id is a fresh random one per process: it is a label, never a permission.
+
+```bash
+pctl events                          # each line ends with "run" and the id's first 12 characters
+pctl events --run 0123456789ab       # only that run's events, among the newest 5,000
+```
+
+The broker and other long-lived processes write all their events under one id for their whole life; what ties a
+broker event to a person is still `asserted_by` and the journal's source (below).
+
 ## Export
 
 ```bash
 sudo pctl events export --since 2026-12-01 [--until 2026-12-31] [--out /root/audit-december.jsonl]
 ```
 
-The export writes one JSON line per event, taken from the journal, with a `source` object holding `systemd_unit`, `uid`,
-`pid`, `comm`, `boot_id` and `hostname`. A last line holds a summary:
+The export writes one JSON line per event, taken from the journal, with a `source` object holding `systemd_unit`,
+`systemd_invocation_id`, `uid`, `pid`, `comm`, `boot_id` and `hostname`. A last line holds a summary:
 
 * `by_source`: how many events each unit sent;
 * `only_in_file`: events in `events.jsonl` that the journal never received. These were added to the file afterwards,

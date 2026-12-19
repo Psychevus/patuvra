@@ -18,15 +18,16 @@
 </p>
 
 <p align="center">
-  <img src="docs/images/bridge-overview.jpg" alt="Bridge, Patuvra's web console: live traffic from visitors to every app, server readings, app cards and what needs a look" width="100%">
+  <img src="docs/images/bridge-overview.jpg" alt="Bridge, Patuvra's web console: what needs you with its one-click answer, the server and every app on one shared 30-minute clock, and what happened since your last visit" width="100%">
 </p>
 
 Patuvra turns one Linux server into a private platform for your apps. You describe what should run in a Git
 repository; the server builds it, proves it healthy, switches visitors over without dropping a connection, and
 keeps it running. It has no database of its own and no third-party code in its control plane. Its own memory at
-rest, measured by the 0.21.0 release gate on a fresh Ubuntu 24.04 install with one app, is 264 MB including the Docker
-engine and 117 MB without it; with Bridge open (its console front and broker running), as the 0.22.0 gate measured
-it, 325 MB and 176 MB ([release/evidence](release/evidence/), [how it is measured](docs/footprint.md)).
+rest, measured by the 0.24.0 release gate on a fresh Ubuntu 24.04 install with one app, is 283 MB including the Docker
+engine and 131 MB without it; with Bridge open (its console front and broker running), 326 MB and 176 MB (Debian 12:
+308 and 146 at rest, 360 and 193 with Bridge open; [release/evidence](release/evidence/0.24.0.json),
+[how it is measured](docs/footprint.md)).
 
 **Bridge**, its web console, answers "is everything fine?" in one sentence and shows the evidence behind every
 claim. **Ask Bridge** answers questions about your server in plain language (English or Persian) with the AI
@@ -73,7 +74,7 @@ Everything else: [docs/install.md](docs/install.md).
 
 <table>
   <tr>
-    <td width="50%"><img src="docs/images/bridge-app.jpg" alt="An app in Bridge: requests over 30 minutes, errors, latency, memory and the way back"></td>
+    <td width="50%"><img src="docs/images/bridge-app.jpg" alt="An app in Bridge: a canary measured against the live release, requests over 30 minutes, errors, latency and memory"></td>
     <td width="50%"><img src="docs/images/bridge-doctor.jpg" alt="Doctor: every finding from a check, with the cause and the next step"></td>
   </tr>
   <tr>
@@ -101,9 +102,10 @@ and nothing is clicked into existence. More in [docs/architecture.md](docs/archi
 `pctl` runs as root and controls every workload, so the rules are strict and tested: policy is an allow-list; no
 container gets the Docker socket; secrets exist in plaintext only on tmpfs; desired state is accepted only from
 signed commits; releases and upgrades are verified against signed tags; roles are enforced by the operating
-system, not by the console. Ten adversarial reviews, done inside the project, found issues; each is fixed and covered
-by a regression test (from Review #8 on, each test is also shown to fail on the code before the fix), and what each
-fix leaves is written next to it. No independent audit has been done yet ([the brief for one](docs/audit-brief.md)). Read [SECURITY.md](SECURITY.md) and the [threat model](docs/threat-model.md); report vulnerabilities
+system, not by the console. Twelve adversarial reviews done inside the project, and one review of 0.24.0 sent from outside it
+with a script that reproduces its findings, found issues; each is fixed and covered by a regression test (from
+Review #8 on, each test is also shown to fail on the code before the fix), and what each fix leaves is written next
+to it. No independent audit has been done yet ([the brief for one](docs/audit-brief.md)). Read [SECURITY.md](SECURITY.md) and the [threat model](docs/threat-model.md); report vulnerabilities
 privately as described there.
 
 ## Documentation

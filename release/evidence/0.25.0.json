@@ -1,0 +1,2071 @@
+{
+ "version": "0.25.0",
+ "digest": "ca679c0e82b2ecc1b21a90b29f14d529a722e137ad1772ea8fdb48ac7e4af18c",
+ "host": {
+  "kernel": "6.8.0-155-generic",
+  "machine": "x86_64",
+  "cpus": 8,
+  "memory_mb": 11959,
+  "kvm": true
+ },
+ "sealed": "2026-12-19T12:39:46Z",
+ "suites": {
+  "acceptance-debian": {
+   "suite": "acceptance-debian",
+   "format": 2,
+   "exit": 0,
+   "passed": 43,
+   "failed": 0,
+   "skipped": 0,
+   "failures": [],
+   "skips": [],
+   "steps": [
+    "T01 - bootstrap re-run is idempotent: [bootstrap] done: mode=poc docker=29.10.2 changed=0",
+    "T02 - reconcile from signed Git commit deployed hello/production, hello/staging, other/production in 10873 ms",
+    "T03 - secrets delivered as files to production only (prod={\"API_TOKEN\":\"6fc08f321d5f\",\"DATABASE_URL\":\"ddffdd70e537\"} staging={})",
+    "T04 - blue/green v1->v2 under load: {\"requests\":19253,\"errors\":0,\"rps\":770.1,\"p95_ms\":25.85,\"max_ms\":150.94}, 2 releases served, deploy 14342 ms",
+    "T05 - unhealthy v3 rejected in 65712 ms (rc=1), v2 kept serving: {\"requests\":16184,\"errors\":0}; retry suppressed=2",
+    "T06 - rollback to previous immutable release (v1) in 7490 ms with 0 errors; fix-forward back to v2",
+    "T07 - unsigned commit refused (still v2, signature events=1); signed commit accepted again",
+    "T08 - policy blocked privileged+ports change (rc=1, violations reported=3, release unchanged=yes), app still serving 200",
+    "T09 - isolation: other by name=BLOCKED gaierror, other by IP=BLOCKED TimeoutError, same-app staging=BLOCKED TimeoutError, host sshd via gateway=BLOCKED TimeoutE",
+    "T10 - limits mem=134217728 cpu='50000 100000' pids=128, threads capped at 125; 200MB alloc OOM-killed (kernel oom=1, restarts 0->1), recovered in 1013 ms; neigh",
+    "T11 - process crash -> restarted by runtime policy, serving again in 1844 ms (restarts 1->2)",
+    "T12 - unhealthy container detected and restarted by watchdog [\"hello-production-c76fc7b5d09c-web-1: restarted (unhealthy)\"], healthy again in 3089 ms",
+    "T13 - crash-loop ([\"hello/production: auto-rollback\"]) -> automatic rollback to v1; reconcile did not re-apply bad release (still v1, marked failed=yes); restor",
+    "T14 - audit clean={\"ok\":true,\"findings\":[\"exposed_socket\",\"exposed_socket\",\"exposed_socket\",\"exposed_socket\"]}; injected rogue container flagged [\"public_port:i",
+    "T15 - canary secrets found in git/state/etc/journal/inspect/proc/pctl output: 0; positive control on tmpfs: 2 file(s), mode/owner '400 110001'",
+    "T16 - backup {\"snapshot\":\"384b33b4c60c63c509f6cd546f01e036897d2bfd1f4e49622c218b21bcb4b8f9\",\"files\":117,\"bytes\":873743,\"seconds\":0.7} in 4383 ms; restore-test {",
+    "T17 - registry down: rollback ok (v1), new image failed at 'pull' (rc=1) while v2 kept serving; git remote down: reconcile reported sync failure (1, rc=1) and k",
+    "T18 - drift detected [\"hello/production: 0/1 containers running\",\"hello/production: live route file .up is 172.30.1.3:8080, expected hello-production-c76fc7b5d0",
+    "T19 - preview pr-7 up in 4350 ms serving v1 with its pass, 401 without (mem.max=100663296, secrets={}); on close: net-gone vol-gone route=404",
+    "T20 - MCP: 17 tools (context tools present: true), status isError=false, mutation without operator flag refused ('mutations disabled for this MCP session '), ca",
+    "T21 - ops dashboard served through the front door (2 match); app containers cannot reach the proxy (T09)",
+    "T22 - dockerd restart (6874 ms) with live-restore: {\"requests\":15903,\"errors\":0,\"max_ms\":1061.48}; secrets intact {\"API_TOKEN\":\"6fc08f321d5f\",\"DATABASE_URL\":\"dd",
+    "T23 - proxy {\"rps\":864.6,\"p50_ms\":15.03,\"p99_ms\":50.05,\"errors\":0} vs direct {\"rps\":853.4,\"p50_ms\":10.26,\"p99_ms\":65.14,\"errors\":0}; no-op reconcile 347 ms; RSS",
+    "T24 - security-review regressions blocked: 22/22",
+    "T25 - 20 real proxy reloads under keep-alive load: {\"requests\":21541,\"errors\":16,\"resets\":16,\"statuses\":{\"200\":21525,\"RemoteDisconnected\":16},\"p99_ms\":42.18,\"ma",
+    "T26 - agent account: status=0 rollback=77 secrets-restore=77 read-age-key=1 read-state=2 docker=1 sudo-E=1 sudo-bash=1 mcp-rollback='rollback needs the deploy r",
+    "T27 - after-start:journal=1->0,changed=no,consistent=yes,containers=1 after-switching:journal=1->0,changed=no,consistent=yes,containers=1 after-switch:journal=1",
+    "T28 - torn history/events lines: status=0 reconcile=0 rollback-dry-run=0 doctor=0 timer-jobs=0 tracebacks=0",
+    "T29 - rollback+reconcile+watchdog in parallel under load: {\"requests\":18826,\"errors\":0,\"resets\":0}, status during=0, containers after=1, drift=true",
+    "T30 - sparse 1G + symlink to /etc/shadow + fifo in a volume: backup {\"snapshot\":\"143d4fc3c642\",\"files\":164}, manifest: sparse.bin=size:1073741824 , restore-test",
+    "T31 - static=200 csp=1 noauth=401 read=200 rebind=421 tunnelport=200 readpost=403 csrf=403 formpost=415 badtarget=400 leaks=0 rollback=deployed",
+    "T32 - MCP rollback -> awaiting-human-confirmation (unchanged until confirmed: yes), pending listed=1, human confirm -> changed=yes, replay rc=1",
+    "T33 - help=0 unknown=2 json=ok doctor=ok explain=registry_unreachable dryrun-unchanged=yes diff-changes=1 signals-releases=2 init=nextjs:5 generated-manifest-va",
+    "T34 - live routing=1; 2 release switches under load -> proxy reloads=0; keep-alive {\"requests\":11438,\"errors\":0,\"resets\":0}; new connections {\"requests\":5594,\"e",
+    "T35 - console via front: api=200; front runs as paas-console with CapEff=0000000000000000; token store blocked, docker.sock blocked; broker from another user: P",
+    "T36 - created=2 bound=yes superuser=refused otherdb=refused other-app=BLOCKED published=0 flushall=refused index-hint=1 drill-pg=true_20000/20000_rows_4s drill-",
+    "T37 - as the front's user, claiming an admin device over WireGuard: nofd=403_unverifiable ownsocket=403_unverifiable",
+    "T38 - recorded=DATABASE_URL released=yes dryrun=warns plain=held event=1 decided=back cleaned=0",
+    "T39 - missing=0 events=read append=yes active=read lock=opened toml=read routes=read routewrite=no agekey=no secret=no proxyadmin=no git=no",
+    "T40 - api=200 user=paas-broker capeff=0000000000000000 capbnd=0000000000000000 hostctl=root:paas-broker:660 guard=root:paas-broker:660 other=0 logline=1 leak=0 ",
+    "T41 - planted=paas-broker ran= home=root:700 HOME=/var/lib/paas-home doctor=1",
+    "T42 - linked=paas-broker made=no dir=root:750 db=root:640 read=ok write=refused",
+    "T43 - timer=installed api_delete=405 plan=t43 rc=0 removed=404 kept=2/2 record=0"
+   ],
+   "log_sha256": "676fcd34a9fe71faa3892581590311517afd4950225fa3570f5445e3858e4fd0",
+   "ok": true,
+   "ts": "2026-12-19T12:37:14Z"
+  },
+  "acceptance-ubuntu": {
+   "suite": "acceptance-ubuntu",
+   "format": 2,
+   "exit": 0,
+   "passed": 43,
+   "failed": 0,
+   "skipped": 0,
+   "failures": [],
+   "skips": [],
+   "steps": [
+    "T01 - bootstrap re-run is idempotent: [bootstrap] done: mode=poc docker=29.10.2 changed=0",
+    "T02 - reconcile from signed Git commit deployed hello/production, hello/staging, other/production in 10215 ms",
+    "T03 - secrets delivered as files to production only (prod={\"API_TOKEN\":\"28adda47e717\",\"DATABASE_URL\":\"fdb4e52c6e7a\"} staging={})",
+    "T04 - blue/green v1->v2 under load: {\"requests\":16857,\"errors\":0,\"rps\":674.3,\"p95_ms\":29.45,\"max_ms\":91.59}, 2 releases served, deploy 13936 ms",
+    "T05 - unhealthy v3 rejected in 65013 ms (rc=1), v2 kept serving: {\"requests\":13856,\"errors\":0}; retry suppressed=2",
+    "T06 - rollback to previous immutable release (v1) in 7102 ms with 0 errors; fix-forward back to v2",
+    "T07 - unsigned commit refused (still v2, signature events=1); signed commit accepted again",
+    "T08 - policy blocked privileged+ports change (rc=1, violations reported=3, release unchanged=yes), app still serving 200",
+    "T09 - isolation: other by name=BLOCKED gaierror, other by IP=BLOCKED TimeoutError, same-app staging=BLOCKED TimeoutError, host sshd via gateway=BLOCKED TimeoutE",
+    "T10 - limits mem=134217728 cpu='50000 100000' pids=128, threads capped at 125; 200MB alloc OOM-killed (kernel oom=1, restarts 0->1), recovered in 1013 ms; neigh",
+    "T11 - process crash -> restarted by runtime policy, serving again in 1361 ms (restarts 1->2)",
+    "T12 - unhealthy container detected and restarted by watchdog [\"hello-production-764d1de33556-web-1: restarted (unhealthy)\"], healthy again in 2815 ms",
+    "T13 - crash-loop ([\"hello/production: auto-rollback\"]) -> automatic rollback to v1; reconcile did not re-apply bad release (still v1, marked failed=yes); restor",
+    "T14 - audit clean={\"ok\":true,\"findings\":[]}; injected rogue container flagged [\"public_port:implicit 8080/tcp -> 0.0.0.0:9998\",\"unmanaged_container:implicit\",\"p",
+    "T15 - canary secrets found in git/state/etc/journal/inspect/proc/pctl output: 0; positive control on tmpfs: 2 file(s), mode/owner '400 110001'",
+    "T16 - backup {\"snapshot\":\"0710fa419fc522e1fa6b5dd3be239bd0757f522045e7040bbe998b3c84aa92cb\",\"files\":118,\"bytes\":876049,\"seconds\":0.8} in 5414 ms; restore-test {",
+    "T17 - registry down: rollback ok (v1), new image failed at 'pull' (rc=1) while v2 kept serving; git remote down: reconcile reported sync failure (1, rc=1) and k",
+    "T18 - drift detected [\"hello/production: 0/1 containers running\"] -> healed by watchdog, drift ok=true; unmanaged container flagged [\"stray\"]",
+    "T19 - preview pr-7 up in 4006 ms serving v1 with its pass, 401 without (mem.max=100663296, secrets={}); on close: net-gone vol-gone route=404",
+    "T20 - MCP: 17 tools (context tools present: true), status isError=false, mutation without operator flag refused ('mutations disabled for this MCP session '), ca",
+    "T21 - ops dashboard served through the front door (2 match); app containers cannot reach the proxy (T09)",
+    "T22 - dockerd restart (6371 ms) with live-restore: {\"requests\":14081,\"errors\":0,\"max_ms\":1075.0}; secrets intact {\"API_TOKEN\":\"28adda47e717\",\"DATABASE_URL\":\"fdb",
+    "T23 - proxy {\"rps\":724.4,\"p50_ms\":17.22,\"p99_ms\":63.96,\"errors\":0} vs direct {\"rps\":670.0,\"p50_ms\":12.44,\"p99_ms\":75.88,\"errors\":0}; no-op reconcile 353 ms; RSS",
+    "T24 - security-review regressions blocked: 22/22",
+    "T25 - 20 real proxy reloads under keep-alive load: {\"requests\":16990,\"errors\":17,\"resets\":17,\"statuses\":{\"200\":16973,\"RemoteDisconnected\":16,\"ConnectionResetErr",
+    "T26 - agent account: status=0 rollback=77 secrets-restore=77 read-age-key=1 read-state=2 docker=1 sudo-E=1 sudo-bash=1 mcp-rollback='rollback needs the deploy r",
+    "T27 - after-start:journal=1->0,changed=no,consistent=yes,containers=1 after-switching:journal=1->0,changed=no,consistent=yes,containers=1 after-switch:journal=1",
+    "T28 - torn history/events lines: status=0 reconcile=0 rollback-dry-run=0 doctor=0 timer-jobs=0 tracebacks=0",
+    "T29 - rollback+reconcile+watchdog in parallel under load: {\"requests\":17353,\"errors\":0,\"resets\":0}, status during=0, containers after=1, drift=true",
+    "T30 - sparse 1G + symlink to /etc/shadow + fifo in a volume: backup {\"snapshot\":\"24642753f0a9\",\"files\":165}, manifest: sparse.bin=size:1073741824 , restore-test",
+    "T31 - static=200 csp=1 noauth=401 read=200 rebind=421 tunnelport=200 readpost=403 csrf=403 formpost=415 badtarget=400 leaks=0 rollback=deployed",
+    "T32 - MCP rollback -> awaiting-human-confirmation (unchanged until confirmed: yes), pending listed=1, human confirm -> changed=yes, replay rc=1",
+    "T33 - help=0 unknown=2 json=ok doctor=ok explain=registry_unreachable dryrun-unchanged=yes diff-changes=1 signals-releases=2 init=nextjs:5 generated-manifest-va",
+    "T34 - live routing=1; 2 release switches under load -> proxy reloads=0; keep-alive {\"requests\":10266,\"errors\":0,\"resets\":0}; new connections {\"requests\":5031,\"e",
+    "T35 - console via front: api=200; front runs as paas-console with CapEff=0000000000000000; token store blocked, docker.sock blocked; broker from another user: P",
+    "T36 - created=2 bound=yes superuser=refused otherdb=refused other-app=BLOCKED published=0 flushall=refused index-hint=1 drill-pg=true_20000/20000_rows_4.2s dril",
+    "T37 - as the front's user, claiming an admin device over WireGuard: nofd=403_unverifiable ownsocket=403_unverifiable",
+    "T38 - recorded=DATABASE_URL released=yes dryrun=warns plain=held event=1 decided=back cleaned=0",
+    "T39 - missing=0 events=read append=yes active=read lock=opened toml=read routes=read routewrite=no agekey=no secret=no proxyadmin=no git=no",
+    "T40 - api=200 user=paas-broker capeff=0000000000000000 capbnd=0000000000000000 hostctl=root:paas-broker:660 guard=root:paas-broker:660 other=0 logline=1 leak=0 ",
+    "T41 - planted=paas-broker ran= home=root:700 HOME=/var/lib/paas-home doctor=1",
+    "T42 - linked=paas-broker made=no dir=root:750 db=root:640 read=ok write=refused",
+    "T43 - timer=installed api_delete=405 plan=t43 rc=0 removed=404 kept=2/2 record=0"
+   ],
+   "log_sha256": "a2cb3a1644c20259a82b5967f81cf0ce1aeba7d0d7da755f2959f7ae9721956f",
+   "ok": true,
+   "ts": "2026-12-19T11:45:28Z"
+  },
+  "faults-ubuntu": {
+   "suite": "faults-ubuntu",
+   "format": 2,
+   "exit": 0,
+   "passed": 12,
+   "failed": 0,
+   "skipped": 0,
+   "failures": [],
+   "skips": [],
+   "steps": [
+    "baseline                 lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s",
+    "dockerd-restart          lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s",
+    "containerd-restart       lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s",
+    "net-reconnect            lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s",
+    "switch                   lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s",
+    "switch-during-restart    lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s",
+    "dockerd-stop-20s         edge      errors {'edge': 0, 'app': 12, 'app_ka': 12} serving after 0.0 s",
+    "proxy-restart            recovers  errors {'edge': 220, 'app': 325, 'app_ka': 325} serving after 0.0 s",
+    "app-restart              recovers  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s",
+    "app-crash                recovers  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s",
+    "app-stop                 recovers  errors {'edge': 0, 'app': 8, 'app_ka': 8} serving after 0.0 s",
+    "app-renumber             recovers  errors {'edge': 0, 'app': 4, 'app_ka': 4} serving after 0.0 s"
+   ],
+   "log_sha256": "3934ef2a74b0c767dad59d23d429afeefb3418aab2540143339aa0f8818cd959",
+   "ok": true,
+   "ts": "2026-12-19T11:45:28Z"
+  },
+  "install-debian": {
+   "suite": "install-debian",
+   "format": 2,
+   "exit": 0,
+   "passed": 89,
+   "failed": 0,
+   "skipped": 0,
+   "failures": [],
+   "skips": [],
+   "steps": [
+    "ssh on a second port (47022)",
+    "installer --check changes nothing",
+    "installer on a clean server",
+    "firewall and audit follow the ssh ports",
+    "installer again (idempotent)",
+    "memory budget fits this machine",
+    "installer --finish refuses without a state repository",
+    "guide on a fresh install",
+    "setup shows the plan first",
+    "setup --apply: repository, signing key, registry",
+    "installer --finish switches automation on",
+    "guide after setup",
+    "Bridge answers on loopback (front as paas-console)",
+    "first app from a signed commit",
+    "footprint at rest, within its budget",
+    "footprint with Bridge open, within its budget",
+    "starting a command: memory and CPU (measured)",
+    "deploy latency, push to serving (measured)",
+    "ingress plan",
+    "ingress --apply (own CA)",
+    "ingress serves HTTPS and redirects HTTP",
+    "ingress refuses names that are not routed",
+    "ingress --check verifies the certificate",
+    "ingress keeps serving while Docker restarts",
+    "ingress is known to audit, guide and readiness",
+    "ingress --off closes the ports, and on again",
+    "ingress --intake: CI delivers without a tunnel",
+    "catalog: lists the ready-made apps",
+    "catalog: fetch verifies every part",
+    "catalog: launch starts private",
+    "catalog: publish by removing private",
+    "catalog: gitea, public, with its host name",
+    "catalog: remove both",
+    "builds without KVM: off unless switched on",
+    "builds without KVM: setup (AppArmor, BuildKit, firewall)",
+    "builds without KVM: a private repository with a deploy key",
+    "builds without KVM: a push is built in a container and deployed",
+    "builds without KVM: a build cannot reach this host or its apps",
+    "builds without KVM: switched off, nothing stays",
+    "builds in the VM: setup with nested KVM",
+    "builds in the VM: a push is built and deployed",
+    "builds in the VM: a build cannot reach this host or its apps",
+    "builds in the VM: app removed, VM not left running",
+    "upgrade: a repository with signed releases",
+    "upgrade: installing from a checkout trusts its release keys",
+    "upgrade: refuses a release signed by another key",
+    "upgrade: refuses when no release key is trusted",
+    "upgrade: to a signed release, apps keep serving",
+    "upgrade: goes back by itself when health fails",
+    "upgrade: newest release by default, then nothing to do",
+    "notify: --set and --test reach the address",
+    "notify: a serious finding is told once, then resolved",
+    "notify: an address connected in Bridge",
+    "notify: --off",
+    "docker guard: nothing of the platform refused",
+    "realistic: what the tests need (PowerShell)",
+    "realistic: the host's timers paused",
+    "realistic: apex_boundary_e2e.py",
+    "realistic: applied_floor_probe.py",
+    "realistic: audit_journal_e2e.py",
+    "realistic: backup_manifest_e2e.py",
+    "realistic: backup_plant_e2e.py",
+    "realistic: broker_tamper_e2e.py",
+    "realistic: broker_user_e2e.py",
+    "realistic: build_tree_links_probe.py",
+    "realistic: canary_e2e.py",
+    "realistic: clone_e2e.py",
+    "realistic: binding_owner_e2e.py",
+    "realistic: docker_guard_e2e.py",
+    "realistic: edge_log_mode_probe.py",
+    "realistic: export_e2e.py",
+    "realistic: git_trust_e2e.py",
+    "realistic: hostile_env_e2e.py",
+    "realistic: image_gc_e2e.py",
+    "realistic: jobs_e2e.py",
+    "realistic: ledger_witness_e2e.py",
+    "realistic: parse_swap_e2e.py",
+    "realistic: pitr_base_busy_e2e.py",
+    "realistic: pitr_e2e.py",
+    "realistic: pq_tls_e2e.py",
+    "realistic: registry_fence_e2e.py",
+    "realistic: replicas_e2e.py",
+    "realistic: vault_plant_e2e.py",
+    "realistic: vault_ps1_signer.py",
+    "realistic: the host's timers started again",
+    "unit tests on the installed host",
+    "platform units' memory peaks (measured)",
+    "doctor after everything",
+    "uninstall"
+   ],
+   "log_sha256": "f19432a6ebce461059ff1b03ac8ec34827d6b027c2a93e2436cd8cf04f64381b",
+   "ok": true,
+   "ts": "2026-12-19T12:37:14Z"
+  },
+  "install-ubuntu": {
+   "suite": "install-ubuntu",
+   "format": 2,
+   "exit": 0,
+   "passed": 89,
+   "failed": 0,
+   "skipped": 0,
+   "failures": [],
+   "skips": [],
+   "steps": [
+    "ssh on a second port (47022)",
+    "installer --check changes nothing",
+    "installer on a clean server",
+    "firewall and audit follow the ssh ports",
+    "installer again (idempotent)",
+    "memory budget fits this machine",
+    "installer --finish refuses without a state repository",
+    "guide on a fresh install",
+    "setup shows the plan first",
+    "setup --apply: repository, signing key, registry",
+    "installer --finish switches automation on",
+    "guide after setup",
+    "Bridge answers on loopback (front as paas-console)",
+    "first app from a signed commit",
+    "footprint at rest, within its budget",
+    "footprint with Bridge open, within its budget",
+    "starting a command: memory and CPU (measured)",
+    "deploy latency, push to serving (measured)",
+    "ingress plan",
+    "ingress --apply (own CA)",
+    "ingress serves HTTPS and redirects HTTP",
+    "ingress refuses names that are not routed",
+    "ingress --check verifies the certificate",
+    "ingress keeps serving while Docker restarts",
+    "ingress is known to audit, guide and readiness",
+    "ingress --off closes the ports, and on again",
+    "ingress --intake: CI delivers without a tunnel",
+    "catalog: lists the ready-made apps",
+    "catalog: fetch verifies every part",
+    "catalog: launch starts private",
+    "catalog: publish by removing private",
+    "catalog: gitea, public, with its host name",
+    "catalog: remove both",
+    "builds without KVM: off unless switched on",
+    "builds without KVM: setup (AppArmor, BuildKit, firewall)",
+    "builds without KVM: a private repository with a deploy key",
+    "builds without KVM: a push is built in a container and deployed",
+    "builds without KVM: a build cannot reach this host or its apps",
+    "builds without KVM: switched off, nothing stays",
+    "builds in the VM: setup with nested KVM",
+    "builds in the VM: a push is built and deployed",
+    "builds in the VM: a build cannot reach this host or its apps",
+    "builds in the VM: app removed, VM not left running",
+    "upgrade: a repository with signed releases",
+    "upgrade: installing from a checkout trusts its release keys",
+    "upgrade: refuses a release signed by another key",
+    "upgrade: refuses when no release key is trusted",
+    "upgrade: to a signed release, apps keep serving",
+    "upgrade: goes back by itself when health fails",
+    "upgrade: newest release by default, then nothing to do",
+    "notify: --set and --test reach the address",
+    "notify: a serious finding is told once, then resolved",
+    "notify: an address connected in Bridge",
+    "notify: --off",
+    "docker guard: nothing of the platform refused",
+    "realistic: what the tests need (PowerShell)",
+    "realistic: the host's timers paused",
+    "realistic: apex_boundary_e2e.py",
+    "realistic: applied_floor_probe.py",
+    "realistic: audit_journal_e2e.py",
+    "realistic: backup_manifest_e2e.py",
+    "realistic: backup_plant_e2e.py",
+    "realistic: broker_tamper_e2e.py",
+    "realistic: broker_user_e2e.py",
+    "realistic: build_tree_links_probe.py",
+    "realistic: canary_e2e.py",
+    "realistic: clone_e2e.py",
+    "realistic: binding_owner_e2e.py",
+    "realistic: docker_guard_e2e.py",
+    "realistic: edge_log_mode_probe.py",
+    "realistic: export_e2e.py",
+    "realistic: git_trust_e2e.py",
+    "realistic: hostile_env_e2e.py",
+    "realistic: image_gc_e2e.py",
+    "realistic: jobs_e2e.py",
+    "realistic: ledger_witness_e2e.py",
+    "realistic: parse_swap_e2e.py",
+    "realistic: pitr_base_busy_e2e.py",
+    "realistic: pitr_e2e.py",
+    "realistic: pq_tls_e2e.py",
+    "realistic: registry_fence_e2e.py",
+    "realistic: replicas_e2e.py",
+    "realistic: vault_plant_e2e.py",
+    "realistic: vault_ps1_signer.py",
+    "realistic: the host's timers started again",
+    "unit tests on the installed host",
+    "platform units' memory peaks (measured)",
+    "doctor after everything",
+    "uninstall"
+   ],
+   "log_sha256": "edc3fca4ed1ef530366ae7dae71eff8c04e59807a1f9dfb71675bfb9b7bcbf1c",
+   "ok": true,
+   "ts": "2026-12-19T11:45:28Z"
+  },
+  "realistic-ubuntu": {
+   "suite": "realistic-ubuntu",
+   "format": 2,
+   "exit": 0,
+   "passed": 16,
+   "failed": 0,
+   "skipped": 0,
+   "failures": [],
+   "skips": [],
+   "steps": [
+    "integration center lists the capability map and nine providers - 13 features, 9 providers",
+    "a11y integrations: no serious/critical axe violations - 0 minor",
+    "a11y launch-understand: no serious/critical axe violations - 0 minor",
+    "launch goes live with a verified HTTP probe - Serving release 45abf8f6 on shop248.poc.test \u00b7 rollback is one click from the app page",
+    "launch offers the ready-made apps - Uptime Kuma | Gitea",
+    "a11y launch-ready-made: no serious/critical axe violations - 0 minor",
+    "a private launch goes live (the probe carries the pass)",
+    "the ready-made app is taken off again (room for the next launch)",
+    "a11y launch-compose: no serious/critical axe violations - 0 minor",
+    "layout integrations mobile: no horizontal overflow - scrollWidth=390 viewport=390",
+    "layout launch mobile: no horizontal overflow - scrollWidth=390 viewport=390",
+    "realistic: launch through Bridge's wizard in a browser",
+    "realistic: switch_test.py",
+    "realistic: timers_live.sh",
+    "realistic: vault.sh",
+    "realistic: private_access.sh"
+   ],
+   "log_sha256": "882406686bd55fb18ec66dc503ab67a4bd509b6399796009c211ec6e5ed801c7",
+   "ok": true,
+   "ts": "2026-12-19T11:45:28Z"
+  },
+  "reboot-ubuntu": {
+   "suite": "reboot-ubuntu",
+   "format": 2,
+   "exit": 0,
+   "passed": 1,
+   "failed": 0,
+   "skipped": 0,
+   "failures": [],
+   "skips": [],
+   "steps": [
+    "reboot: secrets restored ({\"API_TOKEN\":\"28adda47e717\",\"DATABASE_URL\":\"fdb4e52c6e7a\"})"
+   ],
+   "log_sha256": "b697eb491cc20b535237abd0dbc96d83654d90fd7548c7758dca7136997eabe1",
+   "ok": true,
+   "ts": "2026-12-19T11:45:28Z"
+  },
+  "upgrade": {
+   "suite": "upgrade",
+   "format": 2,
+   "exit": 0,
+   "passed": 9,
+   "failed": 0,
+   "skipped": 0,
+   "failures": [],
+   "skips": [],
+   "steps": [
+    "repository with the previous release (0.24.0) and this one (0.25.0), signed",
+    "the previous release, installed and set up",
+    "apps in use: a web app and one with a database of 20,000 rows",
+    "upgrade to this tree while visitors keep arriving: no failed request",
+    "nothing lost: data, apps, releases, services",
+    "timers run again; no platform unit failed during the upgrade",
+    "doctor after the upgrade: nothing high or critical, nothing new",
+    "a deploy after the upgrade records the database",
+    "a failed upgrade goes back: version, /etc/paas, apps, data"
+   ],
+   "log_sha256": "b460c1a2f4eab040f249d5e166df13268352db98ce680d2d0df6e2c81eef373d",
+   "ok": true,
+   "ts": "2026-12-19T12:39:46Z"
+  }
+ },
+ "measurements": [
+  {
+   "what": "push of a signed commit to the new release answering, pctl reconcile started at once",
+   "app": "poc/testapp",
+   "where": "fresh install, one app, debian 12",
+   "runs": [
+    {
+     "version": "bench1-1797681016",
+     "push_s": 0.02,
+     "deploy_s": 5.55,
+     "reconcile_rc": 0,
+     "served_s": 5.57
+    },
+    {
+     "version": "bench2-1797681023",
+     "push_s": 0.01,
+     "deploy_s": 5.22,
+     "reconcile_rc": 0,
+     "served_s": 5.23
+    },
+    {
+     "version": "bench3-1797681029",
+     "push_s": 0.02,
+     "deploy_s": 5.35,
+     "reconcile_rc": 0,
+     "served_s": 5.37
+    },
+    {
+     "version": "bench4-1797681036",
+     "push_s": 0.01,
+     "deploy_s": 5.37,
+     "reconcile_rc": 0,
+     "served_s": 5.39
+    },
+    {
+     "version": "bench5-1797681043",
+     "push_s": 0.01,
+     "deploy_s": 5.31,
+     "reconcile_rc": 0,
+     "served_s": 5.33
+    }
+   ],
+   "completed": 5,
+   "of": 5,
+   "median_s": 5.37,
+   "slowest_s": 5.57,
+   "note": "the reconcile timer adds up to 60 s on a server when nothing starts it at once"
+  },
+  {
+   "what": "push of a signed commit to the new release answering, pctl reconcile started at once",
+   "app": "poc/testapp",
+   "where": "fresh install, one app, ubuntu 24.04",
+   "runs": [
+    {
+     "version": "bench1-1797676758",
+     "push_s": 0.02,
+     "deploy_s": 5.01,
+     "reconcile_rc": 0,
+     "served_s": 5.04
+    },
+    {
+     "version": "bench2-1797676764",
+     "push_s": 0.02,
+     "deploy_s": 4.9,
+     "reconcile_rc": 0,
+     "served_s": 4.92
+    },
+    {
+     "version": "bench3-1797676771",
+     "push_s": 0.02,
+     "deploy_s": 4.89,
+     "reconcile_rc": 0,
+     "served_s": 4.91
+    },
+    {
+     "version": "bench4-1797676777",
+     "push_s": 0.02,
+     "deploy_s": 4.91,
+     "reconcile_rc": 0,
+     "served_s": 4.93
+    },
+    {
+     "version": "bench5-1797676783",
+     "push_s": 0.02,
+     "deploy_s": 4.87,
+     "reconcile_rc": 0,
+     "served_s": 4.89
+    }
+   ],
+   "completed": 5,
+   "of": 5,
+   "median_s": 4.92,
+   "slowest_s": 5.04,
+   "note": "the reconcile timer adds up to 60 s on a server when nothing starts it at once"
+  },
+  {
+   "label": "fresh install, one app, Bridge open, debian 12",
+   "state": "bridge-open",
+   "ts": "2026-12-19T11:50:06Z",
+   "method": "PSS, smaps_rollup; platform = every resident paas-* unit (from 0.23)",
+   "samples": 6,
+   "every_s": 10.0,
+   "host": {
+    "kernel": "6.1.0-59-amd64",
+    "memory_mb": 3915,
+    "cpus": 2,
+    "python": "3.11.2"
+   },
+   "components": {
+    "engine": {
+     "median_mb": 168.0,
+     "max_mb": 169.1
+    },
+    "proxy": {
+     "median_mb": 58.9,
+     "max_mb": 59.0
+    },
+    "platform": {
+     "median_mb": 129.6,
+     "max_mb": 129.6
+    }
+   },
+   "units": {
+    "paas-console": 11.0,
+    "paas-console-broker": 19.7,
+    "paas-docker-guard": 15.0,
+    "paas-edge-relay": 1.3,
+    "paas-hostctl": 14.5,
+    "paas-routes": 9.4
+   },
+   "bridge_mb": 45.2,
+   "containers": {
+    "paas-registry": 58.7
+   },
+   "legacy_platform": {
+    "median_mb": 100.1,
+    "units": [
+     "paas-routes",
+     "paas-intake",
+     "paas-edge-relay",
+     "paas-console",
+     "paas-console-broker",
+     "paas-tunnel",
+     "paas-ingress"
+    ]
+   },
+   "platform_total": {
+    "median_mb": 356.4,
+    "max_mb": 357.7
+   },
+   "without_engine": {
+    "median_mb": 188.5
+   },
+   "apps": {
+    "containers": 1,
+    "median_mb": 30.8
+   },
+   "timers_peak_mb": {
+    "paas-reconcile": {
+     "last_mb": 31.2,
+     "max_mb": 31.2,
+     "ts": "2026-12-19T11:50:03Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-watchdog": {
+     "last_mb": 32.2,
+     "max_mb": 32.6,
+     "ts": "2026-12-19T11:49:49Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-metrics": {
+     "last_mb": 34.2,
+     "max_mb": 35.5,
+     "ts": "2026-12-19T11:50:01Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-audit": null,
+    "paas-backup": null,
+    "paas-autodeploy": {
+     "last_mb": 15.2,
+     "max_mb": 15.3,
+     "ts": "2026-12-19T11:49:48Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-jobs": {
+     "last_mb": 14.4,
+     "max_mb": 14.4,
+     "ts": "2026-12-19T11:50:00Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-maintenance": null,
+    "paas-vault": null,
+    "paas-standby-ship": null,
+    "paas-standby-warm": null,
+    "paas-image-gc": null
+   },
+   "budget": {
+    "file": "/opt/platform/release/footprint-budget.json",
+    "state": "bridge-open",
+    "checks": [
+     {
+      "figure": "bridge",
+      "limit_mb": 60,
+      "measured_mb": 45.2,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-autodeploy",
+      "limit_mb": 64,
+      "measured_mb": 15.2,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-jobs",
+      "limit_mb": 64,
+      "measured_mb": 14.4,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-metrics",
+      "limit_mb": 64,
+      "measured_mb": 34.2,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-reconcile",
+      "limit_mb": 64,
+      "measured_mb": 31.2,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-watchdog",
+      "limit_mb": 64,
+      "measured_mb": 32.2,
+      "ok": true
+     }
+    ],
+    "ok": true,
+    "over": [],
+    "unmeasured": []
+   }
+  },
+  {
+   "label": "fresh install, one app, Bridge open, ubuntu 24.04",
+   "state": "bridge-open",
+   "ts": "2026-12-19T10:39:08Z",
+   "method": "PSS, smaps_rollup; platform = every resident paas-* unit (from 0.23)",
+   "samples": 6,
+   "every_s": 10.0,
+   "host": {
+    "kernel": "6.8.0-147-generic",
+    "memory_mb": 3915,
+    "cpus": 2,
+    "python": "3.12.3"
+   },
+   "components": {
+    "engine": {
+     "median_mb": 150.8,
+     "max_mb": 151.6
+    },
+    "proxy": {
+     "median_mb": 52.1,
+     "max_mb": 52.3
+    },
+    "platform": {
+     "median_mb": 124.2,
+     "max_mb": 124.3
+    }
+   },
+   "units": {
+    "paas-console": 11.1,
+    "paas-console-broker": 20.2,
+    "paas-docker-guard": 14.8,
+    "paas-edge-relay": 1.3,
+    "paas-hostctl": 14.4,
+    "paas-routes": 9.7
+   },
+   "bridge_mb": 45.7,
+   "containers": {
+    "paas-registry": 52.6
+   },
+   "legacy_platform": {
+    "median_mb": 94.9,
+    "units": [
+     "paas-routes",
+     "paas-intake",
+     "paas-edge-relay",
+     "paas-console",
+     "paas-console-broker",
+     "paas-tunnel",
+     "paas-ingress"
+    ]
+   },
+   "platform_total": {
+    "median_mb": 327.1,
+    "max_mb": 328.1
+   },
+   "without_engine": {
+    "median_mb": 176.3
+   },
+   "apps": {
+    "containers": 1,
+    "median_mb": 27.3
+   },
+   "timers_peak_mb": {
+    "paas-reconcile": {
+     "last_mb": 23.7,
+     "max_mb": 23.7,
+     "ts": "2026-12-19T10:38:10Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-watchdog": {
+     "last_mb": 24.8,
+     "max_mb": 24.9,
+     "ts": "2026-12-19T10:38:42Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-metrics": {
+     "last_mb": 24.8,
+     "max_mb": 28.5,
+     "ts": "2026-12-19T10:39:01Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-audit": null,
+    "paas-backup": null,
+    "paas-autodeploy": {
+     "last_mb": 15.2,
+     "max_mb": 15.2,
+     "ts": "2026-12-19T10:38:09Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-jobs": {
+     "last_mb": 14.2,
+     "max_mb": 14.2,
+     "ts": "2026-12-19T10:39:00Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-maintenance": null,
+    "paas-vault": null,
+    "paas-standby-ship": null,
+    "paas-standby-warm": null,
+    "paas-image-gc": null
+   },
+   "budget": {
+    "file": "/opt/platform/release/footprint-budget.json",
+    "state": "bridge-open",
+    "checks": [
+     {
+      "figure": "bridge",
+      "limit_mb": 60,
+      "measured_mb": 45.7,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-autodeploy",
+      "limit_mb": 64,
+      "measured_mb": 15.2,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-jobs",
+      "limit_mb": 64,
+      "measured_mb": 14.2,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-metrics",
+      "limit_mb": 64,
+      "measured_mb": 24.8,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-reconcile",
+      "limit_mb": 64,
+      "measured_mb": 23.7,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-watchdog",
+      "limit_mb": 64,
+      "measured_mb": 24.8,
+      "ok": true
+     }
+    ],
+    "ok": true,
+    "over": [],
+    "unmeasured": []
+   }
+  },
+  {
+   "label": "fresh install, one app, at rest, debian 12",
+   "state": "at-rest",
+   "ts": "2026-12-19T11:49:07Z",
+   "method": "PSS, smaps_rollup; platform = every resident paas-* unit (from 0.23)",
+   "samples": 6,
+   "every_s": 10.0,
+   "host": {
+    "kernel": "6.1.0-59-amd64",
+    "memory_mb": 3915,
+    "cpus": 2,
+    "python": "3.11.2"
+   },
+   "components": {
+    "engine": {
+     "median_mb": 166.0,
+     "max_mb": 167.3
+    },
+    "proxy": {
+     "median_mb": 56.7,
+     "max_mb": 56.9
+    },
+    "platform": {
+     "median_mb": 85.5,
+     "max_mb": 85.6
+    }
+   },
+   "units": {
+    "paas-docker-guard": 15.7,
+    "paas-edge-relay": 1.4,
+    "paas-routes": 9.9
+   },
+   "bridge_mb": 0,
+   "containers": {
+    "paas-registry": 58.6
+   },
+   "legacy_platform": {
+    "median_mb": 69.9,
+    "units": [
+     "paas-routes",
+     "paas-intake",
+     "paas-edge-relay",
+     "paas-console",
+     "paas-console-broker",
+     "paas-tunnel",
+     "paas-ingress"
+    ]
+   },
+   "platform_total": {
+    "median_mb": 308.1,
+    "max_mb": 309.6
+   },
+   "without_engine": {
+    "median_mb": 142.1
+   },
+   "apps": {
+    "containers": 1,
+    "median_mb": 31.1
+   },
+   "timers_peak_mb": {
+    "paas-reconcile": {
+     "last_mb": 31.0,
+     "max_mb": 31.0,
+     "ts": "2026-12-19T11:49:02Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-watchdog": {
+     "last_mb": 32.5,
+     "max_mb": 32.5,
+     "ts": "2026-12-19T11:48:44Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-metrics": {
+     "last_mb": 35.5,
+     "max_mb": 35.5,
+     "ts": "2026-12-19T11:49:05Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-audit": null,
+    "paas-backup": null,
+    "paas-autodeploy": {
+     "last_mb": 15.3,
+     "max_mb": 15.3,
+     "ts": "2026-12-19T11:48:43Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-jobs": {
+     "last_mb": 14.3,
+     "max_mb": 14.3,
+     "ts": "2026-12-19T11:49:00Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-maintenance": null,
+    "paas-vault": null,
+    "paas-standby-ship": null,
+    "paas-standby-warm": null,
+    "paas-image-gc": null
+   },
+   "budget": {
+    "file": "/opt/platform/release/footprint-budget.json",
+    "state": "at-rest",
+    "checks": [
+     {
+      "figure": "platform",
+      "limit_mb": 100,
+      "measured_mb": 85.5,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-autodeploy",
+      "limit_mb": 64,
+      "measured_mb": 15.3,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-jobs",
+      "limit_mb": 64,
+      "measured_mb": 14.3,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-metrics",
+      "limit_mb": 64,
+      "measured_mb": 35.5,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-reconcile",
+      "limit_mb": 64,
+      "measured_mb": 31.0,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-watchdog",
+      "limit_mb": 64,
+      "measured_mb": 32.5,
+      "ok": true
+     },
+     {
+      "figure": "unit:paas-docker-guard",
+      "limit_mb": 30,
+      "measured_mb": 15.7,
+      "ok": true
+     },
+     {
+      "figure": "unit:paas-routes",
+      "limit_mb": 25,
+      "measured_mb": 9.9,
+      "ok": true
+     },
+     {
+      "figure": "without_engine",
+      "limit_mb": 165,
+      "measured_mb": 142.1,
+      "ok": true
+     }
+    ],
+    "ok": true,
+    "over": [],
+    "unmeasured": []
+   }
+  },
+  {
+   "label": "fresh install, one app, at rest, ubuntu 24.04",
+   "state": "at-rest",
+   "ts": "2026-12-19T10:38:09Z",
+   "method": "PSS, smaps_rollup; platform = every resident paas-* unit (from 0.23)",
+   "samples": 6,
+   "every_s": 10.0,
+   "host": {
+    "kernel": "6.8.0-147-generic",
+    "memory_mb": 3915,
+    "cpus": 2,
+    "python": "3.12.3"
+   },
+   "components": {
+    "engine": {
+     "median_mb": 151.5,
+     "max_mb": 151.7
+    },
+    "proxy": {
+     "median_mb": 51.9,
+     "max_mb": 52.1
+    },
+    "platform": {
+     "median_mb": 79.5,
+     "max_mb": 79.7
+    }
+   },
+   "units": {
+    "paas-docker-guard": 15.4,
+    "paas-edge-relay": 1.3,
+    "paas-routes": 10.2
+   },
+   "bridge_mb": 0,
+   "containers": {
+    "paas-registry": 52.6
+   },
+   "legacy_platform": {
+    "median_mb": 64.1,
+    "units": [
+     "paas-routes",
+     "paas-intake",
+     "paas-edge-relay",
+     "paas-console",
+     "paas-console-broker",
+     "paas-tunnel",
+     "paas-ingress"
+    ]
+   },
+   "platform_total": {
+    "median_mb": 283.0,
+    "max_mb": 283.1
+   },
+   "without_engine": {
+    "median_mb": 131.4
+   },
+   "apps": {
+    "containers": 1,
+    "median_mb": 27.3
+   },
+   "timers_peak_mb": {
+    "paas-reconcile": {
+     "last_mb": 23.5,
+     "max_mb": 23.5,
+     "ts": "2026-12-19T10:37:06Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-watchdog": {
+     "last_mb": 0.0,
+     "source": "systemd MemoryPeak"
+    },
+    "paas-metrics": {
+     "last_mb": 28.5,
+     "max_mb": 28.5,
+     "ts": "2026-12-19T10:38:05Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-audit": null,
+    "paas-backup": null,
+    "paas-autodeploy": {
+     "last_mb": 0.4,
+     "source": "systemd MemoryPeak"
+    },
+    "paas-jobs": {
+     "last_mb": 14.2,
+     "max_mb": 14.2,
+     "ts": "2026-12-19T10:38:00Z",
+     "source": "cgroup memory.peak"
+    },
+    "paas-maintenance": null,
+    "paas-vault": null,
+    "paas-standby-ship": null,
+    "paas-standby-warm": null,
+    "paas-image-gc": null
+   },
+   "budget": {
+    "file": "/opt/platform/release/footprint-budget.json",
+    "state": "at-rest",
+    "checks": [
+     {
+      "figure": "platform",
+      "limit_mb": 100,
+      "measured_mb": 79.5,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-autodeploy",
+      "limit_mb": 64,
+      "measured_mb": 0.4,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-jobs",
+      "limit_mb": 64,
+      "measured_mb": 14.2,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-metrics",
+      "limit_mb": 64,
+      "measured_mb": 28.5,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-reconcile",
+      "limit_mb": 64,
+      "measured_mb": 23.5,
+      "ok": true
+     },
+     {
+      "figure": "timer:paas-watchdog",
+      "limit_mb": 64,
+      "measured_mb": 0.0,
+      "ok": true
+     },
+     {
+      "figure": "unit:paas-docker-guard",
+      "limit_mb": 30,
+      "measured_mb": 15.4,
+      "ok": true
+     },
+     {
+      "figure": "unit:paas-routes",
+      "limit_mb": 25,
+      "measured_mb": 10.2,
+      "ok": true
+     },
+     {
+      "figure": "without_engine",
+      "limit_mb": 165,
+      "measured_mb": 131.4,
+      "ok": true
+     }
+    ],
+    "ok": true,
+    "over": [],
+    "unmeasured": []
+   }
+  },
+  {
+   "label": "debian 12",
+   "ts": "2026-12-19T11:50:06Z",
+   "tool": "tools/bench/startup.py",
+   "host": {
+    "python": "3.11.2",
+    "kernel": "6.1.0-59-amd64",
+    "cpus": 2
+   },
+   "runs": 5,
+   "trees": [
+    {
+     "tree": "/opt/platform",
+     "links": {
+      "pctl": "entry.py",
+      "paas-console-front": "entry.py",
+      "paas-routewatch": "entry.py",
+      "paas-intake": "entry.py",
+      "paas-metrics-export": "entry.py"
+     },
+     "commit": null,
+     "uncommitted_changes": false,
+     "pctl": {
+      "version": {
+       "rc": [
+        0
+       ],
+       "peak_rss_mb": 23.4,
+       "cpu_s": 0.055,
+       "wall_s": 0.056
+      },
+      "--help": {
+       "rc": [
+        0
+       ],
+       "peak_rss_mb": 22.9,
+       "cpu_s": 0.053,
+       "wall_s": 0.054
+      }
+     },
+     "resident": {
+      "get_status": 200,
+      "docker-guard": {
+       "rss_mb": 23.7,
+       "pss_mb": 13.9,
+       "anonymous_mb": 13.2
+      },
+      "hostctl": {
+       "rss_mb": 23.7,
+       "pss_mb": 13.9,
+       "anonymous_mb": 13.2
+      },
+      "broker": {
+       "rss_mb": 26.5,
+       "pss_mb": 16.3,
+       "anonymous_mb": 15.5
+      },
+      "front": {
+       "rss_mb": 20.0,
+       "pss_mb": 10.9,
+       "anonymous_mb": 10.3
+      },
+      "bridge_pss_mb": 27.2,
+      "helpers_pss_mb": 27.8
+     }
+    }
+   ]
+  },
+  {
+   "label": "ubuntu 24.04",
+   "ts": "2026-12-19T10:39:08Z",
+   "tool": "tools/bench/startup.py",
+   "host": {
+    "python": "3.12.3",
+    "kernel": "6.8.0-147-generic",
+    "cpus": 2
+   },
+   "runs": 5,
+   "trees": [
+    {
+     "tree": "/opt/platform",
+     "links": {
+      "pctl": "entry.py",
+      "paas-console-front": "entry.py",
+      "paas-routewatch": "entry.py",
+      "paas-intake": "entry.py",
+      "paas-metrics-export": "entry.py"
+     },
+     "commit": null,
+     "uncommitted_changes": false,
+     "pctl": {
+      "version": {
+       "rc": [
+        0
+       ],
+       "peak_rss_mb": 24.9,
+       "cpu_s": 0.06,
+       "wall_s": 0.06
+      },
+      "--help": {
+       "rc": [
+        0
+       ],
+       "peak_rss_mb": 24.5,
+       "cpu_s": 0.06,
+       "wall_s": 0.06
+      }
+     },
+     "resident": {
+      "get_status": 200,
+      "docker-guard": {
+       "rss_mb": 24.7,
+       "pss_mb": 13.9,
+       "anonymous_mb": 13.1
+      },
+      "hostctl": {
+       "rss_mb": 24.9,
+       "pss_mb": 13.9,
+       "anonymous_mb": 13.2
+      },
+      "broker": {
+       "rss_mb": 28.7,
+       "pss_mb": 17.0,
+       "anonymous_mb": 16.0
+      },
+      "front": {
+       "rss_mb": 21.3,
+       "pss_mb": 11.0,
+       "anonymous_mb": 10.3
+      },
+      "bridge_pss_mb": 28.0,
+      "helpers_pss_mb": 27.8
+     }
+    }
+   ]
+  },
+  {
+   "systemd": 252,
+   "logged_peaks": false,
+   "units": {},
+   "largest": [],
+   "why": "this systemd logs no memory peak (it does from 255)"
+  },
+  {
+   "systemd": 255,
+   "logged_peaks": true,
+   "units": {
+    "paas-metrics.service": {
+     "runs": 7,
+     "peak_mb": 28.5,
+     "median_mb": 28.1
+    },
+    "paas-routes.service": {
+     "runs": 1,
+     "peak_mb": 33.4,
+     "median_mb": 33.4
+    }
+   },
+   "largest": [
+    "paas-routes.service 33.4 MB",
+    "paas-metrics.service 28.5 MB"
+   ]
+  }
+ ],
+ "realistic": {
+  "host-debian": [
+   {
+    "test": "apex_boundary_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 5,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 7.8,
+    "ts": "2026-12-19T11:58:12Z"
+   },
+   {
+    "test": "applied_floor_probe.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 1,
+    "checks": 1,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.1,
+    "ts": "2026-12-19T11:58:13Z"
+   },
+   {
+    "test": "audit_journal_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 7,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 4.9,
+    "ts": "2026-12-19T11:58:17Z"
+   },
+   {
+    "test": "backup_manifest_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 7,
+    "checks": 5,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 31.3,
+    "ts": "2026-12-19T11:58:49Z"
+   },
+   {
+    "test": "backup_plant_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 12,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 25.7,
+    "ts": "2026-12-19T11:59:15Z"
+   },
+   {
+    "test": "broker_tamper_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 4,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 4.4,
+    "ts": "2026-12-19T11:59:19Z"
+   },
+   {
+    "test": "broker_user_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 12,
+    "checks": 8,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 6.5,
+    "ts": "2026-12-19T11:59:26Z"
+   },
+   {
+    "test": "build_tree_links_probe.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 1,
+    "checks": 1,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.0,
+    "ts": "2026-12-19T11:59:26Z"
+   },
+   {
+    "test": "canary_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 9,
+    "checks": 9,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 12.7,
+    "ts": "2026-12-19T11:59:38Z"
+   },
+   {
+    "test": "clone_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 7,
+    "checks": 6,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 8.7,
+    "ts": "2026-12-19T11:59:47Z"
+   },
+   {
+    "test": "binding_owner_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 6,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 4.0,
+    "ts": "2026-12-19T11:59:51Z"
+   },
+   {
+    "test": "docker_guard_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 32,
+    "checks": 32,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 8.1,
+    "ts": "2026-12-19T11:59:59Z"
+   },
+   {
+    "test": "edge_log_mode_probe.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 4,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.9,
+    "ts": "2026-12-19T12:00:00Z"
+   },
+   {
+    "test": "export_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 6,
+    "checks": 6,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 17.2,
+    "ts": "2026-12-19T12:00:18Z"
+   },
+   {
+    "test": "git_trust_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 5,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.3,
+    "ts": "2026-12-19T12:00:18Z"
+   },
+   {
+    "test": "hostile_env_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 16,
+    "checks": 15,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 9.4,
+    "ts": "2026-12-19T12:00:27Z"
+   },
+   {
+    "test": "image_gc_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 12,
+    "checks": 10,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 128.4,
+    "ts": "2026-12-19T12:02:36Z"
+   },
+   {
+    "test": "jobs_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 13,
+    "checks": 12,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 41.4,
+    "ts": "2026-12-19T12:03:17Z"
+   },
+   {
+    "test": "ledger_witness_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 9,
+    "checks": 8,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 8.8,
+    "ts": "2026-12-19T12:03:26Z"
+   },
+   {
+    "test": "parse_swap_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 1,
+    "checks": 1,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 1.4,
+    "ts": "2026-12-19T12:03:27Z"
+   },
+   {
+    "test": "pitr_base_busy_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 3,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 54.8,
+    "ts": "2026-12-19T12:04:22Z"
+   },
+   {
+    "test": "pitr_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 12,
+    "checks": 11,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 45.0,
+    "ts": "2026-12-19T12:05:07Z"
+   },
+   {
+    "test": "pq_tls_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 3,
+    "checks": 0,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 30.0,
+    "ts": "2026-12-19T12:05:37Z"
+   },
+   {
+    "test": "registry_fence_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 14,
+    "checks": 10,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 14.6,
+    "ts": "2026-12-19T12:05:52Z"
+   },
+   {
+    "test": "replicas_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 8,
+    "checks": 7,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 25.5,
+    "ts": "2026-12-19T12:06:17Z"
+   },
+   {
+    "test": "vault_plant_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 8,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 17.0,
+    "ts": "2026-12-19T12:06:34Z"
+   },
+   {
+    "test": "vault_ps1_signer.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 5,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 6.3,
+    "ts": "2026-12-19T12:06:41Z"
+   }
+  ],
+  "host-ubuntu": [
+   {
+    "test": "apex_boundary_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 5,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 5.8,
+    "ts": "2026-12-19T10:46:32Z"
+   },
+   {
+    "test": "applied_floor_probe.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 1,
+    "checks": 1,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.1,
+    "ts": "2026-12-19T10:46:32Z"
+   },
+   {
+    "test": "audit_journal_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 7,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 4.9,
+    "ts": "2026-12-19T10:46:37Z"
+   },
+   {
+    "test": "backup_manifest_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 7,
+    "checks": 5,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 30.4,
+    "ts": "2026-12-19T10:47:08Z"
+   },
+   {
+    "test": "backup_plant_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 12,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 25.5,
+    "ts": "2026-12-19T10:47:33Z"
+   },
+   {
+    "test": "broker_tamper_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 4,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 3.5,
+    "ts": "2026-12-19T10:47:37Z"
+   },
+   {
+    "test": "broker_user_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 12,
+    "checks": 8,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 6.6,
+    "ts": "2026-12-19T10:47:43Z"
+   },
+   {
+    "test": "build_tree_links_probe.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 1,
+    "checks": 1,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.0,
+    "ts": "2026-12-19T10:47:43Z"
+   },
+   {
+    "test": "canary_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 9,
+    "checks": 9,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 12.5,
+    "ts": "2026-12-19T10:47:56Z"
+   },
+   {
+    "test": "clone_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 7,
+    "checks": 6,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 11.1,
+    "ts": "2026-12-19T10:48:07Z"
+   },
+   {
+    "test": "binding_owner_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 6,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 4.3,
+    "ts": "2026-12-19T10:48:11Z"
+   },
+   {
+    "test": "docker_guard_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 32,
+    "checks": 32,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 6.9,
+    "ts": "2026-12-19T10:48:18Z"
+   },
+   {
+    "test": "edge_log_mode_probe.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 4,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.7,
+    "ts": "2026-12-19T10:48:19Z"
+   },
+   {
+    "test": "export_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 6,
+    "checks": 6,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 17.2,
+    "ts": "2026-12-19T10:48:36Z"
+   },
+   {
+    "test": "git_trust_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 5,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 0.4,
+    "ts": "2026-12-19T10:48:37Z"
+   },
+   {
+    "test": "hostile_env_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 16,
+    "checks": 15,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 10.0,
+    "ts": "2026-12-19T10:48:47Z"
+   },
+   {
+    "test": "image_gc_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 12,
+    "checks": 10,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 131.4,
+    "ts": "2026-12-19T10:50:58Z"
+   },
+   {
+    "test": "jobs_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 13,
+    "checks": 12,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 37.4,
+    "ts": "2026-12-19T10:51:36Z"
+   },
+   {
+    "test": "ledger_witness_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 9,
+    "checks": 8,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 8.9,
+    "ts": "2026-12-19T10:51:45Z"
+   },
+   {
+    "test": "parse_swap_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 1,
+    "checks": 1,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 1.4,
+    "ts": "2026-12-19T10:51:46Z"
+   },
+   {
+    "test": "pitr_base_busy_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 3,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 57.1,
+    "ts": "2026-12-19T10:52:43Z"
+   },
+   {
+    "test": "pitr_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 12,
+    "checks": 11,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 46.9,
+    "ts": "2026-12-19T10:53:30Z"
+   },
+   {
+    "test": "pq_tls_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 3,
+    "checks": 0,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 29.7,
+    "ts": "2026-12-19T10:54:00Z"
+   },
+   {
+    "test": "registry_fence_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 14,
+    "checks": 10,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 14.1,
+    "ts": "2026-12-19T10:54:14Z"
+   },
+   {
+    "test": "replicas_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 8,
+    "checks": 7,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 24.1,
+    "ts": "2026-12-19T10:54:38Z"
+   },
+   {
+    "test": "vault_plant_e2e.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 8,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 16.7,
+    "ts": "2026-12-19T10:54:55Z"
+   },
+   {
+    "test": "vault_ps1_signer.py",
+    "where": "host",
+    "ok": true,
+    "rc": 0,
+    "lines": 5,
+    "checks": 3,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 6.8,
+    "ts": "2026-12-19T10:55:01Z"
+   }
+  ],
+  "poc-ubuntu": [
+   {
+    "test": "switch_test.py",
+    "where": "poc",
+    "ok": true,
+    "rc": 0,
+    "lines": 1,
+    "checks": 1,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 88.9,
+    "ts": "2026-12-19T11:40:30Z"
+   },
+   {
+    "test": "timers_live.sh",
+    "where": "poc",
+    "ok": true,
+    "rc": 0,
+    "lines": 5,
+    "checks": 4,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 185.0,
+    "ts": "2026-12-19T11:43:35Z"
+   },
+   {
+    "test": "vault.sh",
+    "where": "poc",
+    "ok": true,
+    "rc": 0,
+    "lines": 22,
+    "checks": 12,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 81.3,
+    "ts": "2026-12-19T11:44:57Z"
+   },
+   {
+    "test": "private_access.sh",
+    "where": "poc",
+    "ok": true,
+    "rc": 0,
+    "lines": 19,
+    "checks": 9,
+    "failed": [],
+    "skipped": [],
+    "why": null,
+    "seconds": 29.9,
+    "ts": "2026-12-19T11:45:27Z"
+   }
+  ]
+ }
+}

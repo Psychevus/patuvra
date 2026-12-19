@@ -1,0 +1,9 @@
+tools/model/fencing_model.py --tree <worktree of e3472b5 (0.24.0's tree)> --depth 7   (run 2026-12-18)
+25163 states, 50327 transitions, depth 7
+VIOLATION F1 [primary clock +0 s, s_reboot, s_step]: primary clock +0 s -> wait:60 -> ship_start -> hb_send -> hb_land -> s_reboot -> s_step -> promote -> F1: the standby promoted while the primary's apps still ran
+VIOLATION F1 [primary clock +0 s, s_step]: primary clock +0 s -> wait:60 -> ship_start -> hb_send -> hb_land -> s_step -> promote -> F1: the standby promoted while the primary's apps still ran
+VIOLATION F1 [primary clock -600 s, s_reboot, s_step]: primary clock -600 s -> ship_start -> hb_send -> hb_land -> s_reboot -> s_step -> promote -> F1: the standby promoted while the primary's apps still ran
+VIOLATION F1 [primary clock -600 s, s_reboot]: primary clock -600 s -> ship_start -> hb_send -> hb_land -> s_reboot -> promote -> F1: the standby promoted while the primary's apps still ran
+VIOLATION F1 [primary clock -600 s, s_step]: primary clock -600 s -> ship_start -> hb_send -> hb_land -> s_step -> promote -> F1: the standby promoted while the primary's apps still ran
+VIOLATION F1 [primary clock -600 s]: primary clock -600 s -> ship_start -> hb_send -> hb_land -> promote -> F1: the standby promoted while the primary's apps still ran
+exit=1

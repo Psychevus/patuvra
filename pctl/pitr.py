@@ -257,11 +257,13 @@ def base_backup(svcmod, p, ctx, name: str) -> dict:
         raise PitrError(f"{name}: base backup failed: {(r.stderr or '').strip()[-300:]}")
     svcmod._exec(p, svc, "SELECT pg_switch_wal();")   # the base's end reaches the archive now, not in a minute
     done = dt.datetime.now(dt.timezone.utc)
-    size = 0
-    with contextlib.suppress(Exception):
+    size: int | None = 0
+    try:                         # a size that could not be read is unknown (None), never 0 bytes (§14)
         root = _mount(p, svc)
         for f in os.scandir(os.path.join(root, BASE_DIR, sid)):
             size += f.stat(follow_symlinks=False).st_size
+    except Exception:  # noqa: BLE001 - shown only; the backup itself succeeded
+        size = None
     rec = {"start_wal": start_wal, "done": iso(done), "done_epoch": done.timestamp(), "bytes": size,
            "seconds": round(time.time() - t0, 1), "version": svc.get("version")}
     p.run(["docker", "exec", "-i", svc["container"], "sh", "-c", f"cat > {dest}/backup.json.tmp && mv {dest}/backup.json.tmp "
@@ -346,7 +348,8 @@ def _pick_base(bs: list[dict], target: dt.datetime) -> dict:
 
 
 def restore(svcmod, p, ctx, name: str, to: str, database: str | None = None, replace: bool = False,
-            confirm: str = "", keep: bool = False, who: str = "cli", timeout: int = 3 * 3600) -> dict:
+            confirm: str = "", keep: bool = False, who: str = "cli", timeout: int = 3 * 3600,
+            schema_changed_ok: bool = False) -> dict:
     left = [r for r in resume(svcmod, p, ctx, name) if r["result"] in ("pending", "unsettled")]
     if left and database is not None:
         # R8-6: 0.20 stopped only for a "pending" journal; an "unsettled" one (the catalog contradicts it, a person has
@@ -428,9 +431,21 @@ def restore(svcmod, p, ctx, name: str, to: str, database: str | None = None, rep
         res["seconds_to_recover"] = round(time.time() - t0, 1)
         res["databases"] = {}
         for db in sorted(svc.get("databases") or {}):
-            with contextlib.suppress(Exception):
+            try:                 # a database whose tables could not be counted says so (§14), it is not left out
                 counts = svcmod.table_counts(p, eng, db)
                 res["databases"][db] = {"tables": len(counts), "rows": sum(int(v or 0) for v in counts.values())}
+            except Exception as e:  # noqa: BLE001
+                res["databases"][db] = {"error": f"{type(e).__name__}: {str(e)[:200]}"}
+        if database and replace:      # the running code meets the recovered schema (section 5: restore is admitted)
+            res["code_vs_data"] = restore_admission(svcmod, p, ctx, svc, eng, database)
+            held = [x for x in res["code_vs_data"] if not x["go"]]
+            if held and not schema_changed_ok:
+                raise PitrError(f"{database}: not replaced: " + "; ".join(
+                    f"{x['app']}/{x['env']} runs {str(x['release'])[:12]}, which ran on another schema than the one "
+                    f"recovered ({'; '.join(x['changes'][:2]) or x['state']})" for x in held[:3]) +
+                    ". Its code would meet a schema it never ran on (migrations made after the recovery point are "
+                    "not in it). Deploy or roll back to a release that ran on it first, or check that the code "
+                    "reads it and add --schema-changed-ok (docs/rollback.md, \"Restores\")")
         if database:
             res["copy"] = _copy_back(svcmod, p, ctx, svc, eng, database, replace, sid)
         res["ok"] = True
@@ -446,6 +461,34 @@ def restore(svcmod, p, ctx, name: str, to: str, database: str | None = None, rep
             p.run(["docker", "volume", "rm", "-f", tvol], check=False)
         else:
             res["kept"] = {"container": tname, "volume": tvol}
+
+
+def restore_admission(svcmod, p, ctx, svc: dict, eng: dict, db: str) -> list[dict]:
+    """Every environment whose live release is bound to this database: the recovered schema against what that release
+    ran on (datastate.compare of its recorded measurement with the recovery engine's). A restore puts older data under
+    the running code, the reverse of a rollback; it is admitted by the same rule, as a person's step (0.25, section 5
+    of the review's directive: up to 0.24 a --replace took the database name as its only confirmation)."""
+    import datastate
+    out = []
+    for app, env in p.all_active(ctx):
+        act = ctx.active(app, env) or {}
+        spec = p.stored_spec(ctx, app, env, act.get("release", "-")) if act else None
+        for bname, b in ((spec or {}).get("meta", {}).get("bindings") or {}).items():
+            if b.get("service") != svc["name"] or (b.get("database") or "") != db:
+                continue
+            try:
+                q = lambda sql, _db=db: svcmod._exec(p, eng, sql, db=_db, timeout=20).strip()  # noqa: E731
+                now = {bname: {"service": svc["name"], "database": db, **datastate.measure_db(q, svcmod.FP_SCHEMA)}}
+            except Exception as e:  # noqa: BLE001
+                now = {bname: {"service": svc["name"], "database": db, "unknown": str(e)[:160]}}
+            then = datastate.recorded_for(p, ctx, app, env, act["release"])
+            then = then if isinstance(then, dict) and datastate.MISMATCH in then else \
+                {bname: then[bname]} if isinstance(then, dict) and bname in then else None
+            cmp = datastate.compare(then, now)
+            d = datastate.retreat_decision(cmp, automatic=False, kind="unknown")
+            out.append({"app": app, "env": env, "release": act["release"], "state": cmp["state"],
+                        "changes": cmp["changes"][:10], "go": d["go"]})
+    return out
 
 
 def _copy_back(svcmod, p, ctx, svc: dict, eng: dict, db: str, replace: bool, sid: str) -> dict:

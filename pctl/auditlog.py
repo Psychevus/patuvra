@@ -25,13 +25,32 @@ from pathlib import Path
 
 import safefs
 
+
+def run_id(environ=None, euid: int | None = None) -> str:
+    """The id every event of one process carries as "run" (§18 of the review after 0.24.0: correlation).
+
+    Root in a systemd unit (a Bridge action through rootcall, a timer) takes the unit's invocation id: the one
+    rootcall's bridge.root_action event names as "unit" and journald keeps as _SYSTEMD_INVOCATION_ID, so a person's
+    action in Bridge, the root unit that ran it and everything that unit did share one id (`pctl events --run ID`).
+    Anyone else, or root outside a unit (sudo clears the environment), gets a fresh id: an id is a label, never a
+    permission, and a caller who is not root cannot choose the one root's records carry."""
+    environ = os.environ if environ is None else environ
+    euid = os.geteuid() if euid is None else euid
+    inv = str(environ.get("INVOCATION_ID") or "")
+    if euid == 0 and re.fullmatch(r"[0-9a-f]{32}", inv):
+        return inv
+    return os.urandom(16).hex()
+
+
+RUN = run_id()
+
 JOURNAL_SOCKET = "/run/systemd/journal/socket"
 IDENTIFIER = "paas-event"
 LEDGER_IDENTIFIER = "paas-ledger"        # the release-command ledger's witness (jobs.JournalWitness)
 FIELD_NAME_RE = re.compile(r"[A-Z][A-Z0-9_]{0,63}\Z")       # journald: upper case, digits, "_", not starting with "_"
 FIELD_VALUE_RE = re.compile(r"[A-Za-z0-9_.:/@+-]{1,200}\Z")
 MAX_DATAGRAM = 48 * 1024
-SOURCE_FIELDS = ("_SYSTEMD_UNIT", "_UID", "_PID", "_COMM", "_BOOT_ID", "_HOSTNAME")
+SOURCE_FIELDS = ("_SYSTEMD_UNIT", "_SYSTEMD_INVOCATION_ID", "_UID", "_PID", "_COMM", "_BOOT_ID", "_HOSTNAME")
 
 
 def encode(rec: dict, identifier: str = IDENTIFIER, fields: dict | None = None) -> bytes | None:

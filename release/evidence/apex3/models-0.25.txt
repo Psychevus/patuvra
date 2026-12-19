@@ -1,0 +1,26 @@
+# Models added in 0.25 (section 12 of the directive that came with the independent review of 0.24.0)
+# 2026-12-18T20:12:38Z, tree = working tree on apex-0.25 after 30cfa41 (sandbox, Python 3.13.18)
+
+$ python3 tools/model/admission_model.py --length 3
+admission model: 31920 retreats (up to 3 releases left), 364 deploy admissions
+no violation of D1..D7
+
+$ python3 tools/model/admission_model.py --length 3 --tree <0.24.0 tree e3472b5>
+# (0.24 had no declarations: it reads every release as undeclared, so D2/D6/D7 fail by construction there;
+#  this run shows the model can fail, not a defect of 0.24)
+admission model: 31920 retreats (up to 3 releases left), 364 deploy admissions
+VIOLATION D2: {"accepted": false, "by": "watchdog", "database": "same", "expand_consistent": true, "recovery": "integrity", "releases": ["destructive"], "went": true}
+VIOLATION D6: {"releases": ["destructive"], "strongest": "unknown"}
+VIOLATION D7: {"auto_apply_max_risk": 0, "canary": true, "declared": "destructive", "reasons": [], "replaces_a_running_release": true, "risk": "low"}
+
+$ python3 tools/model/canary_model.py --depth 3
+canary model: 2394 sequences up to depth 3
+no violation of C1..C3
+
+$ python3 tools/model/canary_model.py --depth 3 --drop
+canary model: 2394 sequences up to depth 3 (migrate drops a column)
+no violation of C1..C3
+
+$ python3 tools/model/canary_model.py --depth 2 --tree <0.24.0 tree e3472b5>   (R11-61 found again)
+canary model: 336 sequences up to depth 2
+VIOLATION C1: {"database_changed_at_start": false, "declared": "unknown", "events": ["awaiting"]}

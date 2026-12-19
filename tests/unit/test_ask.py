@@ -110,6 +110,7 @@ class Base(unittest.TestCase):
     @classmethod
     def tearDownClass(cls):
         cls.srv.shutdown()
+        cls.srv.server_close()                 # shutdown() stops the loop; the listening socket needs its own close
 
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

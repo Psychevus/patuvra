@@ -1,0 +1,26 @@
+# Release gate 0.25.0, round 6: candidate b6acda6 (tree 4990463b866a, evidence digest ca679c0e82b2...)
+# Unit paas-release-gate-0250-r6 on the VPS, started 2026-12-19 10:35:03 UTC, sealed 12:39:46 UTC, exit 0.
+# PASSED and SEALED: release/evidence/0.25.0.json (sha256 de75e1c0b468...). Logs: orphan branch gate-logs/0.25.0-r6.
+# Earlier rounds, none published from:
+#   r1 (ed3ec29) and r2 (30cfa41): early tests of the first 0.25 scope; r2 sealed (gate-logs/0.25.0-r2).
+#   r3 (5097704): not sealed. One unit test (test_migration_admission) compared a docstring with the indent
+#     Python 3.13 strips; the VMs run 3.12 (Ubuntu) and 3.11 (Debian). Fixed in 25659db (gate-logs/0.25.0-r3).
+#   r4 (25659db): sealed, then the Bridge redesign joined 0.25 (gate-logs/0.25.0-r4).
+#   r5 (8e8a791): not sealed. The browser journey waited for the overview's stories, which the redesign had
+#     replaced, dropping each item's evidence. Fixed in b6acda6 (gate-logs/0.25.0-r5).
+
+Suites
+  install-ubuntu      89 passed, 0 failed
+  acceptance-ubuntu   43 passed, 0 failed
+  faults-ubuntu       12 passed, 0 failed
+  reboot-ubuntu        1 passed
+  realistic-ubuntu    16 passed, 0 failed (browser journeys 97/97)
+  install-debian      89 passed, 0 failed
+  acceptance-debian   43 passed, 0 failed
+  upgrade 0.24.0 -> 0.25.0   9 of 9
+
+Memory (median MB, PSS; within release/footprint-budget.json, judged by the gate)
+  Ubuntu 24.04 at rest: engine 151.5, proxy 51.9, platform 79.5 (total 283.0, 131.4 without the engine);
+      Bridge open: engine 150.8, proxy 52.1, platform 124.2 (total 327.1, 176.3)
+  Debian 12 at rest: engine 166.0, proxy 56.7, platform 85.5 (total 308.1, 142.1);
+      Bridge open: engine 168.0, proxy 58.9, platform 129.6 (total 356.4, 188.5)

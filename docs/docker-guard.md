@@ -31,6 +31,17 @@ reads, checks that form, and sends dockerd that form and nothing else. Two spell
 a body that is not a JSON object and an unknown field with a value are refused; an unknown field that is empty is
 dropped.
 
+**Who asks (0.25, R11-58).** The guard reads the uid of the process at the other end of each connection
+(`SO_PEERCRED`). Root's pctl (deploys, release commands, jobs, backups, root's units that Bridge asks for) is held to
+the floor below and nothing more. Any other client, which in practice is the console's broker, and a client whose uid
+cannot be read, also may not reach an app's secret values: no exec, attach, copy in or out, export, logs or commit
+of a container that carries `paas.app` or mounts what an app's secrets are rendered in (`run_dir/secrets`); no new
+container that mounts `run_dir/secrets`; and the inspect of such a container answers with every environment value
+replaced by `(hidden by the docker guard)` (names kept), for an app that takes its secrets as variables
+(`secrets_env`, `inject = "env"`). Up to 0.24 a broker taken over read any app's secrets with an exec, a copy out or
+an inspect (R4-1's residual). A service's container (`paas.stateful`) stays reachable: Bridge reads databases through
+it, and its data is what a service holds for its apps.
+
 **Existing containers.** A request that acts on a container that already exists (start, restart, unpause, attach,
 exec, copying files in or out, export, commit) is checked against that container as dockerd reports it: one that is
 privileged, shares a host namespace, has extra capabilities, devices, relaxed security options, another runtime or

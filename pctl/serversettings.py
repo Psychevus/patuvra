@@ -25,9 +25,10 @@ def _cpus() -> int:
 
 def _mem_total() -> int:
     try:
-        for line in safefs.ropen("/proc/meminfo"):
-            if line.startswith("MemTotal:"):
-                return int(line.split()[1]) * 1024
+        with safefs.ropen("/proc/meminfo") as f:           # closed on the early return too (§14)
+            for line in f:
+                if line.startswith("MemTotal:"):
+                    return int(line.split()[1]) * 1024
     except OSError:
         pass
     return 0

@@ -12,6 +12,7 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
+import samples  # noqa: E402
 
 DIGEST = "127.0.0.1:5000/testapp@sha256:" + "a" * 64
 
@@ -123,10 +124,10 @@ class TestUtils(unittest.TestCase):
 
     def test_forecast(self):
         pts = [(i * 3600.0, 100 + i * 10) for i in range(48)]
-        days = pctl.linear_forecast(pts, 100 + 47 * 10 + 240)
+        days = samples.linear_forecast(pts, 100 + 47 * 10 + 240)
         self.assertAlmostEqual(days, 1.0, places=3)
-        self.assertIsNone(pctl.linear_forecast([(i, 5) for i in range(20)], 10))
-        self.assertIsNone(pctl.linear_forecast(pts[:5], 1000))
+        self.assertIsNone(samples.linear_forecast([(i, 5) for i in range(20)], 10))
+        self.assertIsNone(samples.linear_forecast(pts[:5], 1000))
 
     def test_healthcheck_cost_names_the_interpreter_it_starts(self):
         def hc(test, every=15):
@@ -145,6 +146,7 @@ class TestUtils(unittest.TestCase):
 
         def db(stalled_pct, minutes=60):
             m = sqlite3.connect(":memory:")
+            self.addCleanup(m.close)
             m.execute("CREATE TABLE samples (ts REAL, scope TEXT, key TEXT, value REAL)")
             for i in range(minutes + 1):
                 t = now - 60 * (minutes - i) + 1           # inside the window (the query is ts > now - 3600)
@@ -157,14 +159,14 @@ class TestUtils(unittest.TestCase):
             return [{"app": "shop", "env": "production", "containers": [{
                 "cpu": {"limit_cpus": 0.25}, "healthcheck": {"interpreter": interp, "every_s": 15}}]}]
 
-        self.assertEqual(pctl.throttle_findings(db(4.7), app("python"), now), [], "the idle 0.25-CPU baseline is below 5 %")
-        self.assertEqual(pctl.throttle_findings(db(8, minutes=10), app("python"), now), [], "needs 15 minutes of samples")
-        [f] = pctl.throttle_findings(db(6), app("python"), now)
+        self.assertEqual(samples.throttle_findings(db(4.7), app("python"), now), [], "the idle 0.25-CPU baseline is below 5 %")
+        self.assertEqual(samples.throttle_findings(db(8, minutes=10), app("python"), now), [], "needs 15 minutes of samples")
+        [f] = samples.throttle_findings(db(6), app("python"), now)
         self.assertEqual(f["severity"], "low")
         self.assertIn("stalled 6 % of the last 60 min", f["title"])
         self.assertTrue(any("healthcheck starts python every 15 s" in o for o in f["observations"]), f["observations"])
         self.assertIn("healthcheck that starts no interpreter", f["actions"][0]["command"])
-        [g] = pctl.throttle_findings(db(12), app(None), now)
+        [g] = samples.throttle_findings(db(12), app(None), now)
         self.assertEqual(g["severity"], "medium")
         self.assertFalse(any("healthcheck" in o for o in g["observations"]), "no interpreter, no blame on the healthcheck")
         self.assertIn("limit 0.25 CPU", g["observations"][0])
@@ -174,25 +176,25 @@ class TestUtils(unittest.TestCase):
         for i in range(61):                     # one sample a minute; 600 busy periods a minute, 40 % throttled
             rows += [(1000 + 60 * i, "cpu_periods", 600 * i), (1000 + 60 * i, "cpu_throttled", 240 * i),
                      (1000 + 60 * i, "cpu_throttled_usec", 4_000_000 * i)]          # 4 s stalled per minute
-        w = pctl.throttle_window(rows, 3600, 1000 + 3600)
+        w = samples.throttle_window(rows, 3600, 1000 + 3600)
         self.assertEqual((w["periods"], w["throttled"], w["pct"], w["stalled_pct"]), (36000, 14400, 40.0, 6.7))
         restarted = [r for r in rows if r[0] <= 1000 + 1800] + \
                     [(1000 + 1860, "cpu_periods", 600), (1000 + 1860, "cpu_throttled", 0)]   # counters reset
-        w = pctl.throttle_window(restarted, 3600, 1000 + 1860)
+        w = samples.throttle_window(restarted, 3600, 1000 + 1860)
         self.assertEqual(w["periods"], 600 * 30 + 600)
-        self.assertIsNone(pctl.throttle_window(rows[:2], 3600, 1060), "one sample is not a rate")
+        self.assertIsNone(samples.throttle_window(rows[:2], 3600, 1060), "one sample is not a rate")
 
     def test_robust_forecast_ignores_bursts_and_short_history(self):
         h = 3600.0
         # one hour of samples with a 4 GiB spike (a test VM): never a forecast
         burst = [(i * 120.0, 1.2e9 + (4e9 if 10 < i < 25 else 0)) for i in range(30)]
-        self.assertEqual(pctl.robust_forecast(burst, 10e9)["status"], "collecting")
+        self.assertEqual(samples.robust_forecast(burst, 10e9)["status"], "collecting")
         # 4 days flat with a 6 h spike in the middle: stable, not growing
         flat = [(i * h / 4, 2e9 + (3e9 if 200 < i < 224 else 0)) for i in range(4 * 24 * 4)]
-        self.assertEqual(pctl.robust_forecast(flat, 10e9)["status"], "stable")
+        self.assertEqual(samples.robust_forecast(flat, 10e9)["status"], "stable")
         # steady growth of 1 GB/day over 6 days: growing, high confidence, ~(10-8)/1 = 2 days left
         grow = [(i * h, 2e9 + i * 1e9 / 24) for i in range(6 * 24)]
-        f = pctl.robust_forecast(grow, 10e9)
+        f = samples.robust_forecast(grow, 10e9)
         self.assertEqual((f["status"], f["confidence"]), ("growing", "high"))
         self.assertAlmostEqual(f["days_to_limit"], 2.1, delta=0.2)
 
@@ -201,13 +203,13 @@ class TestUtils(unittest.TestCase):
         # 5 days of a migration filling the disk (40 -> 86 GB), a cleanup back to 38 GB, then 30 h flat
         before = [(i * h, 40e9 + i * 46e9 / 120) for i in range(120)]
         after = [((120 + i) * h, 38e9) for i in range(30)]
-        self.assertEqual(pctl.robust_forecast(before + after, 126e9)["status"], "growing")       # the old reading
-        f = pctl.robust_forecast(before + after, 126e9, reset_drop=0.1)
+        self.assertEqual(samples.robust_forecast(before + after, 126e9)["status"], "growing")       # the old reading
+        f = samples.robust_forecast(before + after, 126e9, reset_drop=0.1)
         self.assertEqual(f["status"], "collecting")                     # too little history since the cleanup
         self.assertTrue(f["since_cleanup"].endswith("Z"))
         self.assertLess(f["hours_covered"], 30)
         flat = after + [((150 + i) * h, 38e9) for i in range(40)]
-        self.assertEqual(pctl.robust_forecast(before + flat, 126e9, reset_drop=0.1)["status"], "stable")
+        self.assertEqual(samples.robust_forecast(before + flat, 126e9, reset_drop=0.1)["status"], "stable")
 
     def test_backup_target_classification_never_leaks_credentials(self):
         t = pctl.backup_target

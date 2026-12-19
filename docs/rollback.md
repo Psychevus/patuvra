@@ -113,6 +113,53 @@ release. If the data itself is damaged, restore a backup: `pctl service backup N
 `pctl service drill NAME` proves the backup restores, and [the restore runbook](runbooks/backup-restore.md)
 covers bringing one back.
 
+## Migration declarations
+
+A release can say what its migration does, in `paas.toml` (0.25):
+
+```toml
+[migration]
+kind = "expand"                    # none | expand | forward | destructive | irreversible | unknown
+note = "adds orders.ref"           # optional, one line
+```
+
+| kind | means | what the platform does |
+|---|---|---|
+| `none` | no schema or data change | a deploy whose release command changes the schema anyway, and a rollback across a change, name the contradiction (`deploy.migration_contradicted`); the change is held like any other |
+| `expand` | the previous release still works on the new schema | checked after the release command: every schema item the older release ran with (a column with its type, default and NOT NULL, a constraint, an index, a view, a function, a grant) must still be there unchanged, and no migration ledger may go back or be rewritten (`deploy.migration_contradicted` otherwise). A rollback by a person across a consistent expansion goes ahead without `--schema-changed-ok` and says what was and was not checked. The watchdog goes back on it only with `recovery = "availability"` |
+| `forward` | this release works on the old schema; its migration may run later | as undeclared |
+| `destructive` | removes or rewrites what the previous release reads | the deploy waits for approval whatever `auto_apply_max_risk` says, and is refused under a canary (a canary exists to retreat). Going back across it needs a person and `--schema-changed-ok`, **even when the fingerprint is unchanged** (rewritten data does not show in a schema) |
+| `irreversible` | cannot be put back without a restore | as destructive; the approval reason and a rollback's refusal say to take, or find, a backup |
+| `unknown`, or no `[migration]` | not known | the rules of the sections above, unchanged |
+
+What a declaration cannot do: prove itself. The platform checks only what it measures: each schema item by a short
+digest (kept for up to 2,000 items per database; a database with more, or a release measured before 0.25, is "not
+known", never "consistent") and the migration ledgers. Data rewritten in place (an `UPDATE`) changes no item, so
+"consistent with expand" never proves an expansion. A declaration never makes an automatic step less careful than an undeclared release, except `expand`
+where the environment chose availability first. Exactly-once and reversibility of arbitrary migrations are not
+promised.
+
+A release command's exit code proves neither way: after exit 0 a declared `none` or `expand` is checked against the
+database; after a failed exit the database is compared again, and a comparison that cannot be made is recorded as
+such (`schema_unknown` in the release's history), never as "unchanged". A deploy cut off after its release command
+started or finished, and undone by recovery, leaves the previous release serving on what the command may have
+changed: recovery compares and says so (`deploy.recovered_on_migration`).
+
+The rule is enumerated over its whole domain by `tools/model/admission_model.py` (every database comparison, who
+decides, acceptance, recovery and up to three releases being left with any declarations, and every deploy admission):
+the watchdog never goes onto a changed database on a declaration alone, a destructive or irreversible release is never
+left without a person, a declaration never loosens an automatic step, and a person is never locked out
+(`release/evidence/apex3/models-0.25.txt`).
+
+## Restores
+
+A point-in-time restore that **replaces** a live database (`pctl service pitr NAME restore --to T --database DB
+--replace --confirm DB`) puts older data under the running code, the reverse of a rollback. Before the copy, the
+recovered database is measured and compared with what each live release bound to it ran on; when they differ (a
+migration made after the recovery point is not in it), the replace is refused unless you checked that the code reads
+the recovered schema and add `--schema-changed-ok`, or first deploy or roll back to a release that ran on it. A
+restore beside the live database (without `--replace`) changes nothing the code reads, and is not checked.
+
 ## How far back
 
 A rollback needs the release's directory and its images. `keep_releases` (default 5) rollback targets keep their

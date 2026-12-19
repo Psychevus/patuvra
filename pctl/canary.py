@@ -185,8 +185,7 @@ def start(p, ctx, spec: dict, active: dict, *, source: str, reason: str, risk: s
     except Exception:
         with contextlib.suppress(FileNotFoundError):
             path(ctx, app, env).unlink()
-        with contextlib.suppress(Exception):
-            p.apply_routes(ctx, p.routes_from_state(ctx))
+        p.restore_routes(ctx, app, env, "canary start failed")     # reported by itself; the start's error stands
         raise
     p.record(ctx, spec, "canary", source=source, reason=reason, weight=st["weight"], steps=st["steps"])
     ctx.event("deploy.canary_started", app=app, env=env, release=rid, weight=st["weight"], steps=st["steps"],
@@ -247,7 +246,7 @@ def judge(p, ctx, app: str, env: str, st: dict) -> str | None:
                     "allow a retreat")
         return f"{app}/{env}: canary {st['release'][:12]} regressed ({ev['reason']}), retreated"
     with contextlib.suppress(Exception):     # container addresses can change: keep the split's upstreams current
-        p.apply_routes(ctx, p.routes_from_state(ctx))
+        p.apply_routes(ctx, p.routes_from_state(ctx))     # a refresh: the split stays as it was when it fails
     elapsed = p.now() - st["step_started"]
     if elapsed < st["step_seconds"]:
         return None
@@ -301,10 +300,13 @@ def schema_vs_previous(p, ctx, app: str, env: str, st: dict) -> dict:
     that cannot be made is "unknown", never "same"."""
     import datastate
     try:
-        prev = p.stored_spec(ctx, app, env, st["previous"]) or {}
+        prev = p.stored_spec(ctx, app, env, st["previous"])
+        if prev is None:           # missing or refused is not "it used no database" (R11-61, C9)
+            return {"state": "unknown", "changes": [f"the previous release {str(st['previous'])[:12]}'s stored "
+                                                    "specification is missing or refused: what it ran on is not known"]}
         if not prev.get("meta", {}).get("bindings"):
             return {"state": "none", "changes": []}
-        return datastate.compare(datastate.recorded(ctx.history(app, env), st["previous"]), _measure(p, ctx, prev))
+        return datastate.compare(datastate.recorded_for(p, ctx, app, env, st["previous"]), _measure(p, ctx, prev))
     except Exception as e:  # noqa: BLE001 - not measurable is unknown
         return {"state": "unknown", "changes": [f"the database could not be compared ({type(e).__name__})"]}
 
@@ -332,8 +334,10 @@ def abort(p, ctx, app, env, why: str, *, by: str, ev: dict | None = None, mark_f
     does not allow holds the canary as it is (RollbackHeld for a person, a held canary for the watchdog). Then the
     decision is made durable (the failed marker), then the routes change, then the containers go.
 
-    `superseded`: a newer release replaces the canary (reconcile). That is a step forward, not a rollback, so it is
-    not held; the comparison is still made first and reported."""
+    `superseded`: a newer release replaces the canary (reconcile, pctl.supersede_canary). Until 0.24 that skipped the
+    rule ("a step forward, not a rollback"), but the step back to the previous release happens first and the newer
+    release may never come (it waits for approval, its build or its health check fails): it obeys the same rule now
+    (R11-61)."""
     st = load(p, ctx, app, env)
     if not st:
         raise CanaryError(f"{app}/{env}: no canary is running")
@@ -342,14 +346,15 @@ def abort(p, ctx, app, env, why: str, *, by: str, ev: dict | None = None, mark_f
     cmp = schema_vs_previous(p, ctx, app, env, st)
     envc = (p.stored_spec(ctx, app, env, st["previous"]) or {}).get("env_config") or {}
     decision = datastate.retreat_decision(cmp, automatic=automatic, accepted=schema_changed_ok,
-                                          recovery=envc.get("recovery", "integrity"))
-    if not decision["go"] and not superseded:
+                                          recovery=envc.get("recovery", "integrity"),
+                                          kind=datastate.declared(p.stored_spec(ctx, app, env, st["release"])))
+    if not decision["go"]:              # superseded too (R11-61): a newer release is no reason to skip the rule
         held = hold(p, ctx, app, env, st, why, cmp, by=by)
         hint = (f"the canary keeps serving its {st['weight']}%. Decide: pctl canary promote {app} {env} (forward), "
                 f"pctl canary abort {app} {env} --schema-changed-ok (back, if the older code reads this schema), or "
                 f"deploy a fix (docs/canary.md)")
-        raise p.RollbackHeld(f"{app}/{env}: canary {st['release'][:12]} not retreated: {decision['why']} "
-                             f"({'; '.join(held['changes'][:3])})", cmp, hint=hint)
+        raise p.RollbackHeld(f"{app}/{env}: canary {st['release'][:12]} not retreated: {decision['why']}" +
+                             (f" ({'; '.join(held['changes'][:3])})" if held["changes"] else ""), cmp, hint=hint)
     if mark_failed:                         # the decision first: a crash below retreats again, never deploys it again
         p.write_atomic(ctx.env_dir(app, env) / "failed" / st["release"], p.iso())
     with contextlib.suppress(FileNotFoundError):

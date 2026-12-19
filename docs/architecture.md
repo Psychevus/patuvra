@@ -273,3 +273,33 @@ the host: a host cannot report its own outage.
 `/etc/paas`, replaces only the control plane while apps keep serving, and goes back by itself (code and
 configuration) when the front door or any app that served before does not serve again ([upgrade.md](upgrade.md)).
 Every release passes the VM release gate first ([release-gate.md](release-gate.md)).
+
+## Module layout and its checks (A-MODULES, 0.25)
+
+The control plane is a modular monolith: 76 modules under `pctl/` (2.8 MB of source), with `pctl.py` as the root
+that the other modules receive as `p` instead of importing it. Assessed for 0.25 (§13 of the review after 0.24.0):
+
+| What | Found | Where it stands |
+|---|---|---|
+| Size of the root | pctl.py 7,735 lines and 311 functions at 0.24; the largest: `deploy` 285 lines, `doctor_findings` 189, `render_caddy` 152, `check_policy` 138, `watchdog` 107, `audit` 104 | the samples and the doctor's "what waits for a person" moved out (below); 7,404 lines; a ceiling in tests/unit/test_architecture.py keeps it from growing |
+| Dependency direction | no module imports pctl, console or cli when it loads; pctl.py imports 39 local modules lazily, inside functions | checked (test_architecture.py), with load-time import cycles |
+| Dynamic imports | `importlib`/`__import__` in 8 modules (12 calls), each for an optional or late-loaded module | reviewed by reading only; not checked yet |
+| Implicit global state | `global` in cli.py, netintel.py, users.py | not changed in 0.25 |
+| Duplicated policy | the retreat rule existed in deploy, rollback and canary until datastate.retreat_decision (0.24) and the admission rule (R11-67, 0.25) | one function each now |
+
+**First extraction: the host's samples** (`pctl/samples.py`). Root's minutely collection, where the samples are
+kept (R11-23), the legacy import, and what is read from them (forecasts, CPU throttling) left pctl.py as one
+responsibility: 306 lines. The steps: the behaviour was already pinned (test_metrics_home.py, test_resource_hygiene.py,
+the forecast and throttle tests in test_pctl.py); the interface is explicit (`collect(p, ctx)`, `root_db(p, ctx)`,
+`import_legacy(p, ctx, path)`, `db_path(ctx)`, `open_ro(ctx)`, the pure forecasts); every caller and test now uses
+it, and pctl.py keeps no alias. It imports only the standard library and safefs, runs only as root where it did
+before (the broker reads through `open_ro`, as before), and starting pctl costs the same (import of pctl, median of
+five: 55.3 to 52.0 ms of CPU, 21.4 to 21.4 MB resident, one sandbox).
+
+**Second: what waits for a person** (`pctl/attention.py`). The doctor's finding on containers kept as evidence moved
+out of pctl.py with the findings §18 of the review asked for (held canaries, release commands cut off, migrations
+that contradicted their declaration or were undone by recovery): `findings(p, ctx)` runs each and logs one that
+fails. pctl.py 7,404 lines; the broker's reach unchanged (350 functions, 4,907 lines).
+
+Next candidates, by the same steps: the backup ledger and status (about 600 lines), the rest of the doctor's
+findings, and the deploy engine's phases.

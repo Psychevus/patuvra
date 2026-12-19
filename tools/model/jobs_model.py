@@ -23,7 +23,9 @@ Events:
                  after the container exited 0), inspect_down (the command ran and exited 3, then Docker stops
                  answering: inspect and rm fail), retired (teardown or GC stops and removes the container while
                  the command runs: Compose exits 1), retired_after (the command exited 3, then teardown removed
-                 the container before the runner looked at it)
+                 the container before the runner looked at it), retired_nonote / retired_after_nonote (the same,
+                 with the retirement note's write failing: ENOSPC; independent review of 0.24.0), noimage (the
+                 job's image is not on the host: Compose fails before any container exists)
   finish         every running container exits 0
   settle         jobs.settle_runs with Docker answering
   settle_down    jobs.settle_runs while Docker does not answer
@@ -53,10 +55,11 @@ import pctl  # noqa: E402
 import jobs  # noqa: E402
 
 APP, ENV, JOB, RID = "shop", "production", "charge", "d" * 64
+MODEL_VERSION = 2                      # 2: noimage, retired*_nonote, deterministic state keys (0.25)
 SLOT = 29_000_000                      # a minute, any
 FINAL = getattr(jobs, "FINAL", ("ok", "failed", "timeout", "interrupted"))     # older trees: no run identity
-OUTCOMES = ("ok", "fail", "nomake", "created", "kill_before", "kill_running", "kill_after", "inspect_down", "retired",
-            "retired_after")
+OUTCOMES = ("ok", "fail", "nomake", "noimage", "created", "kill_before", "kill_running", "kill_after", "inspect_down",
+            "retired", "retired_after", "retired_nonote", "retired_after_nonote")
 NEVER = "0001-01-01T00:00:00Z"
 
 
@@ -111,28 +114,52 @@ class World:
     # ---- Docker
     def docker(self, outcome=None):
         def run(cmd, check=False, timeout=None, **kw):
+            if cmd[:3] == ["docker", "image", "inspect"]:
+                ok = outcome != "noimage" and not self.down
+                return subprocess.CompletedProcess(cmd, 0 if ok else 1, "[]" if ok else "",
+                                                   "" if ok else f"Error: No such image: {cmd[-1]}")
             if cmd[:2] == ["docker", "compose"]:
                 name = cmd[cmd.index("--name") + 1]
                 rid = name.rsplit("-", 1)[1]
                 self.truth[rid] = {"began": False, "exit": None}
                 if outcome == "kill_before":
                     raise Cut()
-                if outcome in ("nomake",):
+                if outcome in ("nomake", "noimage"):
                     return subprocess.CompletedProcess(cmd, 1, "", "pull access denied")
                 if outcome == "created":
                     self.containers[name] = {"Status": "created", "Running": False, "ExitCode": 0,
                                              "OOMKilled": False, "StartedAt": NEVER}
                     return subprocess.CompletedProcess(cmd, 1, "", "cannot start: no such network")
                 self.truth[rid]["began"] = True
-                if outcome in ("retired", "retired_after"):
-                    # teardown/GC (pctl.teardown, pctl.gc): note_retiring, docker stop, docker rm -f
-                    running = outcome == "retired"
-                    if not running:
-                        self.truth[rid]["exit"] = 3
+                if outcome.startswith("retired"):
+                    # teardown/GC (pctl.teardown, pctl.gc): note_retiring, docker stop, docker rm -f. "_nonote": the
+                    # note's write fails (ENOSPC) while the runner can still append its record (independent review
+                    # of 0.24.0). A remover whose note_retiring says the container may not go (False) keeps it,
+                    # stopped; older trees return None and the remover removed it whatever happened
+                    running = outcome in ("retired", "retired_nonote")
+                    self.truth[rid]["exit"] = 137 if running else 3
+                    may_go = True
                     if hasattr(jobs, "note_retiring"):
-                        jobs.note_retiring(pctl, self.ctx, APP, ENV, {"Config": {"Labels": {
-                            "paas.job": JOB, "paas.job.run": rid}}, "State": {"Running": running}})
-                    return subprocess.CompletedProcess(cmd, 1 if running else 3, "", "")
+                        c = {"Config": {"Labels": {"paas.job": JOB, "paas.job.run": rid}}, "State": {"Running": running}}
+                        if outcome.endswith("_nonote"):
+                            real = pctl.write_atomic
+
+                            def write(f, *a, **kw):
+                                if Path(f).name.startswith(".retiring-"):
+                                    raise OSError(28, "No space left on device")
+                                return real(f, *a, **kw)
+                            pctl.write_atomic = write
+                            try:
+                                may_go = jobs.note_retiring(pctl, self.ctx, APP, ENV, c) is not False
+                            finally:
+                                pctl.write_atomic = real
+                        else:
+                            jobs.note_retiring(pctl, self.ctx, APP, ENV, c)
+                    if not may_go:
+                        self.containers[name] = {"Status": "exited", "Running": False,
+                                                 "ExitCode": self.truth[rid]["exit"], "OOMKilled": False,
+                                                 "StartedAt": "2026-12-18T10:00:00Z"}
+                    return subprocess.CompletedProcess(cmd, 137 if running else 3, "", "")
                 if outcome == "kill_running":
                     self.containers[name] = {"Status": "running", "Running": True, "ExitCode": 0,
                                              "OOMKilled": False, "StartedAt": "2026-12-18T10:00:00Z"}
@@ -187,12 +214,22 @@ class World:
         return jobs.history(pctl, self.ctx, APP, ENV, JOB, 500)
 
     def key(self) -> str:
+        """The state with run ids replaced by their order of first appearance in the run records (written in event
+        order), and only then sorted. 0.24 sorted the containers and the truth table by their random ids before
+        renaming them, so two runs of the same event sequence could name the same state differently, and the number
+        of states explored varied from run to run (independent review: 250 to 285 at depth 8)."""
         ids: dict[str, str] = {}
+        for r in self.records():
+            if r.get("run"):
+                ids.setdefault(r["run"], f"R{len(ids)}")
 
         def norm(s: str) -> str:
             return re.sub(r"\b[0-9a-f]{8}\b", lambda m: ids.setdefault(m.group(0), f"R{len(ids)}"), s)
         recs = [{k: r.get(k) for k in ("result", "run", "retry_safe", "slot")} for r in self.records()]
-        return norm(json.dumps([recs, sorted(self.containers.items()), sorted(self.truth.items())], sort_keys=True))
+        conts = sorted((norm(k), v) for k, v in self.containers.items())
+        truth = sorted((norm(k), v) for k, v in self.truth.items())
+        notes = sorted(norm(f.name) for f in self.ctx.state.rglob(".retiring-*"))
+        return json.dumps([json.loads(norm(json.dumps(recs))), conts, truth, notes], sort_keys=True)
 
 
 def check(w: World, ev: str) -> str | None:
@@ -268,7 +305,9 @@ def main() -> int:
                     frontier.append((w.snapshot(), tr))
     finally:
         shutil.rmtree(w.tmp, ignore_errors=True)
-    res = {"tree": ARGS.tree, "depth": ARGS.depth, "states": len(seen), "transitions": explored,
+    res = {"model": MODEL_VERSION, "tree": ARGS.tree, "depth": ARGS.depth, "events": events,
+           "canonical": "run ids renamed by first appearance in the run records, then sorted",
+           "states": len(seen), "transitions": explored,
            "violations": violations}
     if ARGS.json:
         print(json.dumps(res, indent=2))

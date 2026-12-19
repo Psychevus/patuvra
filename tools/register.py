@@ -15,7 +15,11 @@ Rules (`check`):
 * "depends" names items of this register only, and the dependencies have no cycle (the plan is their order);
 * no item disappears: every id in the register of REF (a git ref, default HEAD) is still here. An item that no
   longer applies is marked "excluded" with its reason, never removed;
-* docs/register.md is the rendering of this register (run render after editing).
+* docs/register.md is the rendering of this register (run render after editing), and the generated blocks of
+  docs/assessment.md (the counts) and docs/benchmarks.md (the gate's timings) are up to date: no document states
+  them by hand;
+* a verified item depends only on verified items (a contradiction otherwise);
+* an unverified item's acceptance criterion that changed since REF says why (`acceptance_changed`).
 """
 from __future__ import annotations
 
@@ -57,6 +61,32 @@ def previous(ref: str, root: Path = ROOT) -> dict | None:
     return load(p.stdout) if p.returncode == 0 else None
 
 
+def previous_tree(path: str) -> dict | None:
+    """The register of a previous release's tree: a directory, or a .tgz/.tar.gz as `git archive` makes it (what the
+    release gate is given as --previous). None when that tree has no register (before 0.21); a path that is not
+    there raises NoPrevious. The gate compares with this, never with HEAD: in the gate's exported tree HEAD is not
+    there, and in a checkout HEAD's register is the very one being checked (independent review of 0.24.0, R11-65)."""
+    import tarfile
+    p = Path(path)
+    if p.is_dir():
+        f = p / "release" / "register.json"
+        return load(f.read_text()) if f.is_file() else None
+    if p.is_file():
+        try:
+            with tarfile.open(p, "r:*") as t:
+                for name in ("release/register.json", "./release/register.json"):
+                    try:
+                        m = t.getmember(name)
+                    except KeyError:
+                        continue
+                    data = t.extractfile(m)
+                    return load(data.read().decode()) if data else None
+        except (tarfile.TarError, OSError) as e:
+            raise NoPrevious(f"{path} cannot be read as a tree or an archive: {e}") from e
+        return None
+    raise NoPrevious(f"{path} is not there")
+
+
 def problems(reg: dict, prev: dict | None = None, root: Path = ROOT) -> list[str]:
     out: list[str] = []
     statuses = reg.get("statuses") or {}
@@ -94,10 +124,14 @@ def problems(reg: dict, prev: dict | None = None, root: Path = ROOT) -> list[str
         if not isinstance(deps, list):
             out.append(f"{iid}: depends must be a list of ids")
     ids = {it.get("id") for it in reg.get("items") or []}
+    status_of = {it.get("id"): it.get("status") for it in reg.get("items") or []}
     for it in reg.get("items") or []:
         for d in it.get("depends") or []:
             if d not in ids:
                 out.append(f"{it.get('id')}: depends on {d}, which is not in the register")
+            elif it.get("status") == "verified" and status_of.get(d) != "verified":
+                out.append(f"{it.get('id')}: verified, but it depends on {d}, which is {status_of.get(d)}: "
+                           "a contradiction (verify the dependency, or depend on what actually verified it)")
             if d == it.get("id"):
                 out.append(f"{d}: depends on itself")
     try:
@@ -108,6 +142,21 @@ def problems(reg: dict, prev: dict | None = None, root: Path = ROOT) -> list[str
         gone = [i.get("id") for i in prev.get("items") or [] if i.get("id") not in seen]
         for g in gone:
             out.append(f"{g}: was in the previous register and is gone (mark it excluded with a reason instead)")
+        now = {it.get("id"): it for it in reg.get("items") or []}
+        for old in prev.get("items") or []:
+            cur = now.get(old.get("id"))
+            if cur is None or old.get("status") != "verified" or cur.get("status") in ("verified", "excluded"):
+                continue
+            if not cur.get("reopened"):
+                out.append(f"{old.get('id')}: was verified in the previous register and is {cur.get('status')} now: "
+                           "say why in `reopened` (a regression is recorded, never quietly downgraded)")
+        for old in prev.get("items") or []:
+            cur = now.get(old.get("id"))
+            if (cur is not None and old.get("acceptance") and cur.get("acceptance") != old.get("acceptance")
+                    and cur.get("status") != "verified" and not cur.get("acceptance_changed")):
+                out.append(f"{old.get('id')}: its acceptance criterion changed since the previous register: say why in "
+                           "`acceptance_changed` (a criterion is never quietly moved)")
+    out += generated_problems(reg, root)
     return out
 
 
@@ -126,6 +175,90 @@ def waves(reg: dict) -> list[list[dict]]:
             del left[i]
         for d in left.values():
             d.difference_update(ready)
+    return out
+
+
+GENERATED = {"docs/assessment.md": "register-counts", "docs/benchmarks.md": "gate-measurements"}
+
+
+def _version_key(name: str) -> tuple:
+    return tuple(int(x) for x in re.findall(r"\d+", name))
+
+
+def latest_evidence(root: Path = ROOT, before: str | None = None) -> tuple[str, dict] | None:
+    """The newest sealed release evidence in this tree (release/evidence/X.Y.Z.json) older than `before` (the
+    register's product version): the release's own evidence is committed after its gate sealed the tree, and a
+    document that changed with it would no longer be the tree the gate sealed."""
+    files = sorted((f for f in (root / "release" / "evidence").glob("*.json") if re.fullmatch(r"\d+\.\d+\.\d+\.json", f.name)
+                    and (before is None or _version_key(f.name) < _version_key(before))),
+                   key=lambda f: _version_key(f.name))
+    if not files:
+        return None
+    return files[-1].stem, json.loads(files[-1].read_text())
+
+
+def block(reg: dict, name: str, root: Path = ROOT) -> str:
+    """The text of a generated block: what other documents must not state by hand (§11: one source of truth)."""
+    items = reg["items"]
+    if name == "register-counts":
+        by: dict[str, list[str]] = {}
+        for it in items:
+            by.setdefault(it["status"], []).append(it["id"])
+        lines = [f"Generated from `release/register.json` (product version {reg.get('product_version')}, updated "
+                 f"{reg.get('updated')}) by `tools/register.py render`: {len(items)} items.", "",
+                 "| Register status | Items | Which |", "|---|---|---|"]
+        for st in reg["statuses"]:
+            ids = by.get(st, [])
+            lines.append(f"| `{st}` | {len(ids)} | {', '.join(ids) or '-'} |")
+        blocking: dict[str, list[str]] = {}
+        for it in items:
+            if it.get("blocking") and it["status"] not in ("verified", "excluded"):
+                blocking.setdefault(str(it["blocking"]), []).append(it["id"])
+        lines.append("| release-blocking (not verified) | " + str(sum(len(v) for v in blocking.values())) + " | "
+                     + ("; ".join(f"{k}: {', '.join(v)}" for k, v in sorted(blocking.items())) or "-") + " |")
+        return "\n".join(lines)
+    if name == "gate-measurements":
+        ev = latest_evidence(root, before=str(reg.get("product_version") or "") or None)
+        if not ev:
+            return "No sealed release evidence in this tree."
+        ver, data = ev
+        rows = [m for m in data.get("measurements") or [] if "median_s" in m]
+        lines = [f"Generated from `release/evidence/{ver}.json` (the newest sealed VM release gate before "
+                 f"{reg.get('product_version')}) by "
+                 "`tools/register.py render`.", "", "| Measured | Where | Runs | Median | Slowest |", "|---|---|---|---|---|"]
+        for m in rows:
+            lines.append(f"| {m.get('what')} | {m.get('where')} | {m.get('completed')} of {m.get('of')} | "
+                         f"{m.get('median_s')} s | {m.get('slowest_s')} s |")
+        if not rows:
+            lines.append("| nothing timed in this gate | - | - | - | - |")
+        return "\n".join(lines)
+    raise KeyError(name)
+
+
+def _markers(name: str) -> tuple[str, str]:
+    return f"<!-- generated:{name} -->", f"<!-- /generated:{name} -->"
+
+
+def fill(text: str, name: str, body: str) -> str | None:
+    start, end = _markers(name)
+    i, j = text.find(start), text.find(end)
+    if i < 0 or j < i:
+        return None
+    return text[:i + len(start)] + "\n" + body + "\n" + text[j:]
+
+
+def generated_problems(reg: dict, root: Path = ROOT) -> list[str]:
+    out = []
+    for rel, name in GENERATED.items():
+        f = root / rel
+        if not f.is_file():
+            continue
+        text = f.read_text()
+        filled = fill(text, name, block(reg, name, root))
+        if filled is None:
+            out.append(f"{rel}: has no generated block {name} (its figures must come from the register or the evidence)")
+        elif filled != text:
+            out.append(f"{rel}: the generated block {name} is out of date: run tools/register.py render")
     return out
 
 
@@ -168,6 +301,8 @@ def main(argv: list[str] | None = None) -> int:
     sub = ap.add_subparsers(dest="cmd", required=True)
     c = sub.add_parser("check")
     c.add_argument("--previous", default="HEAD", help="git ref whose register must still be covered (default HEAD)")
+    c.add_argument("--previous-tree", help="a previous release's tree (directory or .tgz) to compare with instead of a "
+                                           "git ref: what the release gate uses")
     sub.add_parser("render")
     sub.add_parser("summary")
     sub.add_parser("plan")
@@ -176,6 +311,12 @@ def main(argv: list[str] | None = None) -> int:
     if a.cmd == "render":
         RENDERED.write_text(render(reg))
         print(f"wrote {RENDERED.relative_to(ROOT)}")
+        for rel, name in GENERATED.items():
+            f = ROOT / rel
+            filled = fill(f.read_text(), name, block(reg, name)) if f.is_file() else None
+            if filled is not None:
+                f.write_text(filled)
+                print(f"wrote {rel} ({name})")
         return 0
     if a.cmd == "plan":
         for n, wave in enumerate(waves(reg), 1):
@@ -190,7 +331,9 @@ def main(argv: list[str] | None = None) -> int:
                 print(f"{it['blocking']:>7}  {it['id']:<18} {it['status']:<21} {it['title']}")
         return 0
     try:
-        prev = previous(a.previous)
+        prev = previous_tree(a.previous_tree) if a.previous_tree else previous(a.previous)
+        if a.previous_tree and prev is None:
+            print(f"register: {a.previous_tree} has no register (a release before 0.21): nothing to compare with")
     except NoPrevious as e:
         print(f"register: {e}", file=sys.stderr)
         return 2

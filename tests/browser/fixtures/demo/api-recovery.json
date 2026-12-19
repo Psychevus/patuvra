@@ -68,7 +68,7 @@
     "name": "Application data",
     "ok": true,
     "proven": false,
-    "what": "3 volume(s) labelled for backup; managed databases use their provider's restore"
+    "what": "3 volumes labelled for backup; managed databases use their provider's restore"
    },
    {
     "from": "platform bundle + recovery kit + off-server backups",

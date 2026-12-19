@@ -1,0 +1,4 @@
+tools/model/fencing_model.py --depth 8   (this tree, with the R11-57 fix; run 2026-12-18)
+83306 states, 164346 transitions, depth 8
+no violation of F1
+exit=0

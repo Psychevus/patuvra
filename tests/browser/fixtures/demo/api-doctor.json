@@ -110,7 +110,7 @@
     ],
     "severity": "low",
     "subject": "platform",
-    "title": "Reboot pending for 0 day(s)"
+    "title": "A reboot is pending since today"
    },
    {
     "actions": [

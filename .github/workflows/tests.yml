@@ -22,8 +22,9 @@ jobs:
         run: sudo apt-get update -qq && sudo apt-get install -y -qq age openssh-client >/dev/null
       - name: python3 -m unittest discover -s tests/unit
         # as root, like pctl itself: some tests set up what an installed host has (a sandbox under /run, a signing
-        # key); signing tests need a clean git configuration
-        run: sudo env GIT_CONFIG_GLOBAL=/dev/null python3 -m unittest discover -s tests/unit
+        # key); signing tests need a clean git configuration. tools/unittest_clean.py also fails on any
+        # ResourceWarning (the warnings policy, docs/error-handling.md)
+        run: sudo env GIT_CONFIG_GLOBAL=/dev/null python3 tools/unittest_clean.py
 
   hygiene:
     name: publication hygiene

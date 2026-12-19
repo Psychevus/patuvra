@@ -534,7 +534,7 @@ def proofs_and_tripwires(f: dict, g: dict, ledger: list[dict], now: float) -> tu
     if d.get("days_to_full") is not None and d["days_to_full"] < 60:
         trips.append(tripwire("disk-fill", f"in about {d['days_to_full']:.0f} days", "high" if d["days_to_full"] < 14 else "medium",
                               "The disk fills at the current rate", f"{d.get('used_pct', 0):.0f}% used, growing "
-                              f"{d.get('growth_per_day', 0) / 1e9:.2f} GB/day", "pctl gc, or remove old releases and images",
+                              f"{d.get('growth_per_day', 0) / 1e9:.2f} GB/day", "pctl image-gc, or remove old releases",
                               lab(impact(g, {"host:disk"} | base) - gone)))
 
     # 6. getting in
@@ -841,10 +841,10 @@ def collect(p, ctx) -> dict:
     with contextlib.suppress(Exception):
         du = shutil.disk_usage("/")
         f["disk"] = {"used_pct": 100 * du.used / du.total}
-        db = p.metrics_ro(ctx)              # root's own directory, the broker reads it (R11-23)
-        rows = db.execute("SELECT ts, value FROM samples WHERE scope='host' AND key='disk_used' AND ts > ? ORDER BY ts",
-                          (now - 7 * DAY,)).fetchall()
-        db.close()
+        import samples
+        with contextlib.closing(samples.open_ro(ctx)) as db:     # root's own directory, the broker reads it (R11-23)
+            rows = db.execute("SELECT ts, value FROM samples WHERE scope='host' AND key='disk_used' AND ts > ? "
+                              "ORDER BY ts", (now - 7 * DAY,)).fetchall()
         if len(rows) >= 10 and rows[-1][0] - rows[0][0] > DAY:
             n_, sx, sy = len(rows), sum(r[0] for r in rows), sum(r[1] for r in rows)
             sxx, sxy = sum(r[0] * r[0] for r in rows), sum(r[0] * r[1] for r in rows)

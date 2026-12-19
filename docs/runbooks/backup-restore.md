@@ -48,6 +48,22 @@ Restore is safe to run while the app is up for additive data; stop the app first
 host" until an off-server target is configured. Append-only on the same host is not ransomware
 protection: root can delete the repository directly.
 
+### Protection levels (`protection` in `pctl backup status`, Bridge's Recovery page)
+
+Each level is met only on root's record of something that happened, never on a setting that asks for it
+(pctl/backuplevels.py):
+
+| Level | Met when |
+|---|---|
+| 1 Local backup | a backup run succeeded in the last 36 hours |
+| 2 Remote backup | and it wrote off this server, or a fresh copy of the whole repository was delivered elsewhere |
+| 3 Remote, retention verified | and root, with the backups' own key, tried to delete this month's probe object in that bucket and was refused (`sudo pctl backup verify-lock`); a lock rule that was only configured does not count, nor does a token on this host that can change the lock rules |
+| 4 Independently protected, immutable | and nothing on this host can lift the lock: Bridge's token was checked, and the backups' own key shown unable to change the rules. The second check is not built (it needs an account where a refused change is safe to try): level 4 reads "not verified", never met by assumption |
+
+Beside the levels: whether a restore test or a clean-machine drill succeeded in the last 35 days. The R2 checks run
+against a real bucket only on a server that has one; this project's own release gate has none, so levels 3 and 4
+are verified there only by unit tests on recorded answers (external validation pending).
+
 ## The keys a restore needs (never in a backup): recovery kit
 The restic password and the host age identity are excluded from every backup by design. Without an
 offline copy, a lost host means unreadable backups. Create the kit as the owner and copy it off:

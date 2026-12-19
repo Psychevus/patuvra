@@ -806,6 +806,13 @@ def advance(pctl, ctx, app: str, cfg: dict, rec: dict) -> dict:
                                   reason=f"autodeploy {cfg['branch']} {commit[:12]}")
         except Exception as ex:  # noqa: BLE001 - health or policy failure: the previous release keeps serving
             return _fail(pctl, ctx, app, cfg, rec, env, str(ex))
+        if res == "canary-held":
+            why = (f"{env} waits: the canary it would replace is held for a person (pctl canary status {app}); "
+                   "promote it or abort it, then this release deploys on the next run")
+            envs[env] = {"state": "held", "release": spec["release"], "detail": why}
+            rec = save_record(pctl, ctx, app, {**rec, "state": "held", "detail": why})
+            report(pctl, ctx, cfg, rec)
+            return rec
         if res == "awaiting-approval":
             pend = pctl.read_json(ctx.env_dir(app, env) / "pending.json", {}) or {}
             why = "; ".join((pend.get("risk") or {}).get("reasons", [])) or "risk above the automatic limit"
@@ -1047,8 +1054,8 @@ def check_previews(pctl, ctx, app: str, cfg: dict, *, dry_run: bool = False, ret
 
 
 # ---------------------------------------------------------------------------------- GitHub deployments
-STATE_MAP = {"queued": "queued", "deploying": "in_progress", "awaiting-approval": "pending", "live": "success",
-             "failed": "failure"}
+STATE_MAP = {"queued": "queued", "deploying": "in_progress", "awaiting-approval": "pending", "held": "pending",
+             "live": "success", "failed": "failure"}
 
 
 def report(pctl, ctx, cfg: dict, rec: dict, http=None) -> None:

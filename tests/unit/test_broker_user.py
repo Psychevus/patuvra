@@ -359,8 +359,8 @@ class RootsRecords(unittest.TestCase):
             self.assertEqual(cp.wg_item(SimpleNamespace(IFACE="paas-wg"), self.d)["class"], "harvest-risk")
 
     def test_metrics_collect_writes_the_record(self):
-        src = (ROOT / "pctl" / "pctl.py").read_text()
-        self.assertIn("_cp.record_host(ctx.state, write_atomic, now(), _wg.IFACE)", src)
+        src = (ROOT / "pctl" / "samples.py").read_text()          # root's collection, moved out of pctl.py (A-MODULES)
+        self.assertIn("_cp.record_host(ctx.state, p.write_atomic, p.now(), _wg.IFACE)", src)
 
 
 class Offsite(unittest.TestCase):
@@ -462,9 +462,10 @@ class TheDoctor(unittest.TestCase):
             self.assertEqual(ba.findings(self.ctx, 1060.0), [])
 
     def test_metrics_records_it_as_root_and_the_doctor_reads_it(self):
+        src = (ROOT / "pctl" / "samples.py").read_text()
+        collect = src[src.index("        _cp.record_host(ctx.state, p.write_atomic"):]
+        self.assertIn("_ba.record(ctx, p.write_atomic, p.now())", collect[:600])
         src = (ROOT / "pctl" / "pctl.py").read_text()
-        collect = src[src.index("        _cp.record_host(ctx.state, write_atomic"):]
-        self.assertIn("_ba.record(ctx, write_atomic, now())", collect[:600])
         doc = src[src.index("def doctor_findings"):src.index("def signals_store")]
         self.assertIn("_ba.findings(ctx, now())", doc)
 

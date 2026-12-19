@@ -50,9 +50,16 @@ The children of a kept multi-platform index stay with it.
 5. It removes from Docker's store each image that no container uses, has no tag, is known only by names in this
    registry, and no kept reference names.
 
-Only the registry `pctl setup` started is collected: the container `paas-registry` (or `registry_container` in
-platform.toml) with the label `paas.platform=true` and this release's pinned image. A registry the owner runs
-under that name with another image is left alone.
+Only the registry `pctl setup` started is collected: the container `registry_container` names in platform.toml,
+else `paas-registry` or, on a server the proof-of-concept path installed, `poc-registry` (the first of the two that
+exists with the label `paas.platform=true`), running this release's pinned image. A registry the owner runs under
+that name with another image is left alone. Before 0.25 only the setting or `paas-registry` was looked at: a
+`poc-registry` was neither settled nor collected (R11-56).
+
+At every upgrade (`pctl image-gc --settle`) and before every collection, a registry started with older settings is
+created again on its volume so that it refuses deletes (R11-27). One that cannot be (another name, a bind mount, the
+platform's label missing) is left as it is, and `pctl doctor` says so: "The image registry still runs with its old
+settings" (medium).
 
 The result is in `pctl events` (`images.collected`, `images.collect_failed`). When the last collection failed,
 `pctl doctor` shows "Old images are not being removed" (medium). Bridge's doctor (the broker) cannot read root's
@@ -64,7 +71,7 @@ record; root writes the last collection's time, outcome and error to `/var/lib/p
 |---|---|---|
 | `image_gc` | `true` | `false`: the timer does nothing (`pctl automation pause image-gc --reason TEXT` also stops it) |
 | `image_gc_grace_days` | `7` | never an image first seen less than this many days ago |
-| `registry_container` | `paas-registry` | the loopback registry's container name (the PoC's is `poc-registry`) |
+| `registry_container` | found on the server | the loopback registry's container name; unset: `paas-registry`, or `poc-registry` where poc/seed.sh started it |
 | `keep_releases` | `5` | how many rollback targets keep their release directory, and so their images |
 
 ## Rolling back further than what is kept

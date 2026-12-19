@@ -23,6 +23,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 import pctl  # noqa: E402
+import samples  # noqa: E402
 import jobs  # noqa: E402
 import services  # noqa: E402
 
@@ -179,9 +180,9 @@ class Bounds(unittest.TestCase):
         self.assertEqual(self.bound(str(pctl.EDGE_ACCESS_LOG)), 16 * MiB)
 
     def test_metrics_retention(self):
-        self.assertIn("ts - 35 * 86400", inspect.getsource(pctl.metrics_collect))
+        self.assertIn("ts - 35 * 86400", inspect.getsource(samples.collect))
         (g, days, _), = soak.RETAINED
-        self.assertEqual((g.rsplit("/", 1)[1], days), (pctl.METRICS_DB, 35))
+        self.assertEqual((g.rsplit("/", 1)[1], days), (samples.DB, 35))
 
 
 class Traffic(unittest.TestCase):

@@ -3,7 +3,11 @@
 //
 //   node tests/browser/mock_console.js --fixtures DIR [--out /tmp/bridge-shots] [--pages "#/,#/apps,#/apps/a/b>[>c,#/>a>click:.ask-chip"]
 //        [--sizes 1440x900,390x844] [--dark] [--scale 1] [--theme light|dark] [--gate connect|login|invite] [--font FAMILY] [--dump SELECTOR]
-//        [--now 2026-12-10T00:14:59Z]
+//        [--now 2026-12-10T00:14:59Z] [--seen 2026-12-10T00:05:00Z] [--axe /path/to/axe.min.js [--axe-tags wcag2a,wcag2aa,...]]
+//
+// --seen sets the end of "your last visit" (the overview's activity marks what came after it).
+//
+// --axe runs axe-core (WCAG 2.1 A and AA rules) on every screen and reports each violation with the rest.
 //
 // --now fixes the page's clock, so "2 min ago" reads the same on every run; without it the file `now` in the
 // fixtures folder is used when there is one (tests/browser/demo_fixtures.py writes it).
@@ -144,6 +148,8 @@ const PROBE = () => {
           .replace('<meta name="application-name" content="Console">', '<meta name="application-name" content="Patuvra Bridge">');
       return route.fulfill({ status: 200, contentType: TYPES[path.extname(f)] || "text/plain", body });
     };
+    if (opt("seen")) await ctx.addInitScript((t) => { try { localStorage.setItem("paas.seen", String(Date.parse(t))); } catch { /* none */ } }, opt("seen"));
+    if (opt("axe")) await ctx.addInitScript({ path: opt("axe") });
     await ctx.route("http://bridge.test/**", serve);
     await ctx.route("http://127.0.0.1/**", serve);
     const page = await ctx.newPage();
@@ -170,8 +176,12 @@ const PROBE = () => {
       const [where, ...keys] = p.split(">");   // "#/apps/hello/production>[>c": keys pressed before the shot
       await page.goto("http://bridge.test/" + where);
       await page.waitForTimeout(900);
-      for (const k of keys) {   // a key, "click:SELECTOR" or "type:TEXT"
+      for (const k of keys) {   // a key, "click:SELECTOR", "hover:SELECTOR@0.7" (that far across the first match) or "type:TEXT"
         if (k.startsWith("click:")) await page.click(k.slice(6));
+        else if (k.startsWith("hover:")) {
+          const [sel, at] = k.slice(6).split("@"), box = await page.locator(sel).first().boundingBox();
+          await page.mouse.move(box.x + box.width * Number(at || 0.5), box.y + box.height / 2);
+        }
         else if (k.startsWith("type:")) await page.keyboard.type(k.slice(5));
         else await page.keyboard.press(k);
         await page.waitForTimeout(k.startsWith("click:") ? 1500 : 500);
@@ -185,6 +195,11 @@ const PROBE = () => {
       await page.screenshot({ path: path.join(OUT, `${name}.png`), fullPage: true });
       const found = await page.evaluate(PROBE);
       for (const e of errors.splice(0)) found.push({ kind: "js-error", what: e.slice(0, 400) });
+      if (opt("axe")) for (const v of await page.evaluate(async (tags) => (await axe.run(document, {
+        runOnly: { type: "tag", values: tags }, resultTypes: ["violations"] })).violations
+        .map((v) => ({ id: v.id, impact: v.impact, nodes: v.nodes.slice(0, 6).map((n) => n.target.join(" ") + (n.any[0]?.message ? " | " + n.any[0].message : "")) })),
+        opt("axe-tags", "wcag2a,wcag2aa,wcag21a,wcag21aa").split(",")))
+        found.push({ kind: "axe", what: `${v.id} (${v.impact})`, nodes: v.nodes });
       report[name] = found;
       console.log(`${name}: ${found.length} problems`);
     }

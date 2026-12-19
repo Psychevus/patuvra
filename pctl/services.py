@@ -1536,6 +1536,11 @@ PG_SCHEMA_SECTIONS = {
         pg_encoding_to_char(encoding), datcollate, datctype) AS x FROM pg_database WHERE datname = current_database()""",
 }
 FP_SCHEMA = "SELECT jsonb_build_object(" + ", ".join(f"'{k}', {_section(v)}" for k, v in PG_SCHEMA_SECTIONS.items()) + ")::text"
+# The same items, each as a short digest (datastate.expand_consistent, 0.25): whether everything one release ran with
+# is still there, which a section's count and digest cannot say (an added column and a dropped one keep the count).
+FP_ITEMS = "SELECT jsonb_build_object(" + ", ".join(
+    f"'{k}', (SELECT coalesce(jsonb_agg(h ORDER BY h), '[]'::jsonb) FROM (SELECT DISTINCT left(md5(x), 8) AS h "
+    f"FROM ({v}) s) t)" for k, v in PG_SCHEMA_SECTIONS.items()) + ")::text"
 
 
 def fp_definition(sections: dict, data_sql: str, seq_sql: str) -> dict:

@@ -180,7 +180,8 @@ def live(ctx, app="shop", env="production", table=None, enabled=True):
     table = table if table is not None else {"cleanup": {"schedule": "*/15 * * * *", "command": ["node", "cleanup.js"],
                                                          "timezone": "UTC", "service": "web", "timeout": 60, "catch_up": False}}
     spec = {"app": app, "env": env, "release": RID, "project": f"{app}-{env}-{RID[:12]}", "secrets_sha256": None,
-            "env_config": {"enabled": enabled}, "meta": {"route_service": "web", "jobs": table}}
+            "env_config": {"enabled": enabled}, "meta": {"route_service": "web", "jobs": table},
+            "compose": {"services": {"web": {"image": "127.0.0.1:5000/shop@sha256:" + "e" * 64}}}}
     (rd / "spec.json").write_text(json.dumps(spec))
     (ctx.env_dir(app, env) / "active.json").write_text(json.dumps({"release": RID, "project": spec["project"]}))
     return spec
@@ -274,13 +275,21 @@ class RunBase(unittest.TestCase):
         self.patch.stop()
         self.tmp.cleanup()
 
-    def runner(self, code=0, out="done\n", timeout=False, made=True):
+    def compose_call(self):
+        return next(c for c in self.calls if c[:2] == ["docker", "compose"])
+
+    def runner(self, code=0, out="done\n", timeout=False, made=True, image=None):
         """A Docker that keeps containers (no --rm since 0.24): `made` False is Compose failing before any container
-        exists (an image it cannot pull, say)."""
+        exists. `image` says whether the service's image is on the host (default: as `made`; an image it cannot
+        pull is the usual way no container is made)."""
         self.containers = getattr(self, "containers", {})
+        image = made if image is None else image
 
         def run(cmd, check=False, timeout_=None, **kw):
             self.calls.append(cmd)
+            if cmd[:3] == ["docker", "image", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0 if image else 1, "[]" if image else "",
+                                                   "" if image else f"Error: No such image: {cmd[-1]}")
             if cmd[:2] == ["docker", "compose"]:
                 ov = Path(cmd[cmd.index("run") - 1])
                 self.override = json.loads(ov.read_text())
@@ -314,12 +323,12 @@ class Run(RunBase):
 
     def test_compose_reads_the_rendered_files_not_the_state_tree(self):
         jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner())
-        cmd = self.calls[0]
+        cmd = self.compose_call()
         self.assertEqual(cmd[cmd.index("--project-directory") + 1], str(self.staged))
 
     def test_argv_reaches_compose_unchanged_and_no_shell(self):
         rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100, runner=self.runner())
-        cmd = self.calls[0]
+        cmd = self.compose_call()
         self.assertEqual(cmd[-3:], ["web", "node", "cleanup.js"])
         self.assertNotIn("--rm", cmd)                   # 0.24: the exit code outlives a killed pctl
         self.assertIn("--no-deps", cmd)
@@ -343,8 +352,8 @@ class Run(RunBase):
     def test_timeout_stops_the_container(self):
         rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner(timeout=True))
         self.assertEqual((rec["result"], rec["exit"]), ("timeout", 124))
-        self.assertEqual([c[:2] for c in self.calls[1:]], [["docker", "stop"], ["docker", "inspect"], ["docker", "rm"]])
-        self.assertTrue(self.calls[1][-1].startswith("paas-job-shop-production-cleanup-"))
+        self.assertEqual([c[:2] for c in self.calls[2:]], [["docker", "stop"], ["docker", "inspect"], ["docker", "rm"]])
+        self.assertTrue(self.calls[2][-1].startswith("paas-job-shop-production-cleanup-"))
         self.assertTrue(self.ctx.events[0][1]["timed_out"])
 
     def test_one_run_at_a_time(self):
@@ -564,6 +573,21 @@ class ModelFound(RunBase):
                    capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("no violation", r.stdout)
+
+    def test_FIX_the_model_explores_the_same_states_every_time(self):
+        """Independent review of 0.24.0: five runs at depth 8 explored 250 to 285 states (the state key sorted by
+        random run ids before renaming them). Two runs now agree exactly; and the event that loses the retirement
+        note (R11-59) is part of the explored set."""
+        import subprocess as sp
+        got = []
+        for _ in range(2):
+            r = sp.run([sys.executable, str(ROOT / "tools" / "model" / "jobs_model.py"), "--depth", "4", "--json"],
+                       capture_output=True, text=True, timeout=300)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            got.append(json.loads(r.stdout))
+        self.assertEqual([(g["states"], g["transitions"]) for g in got], [(got[0]["states"], got[0]["transitions"])] * 2)
+        self.assertIn("exec:retired_nonote", got[0]["events"])
+        self.assertIn("exec:retired_after_nonote", got[0]["events"])
 
 
 class TickCrash(unittest.TestCase):

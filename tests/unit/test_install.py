@@ -49,7 +49,8 @@ class TestInstall(unittest.TestCase):
         # the budget is sized from this machine's memory, in the template's own line (pctl/hostprofile.py's sum)
         self.assertRegex(conf["platform"]["memory_budget"], r"^[0-9]+m$")
         budget = int(conf["platform"]["memory_budget"][:-1])
-        total = next(int(line.split()[1]) // 1024 for line in open("/proc/meminfo") if line.startswith("MemTotal:"))
+        with open("/proc/meminfo") as f:
+            total = next(int(line.split()[1]) // 1024 for line in f if line.startswith("MemTotal:"))
         self.assertEqual(budget, max(512, (total - 300 - max(1024, total // 10) - 512 - 256) // 256 * 256))
         self.assertEqual(budget % 256, 0)
         # every security-relevant default of the reviewed template is still there

@@ -110,7 +110,17 @@ A fence is never recorded as more than was seen. On the primary, `/etc/paas/keys
 | `requested` | the decision is on disk; it is written before Docker is asked, so a crash after it still stops watchdog, boot and deploy |
 | `attempted` | restart policies off and the kill sent, but Docker did not answer the listing afterwards: unknown whether anything runs |
 | `failed` | after the kill, app or service containers still run (`running` lists their ids) |
-| `confirmed` | Docker, asked after the kill, lists no running app or service container (`confirmed_at`) |
+| `confirmed` | Docker, asked after the kill, lists no running app or service container (`confirmed_at`), **and** every one of them has its restart policy read back as `no` (0.25) |
+
+`docker update --restart no` is checked by reading the policy back (0.25, R11-62): a container whose policy is still
+`always` or `unless-stopped` (the update failed, in part or in full) leaves the fence `attempted` with
+`restart_policy_left`, even when the kill worked: nothing runs now, but dockerd would start them again at its next
+start. 0.24 recorded such a fence `confirmed`. Whether a standby is paired at all is read under the same rule: a
+`standby.json` that cannot even be looked at is an unknown fence state, not "not paired".
+
+A promotion's steps say what its fence step recorded (0.25, R11-63): "confirmed" with a check command, "NOT
+confirmed" without one, "FAILED and the promotion was forced past it" for a forced promotion. 0.24 said "the old
+primary was fenced" in all three cases while the journal said `stonith-failed`.
 
 Every check on a fenced server (each ship, each watchdog and boot run, every minute) enforces again: a container
 that a person or dockerd started since is killed, and the state is read again. `standby.fenced` is sent when the
@@ -121,6 +131,18 @@ deploy refuse with "the fence state cannot be determined". 0.23 answered "may wr
 The lease is renewed with the boot-clock reading taken **before** the heartbeat is sent, never after rsync returns:
 the standby starts counting no earlier than the heartbeat landed, so the primary's lease must start no later than
 it left.
+
+The standby counts the silence on its own `CLOCK_BOOTTIME` too (0.25, R11-57): its warm timer notes, every minute,
+when the heartbeat last changed (`observed.json` beside the incoming folder: the standby's boot id and boot-clock
+reading). The age promote uses is the shorter of the age by the primary's clock and the age by that note. A
+heartbeat seen for the first time is seen now, whatever its own time says; after the standby itself restarted, only
+the time since it started counts. Both make promote wait longer, never less. Before 0.25 the note was on the
+standby's wall clock (a step forward shortened the wait by as much) and the first heartbeat was taken at its word (a
+primary whose clock ran behind could be promoted over right after it renewed its lease): both found by
+`tools/model/fencing_model.py`, which drives this code and the primary's lease through every order of ships, lost and
+late heartbeats, reboots of either server, clock steps and promote attempts, and checks that the standby never
+promotes while the primary's apps still run (`release/evidence/apex3/fencing_model-*.txt`). With `--freeze` it pauses
+the primary's host as well, the limit stated above: that trace is expected.
 
 On the standby, the promotion journal and `promote`'s answer say what the fence step saw, never only what is
 configured:

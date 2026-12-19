@@ -18,6 +18,18 @@ import standby as sb  # noqa: E402
 KEY = "ssh-ed25519 " + "A" * 68 + " paas-standby"
 
 
+def heard(inc: Path, age: float, **extra) -> None:
+    """A heartbeat the standby has seen land `age` seconds ago, by its own clock (observed.json, as the warm timer
+    leaves it): since R11-57 a heartbeat seen for the first time is seen now, whatever its epoch says."""
+    import fencing
+    now, (boot, bt) = time.time(), fencing.stamp()
+    beat = {"epoch": now - age, "primary_time": "x", **extra}
+    (inc / "heartbeat").mkdir(parents=True, exist_ok=True)
+    (inc / "heartbeat" / "heartbeat.json").write_text(json.dumps(beat))
+    (inc.parent / "observed.json").write_text(json.dumps({"epoch": beat["epoch"], "seen": now - age, "boot": boot,
+                                                          "boottime": bt - age}))
+
+
 class Shipping(unittest.TestCase):
     def test_rsync_line(self):
         s = {"name": "wal/main", "src": "/var/lib/docker/volumes/x/_data", "delete": True, "exclude": ["/keys/standby/"]}
@@ -83,7 +95,7 @@ class Promote(unittest.TestCase):
         (self.inc / "state").mkdir()
 
     def beat(self, age):
-        (self.inc / "heartbeat" / "heartbeat.json").write_text(json.dumps({"epoch": time.time() - age, "primary_time": "x"}))
+        heard(self.inc, age)
 
     def test_refused_while_the_primary_is_heard_from(self):
         self.beat(20)
@@ -91,8 +103,10 @@ class Promote(unittest.TestCase):
         self.assertTrue(any("heard from" in b for b in plan["blockers"]))
         self.assertFalse(sb.plan_promote(None, pctl, None, incoming=self.inc, force=True)["blockers"])
         self.beat(sb.STALE_HEARTBEAT + 5)
-        (self.t / "observed.json").unlink()          # a standby that first hears of the primary now
         self.assertFalse(sb.plan_promote(None, pctl, None, incoming=self.inc)["blockers"])
+        (self.t / "observed.json").unlink()          # a standby that first hears of the primary now: it waits
+        self.assertTrue(any("heard from" in b for b in sb.plan_promote(None, pctl, None, incoming=self.inc)["blockers"]))
+        self.beat(sb.STALE_HEARTBEAT + 5)
         with self.assertRaisesRegex(sb.StandbyError, "type PROMOTE"):
             sb.promote(None, pctl, None, "promote", incoming=self.inc)
         shutil.rmtree(self.inc / "heartbeat")
@@ -100,18 +114,36 @@ class Promote(unittest.TestCase):
             sb.plan_promote(None, pctl, None, incoming=self.inc)
 
     def test_a_primary_whose_clock_runs_behind_is_still_heard(self):
-        """0.19 audit: the 3-minute rule read the primary's own clock; ten minutes slow, it looked long gone."""
-        self.beat(600)
-        sb.observe(self.inc)                         # the warm timer: first sight, taken at its word
-        self.assertFalse(sb.plan_promote(None, pctl, None, incoming=self.inc, probe=False)["blockers"])
-        self.beat(601)                               # it ships again a minute later: the content changed just now
+        """0.19 audit: the 3-minute rule read the primary's own clock; ten minutes slow, it looked long gone. R11-57:
+        0.24 still took the FIRST heartbeat at its word, so a primary ten minutes slow was promoted over right after
+        its first heartbeat landed (tools/model/fencing_model.py)."""
+        (self.inc / "heartbeat" / "heartbeat.json").write_text(json.dumps({"epoch": time.time() - 600, "primary_time": "x"}))
+        sb.observe(self.inc)                         # the warm timer: first sight is now, whatever the epoch says
         plan = sb.plan_promote(None, pctl, None, incoming=self.inc, probe=False)
         self.assertTrue(any("heard from" in b for b in plan["blockers"]), plan)
+        self.beat(600)                               # seen by this server 600 s ago: silent long enough
+        self.assertFalse(sb.plan_promote(None, pctl, None, incoming=self.inc, probe=False)["blockers"])
+        (self.inc / "heartbeat" / "heartbeat.json").write_text(json.dumps({"epoch": time.time() - 601, "primary_time": "x"}))
+        plan = sb.plan_promote(None, pctl, None, incoming=self.inc, probe=False)    # it shipped again just now
+        self.assertTrue(any("heard from" in b for b in plan["blockers"]), plan)
+
+    def test_silence_is_counted_on_this_servers_boot_clock_not_its_wall_clock(self):
+        """R11-57 (tools/model/fencing_model.py): the standby counted the primary's silence on its wall clock, so a
+        step forward (NTP after drift, a person setting the date) let it promote over a primary that had just
+        renewed its lease."""
+        hb = self.inc / "heartbeat" / "heartbeat.json"
+        hb.write_text(json.dumps({"epoch": 1000.0, "primary_time": "x", "lease_seconds": 300}))
+        clock = ["b1", 50.0]
+        tick = lambda: (clock[0], clock[1])        # noqa: E731
+        sb.observe(self.inc, now=1000.0, clock=tick)
+        self.assertLess(sb.heartbeat_age(self.inc, now=1000.0 + 3600, clock=tick), 1)   # the wall clock jumped an hour
+        clock[1] += 500
+        self.assertEqual(round(sb.heartbeat_age(self.inc, now=1000.0 + 4100, clock=tick)), 500)
+        clock[:] = ["b2", 30.0]                      # this server started again: 30 s known, no more
+        self.assertEqual(round(sb.heartbeat_age(self.inc, now=1000.0 + 9999, clock=tick)), 30)
 
     def test_a_primary_that_still_serves_its_names_blocks_promote(self):
-        (self.inc / "heartbeat" / "heartbeat.json").write_text(json.dumps(
-            {"epoch": time.time() - 900, "primary_time": "x", "hosts": [{"host": "shop.example.com", "path": "/health"},
-                                                                       {"host": "bad host", "path": "/"}]}))
+        heard(self.inc, 900, hosts=[{"host": "shop.example.com", "path": "/health"}, {"host": "bad host", "path": "/"}])
         asked = []
         plan = sb.plan_promote(None, pctl, None, incoming=self.inc,
                                probe=lambda h, path: asked.append((h, path)) or "f" * 64)
@@ -272,8 +304,7 @@ class ResumablePromote(unittest.TestCase):
         self.t = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.t, True)
         self.inc = self.t / "in"
-        (self.inc / "heartbeat").mkdir(parents=True)
-        (self.inc / "heartbeat" / "heartbeat.json").write_text(json.dumps({"epoch": time.time() - 900, "primary_time": "x"}))
+        heard(self.inc, 900)
         for name in ("main", "shop"):
             d = self.inc / "state" / "services" / name
             d.mkdir(parents=True)
@@ -546,11 +577,7 @@ class VolumesAcrossRemapRanges(unittest.TestCase):
 
     def promote_with(self, there, here, hb_extra=True):
         inc = self.t / "in"
-        (inc / "heartbeat").mkdir(parents=True)
-        beat = {"epoch": time.time() - 900, "primary_time": "x"}
-        if hb_extra:
-            beat["remap_base"] = there
-        (inc / "heartbeat" / "heartbeat.json").write_text(json.dumps(beat))
+        heard(inc, 900, **({"remap_base": there} if hb_extra else {}))
         (inc / "etc").mkdir()
         (inc / "state").mkdir()
         self.tree(inc / "volumes" / "paas.shop.prod.uploads")
@@ -619,8 +646,7 @@ class VolumesAcrossRemapRanges(unittest.TestCase):
 
     def test_a_plan_says_when_the_primary_did_not_say(self):
         inc = self.t / "in"
-        (inc / "heartbeat").mkdir(parents=True)
-        (inc / "heartbeat" / "heartbeat.json").write_text(json.dumps({"epoch": time.time() - 900, "primary_time": "x"}))
+        heard(inc, 900)
         (inc / "volumes" / "paas.shop.prod.uploads").mkdir(parents=True)
         ctx = Ctx(self.t / "state")
         ctx.remap = 100000

@@ -72,6 +72,35 @@ class RealDatabase(unittest.TestCase):
     def m(self):
         return datastate.measure_db(lambda sql: self.pg.q(sql, self.db), services.FP_SCHEMA)
 
+    def test_expand_is_checked_on_a_real_catalog(self):
+        """0.25 (migration declarations): an added column and index are consistent with "expand"; a renamed, dropped
+        or retyped column, a dropped constraint or a ledger entry rewritten are not; data rewritten in place is not
+        visible (documented limit)."""
+        self.pg.q("""CREATE TABLE knex_migrations (id serial PRIMARY KEY, name text);
+                     CREATE TABLE orders (id serial PRIMARY KEY, total int CHECK (total >= 0), email text);
+                     INSERT INTO knex_migrations (name) VALUES ('001_init');""", self.db)
+        then = {"db": {"service": "pg", "database": self.db, **self.m()}}
+        self.pg.q("""ALTER TABLE orders ADD COLUMN ref text; CREATE INDEX orders_ref ON orders (ref);
+                     INSERT INTO knex_migrations (name) VALUES ('002_add_ref');""", self.db)
+        cmp = datastate.compare(then, {"db": {"service": "pg", "database": self.db, **self.m()}})
+        self.assertEqual((cmp["state"], cmp["expand_ok"]), ("changed", True))
+        self.pg.q("UPDATE orders SET total = total + 1", self.db)
+        cmp = datastate.compare(then, {"db": {"service": "pg", "database": self.db, **self.m()}})
+        self.assertTrue(cmp["expand_ok"], "data rewritten in place changes no item: not visible, as documented")
+        for sql, word in (("ALTER TABLE orders RENAME COLUMN email TO mail", "tables and columns"),
+                          ("ALTER TABLE orders DROP COLUMN mail", "tables and columns"),
+                          ("ALTER TABLE orders DROP CONSTRAINT orders_total_check", "constraints"),
+                          ("ALTER TABLE orders ALTER COLUMN total TYPE bigint", "tables and columns"),
+                          ("UPDATE knex_migrations SET name = '001_init_v2' WHERE id = 1", "rewritten")):
+            self.pg.q(sql, self.db)
+            cmp = datastate.compare(then, {"db": {"service": "pg", "database": self.db, **self.m()}})
+            self.assertFalse(cmp["expand_ok"], sql)
+            self.assertIn(word, " ".join(cmp["not_expand"]), sql)
+        fresh = {"db": {"service": "pg", "database": self.db, **self.m()}}       # the type change alone, from here on
+        self.pg.q("ALTER TABLE orders ALTER COLUMN total TYPE numeric", self.db)
+        cmp = datastate.compare(fresh, {"db": {"service": "pg", "database": self.db, **self.m()}})
+        self.assertIn("1 of the tables and columns", " ".join(cmp["not_expand"]))
+
     def test_a_prisma_migration_is_seen_and_named(self):
         self.pg.q("""CREATE TABLE _prisma_migrations (id text PRIMARY KEY, migration_name text, finished_at timestamptz,
                      rolled_back_at timestamptz);

@@ -963,35 +963,58 @@ def run_release_step(p, ctx, spec: dict, rdir, runner=None, on_start=None, on_en
 RUN_RE = re.compile(r"^[0-9a-f]{8}\Z")
 
 
-def note_retiring(p, ctx, app: str, env: str, c: dict) -> None:
+def note_retiring(p, ctx, app: str, env: str, c: dict) -> bool:
     """Teardown and GC are about to stop and remove a scheduled job's container: leave a note its runner reads when
     the run ends, so the run is recorded as interrupted by the retirement, not as a failure (R9-3). The runner also
     sees a release that is no longer live; the note covers the rest (recreate strategy, destroy).
     Also for a container that is no longer running while its run is still open (the runner has not recorded it yet):
     once it is removed the runner finds no container, and without the note took that for "never made" and recorded
-    "not_started", the one outcome that is tried again (0.24.0 gate round 1, jobs_e2e "retire" on Debian). Never
-    raises."""
-    with contextlib.suppress(Exception):
+    "not_started", the one outcome that is tried again (0.24.0 gate round 1, jobs_e2e "retire" on Debian).
+
+    True when the container may be removed: the note is on disk (written and synced), or the container needs none
+    (not a scheduled job's, or its run is already recorded). False when a note was needed and could not be written,
+    or whether one is needed could not be told: the caller keeps the container, whose exit code is then the runner's
+    evidence (independent review of 0.24.0: a note lost to ENOSPC let a removed container look as if it had never
+    been made, and the slot ran twice; R11-59). Never raises."""
+    try:
         labels = (c.get("Config") or {}).get("Labels") or {}
         run_id = str(labels.get("paas.job.run") or "")
         job = str(labels.get("paas.job") or "")
         if job in ("", "release") or not JOB_NAME_RE.match(job) or not RUN_RE.match(run_id):
-            return
+            return True
         if not (c.get("State") or {}).get("Running") and \
                 run_id not in {h.get("run") for h in open_runs(p, ctx, app, env, job)}:
-            return
+            return True
         jd = _jdir(ctx, app, env)
         jd.mkdir(parents=True, exist_ok=True)
         p.write_atomic(jd / f".retiring-{run_id}", p.iso())
+        return True
+    except Exception as e:  # noqa: BLE001 - the note is not on disk: the container stays
+        with contextlib.suppress(Exception):
+            (getattr(p, "log", None) or (lambda *a, **k: None))(
+                "warn", "a scheduled job's container was kept: the note that it is being retired could not be written",
+                app=app, env=env, container=str(c.get("Name") or "").lstrip("/"),
+                error=f"{type(e).__name__}: {str(e)[:200]}")
+        with contextlib.suppress(Exception):
+            if getattr(p, "once_per", None) is None or p.once_per(ctx, app, env, "job-evidence-kept", 3600):
+                ctx.event("job.evidence_kept", app=app, env=env,
+                          container=str(c.get("Name") or "").lstrip("/"), error=str(e)[:200])
+        return False
 
 
-def _retired_note(ctx, app: str, env: str, run_id: str) -> bool:
+def _retired_note(ctx, app: str, env: str, run_id: str) -> bool | None:
+    """True: teardown or GC left the note (it is taken away now); False: there is none; None: whether there is one
+    cannot be told (the directory cannot be read), which the caller takes as uncertain, never as "no note"."""
     f = _jdir(ctx, app, env) / f".retiring-{run_id}"
     try:
-        f.unlink()
-        return True
-    except OSError:
+        os.lstat(f)
+    except FileNotFoundError:
         return False
+    except OSError:
+        return None
+    with contextlib.suppress(OSError):
+        f.unlink()               # left behind, a note names a run id that is never used again: harmless
+    return True
 
 
 def settle_before_removal(p, ctx, app: str, env: str, rid: str, c: dict) -> bool:
@@ -1023,9 +1046,15 @@ def _settle_before_removal(p, ctx, app: str, env: str, rid: str, c: dict) -> boo
         st = step_state(p, ctx, app, env, rid)
         name = str(c.get("Name") or "").lstrip("/")
         if not st or st.get("phase") != "started" or st.get("container") != name:
-            last = None
-            with contextlib.suppress(WitnessUnreadable):
+            try:
                 last = witness_summary(ctx, app, env, rid)["last"]      # the file lost it: the witnesses' start
+            except WitnessUnreadable:
+                if st and st.get("phase") not in (None, "started") and st.get("container") == name:
+                    return True               # the ledger has this container's own outcome: nothing to lose
+                # No entry of its own in the ledger and the witnesses cannot be read: whether this container holds
+                # the only record of a run cannot be told, so it stays (independent review of 0.24.0: it was
+                # removed; R11-60). The caller logs it, raises release_step.evidence_kept, and tries again later
+                raise
             if not last or last.get("phase") != "started" or last.get("container") != name:
                 return True
             st = {k: v for k, v in last.items() if k != "source"}
@@ -1115,6 +1144,20 @@ def execute(p, ctx, app: str, env: str, job: str, *, slot: int | None = None, tr
         # settles the run from them (settle_runs); 0.23 used --rm and such a run left no trace at all
         cmd = [*base[:2], "--progress", "quiet", *base[2:], "run", "--no-deps", "-T",
                "--name", cname, j["service"], *j["command"]]          # quiet: only the job's own output is recorded
+        image = str((((full.get("compose") or {}).get("services") or {}).get(j["service"]) or {}).get("image") or "")
+        if image and runner(["docker", "image", "inspect", image], check=False, timeout=60).returncode != 0:
+            # Compose is not run at all: nothing can have started, which is the affirmative evidence "not_started"
+            # needs (R11-59). An image that is not on the host is the usual way a run never starts
+            with contextlib.suppress(OSError):
+                ov.unlink()
+            rec = _record(p, ctx, app, env, job, {
+                "result": "not_started", "run": run_id, "slot": slot_iso, "trigger": trigger,
+                "release": spec["release"], "retry_safe": True,
+                "why": f"its image ({image[:120]}) is not on this host (or Docker did not answer): Compose was not run, "
+                       "nothing ran (safe to try again)"})
+            ctx.event("job.failed", app=app, env=env, job=job, exit=None, seconds=0, release=spec["release"],
+                      timed_out=False, trigger=trigger, error="image not on this host", retry_safe=True)
+            return rec
         try:                  # the execution identity is on disk before anything runs; without it nothing runs
             _record(p, ctx, app, env, job, {"result": "started", "run": run_id, "slot": slot_iso, "trigger": trigger,
                                             "release": spec["release"], "container": cname})
@@ -1149,11 +1192,14 @@ def execute(p, ctx, app: str, env: str, job: str, *, slot: int | None = None, tr
         if state == "exited" and not timed_out:
             code = seen["exit"]                              # the container's own exit code, not Compose's
         noted = _retired_note(ctx, app, env, run_id)      # teardown or GC removed (or is removing) its container
-        # nothing ran: no container was made, or it was made and never started (Compose failed in between). A
-        # container that teardown or GC removed is gone too, but its command did run: never "not_started" then
-        not_started = state == "created" or (state == "gone" and code != 0 and not timed_out and not noted)
-        result = "not_started" if not_started else ("ok" if code == 0 and not oom else
-                                                    "timeout" if timed_out else "failed")
+        # Nothing ran only when Docker shows the container made and never started (Compose failed in between). A
+        # container that is gone is not evidence that nothing ran (R11-59): teardown or GC may have removed it (the
+        # note says so, unless it could not be written), or someone outside the platform did. Its outcome is then
+        # unknown unless the note says it was retired: "uncertain", never tried again by the platform
+        not_started = state == "created"
+        vanished = state == "gone" and not timed_out and not noted and (code != 0 or noted is None)
+        result = "not_started" if not_started else "uncertain" if vanished else (
+            "ok" if code == 0 and not oom else "timeout" if timed_out else "failed")
         retired = None
         if result == "failed" and (code in INTERRUPTED_EXITS or (state == "gone" and noted)):
             # stopped from outside (SIGTERM, SIGKILL): a deploy or GC retired the release it ran on while it ran.
@@ -1168,10 +1214,16 @@ def execute(p, ctx, app: str, env: str, job: str, *, slot: int | None = None, tr
             "retry_safe": result == "not_started", **({"oom": True} if oom else {}),
             **({"why": "its release was retired while it ran (a deploy or GC stopped it); not run again",
                 "now_live": retired} if result == "interrupted" else {}),
-            **({"why": "no container was made: the command never ran (safe to try again)"}
+            **({"why": "its container is gone and nothing records why (it was removed outside the platform, or the note "
+                       "of its retirement was lost): whether its command ran cannot be told. Not run again by the "
+                       "platform; check what it does, then run it by hand if it should"}
+               if result == "uncertain" else {}),
+            **({"why": "its container was made and never started: the command never ran (safe to try again)"}
                if result == "not_started" else {})})
         runner(["docker", "rm", "-f", cname], check=False, timeout=60)   # recorded: the container may go
-        if result == "interrupted":
+        if result == "uncertain":
+            ctx.event("job.uncertain", app=app, env=env, job=job, run=run_id, slot=slot_iso, release=spec["release"])
+        elif result == "interrupted":
             ctx.event("job.interrupted", app=app, env=env, job=job, exit=code, seconds=secs, release=spec["release"],
                       now_live=retired, trigger=trigger)
         elif result != "ok":

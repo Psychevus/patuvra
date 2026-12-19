@@ -196,7 +196,11 @@ class Api:
         ctx = self.ctx()
         app, env = q["app"], q["env"]
         self.p.validate_target(app, env)
-        hist = ctx.history(app, env)[-60:]
+        # a release's measurement keeps its schema items (8 hex characters each, up to 2,000 per database) for the
+        # expansion check: the page needs the sections and ledgers only
+        hist = [{**h, "data": {b: {k: v for k, v in d.items() if k != "items"} if isinstance(d, dict) else d
+                               for b, d in h["data"].items()}} if isinstance(h.get("data"), dict) else h
+                for h in ctx.history(app, env)[-60:]]
         releases = {}
         for rid in dict.fromkeys(r["release"] for r in hist):
             spec = self.p.read_json(ctx.release_dir(app, env, rid) / "spec.json")
@@ -284,6 +288,7 @@ class Api:
     def metrics(self, q):
         """Resource history: the host (CPU, memory, disk, load) or one app environment (CPU, memory) over a range."""
         import metrics
+        import samples
         ctx = self.ctx()
         scope, rng = q.get("scope", "host"), q.get("range", "24h")
         if rng not in metrics.RANGES:
@@ -301,7 +306,7 @@ class Api:
                 limits = {"memory": self.p.services_memory(spec["compose"], spec["env_config"]),
                           "cpus": float(spec["env_config"].get("cpus") or 0) * (max(1, len(spec["compose"].get("services", {})))
                                                                          + max(0, int(spec["env_config"].get("replicas") or 1) - 1))}
-        return {**metrics.series(self.p.metrics_path(ctx), scope, rng), "limits": limits}
+        return {**metrics.series(samples.db_path(ctx), scope, rng), "limits": limits}
 
     def rollback(self, body, who):
         """Root does the rollback, in its own unit (rootcall.py): the broker checks the person and the confirmation."""
@@ -1780,7 +1785,10 @@ def serve(pctl, intel, *, port: int = 7070, idle: int = 600, console_dir: Path, 
                                            lambda: None, log))
     threading.Thread(target=broker.warm_forever, daemon=True).start()
     _idle_exit(srv, lambda: broker.last, idle)
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()                  # an idle exit closes its listener instead of leaving it to the GC
     return 0
 
 
@@ -1832,7 +1840,13 @@ def serve_front(*, port: int = 7070, idle: int = 600, console_dir: Path, broker_
     for extra in servers[1:]:
         threading.Thread(target=extra.serve_forever, daemon=True).start()
     _idle_exit(servers[0], lambda: last[0], idle)
-    servers[0].serve_forever()
+    try:
+        servers[0].serve_forever()
+    finally:
+        for extra in servers[1:]:
+            extra.shutdown()
+        for one in servers:
+            one.server_close()              # an idle exit closes its listeners instead of leaving them to the GC
     return 0
 
 
@@ -1919,7 +1933,10 @@ def serve_broker(pctl, intel, *, idle: int = 600, allowed_hosts: set[str], path:
         srv = Srv(path, Conn)
     threading.Thread(target=broker.warm_forever, daemon=True).start()
     _idle_exit(srv, lambda: broker.last, idle)
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()                  # an idle exit closes its listener instead of leaving it to the GC
     return 0
 
 

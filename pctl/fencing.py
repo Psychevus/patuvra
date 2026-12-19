@@ -174,6 +174,30 @@ def _ids(p, *extra) -> tuple[set[str], str | None]:
     return ids, None
 
 
+def _restart_policies(p, ids) -> tuple[list[str], str | None]:
+    """The containers among `ids` whose restart policy is not "no", read back from Docker (R11-62), or ([], why)
+    when Docker did not answer. A container that is gone since the listing needs no policy."""
+    try:
+        r = p.run(["docker", "inspect", "--type", "container", "-f", "{{.Id}} {{.HostConfig.RestartPolicy.Name}}",
+                   *sorted(ids)], check=False, timeout=120)
+    except Exception as e:  # noqa: BLE001 - unanswered: not known to be off
+        return [], f"docker inspect did not finish: {str(e)[:160]}"
+    out = getattr(r, "stdout", "") or ""
+    seen, left = set(), []
+    for line in out.splitlines():
+        parts = line.split()
+        if not parts:
+            continue
+        seen.add(parts[0])
+        if (parts[1] if len(parts) > 1 else "") not in ("no", ""):
+            left.append(parts[0])
+    if getattr(r, "returncode", 1) != 0:
+        err = (getattr(r, "stderr", "") or "").lower()
+        if any(i not in seen for i in ids) and "no such" not in err:     # removed since the listing is fine
+            return [], f"docker inspect exited {getattr(r, 'returncode', '?')}: {err[-160:]}"
+    return left, None
+
+
 def enforce(p, ctx, why: str) -> dict:
     """Stop writing now, and say what is known afterwards: every app and service container is killed (no grace: a
     grace period is time to write) and its restart policy turned off, so that dockerd does not bring it back; then
@@ -185,33 +209,46 @@ def enforce(p, ctx, why: str) -> dict:
         _write(p, fenced_path(ctx), rec)            # the decision first: whatever happens next, nothing starts again
     every, err = _ids(p)
     killed = 0
+    live: set[str] = set()
+    restartable: list[str] = []
     if not err:
         if every:
-            _ok = lambda a: getattr(p.run(a, check=False, timeout=120), "returncode", 1) == 0  # noqa: E731
-            try:
-                _ok(["docker", "update", "--restart", "no", *sorted(every)])
-            except Exception:  # noqa: BLE001 - the listing after the kill decides what is known
-                pass
-        running, err = _ids(p, "--filter", "status=running")
+            with contextlib.suppress(Exception):     # what counts is the policy read back below, not this exit code
+                p.run(["docker", "update", "--restart", "no", *sorted(every)], check=False, timeout=120)
+            restartable, perr = _restart_policies(p, every)
+            if perr:
+                err = perr
+        running, err1 = _ids(p, "--filter", "status=running")
         restarting, err2 = _ids(p, "--filter", "status=restarting")
-        err = err or err2
+        err = err or err1 or err2
         live = running | restarting
-        if not err and live:
+        if not (err1 or err2) and live:
             killed = len(live)
             try:
                 p.run(["docker", "kill", *sorted(live)], check=False, timeout=120)
             except Exception:  # noqa: BLE001
                 pass
-            left, err = _ids(p, "--filter", "status=running")
+            left, err1 = _ids(p, "--filter", "status=running")
             left2, err2 = _ids(p, "--filter", "status=restarting")
-            err = err or err2
+            err = err or err1 or err2
             live = left | left2
-    if err:
+    if not err and restartable:
+        # R11-62 (independent review of 0.24.0): the update failed, the kill worked and 0.24 said "confirmed"; a
+        # dockerd restart then started the containers again. Nothing runs now, but nothing keeps them stopped
+        err = (f"the restart policy of {len(restartable)} container(s) is not 'no' after `docker update` (read back): "
+               "dockerd may start them again")
+        rec["restart_policy_left"] = sorted(restartable)[:50]
+    else:
+        rec.pop("restart_policy_left", None)
+    if err and not live:
         state, rec["error"] = "attempted", err
         rec.pop("running", None)
     elif live:
         state, rec["running"] = "failed", sorted(live)[:50]
-        rec.pop("error", None)
+        if err:
+            rec["error"] = err
+        else:
+            rec.pop("error", None)
     else:
         state = "confirmed"
         rec.pop("error", None)

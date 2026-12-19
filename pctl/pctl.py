@@ -37,7 +37,7 @@ import urllib.parse
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.24.0"
+VERSION = "0.25.0"
 RENDER_VERSION = 2  # bump when override rendering changes semantics (2: init, stop_grace_period, 12-hex projects)
 CONF_PATH = Path(os.environ.get("PAAS_CONF", "/etc/paas/platform.toml"))
 
@@ -564,7 +564,8 @@ class Ctx:
         return out
 
     def event(self, kind: str, /, **kv) -> None:  # positional-only: findings carry a "kind" key
-        rec = {"ts": iso(), "event": kind, **kv}
+        import auditlog                          # run: one id for every event of this process (§18 correlation)
+        rec = {"ts": iso(), "event": kind, "run": auditlog.RUN, **kv}
         if self.actor and "actor" not in rec:
             rec["actor"] = self.actor
         ev = self.state / "events.jsonl"
@@ -573,7 +574,6 @@ class Ctx:
                 os.replace(ev, ev.with_suffix(".jsonl.1"))
         append_jsonl(ev, rec)
         with contextlib.suppress(Exception):    # the copy a broker cannot rewrite: journald adds the sender (docs/audit.md)
-            import auditlog
             auditlog.send(json.loads(redact(json.dumps(rec, default=str))))
         log("info" if not kind.endswith("failed") else "error", kind, **kv)
         import notify
@@ -1231,6 +1231,11 @@ def build_spec(ctx: Ctx, app: str, env: str, *, repo: Path | None = None) -> dic
     bind_violations += step_violations
     if release_step:    # only when declared
         meta["release_step"] = release_step
+    import datastate as _ds
+    migration, mig_violations = _ds.check_declaration(paas)
+    bind_violations += mig_violations
+    if migration:       # only when declared: releases without [migration] keep their ids
+        meta["migration"] = migration
     mounts, dir_violations = host_dir_mounts(ctx, app, env, envc)
     bind_violations += dir_violations
     if mounts:          # resolved here, so a changed grant (path, rw/ro) is a new release
@@ -1811,28 +1816,6 @@ def cgroup_cpu(container_id: str) -> dict | None:
     return None
 
 
-def throttle_window(rows: list[tuple[float, str, float]], window: float, now_ts: float) -> dict | None:
-    """Throttling over the last `window` seconds from cumulative samples (ts, key, value) with keys
-    cpu_periods / cpu_throttled / cpu_throttled_usec. A counter that went down means the container
-    restarted: that interval counts from zero. `stalled_pct` is throttled time over the covered span
-    (measured on production: 1.5 % with only healthchecks, no visible effect; 6-9 % moved an app's p99 from
-    2.5 ms to 57-66 ms)."""
-    series: dict[str, list[tuple[float, float]]] = {}
-    for t, k, v in sorted(rows):
-        if t >= now_ts - window:
-            series.setdefault(k, []).append((t, v))
-    def delta(k):
-        pts = series.get(k) or []
-        return sum((b if b < a else b - a) for (_, a), (_, b) in zip(pts, pts[1:]))
-    if len(series.get("cpu_periods") or []) < 2:
-        return None
-    per, thr = delta("cpu_periods"), delta("cpu_throttled")
-    pts = series["cpu_periods"]; span = pts[-1][0] - pts[0][0]
-    usec = delta("cpu_throttled_usec")
-    return {"periods": per, "throttled": thr, "pct": round(100 * thr / per, 1) if per else 0.0, "span_s": span,
-            "stalled_pct": round(100 * usec / 1e6 / span, 1) if span > 0 else 0.0}
-
-
 # ----------------------------------------------------------------------- proxy
 
 class UnixHTTPConnection(http.client.HTTPConnection):
@@ -2164,6 +2147,23 @@ def apply_routes(ctx: Ctx, routes: dict) -> None:
                 f.unlink(missing_ok=True)
 
 
+def restore_routes(ctx: Ctx, app: str, env: str, why: str) -> str | None:
+    """Put the edge back to what active.json says. None when that was done; otherwise what went wrong, which the
+    caller reports (§14 of the 0.24 review's directive: up to 0.24 every caller suppressed the failure, so a failed
+    deploy said "previous release keeps serving" while the edge could still send visitors to the release that was
+    being taken away). The reconcile timer re-renders a proxy config that differs from active.json (R11-46)."""
+    try:
+        apply_routes(ctx, routes_from_state(ctx))
+        return None
+    except Exception as e:  # noqa: BLE001 - reported, never hidden
+        err = f"{type(e).__name__}: {str(e)[:200]}"
+        with contextlib.suppress(Exception):
+            log("error", "the edge could not be put back to the release active.json names", app=app, env=env,
+                why=why, error=err)
+        with contextlib.suppress(Exception):
+            ctx.event("edge.routes_not_restored", app=app, env=env, why=why, error=err)
+        return err
+
 def routes_table(ctx: Ctx) -> dict:
     return routes_from_state(ctx)
 
@@ -2266,13 +2266,28 @@ def assess_risk(ctx: Ctx, spec: dict, active_spec: dict | None) -> dict:
             score += 1; reasons.append("recreate strategy (brief downtime)")
     if not spec["env_config"].get("preview") and spec["env"] == "production":
         score += 1; reasons.append("production environment")
+    import datastate
+    kind, need_approval = datastate.declared(spec), False
+    if kind in datastate.HARD and active_spec is not None:
+        # the running release keeps serving while the release command runs (and during the switch): a person decides
+        import canary as _canary
+        if _canary.settings(spec["env_config"]) is not None:
+            return {"score": 99, "level": "blocked", "reasons": reasons + [
+                f"declares a {kind} migration under a canary: the previous release serves most requests on the same "
+                "database while the canary runs, and a canary's point is a retreat this migration does not allow "
+                "(deploy it without canary, with approval: docs/rollback.md, \"Migration declarations\")"]}
+        need_approval = True
+        score += 5; reasons.append(f"declares a {kind} migration: the running release serves on the database while it "
+                                   "runs, and going back needs a person" + (" and possibly a restore (take a backup "
+                                   "first)" if kind == "irreversible" else ""))
     cap = capacity_check(ctx, spec, active_spec)
     if not cap["ok"]:
         return {"score": 99, "level": "blocked", "reasons": reasons + [cap["reason"]], "capacity": cap}
     if cap["headroom_pct"] < 15:
         score += 3; reasons.append(f"low memory headroom after deploy ({cap['headroom_pct']:.0f}%)")
     level = "low" if score <= 2 else "medium" if score <= 4 else "high"
-    return {"score": score, "level": level, "reasons": reasons, "capacity": cap}
+    return {"score": score, "level": level, "reasons": reasons, "capacity": cap,
+            **({"approval_required": True} if need_approval else {})}
 
 
 def committed_memory(ctx: Ctx, exclude: tuple[str, str] | None = None) -> int:
@@ -2649,6 +2664,9 @@ def record(ctx: Ctx, spec: dict, result: str, **kv) -> None:
     if result == "active":                        # root's own record of what ran, for image-gc (B-GC)
         import imagegc
         imagegc.note_active(_SELF, ctx, spec)
+        if kv.get("data") is not None:            # and of the database it ran on (datastate.note, 0.25)
+            import datastate
+            datastate.note(_SELF, ctx, spec["app"], spec["env"], spec["release"], kv["data"])
 
 
 def once_per(ctx: Ctx, app: str, env: str, key: str, window: int = 3600) -> bool:
@@ -2813,14 +2831,18 @@ def teardown(ctx: Ctx, app: str, env: str, rid: str, project: str | None = None)
             # (its exit code is the only evidence left of what the command did: P0 evidence review)
             keep = not _jobs.settle_before_removal(_SELF, ctx, app, env, rid, c)
         elif "paas.job" in labels:
-            _jobs.note_retiring(_SELF, ctx, app, env, c)                    # R9-3: a running job is interrupted, not failed
+            # R9-3: a running job is interrupted, not failed; R11-59: no note on disk, no removal (its exit code is
+            # then the runner's evidence; the next teardown or GC tries again)
+            keep = not _jobs.note_retiring(_SELF, ctx, app, env, c)
         grace = 10 if "paas.job" in labels else t
         if (c.get("State") or {}).get("Running"):
             run(["docker", "stop", "--time", str(grace), cid], check=False, timeout=grace + 110)
         if keep:
             kept.append(str(c.get("Name") or cid).lstrip("/"))
+            evidence_kept(ctx, kept[-1], app, env, rid, labels.get("paas.job"))
             continue
         run(["docker", "rm", "-f", cid], check=False)
+        evidence_kept(ctx, str(c.get("Name") or cid).lstrip("/"), gone=True)
     if kept:
         ctx.event("teardown.evidence_kept", app=app, env=env, release=rid, containers=kept[:10])
     for n in run(["docker", "network", "ls", "-q", "--filter", f"label=com.docker.compose.project={project}"],
@@ -2828,6 +2850,33 @@ def teardown(ctx: Ctx, app: str, env: str, rid: str, project: str | None = None)
         run(["docker", "network", "rm", n], check=False)
     remove_secrets(ctx, project)
     unstage_release(ctx, project)
+
+
+EVIDENCE_KEPT = "evidence-kept.json"
+
+
+def evidence_kept(ctx: Ctx, name: str, app: str = "", env: str = "", rid: str = "", kind: str | None = None,
+                  gone: bool = False) -> None:
+    """Root's list of containers kept because their outcome is not recorded yet (R11-59/60; E6/E7 of the independent
+    review of 0.24.0): the doctor names them until a teardown or GC can let them go. Never raises: the list is a
+    report, the container itself is the evidence."""
+    try:
+        f = ctx.state / EVIDENCE_KEPT
+        cur = read_json(f, {}) or {}
+        if not isinstance(cur, dict):
+            cur = {}
+        if gone:
+            if name not in cur:
+                return
+            cur.pop(name, None)
+        else:
+            was = cur.get(name) if isinstance(cur.get(name), dict) else {}
+            cur[name] = {"app": app, "env": env, "release": rid, "kind": "release command" if kind == "release" else
+                         f"scheduled job {kind}", "since": was.get("since") or iso(), "checked": iso()}
+        write_atomic(f, json.dumps(cur, indent=1, sort_keys=True))
+    except Exception as e:  # noqa: BLE001
+        with contextlib.suppress(Exception):
+            log("warn", "the list of containers kept as evidence was not updated", container=name, error=str(e)[:160])
 
 
 def stop_release(ctx: Ctx, app: str, env: str, rid: str) -> None:
@@ -2875,19 +2924,63 @@ def recover(ctx: Ctx) -> list[str]:
                     stop_release(ctx, app, env, prev)
                 actions.append(f"{app}/{env}: completed interrupted switch to healthy {rid[:12]}")
             else:
+                edge = None
                 if phase == "switching":         # the edge may serve the new release: back to active.json before it goes
-                    with contextlib.suppress(Exception):
-                        apply_routes(ctx, routes_from_state(ctx))
+                    edge = restore_routes(ctx, app, env, "recovery")
                 teardown(ctx, app, env, rid, spec.get("project"))
-                actions.append(f"{app}/{env}: rolled back interrupted deploy of {rid[:12]} (phase {phase})")
+                actions.append(f"{app}/{env}: rolled back interrupted deploy of {rid[:12]} (phase {phase})"
+                               + (f"; the edge could not be put back ({edge}): the reconcile timer tries again"
+                                  if edge else ""))
+                migrated = recovered_onto_migration(ctx, app, env, rid, spec, prev)
+                if migrated:
+                    actions[-1] += f"; {migrated}"
             journal_clear(ctx, app, env)
             ctx.event("deploy.recovered", app=app, env=env, release=rid, phase=phase, action=actions[-1])
         except Exception as e:  # never let one broken journal block the others
             log("error", "recovery failed", app=app, env=env, error=str(e)[:200])
     if actions:      # running or not: the live files are what the proxy serves, now or when it starts (R10-6)
-        with contextlib.suppress(Exception):
-            apply_routes(ctx, routes_from_state(ctx))
+        edge = restore_routes(ctx, "*", "*", "after recovery")
+        if edge:
+            actions.append(f"the edge could not be put back to active.json ({edge}): the reconcile timer tries again")
     return actions
+
+
+def recovered_onto_migration(ctx: Ctx, app: str, env: str, rid: str, spec: dict, prev: str | None) -> str | None:
+    """recover() undid a deploy whose release command had started or finished: the previous release keeps serving on
+    a database that command may have changed (0.25, section 5 of the review's directive: an interrupted deploy is one
+    of the paths that puts code on data). Recovery cannot avoid that (the new release never passed its switch), but it
+    is said: compared with what the previous release ran on when it can be, under the same words as a retreat, and
+    raised as `deploy.recovered_on_migration`. Never raises."""
+    try:
+        if not (spec.get("meta") or {}).get("release_step"):
+            return None
+        import jobs as _jobs
+        try:
+            st = _jobs.step_state(_SELF, ctx, app, env, rid)
+        except Exception as e:  # noqa: BLE001 - an unreadable ledger: say so, do not guess
+            st = {"phase": f"unknown ({type(e).__name__})"}
+        phase = str((st or {}).get("phase") or "")
+        if phase not in ("started", "done", "interrupted", "resolved-done") and not phase.startswith("unknown"):
+            return None              # never started (or failed: deploy() compared and said so itself)
+        import datastate
+        cmp = {"state": "unknown", "changes": ["no previous release"]}
+        if prev:
+            pspec = stored_spec(ctx, app, env, prev)
+            if pspec is not None and not (pspec.get("meta") or {}).get("bindings"):
+                cmp = {"state": "none", "changes": []}
+            elif pspec is not None:
+                cmp = datastate.compare(datastate.recorded_for(_SELF, ctx, app, env, prev), datastate.measure(_SELF, ctx, pspec))
+        if cmp["state"] in ("same", "none") and datastate.declared(spec) not in datastate.HARD:
+            return None
+        ctx.event("deploy.recovered_on_migration", app=app, env=env, release=rid, serving=prev, phase=st.get("phase"),
+                  state=cmp["state"], changes=cmp["changes"][:10], declared=datastate.declared(spec))
+        record(ctx, spec, "failed", stage="recovery", retryable=True,
+               error=f"interrupted after its release command ({st.get('phase')}); the previous release serves on a "
+                     f"database that command may have changed ({cmp['state']})", schema_changed=cmp["changes"][:10])
+        return f"its release command had {st.get('phase')}: database {cmp['state']}"
+    except Exception as e:  # noqa: BLE001
+        log("warn", "recovery could not compare the database", app=app, env=env, error=str(e)[:200])
+        return None
 
 
 def verify_switch(ctx: Ctx, spec: dict) -> bool:
@@ -2972,12 +3065,17 @@ def gc(ctx: Ctx) -> list[str]:
         if (lab.get("paas.app"), lab.get("paas.env"), lab.get("paas.release")) not in keep_rel:
             app_, env_ = str(lab.get("paas.app") or ""), str(lab.get("paas.env") or "")
             if NAME_RE.match(app_) and (ENV_RE.match(env_) or PREVIEW_RE.match(env_)):
+                name_ = c["Name"].lstrip("/")
                 if lab.get("paas.job") == "release":                      # R8-4, R9-3: the outcome before the removal
                     if not _jobs.settle_before_removal(_SELF, ctx, app_, env_, str(lab.get("paas.release") or ""), c):
+                        evidence_kept(ctx, name_, app_, env_, str(lab.get("paas.release") or ""), "release")
                         continue                  # kept: its outcome is not in the ledger yet (next GC tries again)
                 elif "paas.job" in lab:
-                    _jobs.note_retiring(_SELF, ctx, app_, env_, c)
+                    if not _jobs.note_retiring(_SELF, ctx, app_, env_, c):
+                        evidence_kept(ctx, name_, app_, env_, str(lab.get("paas.release") or ""), lab.get("paas.job"))
+                        continue                  # kept (R11-59): its runner reads its exit code; next GC tries again
             run(["docker", "rm", "-f", c["Id"]], check=False)
+            evidence_kept(ctx, c["Name"].lstrip("/"), gone=True)
             proj = lab.get("com.docker.compose.project")
             if proj:
                 run(["docker", "network", "rm", f"{proj}_default"], check=False)
@@ -3009,6 +3107,31 @@ def retry_due(ctx: Ctx, app: str, env: str, rid: str) -> bool:
     return not r or now() >= r["next"]
 
 
+def supersede_canary(ctx: Ctx, app: str, env: str, rid: str, running: dict) -> str | None:
+    """An admitted release is about to replace a running canary: the canary retreats first, under the rule of every
+    retreat (datastate.retreat_decision, as the watchdog: automatic). None when it retreated. "canary-held" when it
+    may not: a canary held for a person stays held (only promote, an abort a person accepts, or a fix deployed by
+    a person resolves it), and a canary whose retreat the database does not allow is held now. Nothing of the
+    canary, the routes or the newer release is touched then (R11-61)."""
+    import canary as _canary
+    why = None
+    if running.get("held"):
+        why = f"canary {running['release'][:12]} is held ({running['held'].get('why') or 'database'})"
+    else:
+        try:
+            _canary.abort(_SELF, ctx, app, env, f"superseded by release {rid[:12]}", by="reconcile",
+                          mark_failed=False, superseded=True, automatic=True)
+            return None
+        except RollbackHeld as e:
+            why = str(e)
+    if once_per(ctx, app, env, f"canary-blocks:{rid}", 3600):
+        ctx.event("deploy.waits_for_canary", app=app, env=env, release=rid, canary=running["release"],
+                  reason=why[:300], serving=running.get("previous"))
+    log("warn", "a newer release waits for a held canary", app=app, env=env, release=rid[:12],
+        canary=running["release"][:12], reason=why[:200])
+    return "canary-held"
+
+
 def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: str = "deploy") -> str:
     app, env, rid = spec["app"], spec["env"], spec["release"]
     fence = fenced_now(ctx)
@@ -3024,9 +3147,10 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
     running = _canary.load(_SELF, ctx, app, env)
     if running and running["release"] == rid:
         return "canary"                  # the watchdog judges it; nothing to do until it is promoted or retreats
-    if running:                          # a newer release while a canary runs: the canary makes room for it
-        _canary.abort(_SELF, ctx, app, env, f"superseded by release {rid[:12]}", by="reconcile",
-                      mark_failed=False, superseded=True)
+    # A newer release while a canary runs replaces it only once the newer one is admitted (policy, approval) and
+    # the canary may retreat under the same rule as any retreat (R11-61, independent review of 0.24.0): 0.24 aborted
+    # the canary first thing, so a held canary on a changed schema was removed, and the older code given every
+    # request, for a release that then only waited for approval.
     active_spec = load_release(ctx, app, env, active["release"]) if active else None
     # hostname ownership (review H3): a host may belong to exactly one app/env
     for key, r in routes_from_state(ctx).items():
@@ -3041,11 +3165,15 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
             record(ctx, spec, "blocked", reasons=risk["reasons"])
         raise PctlError(f"{app}/{env}: blocked: " + "; ".join(risk["reasons"]), hint=f"pctl validate {app}")
     approved = approve or (edir / "approvals" / rid).exists()
-    if risk["score"] > int(ctx.policy["auto_apply_max_risk"]) and not approved:
+    if (risk["score"] > int(ctx.policy["auto_apply_max_risk"]) or risk.get("approval_required")) and not approved:
         write_atomic(edir / "pending.json", json.dumps({"release": rid, "risk": risk, "ts": iso()}))
         if once_per(ctx, app, env, f"pending:{rid}"):
             ctx.event("deploy.awaiting_approval", app=app, env=env, release=rid, risk=risk)
         return "awaiting-approval"
+    if running:
+        held = supersede_canary(ctx, app, env, rid, running)
+        if held:
+            return held
 
     t0 = now()
     project = spec["project"]
@@ -3091,9 +3219,9 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
         raise PctlError(f"{app}/{env}: release {rid[:12]} failed at {stage} (will retry): {msg}",
                         hint=f"pctl explain {app} {env}") from None
 
+    import datastate
     data_before = None
     if spec["meta"].get("bindings"):
-        import datastate
         data_before = datastate.measure(_SELF, ctx, spec)
     rs_decision = None
     if spec["meta"].get("release_step"):     # migrations and the like: once, on the new image, before anything starts
@@ -3145,23 +3273,38 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
         if not out["ok"]:
             teardown(ctx, app, env, rid, project)
             journal_clear(ctx, app, env)
-            changed = None
+            changed, unmeasured = None, None
             if data_before:
-                import datastate
                 cmp = datastate.compare(data_before, datastate.measure(_SELF, ctx, spec))
                 if cmp["state"] == "changed":
                     changed = cmp["changes"]
                     ctx.event("deploy.schema_changed", app=app, env=env, release=rid, changes=changed[:10],
                               serving=active["release"] if active else None)
+                elif cmp["state"] == "unknown":     # a failed exit is no proof that nothing changed (section 5)
+                    unmeasured = cmp["changes"][:5]
             write_atomic(edir / "failed" / rid, iso())          # the release's own failure: not retried by itself
             err = f"release command exited {out['exit']}: {tail_text(out['output'], 300)}"
             ctx.event("deploy.failed", app=app, env=env, release=rid, stage="release", error=err, restored=None)
             record(ctx, spec, "failed", stage="release", logs=out["output"][-2000:], error=err, retryable=False,
-                   release_step={k: out[k] for k in ("exit", "seconds")}, **({"schema_changed": changed[:10]} if changed else {}))
+                   release_step={k: out[k] for k in ("exit", "seconds")}, **({"schema_changed": changed[:10]} if changed else {}),
+                   **({"schema_unknown": unmeasured} if unmeasured else {}))
             raise PctlError(f"{app}/{env}: release {rid[:12]} failed at its release command (exit {out['exit']}); "
                             "nothing was started and the previous release keeps serving",
                             hint=f"pctl explain {app} {env}")
         step(ctx, "release", f"done in {out['seconds']} s")
+        if data_before and datastate.declared(spec) in ("none", "expand"):
+            # a declaration the platform can contradict (0.25, section 5 of the review's directive): exit 0 proves
+            # neither that the migration did what it said nor that it did nothing
+            mcmp = datastate.compare(data_before, datastate.measure(_SELF, ctx, spec))
+            bad = (datastate.declared(spec) == "none" and mcmp["state"] == "changed") or \
+                  (datastate.declared(spec) == "expand" and mcmp["state"] == "changed" and not mcmp.get("expand_ok"))
+            if bad:
+                contradicted = {"declared": datastate.declared(spec), "changes": mcmp["changes"][:10],
+                                **({"not_expand": mcmp["not_expand"]} if mcmp.get("not_expand") else {})}
+                spec.setdefault("_data_notes", {})["contradicted"] = contradicted
+                ctx.event("deploy.migration_contradicted", app=app, env=env, release=rid, **contradicted)
+                step(ctx, "release", f"declared {contradicted['declared']!r}, but: "
+                                     + "; ".join((mcmp.get("not_expand") or mcmp["changes"])[:3]))
     recreate = spec["env_config"]["strategy"] == "recreate" and active is not None
     if recreate:
         stop_release(ctx, app, env, active["release"])
@@ -3172,6 +3315,7 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
     up = run(compose_cmd(project, xdir, "up", "-d", "--wait", "--wait-timeout", str(wt), "--pull", "never",
                          "--remove-orphans"), check=False, timeout=wt + 120)
     healthy, stage, err = up.returncode == 0, "health", up.stderr or ""
+    edge_back = None             # what went wrong putting the edge back after a failed switch (None: nothing)
     fault("after-start")
     canary_mode = healthy and active is not None and not recreate and _canary.settings(spec["env_config"]) is not None
     if canary_mode:                      # a share of the traffic first; the watchdog promotes or retreats (canary.py)
@@ -3204,8 +3348,7 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
         except Exception as e:
             healthy, err = False, str(e)
             stage = "proxy-verify" if stage == "proxy-verify" else "proxy"
-            with contextlib.suppress(Exception):
-                apply_routes(ctx, routes_from_state(ctx))  # back to what active.json says
+            edge_back = restore_routes(ctx, app, env, "deploy failed")     # back to what active.json says
 
     if not healthy:
         logs = redact(run(compose_cmd(project, xdir, "logs", "--no-color", "--tail", "40"), check=False).stdout)
@@ -3238,8 +3381,11 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
             note_retry(ctx, app, env, rid)
         ctx.event("deploy.failed", app=app, env=env, release=rid, stage=stage, error=tail_text(redact(err), 400), restored=restored)
         record(ctx, spec, "failed", stage=stage, logs=logs[-2000:], error=tail_text(redact(err), 400), retryable=not app_caused,
-               **({"schema_changed": changed[:10]} if changed else {}))
-        raise PctlError(f"{app}/{env}: release {rid[:12]} failed at {stage}; previous release keeps serving"
+               **({"schema_changed": changed[:10]} if changed else {}), **({"edge_not_restored": edge_back} if edge_back else {}))
+        serving = ("previous release keeps serving" if not edge_back else
+                   f"the edge could not be put back to the previous release ({edge_back}); the reconcile timer tries "
+                   "again")
+        raise PctlError(f"{app}/{env}: release {rid[:12]} failed at {stage}; {serving}"
                         + (f", on a database this release changed ({'; '.join(changed[:3])})" if changed else ""),
                         hint=f"pctl explain {app} {env}" + (" (docs/rollback.md: a failed release that migrated)" if changed else ""))
 
@@ -3264,7 +3410,9 @@ def deploy(ctx: Ctx, spec: dict, *, source: str, approve: bool = False, reason: 
         import datastate
         data_after = datastate.measure(_SELF, ctx, spec)
     record(ctx, spec, "active", source=source, reason=reason, seconds=secs, risk=risk["level"],
-           **({"data": data_after} if data_after else {}))
+           **({"data": data_after} if data_after else {}),
+           **({"migration": spec["meta"]["migration"]} if spec["meta"].get("migration") else {}),
+           **({"contradicted": spec["_data_notes"]["contradicted"]} if (spec.get("_data_notes") or {}).get("contradicted") else {}))
     ctx.event("deploy.succeeded", app=app, env=env, release=rid, seconds=secs, reason=reason,
               risk=risk["level"], secrets=len(secret_keys))
     prune_releases(ctx, app, env)
@@ -3328,7 +3476,20 @@ def schema_check(ctx: Ctx, app: str, env: str, spec: dict) -> dict:
     """Is each database the release would use still as it was when that release last ran? (datastate.py)"""
     import datastate
     now_state = datastate.measure(_SELF, ctx, spec)
-    return datastate.compare(datastate.recorded(ctx.history(app, env), spec["release"]), now_state)
+    return datastate.compare(datastate.recorded_for(_SELF, ctx, app, env, spec["release"]), now_state)
+
+
+def kinds_left(ctx: Ctx, app: str, env: str, target: str) -> list[str]:
+    """What every release that went live after `target` last ran declared about its migration (datastate.KINDS):
+    going back to `target` leaves all of them. A release whose spec is gone counts as "unknown"."""
+    import datastate
+    hist = [r for r in ctx.history(app, env) if r.get("result") == "active"]
+    last = max((i for i, r in enumerate(hist) if r.get("release") == target), default=-1)
+    rids = list(dict.fromkeys(r["release"] for r in hist[last + 1:] if r.get("release") != target))
+    act = ctx.active(app, env) or {}
+    if act.get("release") and act["release"] != target and act["release"] not in rids:
+        rids.append(act["release"])
+    return [datastate.declared(stored_spec(ctx, app, env, r)) for r in rids]
 
 
 def active_spec_env(ctx: Ctx, app: str, env: str) -> dict:
@@ -3368,8 +3529,19 @@ def rollback(ctx: Ctx, app: str, env: str, to: str | None = None, reason: str = 
         ctx.event("rollback.schema", app=app, env=env, release=target, state=check["state"], changes=check["changes"][:10],
                   accepted=bool(schema_changed_ok))
     import datastate
+    kind = datastate.strongest(kinds_left(ctx, app, env, target))
     decision = datastate.retreat_decision(check, automatic=reason == "watchdog", accepted=schema_changed_ok,
-                                          recovery=active_spec_env(ctx, app, env).get("recovery", "integrity"))
+                                          recovery=active_spec_env(ctx, app, env).get("recovery", "integrity"),
+                                          kind=kind)
+    if decision.get("note"):
+        step(ctx, "database", decision["note"])
+    if not decision["go"] and kind in datastate.HARD:
+        raise RollbackHeld(f"{app}/{env}: not rolled back to {target[:12]}" +
+                           (" automatically" if reason == "watchdog" else "") + f": {decision['why']}", check,
+                           hint=f"a {kind} migration: check that {target[:12]} reads the database as it is now"
+                                + (" (an irreversible one needs a restore: pctl service backup list)" if kind ==
+                                   "irreversible" else "") + f", then pctl rollback {app} {env} --schema-changed-ok; "
+                                "or fix forward (docs/rollback.md, \"Migration declarations\")")
     if not decision["go"] and check["state"] == "unknown":
         what = "; ".join(check["changes"][:3])
         raise RollbackHeld(f"{app}/{env}: not rolled back to {target[:12]} automatically: the database could not be "
@@ -3382,7 +3554,8 @@ def rollback(ctx: Ctx, app: str, env: str, to: str | None = None, reason: str = 
             raise RollbackHeld(f"{app}/{env}: not rolled back to {target[:12]} automatically: the database changed since "
                                f"it ran ({what})", check,
                                hint=f"decide: pctl rollback {app} {env} --schema-changed-ok, or fix forward (docs/rollback.md)")
-        raise RollbackHeld(f"{app}/{env}: the database changed since {target[:12]} ran: {what}", check,
+        raise RollbackHeld(f"{app}/{env}: the database changed since {target[:12]} ran: {what}"
+                           + (" (the newer release declared no schema change)" if kind == "none" else ""), check,
                            hint=f"older code on a newer schema can fail or write wrong data. If it is compatible: "
                                 f"pctl rollback {app} {env} --schema-changed-ok (docs/rollback.md)")
     return deploy(ctx, spec, source=f"rollback:{active['release'][:12]}", approve=True, reason=f"rollback:{reason}")
@@ -4685,8 +4858,12 @@ def reconcile(ctx: Ctx, *, retry_failed: bool = False) -> dict:
                 summary["waiting"].append(f"{app}/{env}@{spec['release'][:12]} (retry backoff)")
                 continue
             res = deploy(ctx, spec, source=f"git:{(summary['commit'] or 'local')[:12]}")
-            {"deployed": summary["deployed"], "unchanged": summary["unchanged"],
-             "awaiting-approval": summary["pending"]}[res].append(f"{app}/{env}")
+            got = {"deployed": summary["deployed"], "unchanged": summary["unchanged"],
+                   "awaiting-approval": summary["pending"]}.get(res)
+            if got is not None:
+                got.append(f"{app}/{env}")
+            else:                            # "canary" (judged by the watchdog), "canary-held" (a person decides)
+                summary["waiting"].append(f"{app}/{env}@{spec['release'][:12]} ({res})")
         except Exception as e:  # per-target isolation: one failure never stops the loop
             summary["failed"].append(f"{app}/{env}: {e}")
             desired_state_failed(ctx, app, env, summary["commit"], e)
@@ -4864,7 +5041,6 @@ def socket_finding(proto: str, local: str, *, allowed: set[int], managed: set[tu
 def is_loopback(addr: str) -> bool:
     a = addr.strip("[]").split("%")[0]
     return a.startswith("127.") or a == "::1"
-
 
 
 def build_container_expected(ctx: Ctx, c: dict, weak: list[str]) -> bool:
@@ -5184,245 +5360,21 @@ def status(ctx: Ctx) -> dict:
     return out
 
 
-METRICS_DB = "metrics.db"
-METRICS_LEGACY_MAX = 1 << 30           # the state tree's database of 0.23 and older, copied once (35 days of samples)
-METRICS_IMPORT_SECONDS = 120           # what sqlite may spend taking its samples (a planted file's views are not run)
-
-
-def metrics_path(ctx) -> Path:
-    """Where the minutely samples are: root's own directory beside the state tree (/var/lib/paas-metrics), which
-    root alone writes and the broker reads through its entry (R11-23). Up to 0.23 they were in the state tree."""
-    d = getattr(ctx, "metrics_dir", None) or Path(str(ctx.state).rstrip("/") + "-metrics")
-    return Path(d) / METRICS_DB
-
-
-def metrics_ro(ctx) -> sqlite3.Connection:
-    """The samples' database opened read-only (the doctor, the capacity forecast, the situation, Bridge's charts)."""
-    return sqlite3.connect(f"file:{urllib.parse.quote(str(metrics_path(ctx)))}?mode=ro", uri=True)
-
-
-def metrics_db(ctx: Ctx) -> Path:
-    """The samples' database, for root's minutely collection. sqlite opens a database by name and follows a link
-    there, then makes its journal beside what the link names: up to 0.23 the database was in the state tree, which
-    the broker writes, so a link it left at state/metrics.db made root create (or write into an empty) file anywhere,
-    every minute (R11-23). Its directory is now root's own, made 0700 with the broker's read entry; a link or anything
-    but a directory there is refused. The file is made by root (O_EXCL, no link followed) with the group's read, as
-    sqlite would make it 0644 (R11-22); an empty file is an empty database to sqlite. The samples of the old
-    database are taken once (metrics_import)."""
-    path = metrics_path(ctx)
-    d = path.parent
-    with contextlib.suppress(FileExistsError):
-        os.mkdir(d, 0o700)
-    fd = os.open(d, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)   # ELOOP / ENOTDIR: refused
-    try:
-        st = os.fstat(fd)
-        if os.geteuid() == 0 and (st.st_uid != 0 or st.st_mode & 0o022):
-            raise PctlError(f"{d}: not root's own directory (owner {st.st_uid}, mode {stat.S_IMODE(st.st_mode):o}): "
-                            "the samples are not written there")
-    finally:
-        os.close(fd)
-    import brokeraccess
-    brokeraccess.ensure_root(d, how="r")
-    if not os.path.lexists(path):
-        metrics_import(ctx, path)
-    with contextlib.suppress(FileExistsError):
-        os.close(safefs.open_file(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600, _UNTRUSTED_TREES))
-    return path
-
-
-def metrics_import(ctx: Ctx, path: Path) -> int | None:
-    """Once, when root's database does not exist yet: the samples of the state tree's database of 0.23 and older.
-    The old file is the broker's to change, so it is opened without following a link, taken only when it is a regular
-    file with one name and at most METRICS_LEGACY_MAX bytes, copied into root's directory, and only its samples' four
-    typed columns are taken into a new database (its schema, triggers and views are not; sqlite's work on it is
-    bounded in time). Then its name is removed from the state tree. Returns the rows taken; None when nothing was."""
-    old = Path(ctx.state) / METRICS_DB
-    try:
-        fd = safefs.open_file(old, os.O_RDONLY, 0, _UNTRUSTED_TREES)
-    except (FileNotFoundError, NotADirectoryError, safefs.LinkRefused):
-        return None
-    d = path.parent
-    copy, fresh = d / f".{METRICS_DB}.import", d / f".{METRICS_DB}.new"
-    for p in (copy, fresh, Path(str(fresh) + "-journal")):
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(p)
-    rows = None
-    try:
-        st = os.fstat(fd)
-        if not stat.S_ISREG(st.st_mode) or st.st_nlink != 1 or st.st_size > METRICS_LEGACY_MAX:
-            log("warn", "metrics: the state tree's samples were not taken", path=str(old), bytes=st.st_size,
-                links=st.st_nlink)
-            return None
-        out = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
-        try:
-            left = METRICS_LEGACY_MAX
-            while left > 0 and (chunk := os.read(fd, min(1 << 20, left))):
-                os.write(out, chunk)
-                left -= len(chunk)
-        finally:
-            os.close(out)
-        deadline = time.monotonic() + METRICS_IMPORT_SECONDS
-        con = sqlite3.connect(f"file:{urllib.parse.quote(str(fresh))}", uri=True)
-        try:
-            con.set_progress_handler(lambda: time.monotonic() > deadline, 10000)
-            con.execute("PRAGMA trusted_schema = OFF")
-            con.execute("PRAGMA cell_size_check = ON")
-            con.execute("CREATE TABLE samples (ts INTEGER, scope TEXT, key TEXT, value REAL)")
-            con.execute("CREATE INDEX s_idx ON samples(scope, key, ts)")
-            con.execute("ATTACH DATABASE ? AS old", (f"file:{urllib.parse.quote(str(copy))}?mode=ro&immutable=1",))
-            kind = con.execute("SELECT type FROM old.sqlite_master WHERE name = 'samples'").fetchone()
-            if kind and kind[0] == "table":
-                con.execute("INSERT INTO main.samples SELECT ts, scope, key, value FROM old.samples "
-                            "WHERE typeof(ts) = 'integer' AND typeof(scope) = 'text' AND typeof(key) = 'text' "
-                            "AND typeof(value) IN ('integer', 'real') AND length(scope) <= 256 AND length(key) <= 64 "
-                            "AND ts >= ?", (int(now()) - 35 * 86400,))
-                rows = con.execute("SELECT count(*) FROM main.samples").fetchone()[0]
-            con.commit()
-            con.execute("DETACH DATABASE old")
-        finally:
-            con.close()
-        os.replace(fresh, path)
-    except (sqlite3.Error, OSError) as e:
-        log("warn", "metrics: the state tree's samples were not taken", path=str(old), error=str(e))
-        rows = None
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(fresh)
-    finally:
-        os.close(fd)
-        with contextlib.suppress(FileNotFoundError):
-            os.unlink(copy)
-    with contextlib.suppress(OSError):             # names in the broker's tree: unlinking one never follows a link
-        dfd = safefs.open_dir(old.parent, _UNTRUSTED_TREES)
-        try:
-            for name in (METRICS_DB, METRICS_DB + "-journal"):
-                with contextlib.suppress(FileNotFoundError):
-                    os.unlink(name, dir_fd=dfd)
-        finally:
-            os.close(dfd)
-    return rows
-
-
-def metrics_collect(ctx: Ctx) -> int:
-    db = sqlite3.connect(metrics_db(ctx))
-    db.execute("CREATE TABLE IF NOT EXISTS samples (ts INTEGER, scope TEXT, key TEXT, value REAL)")
-    db.execute("CREATE INDEX IF NOT EXISTS s_idx ON samples(scope, key, ts)")
-    ts = int(now())
-    st = status(ctx)
-    rows = [(ts, "host", "mem_used", st["host"]["mem_total"] - st["host"]["mem_available"]),
-            (ts, "host", "disk_used", shutil.disk_usage("/").used),
-            (ts, "host", "load1", st["host"]["load"][0])]
-    import metrics as _m
-    cpu = _m.host_cpu()
-    if cpu:              # cumulative jiffies: Bridge's resource history turns two samples into "% busy"
-        rows += [(ts, "host", "cpu_busy", cpu[0]), (ts, "host", "cpu_total", cpu[1])]
-    for a in st["apps"]:
-        mem = sum(c["memory"] or 0 for c in a["containers"])
-        rows.append((ts, f"{a['app']}/{a['env']}", "mem", mem))
-        cpus = [c["cpu"] for c in a["containers"] if c.get("cpu")]
-        if cpus:     # cumulative counters; doctor turns them into "throttled in N % of busy periods"
-            rows.append((ts, f"{a['app']}/{a['env']}", "cpu_periods", sum(c["periods"] for c in cpus)))
-            rows.append((ts, f"{a['app']}/{a['env']}", "cpu_throttled", sum(c["throttled"] for c in cpus)))
-            rows.append((ts, f"{a['app']}/{a['env']}", "cpu_throttled_usec", sum(c["throttled_usec"] for c in cpus)))
-            rows.append((ts, f"{a['app']}/{a['env']}", "cpu_usec", sum(c.get("usage_usec", 0) for c in cpus)))
-    db.executemany("INSERT INTO samples VALUES (?,?,?,?)", rows)
-    db.execute("DELETE FROM samples WHERE ts < ?", (ts - 35 * 86400,))
-    db.commit()
-    db.close()
-    with contextlib.suppress(Exception):        # Valkey's memory and keys for Bridge, which cannot read them (services.py)
-        import services as _svc
-        _svc.record_valkey_info(_SELF, ctx)
-    with contextlib.suppress(Exception):        # and sshd's settings, which need the host keys Bridge cannot see (R11-7)
-        import cryptoposture as _cp
-        _cp.record_sshd(ctx.state, write_atomic, now())
-    with contextlib.suppress(Exception):        # the counts Bridge's own user may not read for the posture (A-BROKER-UID)
-        import cryptoposture as _cp
-        import wgaccess as _wg
-        _cp.record_host(ctx.state, write_atomic, now(), _wg.IFACE)
-    with contextlib.suppress(Exception):        # and what the broker's own user lacks of its entries, for the doctor
-        import brokeraccess as _ba
-        if not in_broker():
-            _ba.record(ctx, write_atomic, now())
-    return len(rows)
-
-
-def robust_forecast(points: list[tuple[float, float]], limit: float, min_hours: float = 48,
-                    reset_drop: float | None = None) -> dict:
-    """Growth forecast that a short burst cannot fool. Samples are averaged per hour, the trend is the
-    Theil-Sen slope (median of all pairwise hourly slopes, robust to outliers such as a test VM or a
-    load test), and nothing is predicted before `min_hours` of history exist. Confidence grows with
-    coverage and with how many pairwise slopes agree on growth.
-    reset_drop: a fall of more than this share of `limit` below the peak of the 6 hours before is a cleanup
-    (a migration's copies deleted): the growth before it says nothing about now, so the trend starts after it."""
-    res: dict = {"samples": len(points), "hours_covered": 0.0, "status": "collecting",
-                 "days_to_limit": None, "slope_per_day": None, "confidence": None}
-    if not points:
-        return res
-    span_h = (points[-1][0] - points[0][0]) / 3600
-    res["hours_covered"] = round(span_h, 1)
-    buckets: dict[int, list[float]] = {}
-    for ts, v in points:
-        buckets.setdefault(int(ts // 3600), []).append(v)
-    hourly = sorted((h * 3600.0 + 1800, sum(vs) / len(vs)) for h, vs in buckets.items())
-    if reset_drop:
-        low = {i for i in range(1, len(hourly)) if max(v for _, v in hourly[max(0, i - 6):i]) - hourly[i][1] > reset_drop * limit}
-        cut = 0
-        if low:                             # the last cleanup ends at the lowest point of its run of low hours
-            end = start = max(low)
-            while start - 1 in low:
-                start -= 1
-            cut = min(range(start, end + 1), key=lambda i: hourly[i][1])
-        if cut:
-            hourly = hourly[cut:]
-            span_h = (hourly[-1][0] - hourly[0][0]) / 3600
-            res.update(hours_covered=round(span_h, 1), since_cleanup=dt.datetime.fromtimestamp(hourly[0][0], dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"))
-    if span_h < min_hours or len(hourly) < 24:
-        return res
-    slopes = sorted((v2 - v1) / (t2 - t1) for i, (t1, v1) in enumerate(hourly) for t2, v2 in hourly[i + 1:])
-    slope = slopes[len(slopes) // 2]
-    agree = sum(s > 0 for s in slopes) / len(slopes)
-    recent = sorted(v for _, v in hourly[-6:])
-    last = recent[len(recent) // 2]
-    res["slope_per_day"] = slope * 86400
-    if slope <= 0 or agree < 0.6:
-        res["status"] = "stable"
-        return res
-    res.update(status="growing", days_to_limit=max(0.0, (limit - last) / slope / 86400),
-               confidence="high" if agree >= 0.8 and span_h >= 120 else "medium" if agree >= 0.7 else "low")
-    return res
-
-
-def linear_forecast(points: list[tuple[float, float]], limit: float) -> float | None:
-    """Days until `limit` given (ts, value) samples; None if flat/decreasing or too few points."""
-    if len(points) < 10:
-        return None
-    n = len(points)
-    mx = sum(p[0] for p in points) / n
-    my = sum(p[1] for p in points) / n
-    var = sum((p[0] - mx) ** 2 for p in points)
-    if var == 0:
-        return None
-    slope = sum((p[0] - mx) * (p[1] - my) for p in points) / var  # per second
-    if slope <= 0:
-        return None
-    last = points[-1][1]
-    return max(0.0, (limit - last) / slope / 86400)
-
-
 def capacity(ctx: Ctx, st: dict | None = None) -> dict:
-    dbp = metrics_path(ctx)
+    import samples
+    dbp = samples.db_path(ctx)
     out = {"ts": iso(), "forecast": {}}
     st = st or status(ctx)
     out["memory"] = {"budget": st["host"]["memory_budget"], "committed": st["host"]["committed_app_memory"],
                      "available_now": st["host"]["mem_available"]}
     if dbp.exists():
-        db = metrics_ro(ctx)
-        since = int(now()) - 7 * 86400
-        for key, limit, reset in (("mem_used", st["host"]["mem_total"] * 0.9, None),          # memory falls often: no resets
-                                  ("disk_used", shutil.disk_usage("/").total * 0.85, 0.1)):
-            pts = db.execute("SELECT ts, value FROM samples WHERE scope='host' AND key=? AND ts>=? ORDER BY ts",
-                             (key, since)).fetchall()
-            out["forecast"][key] = robust_forecast(pts, limit, reset_drop=reset)
-        db.close()
+        with contextlib.closing(samples.open_ro(ctx)) as db:
+            since = int(now()) - 7 * 86400
+            for key, limit, reset in (("mem_used", st["host"]["mem_total"] * 0.9, None),      # memory falls often: no resets
+                                      ("disk_used", shutil.disk_usage("/").total * 0.85, 0.1)):
+                pts = db.execute("SELECT ts, value FROM samples WHERE scope='host' AND key=? AND ts>=? ORDER BY ts",
+                                 (key, since)).fetchall()
+                out["forecast"][key] = samples.robust_forecast(pts, limit, reset_drop=reset)
     return out
 
 
@@ -5906,7 +5858,25 @@ def backup_status(ctx: Ctx) -> dict:
     with contextlib.suppress(Exception):
         out["protected_volumes"] = len(run(["docker", "volume", "ls", "-q", "--filter", "label=paas.backup=true"],
                                            check=False, timeout=10).stdout.split())
+    out["protection"] = backup_protection_levels(ctx, out)
     return out
+
+
+def backup_protection_levels(ctx: Ctx, status: dict) -> dict:
+    """The backups' protection level from root's records (pctl/backuplevels.py, §9): local, remote, retention
+    verified, independently immutable; and whether a restore was proven recently. Bridge's own record of its
+    token (r2.unlock.json, which the broker writes) can only lower the claim."""
+    import backuplevels
+    import integrations
+    prot, unlockable = None, None
+    with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
+        unlockable = (integrations._read(integrations.state_dir(ctx) / "r2.unlock.json") or {}).get("unlockable")
+    unlockable = unlockable if isinstance(unlockable, bool) else None
+    try:
+        prot = integrations.backup_protection(status.get("target"), status.get("lock"), unlockable)
+    except Exception as e:  # noqa: BLE001 - level 3 then reads "not verified", with the reason
+        prot = {"protected": False, "detail": f"could not be judged: {type(e).__name__}: {str(e)[:120]}"}
+    return backuplevels.assess(status, prot, unlockable)
 
 
 def recovery_key_digests(ctx: Ctx) -> dict:
@@ -6302,8 +6272,11 @@ def fenced_now(ctx: Ctx, renew=None) -> dict | None:
         import fencing as _f
         import standby as _sb
         paired = _sb.conf_path(ctx).exists() or _f.fenced_path(ctx).exists()
-    except Exception:  # noqa: BLE001 - no platform configuration here (tests, a bare checkout): nothing to enforce
+    except (ImportError, AttributeError):  # no platform configuration here (tests, a bare checkout): nothing to enforce
         return None
+    except Exception as e:  # noqa: BLE001 - R11-62: whether a standby is paired cannot be told: not known not fenced
+        return {"state": "unknown", "why": f"whether this server is paired with a standby cannot be determined "
+                                           f"({type(e).__name__}: {str(e)[:160]})"}
     if not paired:
         return None                                 # no standby paired and never fenced: nothing to enforce
     try:
@@ -6420,7 +6393,6 @@ def boot_convergence(ctx: Ctx, wait: float = 90) -> dict:
         res["seconds_after_command"] = max(serving.values(), default=round(time.time() - t0, 1))
         ctx.event("boot.rerun", **res)
     return res
-
 
 
 # ------------------------------------------------------------- shared read models
@@ -6576,40 +6548,6 @@ def backup_age_h(ctx: Ctx, events: list[dict]) -> float | None:
     return (now() - max(times)) / 3600 if times else None
 
 
-def throttle_findings(mdb: sqlite3.Connection, apps: list[dict], t_now: float) -> list[dict]:
-    """An app that keeps hitting its CPU limit stalls all its requests for the rest of each 100 ms period
-    (measured with host/bench-mixed.py: 0.5 CPU, 80 req/s, 20 % of them with 10 ms of work -> stalled
-    6-9 % of the time, p99 57-66 ms instead of 2.5 ms). Needs 15 minutes of samples."""
-    import intel
-    out = []
-    for a in apps:
-        key = f"{a['app']}/{a['env']}"
-        w = throttle_window(mdb.execute("SELECT ts, key, value FROM samples WHERE scope=? AND key IN "
-                                        "('cpu_periods','cpu_throttled','cpu_throttled_usec') AND ts > ?",
-                                        (key, t_now - 3600)).fetchall(), 3600, t_now)
-        if not (w and w["span_s"] >= 900 and w["stalled_pct"] >= 5):
-            continue
-        lim = next((c["cpu"]["limit_cpus"] for c in a.get("containers") or [] if c.get("cpu")), None)
-        hc = next((c["healthcheck"] for c in a.get("containers") or []
-                   if (c.get("healthcheck") or {}).get("interpreter")), None)
-        obs = [f"{w['throttled']:.0f} of {w['periods']:.0f} busy periods of 100 ms throttled"
-               + (f"; limit {lim} CPU" if lim else ""),
-               "while throttled, every request of the app waits for the next period: tail latency grows "
-               "even for cheap requests (measured here: p99 2.5 ms -> 57 ms at 6 % stalled)"]
-        acts = [intel.act(f"raise `cpus` for {a['app']} in its compose file in the desired state, then deploy",
-                          "changes-state", "or reduce the CPU work per request")]
-        if hc:
-            obs.append(f"its healthcheck starts {hc['interpreter']} every {hc['every_s']} s inside the same limit; "
-                       "with no traffic that alone measured 1.5 % stalled at 0.5 CPU and 4.7 % at 0.25 CPU")
-            acts.insert(0, intel.act(f"give {a['app']} a healthcheck that starts no interpreter, or a longer interval",
-                                     "changes-state", "if the app is mostly idle, this is the likely cause"))
-        out.append(intel.finding(
-            "medium" if w["stalled_pct"] >= 10 else "low",
-            f"{key} keeps hitting its CPU limit: stalled {w['stalled_pct']:.0f} % of the last {w['span_s'] / 60:.0f} min",
-            obs, [], acts, subject=key))
-    return out
-
-
 ALERT_STATE = "alerts.json"
 ALERT_AGAIN_H = 24
 
@@ -6659,8 +6597,11 @@ def environment_report(ctx: Ctx) -> dict:
             return f()
         except Exception:                      # noqa: BLE001 - a report is most useful when something is broken
             return default
-    osr = safe(lambda: dict(l.rstrip().split("=", 1) for l in safefs.ropen("/etc/os-release") if "=" in l), {}) or {}
-    mem = safe(lambda: int(next(l for l in safefs.ropen("/proc/meminfo") if l.startswith("MemTotal:")).split()[1]) // 1024)
+    def lines(path):                           # read whole and closed (§14): no handle is left to the collector
+        with safefs.ropen(path) as f:
+            return f.read().splitlines()
+    osr = safe(lambda: dict(l.rstrip().split("=", 1) for l in lines("/etc/os-release") if "=" in l), {}) or {}
+    mem = safe(lambda: int(next(l for l in lines("/proc/meminfo") if l.startswith("MemTotal:")).split()[1]) // 1024)
     du = safe(lambda: shutil.disk_usage("/"))
     nested = safe(lambda: next((safefs.read_text(Path(f)).strip() for f in ("/sys/module/kvm_amd/parameters/nested",
                                                                        "/sys/module/kvm_intel/parameters/nested")
@@ -6832,6 +6773,17 @@ def doctor_findings(ctx: Ctx, st: dict | None = None, cap: dict | None = None, f
                                      actions=[intel.act("pctl image-gc", "safe", "what would go and why the rest stays"),
                                               intel.act("pctl image-gc --apply", "changes-state")],
                                      subject="image-gc"))
+        settled = last.get("settled") if isinstance(last.get("settled"), dict) else {}
+        if settled.get("skipped"):                # R11-56: a registry left with the settings it was started with
+            out.append(intel.finding("medium", "The image registry still runs with its old settings",
+                                     [f"the last settle ({settled.get('ts')}) left it as it was: {str(settled['skipped'])[:200]}",
+                                      "it may still accept deletes from the image intake (R11-27), and image-gc does "
+                                      "not collect a registry it does not recognise as this server's own"],
+                                     actions=[intel.act("sudo pctl image-gc --settle", "changes-state",
+                                                        "creates the registry again on its volume (seconds; images stay)")],
+                                     subject="image-registry"))
+    import attention                              # what waits for a person: kept evidence, held canaries,
+    out += attention.findings(_SELF, ctx)         # cut-off release commands, migrations (§18; logs a failed check)
     with contextlib.suppress(Exception):          # scheduled jobs: a failing or missed job (jobs.py)
         import jobs as _jobs
         out += _jobs.findings(_SELF, ctx)
@@ -6852,11 +6804,11 @@ def doctor_findings(ctx: Ctx, st: dict | None = None, cap: dict | None = None, f
         for f in (h or {}).get("findings", []):
             out.append(intel.finding(f["severity"], f"{svc['kind']}/{svc['name']}: {f['title']}", f["observations"] + [f["why"]],
                                      [], [intel.act(f["action"], "safe", "")]))
-    # CPU quota: see throttle_findings()
+    # CPU quota: see samples.throttle_findings()
+    import samples
     with contextlib.suppress(sqlite3.Error, OSError):
-        mdb = metrics_ro(ctx)
-        out += throttle_findings(mdb, st.get("apps", []), now())
-        mdb.close()
+        with contextlib.closing(samples.open_ro(ctx)) as mdb:        # closed when the samples table is missing too (§14)
+            out += samples.throttle_findings(mdb, st.get("apps", []), now())
     # outside-in watch: what a visitor sees (results only; the metrics timer does the network part)
     plans = ctx.p.get("watch_plans") or {}
     for r in (read_json(ctx.state / "external.json", {}) or {}).get("results", []):
@@ -7044,19 +6996,6 @@ def list_actions(ctx: Ctx) -> list[dict]:
     return [a for a in out if a and now() - a["ts"] <= ACTION_TTL]
 
 
-
-
-
-
-
-
-
-
-
-
-
-
-
 # ---------------------------------------------------------------------- RBAC
 # Roles and the table of who may run what are in roles.py (re-exported here: pctl.caller, pctl.required_role, ...).
 from roles import ROLES, GROUP_ROLE, CMD_ROLE, ACTION_ROLE, MCP_ROLE, required_role, caller, own_user_may   # noqa: E402,F401
@@ -7229,8 +7168,6 @@ def mcp_route(ctx: Ctx, host: str | None, remove: bool = False) -> dict | None:
     return {"ok": True, **res}
 
 
-
-
 def cmd_mcp(ctx: Ctx, role: str = "admin") -> int:
     tools = mcp_tools(ctx, role)
     def reply(mid, result=None, error=None):
@@ -7299,8 +7236,6 @@ def cmd_plan_data(ctx: Ctx, app: str | None, env: str | None, sync: bool = False
     return {"ts": iso(), "items": items}
 
 
-
-
 def situation_brief(ctx: Ctx, max_age: float = 900, refresh_after: float | None = None) -> dict:
     """Computed only where every fact is readable (root that can drop privileges and read the firewall);
     elsewhere, the cache a privileged run wrote (the broker's rule, see CHANGELOG.md 0.9.1).
@@ -7314,10 +7249,6 @@ def situation_brief(ctx: Ctx, max_age: float = 900, refresh_after: float | None 
                 return c
         return situation.refresh(me, ctx)
     return situation.cached(me, ctx, max_age)
-
-
-
-
 
 
 def explain(ctx: Ctx, app: str, env: str) -> dict:

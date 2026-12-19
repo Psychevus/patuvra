@@ -198,7 +198,7 @@ with sync_playwright() as pw:
         page.wait_for_selector(".strip")
         load_ms = (time.time() - t0) * 1000
         check("token removed from the address bar", "#k=" not in page.url, page.url)
-        check("overview renders real data", page.locator(".cards .card").count() >= 2, f"{page.locator('.cards .card').count()} apps")
+        check("overview renders real data", page.locator(".apps-table tr.ar").count() >= 2, f"{page.locator('.apps-table tr.ar').count()} environments")
         page.wait_for_selector(".fl-route", timeout=15000)
         routes = page.locator(".fl-route")
         check("live traffic draws a stream for every public app environment", routes.count() >= 2,
@@ -250,10 +250,10 @@ with sync_playwright() as pw:
         check("opening a hop explains why it survives Docker", "systemd" in why, why[:80])
         settled(lambda: lens.screenshot(path=str(OUT / "11-request-path.png")))   # the page re-renders as data arrives
         page.goto(f"{args.base}/#/")
-        page.wait_for_selector(".story")
-        st = page.locator(".story")
+        page.wait_for_selector(".ov-act .act-i")                               # 0.25: the overview's activity column
+        st = page.locator(".ov-act .act-i")
         check("what happened is told as stories with evidence", st.count() >= 1 and st.first.locator("details.story-ev").count() == 1,
-              f"{st.count()} stories; first: {st.first.locator('.story-title b').inner_text() if st.count() else '-'}")
+              f"{st.count()} stories; first: {st.first.locator('b').first.inner_text() if st.count() else '-'}")
         axe(page, "overview with lens and stories")
     step(page, "request path and stories", request_path_and_stories)
 

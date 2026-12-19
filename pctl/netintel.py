@@ -333,7 +333,8 @@ DEPENDENCIES = {   # what a typical installation talks to, and why
 def os_mirror(os_release: str = "/etc/os-release") -> str:
     """Where this system's updates come from: Debian's mirror network on Debian, Ubuntu's archive otherwise."""
     with contextlib.suppress(OSError):
-        ids = {k: v.strip('"') for k, _, v in (ln.partition("=") for ln in safefs.ropen(os_release).read().splitlines())}
+        with safefs.ropen(os_release) as f:
+            ids = {k: v.strip('"') for k, _, v in (ln.partition("=") for ln in f.read().splitlines())}
         if ids.get("ID") == "debian":
             return "deb.debian.org"
     return "archive.ubuntu.com"

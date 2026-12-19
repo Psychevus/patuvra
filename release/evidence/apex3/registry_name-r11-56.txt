@@ -1,0 +1,21 @@
+R11-56: the registry known by one name (found on the live server, 2026-12-18, after its upgrade to 0.24.0)
+
+What the live server showed (read-only look, 2026-12-18 ~18:35 UTC; app names and hosts left out):
+  docker ps -a: poc-registry | registry:3 (pinned digest sha256:82f6ff4a...) | Up 3 days | platform=true | 127.0.0.1:5000->5000/tcp
+  docker volume ls: poc-registry
+  /etc/paas/platform.toml: no registry_container key
+  docker inspect poc-registry: env=["REGISTRY_LOG_LEVEL=info","OTEL_TRACES_EXPORTER=none","PATH=..."]
+      -> no REGISTRY_STORAGE_DELETE_ENABLED=false: the registry still accepts DELETE (R11-27's fix not in effect)
+      mounts=[volume poc-registry -> /var/lib/registry], labels={"paas.platform":"true"}
+  paas-image-gc.timer: installed by the 0.24.0 upgrade, not yet run
+  0.24.0 code path: imagegc.container() = registry_container or "paas-registry"; the upgrade's
+      `pctl image-gc --settle` returned {"skipped": "no registry container (paas-registry)"}, written only to the
+      bootstrap log; standalone.registry_recreatable() required the name paas-registry; standby.streams() shipped
+      only the volume paas-registry; promote started paas-registry when that volume had been shipped.
+
+Tests: tests/unit/test_registry_name.py (9 tests), python3 -m unittest test_registry_name
+  on e3472b5 (0.24.0's tree):  Ran 9 tests -> FAILED (failures=8, errors=1)
+  on the fix:                  Ran 9 tests -> OK  (with test_image_gc: 46 tests OK)
+
+Remedy for the live server: upgrade to a release with this fix; its settle creates poc-registry again on its own
+volume (seconds; images stay), with deletes refused.

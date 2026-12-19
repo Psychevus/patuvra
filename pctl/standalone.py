@@ -33,6 +33,13 @@ SIGN_KEY = Path("/etc/paas/keys/state-signing")
 PRINCIPAL = "platform-host"
 REGISTRY = "127.0.0.1:5000"                 # = autodeploy.LOCAL_REGISTRY, builder.LOCAL_REGISTRY
 REGISTRY_NAME = "paas-registry"
+# poc/seed.sh starts the registry as poc-registry: every server installed by the proof-of-concept path, the first live
+# server among them. Its platform.toml from that time names no registry_container, and upgrades never rewrite
+# platform.toml, so the name is found on the host (registry_name). 0.24 knew only paas-registry: on such a server the
+# registry kept accepting deletes, image-gc collected nothing and the standby never received the images (R11-56).
+POC_REGISTRY_NAME = "poc-registry"
+REGISTRY_NAMES = (REGISTRY_NAME, POC_REGISTRY_NAME)
+CONTAINER_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
 REGISTRY_IMAGE = "docker.io/library/registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c"
 # The registry's API refuses DELETE from every client (R11-27). registry:3's own configuration allows deletes, and the
 # fence lets the intake's uid in for its uploads, so a taken-over intake could remove any app's manifests and layers
@@ -300,33 +307,59 @@ def _make_repo(pctl, ctx, repo: Path, key: Path) -> None:
         pctl.git(ctx, "-C", str(wd), "push", "--quiet", str(repo), f"HEAD:{branch}")     # never forced: an existing branch refuses
 
 
-def _start_registry(pctl) -> None:
+def registry_name(pctl, conf: dict | None = None) -> str:
+    """The loopback registry's container on this server: registry_container in platform.toml when it is set; else the
+    first of REGISTRY_NAMES that exists as a container with the platform's label (paas.platform=true); else
+    REGISTRY_NAME, the one `pctl setup` starts (R11-56)."""
+    name = (conf or {}).get("registry_container")
+    if name:
+        if not CONTAINER_NAME_RE.match(str(name)):
+            raise SetupError(f"registry_container {name!r} is not a container name")
+        return str(name)
+    for n in REGISTRY_NAMES:
+        r = pctl.run(["docker", "inspect", "--type", "container", n], check=False)
+        if r.returncode != 0:
+            continue
+        try:
+            info = json.loads(r.stdout)[0]
+        except (ValueError, IndexError, TypeError):
+            continue
+        if ((info.get("Config") or {}).get("Labels") or {}).get("paas.platform") == "true":
+            return n
+    return REGISTRY_NAME
+
+
+def _start_registry(pctl, name: str = REGISTRY_NAME) -> None:
     import regfence                    # before the port opens: the registry answers root and the intake only (R3-3)
     try:
         regfence.apply()
     except regfence.FenceError as e:
         raise pctl.PctlError(f"the registry stays off: {e}") from None
     # --type container: the registry's volume has the same name, and a bare inspect answers for it (R11-29)
-    r = pctl.run(["docker", "inspect", "--type", "container", REGISTRY_NAME], check=False)
+    if name not in REGISTRY_NAMES:
+        raise pctl.PctlError(f"{name} is not a registry name pctl starts")
+    r = pctl.run(["docker", "inspect", "--type", "container", name], check=False)
     if r.returncode == 0:
         try:
             info = json.loads(r.stdout)[0]
         except (ValueError, IndexError):
             info = {}
         if registry_recreatable(info) and not registry_current(info):
-            recreate_registry(pctl)              # started before 0.24: with deletes on (R11-27); same volume
+            recreate_registry(pctl, name)        # started before 0.24: with deletes on (R11-27); same volume
             return
-        pctl.run(["docker", "start", REGISTRY_NAME])
+        pctl.run(["docker", "start", name])
         return
-    pctl.run(registry_argv())
+    pctl.run(registry_argv(name))
 
 
-def registry_argv() -> list[str]:
-    """`docker run` of the loopback registry, as `pctl setup` starts it."""
+def registry_argv(name: str = REGISTRY_NAME) -> list[str]:
+    """`docker run` of the loopback registry, as `pctl setup` starts it: its data in the volume of its own name."""
+    if name not in REGISTRY_NAMES:
+        raise SetupError(f"{name} is not a registry name pctl starts")
     env = [x for e in REGISTRY_ENV for x in ("-e", e)]
-    return ["docker", "run", "-d", "--name", REGISTRY_NAME, "--restart", "unless-stopped", "-p", f"{REGISTRY}:5000",
+    return ["docker", "run", "-d", "--name", name, "--restart", "unless-stopped", "-p", f"{REGISTRY}:5000",
             "--label", "paas.platform=true", "--log-driver", "journald", *env,
-            "-v", f"{REGISTRY_NAME}:/var/lib/registry", REGISTRY_IMAGE]
+            "-v", f"{name}:/var/lib/registry", REGISTRY_IMAGE]
 
 
 def registry_current(info: dict) -> bool:
@@ -336,21 +369,23 @@ def registry_current(info: dict) -> bool:
 
 
 def registry_recreatable(info: dict) -> bool:
-    """A container `pctl setup` started: its name, the platform's label, its data in the volume of its name. Only
-    that one is created again; another is left as it is."""
-    if str(info.get("Name") or "").lstrip("/") != REGISTRY_NAME:
+    """A container `pctl setup` or poc/seed.sh started: one of REGISTRY_NAMES, the platform's label, its data in the
+    volume of its own name. Only that one is created again; another is left as it is."""
+    name = str(info.get("Name") or "").lstrip("/")
+    if name not in REGISTRY_NAMES:
         return False
     if ((info.get("Config") or {}).get("Labels") or {}).get("paas.platform") != "true":
         return False
     mounts = [m for m in info.get("Mounts") or [] if m.get("Destination") == "/var/lib/registry"]
-    return len(mounts) == 1 and mounts[0].get("Type") == "volume" and mounts[0].get("Name") == REGISTRY_NAME
+    return len(mounts) == 1 and mounts[0].get("Type") == "volume" and mounts[0].get("Name") == name
 
 
-def recreate_registry(pctl) -> None:
+def recreate_registry(pctl, name: str = REGISTRY_NAME) -> None:
     """The registry again, with this release's settings, on the same volume: its images stay. The caller holds the
     deploy lock and the push locks (imagegc.settle) or nothing else runs yet (`pctl setup`)."""
-    pctl.run(["docker", "rm", "-f", REGISTRY_NAME])
-    pctl.run(registry_argv())
+    argv = registry_argv(name)                    # refuses a name pctl does not start before anything is removed
+    pctl.run(["docker", "rm", "-f", name])
+    pctl.run(argv)
 
 
 def human(p: dict) -> str:

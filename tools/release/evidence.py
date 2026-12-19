@@ -106,8 +106,39 @@ def record(suite: str, rc: int, log: str) -> dict:
             "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
 
 
+SUITES_FILE = "release/gate-suites.json"
+
+
+def suites_manifest(root: Path = ROOT) -> dict | None:
+    """release/gate-suites.json: the steps each suite must pass, by key (R11-64). None for a tree without it (before
+    0.25); a file that is there and cannot be read is an error, never "no requirement"."""
+    f = root / SUITES_FILE
+    if not f.is_file():
+        return None
+    m = json.loads(f.read_text())
+    if not isinstance(m, dict) or not isinstance(m.get("suites"), dict):
+        raise ValueError(f"{SUITES_FILE}: no suites")
+    return m
+
+
+def step_key(rule: str, name: str) -> str:
+    if rule == "first-word":
+        return name.split(" ", 1)[0]
+    n = re.sub(r"\s+", " ", re.sub(r"\([^()]*\)", "", name)).strip()
+    if rule == "before-dash":
+        n = n.split(" - ", 1)[0].strip()
+    elif rule != "name":
+        raise ValueError(f"{SUITES_FILE}: unknown key rule {rule!r}")
+    return n
+
+
 def expected_steps(suite: str, root: Path = ROOT) -> list[str] | None:
-    """The steps a suite must report as passed, read from the tree itself (None: the suite has no fixed list)."""
+    """The steps a suite must report as passed. From release/gate-suites.json (0.25); older trees: the acceptance
+    runner's own list (None: the suite has no fixed list)."""
+    m = suites_manifest(root)
+    if m is not None:
+        want = m["suites"].get(suite)
+        return list(want["steps"]) if want else None
     if suite in ACCEPTANCE_SUITES:
         f = root / ACCEPTANCE_RUNNER
         if not f.is_file():
@@ -117,28 +148,66 @@ def expected_steps(suite: str, root: Path = ROOT) -> list[str] | None:
     return None
 
 
+def _count(v) -> bool:
+    return isinstance(v, int) and not isinstance(v, bool) and v >= 0
+
+
 def suite_problems(name: str, s: dict, root: Path = ROOT) -> list[str]:
-    """Judge one suite's record again from its fields (never from its "ok" alone)."""
+    """Judge one suite's record again from its fields (never from its "ok" alone). Since 0.25 (R11-64, independent
+    review of 0.24.0) the fields must also agree with each other: 0.24 accepted a record saying skipped=1 with no
+    skip named, and an installation suite cut to a single passing step."""
     out = []
+    if not isinstance(s, dict):
+        return [f"{name}: the record is not an object"]
     allowed = ALLOWED_SKIPS.get(name, {})
-    if s.get("format", 1) < EVIDENCE_FORMAT:
+    fmt = s.get("format", 1)
+    if not _count(fmt) or fmt < EVIDENCE_FORMAT:
         return [f"{name}: recorded by an evidence.py older than format {EVIDENCE_FORMAT} (no step names, no skips, "
                 "no log digest): run the gate again"]
-    if s.get("exit") != 0:
-        out.append(f"{name}: exited {s.get('exit')}")
-    if s.get("failed") or s.get("failures"):
-        out.append(f"{name}: failed ({s.get('failed')} failure(s): {', '.join(s.get('failures') or [])[:200]})")
-    if not isinstance(s.get("passed"), int) or s["passed"] < 1 or len(s.get("steps") or []) != s["passed"]:
+    if s.get("suite", name) != name:
+        out.append(f"{name}: the record names another suite ({str(s.get('suite'))[:40]})")
+    for k in ("exit", "passed", "failed", "skipped"):
+        if not _count(s.get(k)):
+            out.append(f"{name}: {k} is not a count ({type(s.get(k)).__name__} {str(s.get(k))[:20]})")
+    lists = {k: s.get(k) if isinstance(s.get(k), list) else None for k in ("steps", "failures", "skips")}
+    for k, v in lists.items():
+        if v is None or not all(isinstance(x, str) for x in v):
+            out.append(f"{name}: {k} is not a list of step names")
+    if out:
+        return out
+    if s["exit"] != 0:
+        out.append(f"{name}: exited {s['exit']}")
+    if s["failed"] or lists["failures"]:
+        out.append(f"{name}: failed ({s['failed']} failure(s): {', '.join(lists['failures'])[:200]})")
+    if s["failed"] != len(lists["failures"]) and not (s["failed"] > 50 and len(lists["failures"]) == 50):
+        out.append(f"{name}: failed={s['failed']} but {len(lists['failures'])} failure(s) named")
+    if s["skipped"] != len(lists["skips"]) and not (s["skipped"] > 50 and len(lists["skips"]) == 50):
+        out.append(f"{name}: skipped={s['skipped']} but {len(lists['skips'])} skip(s) named")
+    if s["passed"] < 1 or len(lists["steps"]) != s["passed"]:
         out.append(f"{name}: no passed step recorded, or the count does not match the steps named")
-    for sk in s.get("skips") or []:
+    for sk in lists["skips"]:
         key = sk.split(" ", 1)[0]
         if key not in allowed:
             out.append(f"{name}: {sk[:120]} skipped (a skip is not a pass; ALLOWED_SKIPS has no reason for {key})")
     if not re.fullmatch(r"[0-9a-f]{64}", str(s.get("log_sha256") or "")):
         out.append(f"{name}: no log digest")
-    want = expected_steps(name, root)
+    try:
+        m = suites_manifest(root)
+        want = expected_steps(name, root)
+    except (OSError, ValueError, KeyError, TypeError) as e:
+        return out + [f"{name}: {SUITES_FILE} cannot be read ({e}): what the suite must cover is not known"]
+    if m is not None and name in REQUIRED and want is None:
+        out.append(f"{name}: {SUITES_FILE} lists no steps for this required suite")
     if want is not None:
-        got = {x.split(" ", 1)[0] for x in s.get("steps") or []}
+        rule = (m["suites"][name].get("key") if m is not None else "first-word")
+        try:
+            keys = [step_key(rule, x) for x in lists["steps"]]
+        except ValueError as e:
+            return out + [f"{name}: {e}"]
+        dup = sorted({k for k in keys if keys.count(k) > 1})
+        if dup:
+            out.append(f"{name}: a step passed more than once ({', '.join(dup[:5])[:200]}): duplicates count once")
+        got = set(keys)
         missing = [t for t in want if t not in got and t not in allowed]
         if missing:
             out.append(f"{name}: {len(missing)} of {len(want)} tests did not pass: {', '.join(missing[:12])}")
@@ -215,12 +284,16 @@ def problems(ev: dict | None, version: str, root: Path = ROOT) -> list[str]:
     if ev.get("digest") != digest(root):
         out.append("evidence was made on another tree (a file changed since the gate ran): run the gate again")
     suites = ev.get("suites") or {}
+    if not isinstance(suites, dict):
+        return out + ["the suites are not a table"]
     for name in REQUIRED:
         s = suites.get(name)
         if s is None:
             out.append(f"{name}: did not run")
         else:
             out += suite_problems(name, s, root)
+    for name in sorted(set(suites) - set(REQUIRED)):
+        out.append(f"{name}: a suite the gate does not run (REQUIRED has no {name[:40]})")
     return out + realistic_problems(ev, root)
 
 

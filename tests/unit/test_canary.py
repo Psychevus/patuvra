@@ -83,6 +83,14 @@ class Ctx:
 
 
 class Life(unittest.TestCase):
+    def restore_routes(self, ctx):
+        """pctl.restore_routes: put the edge back, and say what went wrong instead of raising."""
+        try:
+            self.p.apply_routes(ctx, self.p.routes_from_state(ctx))
+            return None
+        except Exception as e:  # noqa: BLE001
+            return str(e)
+
     def setUp(self):
         relfix.trust(self, pctl)
         self.tmp = tempfile.TemporaryDirectory()
@@ -101,6 +109,7 @@ class Life(unittest.TestCase):
             routes_from_state=lambda ctx: canary.overlay(self.p, ctx, {"shop/prod": {"hosts": [HOST], "upstream": "u-old",
                                                                                       "release": OLD}}),
             with_addresses=lambda ctx, routes: routes,
+            restore_routes=lambda ctx, app, env, why: self.restore_routes(ctx),
             probe_canary=lambda ctx, host, path: (200, NEW),
             release_healthy=lambda app, env, rid, n: self.healthy,
             teardown=lambda ctx, app, env, rid, project=None: self.calls.append(("teardown", rid)),
@@ -335,13 +344,16 @@ class Life(unittest.TestCase):
         self.assertEqual((ev["during"], ev["serving"], ev["accepted"]), ("canary", OLD, True))
         self.assertIn("schema_changed", self.ctx.history("shop", "prod")[-1])
 
-    def test_a_newer_release_replaces_a_canary_on_a_changed_schema(self):
-        """Superseded (reconcile deploys a fix): a step forward, so not held; still compared first and reported."""
+    def test_FIX_a_newer_release_does_not_skip_the_retreat_rule(self):
+        """R11-61 (independent review of 0.24.0): 0.24 let `superseded` skip the rule as "a step forward", but the step
+        back to the previous release comes first and the newer release may never arrive. On a changed schema the
+        canary is held as it is: nothing routed, nothing removed."""
         self.changed_database()
-        out = canary.abort(self.p, self.ctx, "shop", "prod", "superseded", by="reconcile", mark_failed=False,
-                           superseded=True)
-        self.assertEqual(out["database"]["state"], "changed")
-        self.assertEqual(dict(self.ctx.events)["deploy.schema_changed"]["superseded"], True)
+        with self.assertRaises(pctl.RollbackHeld):
+            canary.abort(self.p, self.ctx, "shop", "prod", "superseded", by="reconcile", mark_failed=False,
+                         superseded=True)
+        self.assertEqual(self.state()["held"]["state"], "changed")
+        self.assertEqual(self.calls, [])
 
     def test_the_failed_mark_is_written_before_the_routes_change(self):
         self.start()

@@ -390,6 +390,7 @@ class TestHttp(Base):
 
     def tearDown(self):
         self.srv.shutdown()
+        self.srv.server_close()                  # the listening socket (shutdown() only stops the loop)
 
     def req(self, method, path, body=b"", tok=None, ctype="application/json"):
         class C(http.client.HTTPConnection):
@@ -400,9 +401,12 @@ class TestHttp(Base):
         h = {"Content-Type": ctype, "Content-Length": str(len(body))}
         if tok:
             h["Authorization"] = f"Bearer {tok}"
-        c.request(method, intake.PREFIX + path, body=body, headers=h)
-        r = c.getresponse()
-        return r.status, json.loads(r.read())
+        try:
+            c.request(method, intake.PREFIX + path, body=body, headers=h)
+            r = c.getresponse()
+            return r.status, json.loads(r.read())
+        finally:
+            c.close()
 
     def test_a_refused_request_reads_its_small_body_first(self):
         # a client that sends its body after the headers (http.client does) must see the 401, not a broken pipe

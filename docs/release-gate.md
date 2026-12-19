@@ -17,6 +17,12 @@ fails unless that file proves this very tree (`tools/release/evidence.py check`)
 | `realistic-ubuntu` | the acceptance VM | after the reboot: an app launched through Bridge's wizard in a real browser, its release switched under live traffic (streams, SSE, WebSockets, slow requests), the timers against live workloads (`poc/realistic.sh`), the vault end to end (`vault.sh`) and private access over WireGuard (`private_access.sh`) |
 | `upgrade` | a third fresh VM | the previous release installed and in use (a web app, an app with a 20,000-row PostgreSQL database), upgraded to this tree while both apps are requested continuously: no failed request, data and apps unchanged, the doctor with nothing high and nothing of medium or more the previous release did not report (R11-46), the console broker reaching host control as its own user (R11-47), a deploy afterwards records the database; then a failed upgrade goes back by itself with `/etc/paas` byte for byte as before (`poc/upgrade-test-guest.sh`) |
 
+`tools/release/evidence.py check` judges every suite from its fields (0.25, R11-64): the steps each suite must pass
+are listed in `release/gate-suites.json` (a step's identity is its name without parenthesised values, its first
+word, or its name up to " - "; a list there is a reviewed change); counts are integers that agree with the names
+recorded (a skip count with no skip named fails, so does a failure count); a step that passed twice counts once; a
+suite the gate does not run is named. 0.24 accepted an installation suite cut to one passing step.
+
 Before any VM starts, the gate runs `tools/register.py check`: the engineering register
 ([register.md](register.md)) must list every item the previous commit's register listed, and every "verified" item
 must point at evidence in the tree.

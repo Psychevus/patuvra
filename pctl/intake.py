@@ -834,7 +834,10 @@ def serve(*, idle: int = 900, unix: str | None = None) -> int:
                 srv.shutdown()
                 return
     threading.Thread(target=watch, daemon=True).start()
-    srv.serve_forever()
+    try:
+        srv.serve_forever()
+    finally:
+        srv.server_close()
     return 0
 
 

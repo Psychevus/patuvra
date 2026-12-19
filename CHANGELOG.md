@@ -1,5 +1,96 @@
 # Changelog
 
+## 0.25.0
+
+Review #12 (docs/threat-model.md, R11-56 to R11-58), after 0.24.0 went live: the live server's registry was not the
+one 0.24 looked for, the standby's fencing is now model-checked and counts on its own boot clock, and the console can
+no longer reach an app's secrets through Docker (R4-1's residual). And an independent review of 0.24.0 (six
+observations, all reproduced, R11-59 to R11-64): a scheduled slot that could run twice, a held canary replaced by a
+release that was not admitted, a fence confirmed without its restart policy, evidence for a release command
+removed, a promotion that said more than it knew, and release evidence judged too leniently.
+Upgrading: nothing to run first. On a server installed by the proof-of-concept path the upgrade recreates
+`poc-registry` once on its volume (seconds) so that it refuses deletes; image-gc then collects on it. A warm standby
+restarts its wait once after the upgrade (its old note has no boot clock), so a takeover is not offered until a full
+silence has passed on the standby's own clock. Make a new recovery kit after the upgrade if you have not since 0.24.
+
+* **Independent review of 0.24.0 (R11-59 to R11-64; docs/threat-model.md).**
+  * A scheduled slot never runs twice because a note was lost (R11-59, high): teardown and GC keep a job's container
+    when the note that it is being retired cannot be written (`job.evidence_kept`), and a run is `not_started`
+    (retried) only on affirmative evidence: its container made and never started, or its image not on the host
+    (Compose is then not run). A container gone with nothing recording why is `uncertain`. The jobs model explores
+    the lost note, and explores the same states on every run.
+  * A release command's container whose outcome cannot be checked against its witnesses is kept (R11-60).
+  * A held canary is never replaced by a newer release (R11-61, high): the newer release must be admitted first, and
+    the canary retreats only under the rule of every retreat; otherwise the release waits (`deploy.waits_for_canary`,
+    autodeploy `held`). A previous release with no readable spec is "could not be compared".
+  * A fence is confirmed only with every restart policy read back as `no` (R11-62, high); a pairing that cannot be
+    read is an unknown fence state. A promotion says what its fence step recorded (R11-63).
+  * Release evidence: `release/gate-suites.json` lists every suite's required steps; counts must agree with the
+    names, a bool is not a count, duplicates count once (R11-64).
+  * **Migration declarations and one admission rule for code and data (R11-67).** `[migration] kind = "none" |
+    "expand" | "forward" | "destructive" | "irreversible" | "unknown"` in paas.toml: destructive and irreversible
+    releases wait for approval and are never run as a canary; going back across them needs a person even on an
+    unchanged schema; `none` and `expand` are checked against the database after the release command
+    (`deploy.migration_contradicted`), schema items now compared one by one so a rename beside an addition shows.
+    A point-in-time restore that replaces a live database is refused when the running release ran on another schema
+    (`--schema-changed-ok`); recovery says when it undid a deploy after its migration ran
+    (`deploy.recovered_on_migration`). docs/rollback.md, "Migration declarations" and "Restores".
+  * Root keeps its own copy of what each release's database looked like when it went live (R11-68): a release
+    history changed by someone else makes a retreat "could not compare", never "same". Every Bridge root action is
+    recorded by root, durably, before it acts; one it cannot record is refused (R11-69).
+  * A container kept as evidence is named by the doctor (R11-66, high finding after ten minutes) until a teardown or
+    GC can let it go; root keeps the list in `state/evidence-kept.json`.
+  * `register.py check --previous-tree` refuses an item verified in the previous release that went back to partial or
+    open without a `reopened` note; the release gate runs it against its previous tree (R11-65).
+  * **A failed switch says when the edge was not put back (R11-70, medium).** A deploy, a recovery or a canary
+    start that could not put the edge back to the serving release suppressed that failure and still said "previous
+    release keeps serving". Now an urgent `edge.routes_not_restored` event, the error in the message and the history
+    record; the reconcile timer puts it back. Found by reviewing every broad exception handler (docs/error-handling.md).
+  * **Resources closed on every path; a warnings policy (Q-RESOURCES).** The samples database, files read for the
+    environment report and the OS mirror, and the test suite's servers, sockets and directories are closed when
+    something fails too. CI runs the unit suite through `tools/unittest_clean.py`, which fails on any
+    `ResourceWarning`; `tools/excepts.py` keeps the count of silent broad handlers per module from growing. A
+    point-in-time restore names a database it could not count, a promotion says when its first base backup failed.
+  * **Backup protection levels (B-BACKUP-LEVELS).** `pctl backup status` and Bridge's Recovery page say how well
+    the backups are protected, each level only on root's record: local, remote, remote with verified retention (a
+    delete refused this month), independently immutable (not verifiable yet: it reads "not verified"), and whether
+    a restore was proven in the last 35 days. docs/runbooks/backup-restore.md.
+  * **One source for engineering status (REL-ONESOURCE).** docs/assessment.md's counts and docs/benchmarks.md's gate
+    timings are generated from the register and the release evidence, and `register.py check` refuses them stale;
+    it also refuses a verified item that depends on an unverified one (it found three, now on V-VMGATE-0.24) and an
+    acceptance criterion moved without a reason. docs/governance.md lists what protects the repository and the
+    releases, with the exact GitHub rulesets the owner applies (REL-PROTECTED stays blocked on the owner).
+  * **First module out of pctl.py (A-MODULES).** The host's samples (root's minutely collection, where they are
+    kept, the forecasts and the CPU-throttle reading) are `pctl/samples.py`, the doctor's findings on what waits for
+    a person `pctl/attention.py`; pctl.py is 7,404 lines and tests/unit/test_architecture.py keeps it from growing,
+    keeps modules from importing pctl when they load, and refuses load-time import cycles. docs/architecture.md,
+    "Module layout and its checks".
+  * **The doctor names what waits for a person (O-ATTENTION).** A canary held because the database does not allow a
+    retreat, a release command cut off half way (its deploy waits), an unreadable release-command ledger, a migration
+    that contradicted its declaration and a deploy undone by recovery after its migration ran were each recorded but
+    named by no doctor finding; now each is, with the command that resolves it. docs/runbooks/troubleshooting.md,
+    "What waits for a person". The console and the intake also close their listeners when they leave on an idle exit.
+  * **One run, one id (O-CORRELATION).** Every event carries `run`: in a root unit (a Bridge action, a timer) the
+    unit's invocation id, the one its `bridge.root_action` event names and journald keeps, so a person's action and
+    everything the root unit did for it can be listed together with `pctl events --run ID`. docs/audit.md.
+* **Bridge, redesigned.** The overview leads with what needs you, each item with its one-click answer and Undo. The
+  server's readings and every app share one 30-minute clock: point at any chart and the whole page shows that minute.
+  Every environment sits in one table with filters, a quick look sheet, and activity since your last visit. The
+  sidebar shows page names, counts and every app live; the command menu (Ctrl K) says what an action will do to
+  visitors, and how to undo it, before it runs. New screenshots in the README.
+* **The live server's registry (R11-56, medium).** A server installed by the proof-of-concept path runs its registry
+  as `poc-registry`; 0.24 knew only `paas-registry`, so on such a server the upgrade did not make the registry refuse
+  deletes (R11-27), image-gc collected nothing and the standby did not ship the registry. The name is now found on
+  the server; a registry left with its old settings is a doctor finding.
+* **Fencing model-checked (R11-57, medium).** `tools/model/fencing_model.py` drives the primary's lease and the
+  standby's promote decision through every order of ships, lost heartbeats, reboots and clock steps. It found that
+  the standby counted the primary's silence on its wall clock and took the first heartbeat at its word: a clock step
+  or a primary whose clock ran behind could let it promote while the primary still wrote. The standby now counts on
+  its own boot clock; after the upgrade a standby restarts its wait once (its old note has no boot clock).
+* **The console no longer reaches an app's secrets through Docker (R11-58, medium; R4-1's residual).** The Docker guard
+  reads who connects: a client other than root cannot exec, attach, copy, export, read the logs of or commit an app's
+  container, cannot mount the rendered secrets, and sees an app's environment values hidden in an inspect.
+
 ## 0.24.0
 
 The 0.23.0 gate's leftovers and three more internal reviews (docs/threat-model.md, R11-17 to R11-55): root checks a
