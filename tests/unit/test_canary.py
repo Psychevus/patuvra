@@ -8,6 +8,7 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
@@ -18,6 +19,7 @@ pctl = importlib.util.module_from_spec(spec_)
 spec_.loader.exec_module(pctl)
 import canary  # noqa: E402
 import intel  # noqa: E402
+import setaside  # noqa: E402
 
 OLD, NEW = "a" * 64, "b" * 64
 HOST = "shop.example.com"
@@ -47,15 +49,37 @@ class Settings(unittest.TestCase):
         self.assertNotIn("unknown strategy", " ".join(canary.violations({"strategy": "canary", "hosts": [HOST]})))
 
 
+class TheName(unittest.TestCase):
+    """The name under which the edge is asked for the canary, and whose requests are shared."""
+
+    def asked(self, live: dict | None, hosts: list) -> str | None:
+        p = types.SimpleNamespace(routes_from_state=lambda ctx: {"shop/prod": live} if live is not None else {})
+        return canary.name_to_split(p, None, {"app": "shop", "env": "prod", "env_config": {"hosts": hosts}})
+
+    def test_one_that_the_live_release_answers_everybody_on(self):                                           # R14-225, R14-232
+        live = {"hosts": [HOST, "www.example.com"], "upstream": "u"}
+        self.assertEqual(self.asked(live, ["new.example.com", "www.example.com", HOST]), "www.example.com")
+        for why, now, hosts in (("no name in common", live, ["new.example.com"]), ("nothing serves", None, [HOST]), ("no name asked for", live, []),
+                                ("it was private until now", {**live, "gate": "x" * 32}, [HOST])):
+            with self.subTest(why):
+                self.assertIsNone(self.asked(now, hosts))
+
+
 class EdgeRoutes(unittest.TestCase):
     def test_split_is_weighted_sticky_and_labelled_by_who_served(self):
         r = {"hosts": [HOST], "upstream": "10.0.0.2:3000", "release": OLD,
              "canary": {"upstream": "10.0.0.3:3000", "release": NEW, "weight": 10, "secret": "s"}}
         forced, split = canary.caddy_routes(r, [HOST], {"response": {"set": {"X-Paas-Release": [OLD]}}})
         self.assertEqual(forced["match"][0]["header"], {"Cookie": ["*paas_canary=always*"]})
-        self.assertEqual(forced["handle"][0]["upstreams"], [{"dial": "10.0.0.3:3000"}])
-        self.assertEqual(forced["handle"][0]["headers"]["response"]["set"]["X-Paas-Release"], [NEW])
-        m, proxy = split["handle"]
+        for part in relfix.ways(forced["handle"][-1]):
+            self.assertEqual(part["upstreams"], [{"dial": "10.0.0.3:3000"}])
+            self.assertEqual(part["headers"]["response"]["set"]["X-Paas-Release"], [NEW])
+        m, way = split["handle"]
+        for part in relfix.ways(way):
+            self.assertEqual(part["load_balancing"]["selection_policy"]["policy"], "cookie")
+            self.assertNotIn("health_checks", part, "a canary that fails must be seen to fail")
+        proxy, _ = relfix.ways(way)
+        self.assertEqual(forced["handle"][0], m, "the proxy's own error answer names the release by it (routing._unreached)")
         self.assertEqual(m["handler"], "map")
         self.assertEqual({x["input"]: x["outputs"][0] for x in m["mappings"]}, {"10.0.0.2:3000": OLD, "10.0.0.3:3000": NEW})
         lb = proxy["load_balancing"]["selection_policy"]
@@ -103,8 +127,10 @@ class Life(unittest.TestCase):
             (d / "spec.json").write_text(json.dumps(self.spec(rid)))
         (self.ctx.env_dir("shop", "prod") / "active.json").write_text(json.dumps({"release": OLD, "project": "p-old"}))
         self.p = types.SimpleNamespace(
+            PREVIEW_RE=pctl.PREVIEW_RE,
+            in_broker=lambda: False, PctlError=pctl.PctlError, all_active=pctl.all_active, parse_iso=pctl.parse_iso,
             read_json=pctl.read_json, write_atomic=pctl.write_atomic, record=pctl.record, iso=lambda ts=None: pctl.iso(ts or self.t),
-            now=lambda: self.t, log=lambda *a, **k: None, upstream_for=pctl.upstream_for,
+            now=lambda: self.t, log=lambda *a, **k: None, redact=str, upstream_for=pctl.upstream_for,
             apply_routes=lambda ctx, routes: self.calls.append(("routes", json.dumps(routes, sort_keys=True))),
             routes_from_state=lambda ctx: canary.overlay(self.p, ctx, {"shop/prod": {"hosts": [HOST], "upstream": "u-old",
                                                                                       "release": OLD}}),
@@ -142,6 +168,40 @@ class Life(unittest.TestCase):
     def state(self):
         return canary.load(self.p, self.ctx, "shop", "prod")
 
+    def test_a_damaged_record_is_read_from_the_copy_and_written_again(self):
+        """R14-63: it was "no canary": the previous release came back at once, on a database it may not read."""
+        self.start()
+        f, was = canary.path(self.ctx, "shop", "prod"), self.state()
+        for torn in (b"", b'{"release": "' + NEW.encode(), b"[]", b"{}", b"7", b"\xff"):
+            with self.subTest(torn=torn[:14]):
+                f.write_bytes(torn)
+                self.assertEqual(self.state(), was)
+                self.assertEqual(canary.all_running(self.p, self.ctx), [("shop", "prod", was)])
+                self.assertEqual(canary.tick(self.p, self.ctx), [])
+                self.assertEqual(json.loads(f.read_text()), was)
+        self.assertNotIn("record.damaged", [k for k, _ in self.ctx.events])
+        canary.abort(self.p, self.ctx, "shop", "prod", "enough", by="a person")
+        self.assertEqual([x for x in Path(self.tmp.name).rglob("*canary*") if x.is_file()], [], "nothing stays that a later one would take for its own")
+
+    def test_with_both_damaged_the_canary_is_over_and_that_is_said(self):
+        self.start()
+        f = canary.path(self.ctx, "shop", "prod")
+        for x in [x for x in Path(self.tmp.name).rglob("*canary.json")]:
+            x.write_bytes(b"")
+        for _ in range(2):
+            self.assertEqual(canary.tick(self.p, self.ctx), [])
+        self.assertEqual([kw["record"] for k, kw in self.ctx.events if k == "record.damaged"], ["canary.json"])
+        self.assertFalse(f.exists())
+        self.assertEqual([x["title"] for x in setaside.findings(self.p, self.ctx)], ["A record of root's was damaged and put aside: canary.json"])
+
+    def test_one_begun_before_the_copies_gets_one(self):
+        self.start()
+        copies = [x for x in Path(self.tmp.name).rglob("*canary.json") if x != canary.path(self.ctx, "shop", "prod")]
+        self.assertEqual(len(copies), 1)
+        copies[0].unlink()
+        canary.tick(self.p, self.ctx)
+        self.assertEqual(json.loads(copies[0].read_text()), self.state())
+
     def test_steps_up_on_good_evidence_then_promotes(self):
         self.assertEqual(self.start(), "canary")
         self.assertEqual(self.state()["weight"], 10)
@@ -170,7 +230,20 @@ class Life(unittest.TestCase):
         kinds = [k for k, _ in self.ctx.events]
         self.assertIn("deploy.canary_promoted", kinds)
         self.assertIn("deploy.succeeded", kinds)
-        self.assertNotIn("canary", json.loads(self.calls[-1][1]).get("shop/prod", {}) if self.calls[-1][0] == "routes" else {})
+        last = [json.loads(c[1]) for c in self.calls if c[0] == "routes"][-1]
+        self.assertNotIn("canary", last["shop/prod"], "the edge still splits the traffic after the promotion")       # CN04
+        self.assertLess(max(i for i, c in enumerate(self.calls) if c[0] == "routes"), self.calls.index(("stop", OLD)))
+        self.assertEqual(self.ctx.active("shop", "prod")["previous"], OLD, "a rollback would have nowhere to go")    # CN15
+
+    def test_an_answer_of_the_old_release_does_not_pass_for_the_canary(self):                                        # CN17
+        self.p.probe_canary = lambda ctx, host, path: (200, OLD)
+        with mock.patch.object(canary.time, "sleep"), mock.patch("reach.why_not", return_value="nothing takes a connection") as asked, \
+                self.assertRaisesRegex(canary.CanaryError, r"does not reach the canary \(status=200: nothing takes a connection\)"):
+            self.start()
+        self.assertEqual(asked.call_args.args[2]["release"], NEW)
+        self.assertIsNone(self.state())
+        self.assertNotIn("canary", json.loads(self.calls[-1][1])["shop/prod"])
+        self.assertNotIn("deploy.canary_started", [k for k, _ in self.ctx.events])
 
     def test_a_regression_retreats_at_once(self):
         self.start()
@@ -205,6 +278,7 @@ class Life(unittest.TestCase):
         self.assertIn("objective broken: 5xx rate 5.0% (10 of 200) above the objective 1.00%", out[0])
         hist = [json.loads(x) for x in (self.ctx.env_dir("shop", "prod") / "history.jsonl").read_text().splitlines()]
         self.assertEqual(hist[-1]["canary"][-1]["objective"]["verdict"], "regression")
+        self.assertRegex(hist[-1]["error"], "^objective broken: ")         # not "against the previous release", which was as bad
         self.assertNotIn("hist", hist[-1]["canary"][-1]["canary"])               # buckets stay out of the record
 
     def test_a_slow_tail_breaks_the_latency_objective(self):
@@ -238,6 +312,21 @@ class Life(unittest.TestCase):
         self.assertIn("unhealthy", canary.tick(self.p, self.ctx)[0])
         self.assertIsNone(self.state())
 
+    def test_one_that_is_unhealthy_for_the_servers_sake_waits(self):
+        """R14-341: on a server without time no health check ends: neither a step nor a retreat."""
+        self.start()
+        self.t += 301
+        self.traffic(OLD, 200)
+        self.traffic(NEW, 200)
+        self.healthy, asked = False, []
+        self.p.containers = lambda filters: [filters]
+        for left in (True, False):
+            server = types.SimpleNamespace(leaves_all=lambda cs, n: asked.append((cs, n)) or left)
+            out = canary.tick(self.p, self.ctx, server)
+            self.assertEqual((bool(out), self.state() is None), (not left, not left))
+        self.assertIn("unhealthy", out[0])
+        self.assertEqual(asked, [([["paas.app=shop", "paas.env=prod", f"paas.release={NEW}"]], 1)] * 2)
+
     def test_thin_evidence_waits_then_passes_marked_thin(self):
         self.start()
         self.t += 301
@@ -264,15 +353,19 @@ class Life(unittest.TestCase):
         with self.assertRaises(canary.CanaryError):
             canary.abort(self.p, self.ctx, "shop", "prod", "x", by="owner")
 
+    def test_the_edge_gets_the_weight_of_the_step_that_begins(self):
+        """Routes are made from what is saved: applied before it, every step would be served with the weight before."""
+        self.start(canary_steps=[10, 50])
+        self.calls.clear()
+        canary.advance(self.p, self.ctx, "shop", "prod", self.state(), {"verdict": "ok"}, by="watchdog")
+        self.assertEqual(self.state()["weight"], 50)
+        self.assertEqual(json.loads(self.calls[-1][1])["shop/prod"]["canary"]["weight"], 50)
+
     def test_a_canary_the_edge_cannot_reach_leaves_nothing_behind(self):
         self.p.probe_canary = lambda ctx, host, path: (502, "")
-        import time as _t
-        sleep, _t.sleep = _t.sleep, lambda s: None
-        try:
-            with self.assertRaises(canary.CanaryError):
-                self.start()
-        finally:
-            _t.sleep = sleep
+        with mock.patch.object(canary.time, "sleep"), mock.patch("reach.why_not", return_value=""), \
+                self.assertRaisesRegex(canary.CanaryError, r"\(status=502\)$"):
+            self.start()
         self.assertIsNone(self.state())
         self.assertNotIn("canary", json.loads(self.calls[-1][1])["shop/prod"])
 

@@ -32,7 +32,7 @@ class Base(unittest.TestCase):
         conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\nrepo_dir = "{t}/repo"\n'
                         f'memory_budget = "1g"\ndomain = "poc.test"\n')
         (Path(t) / "state" / "actions").mkdir(parents=True)
-        self.env = mock.patch.dict(os.environ, {"PAAS_CONFIG": str(conf)})
+        self.env = mock.patch.dict(os.environ, {"PAAS_CONF": str(conf)})
         self.env.start()
         self.ctx = pctl.Ctx(conf)
         self.ran = []

@@ -136,8 +136,12 @@ class GetSh(unittest.TestCase):
                       text, flags=re.M | re.S)
         text = re.sub(r'^  local REPO="[^"]*"', '  local REPO="https://mirror.invalid/patuvra"', text, flags=re.M)
         text = re.sub(r'^  local FLOOR="[^"]*"', '  local FLOOR="v0.2.0"', text, flags=re.M)
+        self.have = t / "have"                             # what an installation leaves, by these names, not this machine's
+        for path in ("/usr/local/sbin/pctl", "/etc/paas/platform.toml"):
+            self.assertIn(path, text)
+            text = text.replace(path, str(self.have / Path(path).name))
         self.get = t / "get.sh"; self.get.write_text(text)
-        self.dir, self.out = t / "opt", t / "installed"
+        self.dir, self.out, self.env = t / "opt", t / "installed", {}
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -162,7 +166,7 @@ class GetSh(unittest.TestCase):
     def getsh(self, *a):
         r = subprocess.run(["bash", str(self.get), "--dir", str(self.dir), *a, "--domain", "example.invalid"],
                            capture_output=True, text=True, stdin=subprocess.DEVNULL,
-                           env=self.genv(GIT_CONFIG_GLOBAL=str(self.gitconfig), GET_OUT=str(self.out)))
+                           env=self.genv(GIT_CONFIG_GLOBAL=str(self.gitconfig), GET_OUT=str(self.out), **self.env))
         got = self.out.read_text().split("\n")[0] if self.out.exists() else None
         return r, got
 
@@ -171,6 +175,50 @@ class GetSh(unittest.TestCase):
         self.assertEqual((r.returncode, got), (0, "0.2.0"), r.stdout + r.stderr)
         self.assertIn("--domain example.invalid", self.out.read_text())
         self.assertIn("v0.2.0 is signed", r.stdout)
+
+    def without_git(self, apt: str) -> dict:
+        """A server that has no git yet, whose apt-get does this."""
+        d = self.t / "bin"
+        d.mkdir()
+        for tool in (p for b in ("/usr/bin", "/bin") for p in Path(b).iterdir()):
+            if tool.name not in ("git", "apt-get", "sleep") and not os.path.lexists(d / tool.name):
+                (d / tool.name).symlink_to(tool)
+        for name, text in (("apt-get", f'echo "$*" >> {self.t}/did\nn=$(grep -c "" {self.t}/did)\ngit() {{ ln -s {shutil.which("git")} {d}/git; }}\n{apt}\n'),
+                           ("sleep", f'echo "sleep $*" >> {self.t}/slept\n')):
+            (d / name).write_text("#!/bin/bash\n" + text)
+            (d / name).chmod(0o755)
+        return {"PATH": str(d)}
+
+    def test_a_new_server_that_updates_itself_at_this_moment(self):
+        """`curl ... | sudo bash` as the first thing on a new Debian: apt-get could not have its lock, nobody heard of it, and the answer was "could not
+        clone" (R14-321)."""
+        self.env = self.without_git('[ "$n" -gt 2 ] || { echo "E: Could not get lock /var/lib/apt/lists/lock. It is held by process 812 (apt-get)" >&2; exit 100; }\n'
+                                    '[ "$1" != install ] || git')
+        r, got = self.getsh()
+        self.assertEqual((r.returncode, got), (0, "0.2.0"), r.stdout + r.stderr)
+        self.assertEqual(r.stdout.count("has the package manager: waiting for it"), 1, r.stdout)
+        self.assertEqual((self.t / "did").read_text().splitlines(), ["update -qq"] * 3 + ["install -y -qq git ca-certificates"])
+        self.assertEqual((self.t / "slept").read_text(), "sleep 10\n" * 2)
+
+    def test_a_git_that_cannot_be_had(self):
+        self.env = self.without_git('[ "$1" != install ] || { echo "E: Unable to locate package git" >&2; exit 100; }')
+        r, got = self.getsh()
+        self.assertEqual((r.returncode, got), (1, None), r.stdout + r.stderr)
+        self.assertEqual(r.stderr, "get.sh: git could not be installed: E: Unable to locate package git\n")
+        self.assertFalse((self.t / "slept").exists())
+
+    def test_a_server_that_has_the_platform_is_upgraded(self):
+        """UPG-14: until 0.25 the new release was installed over it, without an upgrade's checks and way back."""
+        self.have.mkdir()
+        (self.have / "platform.toml").write_text("")
+        r, _got = self.getsh()                               # the settings alone (after an uninstall that kept the data)
+        self.assertIn("--domain example.invalid", self.out.read_text())
+        (self.have / "pctl").write_text("#!/bin/sh\n")
+        (self.have / "pctl").chmod(0o755)
+        for given, words in (((), "--upgrade --to v0.2.0"), (("--yes",), "--upgrade --to v0.2.0 --yes")):
+            r, got = self.getsh(*given)
+            self.assertEqual((r.returncode, got, self.out.read_text().split("\n")[1]), (0, "0.2.0", words), r.stdout + r.stderr)
+            self.assertIn("The platform is installed here: upgrading it to v0.2.0", r.stdout)
 
     def test_a_mirror_without_the_newest_tag(self):
         self.in_mirror("tag", "-d", "v0.2.0")

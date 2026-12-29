@@ -1,0 +1,7 @@
+A repository with many photos of 700 KB, added in Bridge (R14-345), lab, 25 December 2026: the look at it before anything is built
+before R14-345, about 100 MB of them
+  {"seconds": 39.4, "most_mb": 103.7, "framework": "nextjs", "left_out": null}
+before R14-345, 300 of them: over its minute, "internal error" in Bridge
+  {"seconds": 60.2, "most_mb": 345.3, "error": "TimeoutExpired: Command '['git', '-c', 'core.symlinks=false', '-c', 'core.hooksPath=/dev/null', '-c', 'submodule.recurse=false', '-c', 'protocol.allow=never', '-c', 'credential"}
+with R14-345, 300 of them
+  {"seconds": 0.3, "most_mb": 0.0, "framework": "nextjs", "left_out": ["themes/ananke: a Git submodule, whose folder is empty in a build on this server", "logo.psd: in Git LFS, of which a build on this server has the pointer only, not the contents"]}

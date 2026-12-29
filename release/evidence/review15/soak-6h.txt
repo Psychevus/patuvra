@@ -1,0 +1,82 @@
+# Six hours of deploys, requests, backups and timers (poc/soak.sh), judged by tools/bench
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-22, 15:15 to 21:17 UTC, tree a2152a1f2a97 of 0.26.0 (release 0.26.0-bdbf90ef808d)
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+#
+# The 72 hours that 1.0 asks for (docs/soak.md) are not this run.
+
+== the verdict
+{
+ "criteria": {
+  "duration": {
+   "ok": true,
+   "hours": 6.0,
+   "wanted": 6.0
+  },
+  "memory": {
+   "ok": true,
+   "units": {
+    "platform": {
+     "ok": true,
+     "first_kb": 74201,
+     "last_kb": 68469,
+     "drift": -0.0772
+    },
+    "unit:paas-docker-guard": {
+     "ok": true,
+     "first_kb": 15004,
+     "last_kb": 14926,
+     "drift": -0.0052
+    },
+    "unit:paas-edge-relay": {
+     "ok": true,
+     "first_kb": 1178,
+     "last_kb": 1070,
+     "drift": -0.0917
+    },
+    "unit:paas-routes": {
+     "ok": true,
+     "first_kb": 9537,
+     "last_kb": 9383,
+     "drift": -0.0161
+    }
+   },
+   "intermittent": [
+    "unit:paas-console",
+    "unit:paas-console-broker"
+   ]
+  },
+  "records": {
+   "ok": true,
+   "over": [],
+   "unbounded": [],
+   "retained": [
+    {
+     "path": "/var/lib/paas-metrics/metrics.db",
+     "last": 278528,
+     "projected": 22482944,
+     "at_days": 35,
+     "cap": 1073741824,
+     "ok": true
+    }
+   ],
+   "files": 23
+  },
+  "requests": {
+   "ok": true,
+   "requests": 62864,
+   "answered": 62864,
+   "5xx": 0,
+   "no_answer": 0,
+   "failed_share": 0.0,
+   "worst_hour_share": 0.0,
+   "budget": 0.01
+  },
+  "deploys": {
+   "ok": true,
+   "deploys": 63,
+   "failed": [],
+   "seconds_p95": 81.1
+  }
+ },
+ "ok": true
+}

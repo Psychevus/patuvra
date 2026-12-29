@@ -1,0 +1,147 @@
+Deliberate errors, all of them (tools/mutation/run.py), on commit 604052f, 2026-12-28 20:11 to 22:08 UTC, Python 3.12, two to four at a time,
+in 90 runs of up to 24. After that commit R14-365
+changed pctl/desired.py and pctl/manifest.py: the 44 errors of those two files and five new ones were run again on e7a161c on 29 December,
+and all 49 were noticed. After that R14-366, 367 and 368 changed pctl/backuprun.py and the scripts of the installation and the upgrade:
+all errors in those files and in the areas they are in, 210, and five new ones (UF01 to UF05) were run on 51dde78 and 3cc2296 (the same code)
+on 29 December, 06:17 to 06:31 UTC, and all 215 were noticed. Last, R14-369 to 371 changed pctl/composeimport.py, pctl/gittrust.py and host/preflight.sh: all 101 errors in those files
+and five new ones (OC01 to OC05) were run on 690519f, 06:58 to 07:08 UTC. One of the 106 was missed, RX02, because the test that finds it was red on
+that commit without it: it had found two slow patterns in the change itself. On e1c1cda, which mends them, it is noticed. 2,161 in all.
+6332bfd and 9faed58 change nine test modules and nothing else (tests that took the default settings have a server of their own). The mutants of
+the areas these modules belong to were run again: 15 of 15 on 6332bfd, 178 of 178 on 9faed58, 07:44 to 07:51 UTC.
+What else changed since are tests of the release gate and comments of console/app.js.
+
+  deploy             32 of 32
+  recover            16 of 16
+  gc                 7 of 7
+  prune_releases     6 of 6
+  rollback           12 of 12
+  teardown           8 of 8
+  reconcile          19 of 19
+  routes             11 of 11
+  watchdog           16 of 16
+  datastate          29 of 29
+  safefs             9 of 9
+  ledger             17 of 17
+  canary             22 of 22
+  fencing            17 of 17
+  serving            32 of 32
+  pitr               20 of 20
+  imagegc            21 of 21
+  backuprun          17 of 17
+  buildcache         4 of 4
+  failures           10 of 10
+  holds              10 of 10
+  epochs             20 of 20
+  broker_access      12 of 12
+  rehearse           12 of 12
+  attention          1 of 1
+  desired            10 of 10
+  guard              7 of 7
+  ingress            1 of 1
+  making             14 of 14
+  proof              13 of 13
+  revive             7 of 7
+  parts              10 of 10
+  service-ends       11 of 11
+  answers            30 of 30
+  truth              21 of 21
+  builds             7 of 7
+  unreadable         19 of 19
+  docker-down        11 of 11
+  docker-silent      6 of 6
+  git-silent         9 of 9
+  patterns           9 of 9
+  turns              11 of 11
+  ufw                10 of 10
+  clock              14 of 14
+  disk-unwritable    6 of 6
+  out-of-memory      23 of 23
+  composecache       3 of 3
+  engineapi          9 of 9
+  fleet              5 of 5
+  networks           2 of 2
+  slow-requests      4 of 4
+  edge-kept          10 of 10
+  registry-kept      14 of 14
+  deletion-lock      7 of 7
+  maintenance        6 of 6
+  uploads            21 of 21
+  outbox             20 of 20
+  stepup             14 of 14
+  accounts           3 of 3
+  redaction          8 of 8
+  unexpected         14 of 14
+  compose            37 of 37
+  gitrepo            15 of 15
+  sso                10 of 10
+  bringback          23 of 23
+  domain             11 of 11
+  doors              14 of 14
+  access             11 of 11
+  names              15 of 15
+  ask                9 of 9
+  way-out            20 of 20
+  kept-out           23 of 23
+  odd-requests       6 of 6
+  up-metrics         6 of 6
+  pair               54 of 54
+  fetching           16 of 16
+  cut-off            26 of 26
+  readings           4 of 4
+  cut-off-upgrade    11 of 11
+  live-files         50 of 50
+  whose-backup       11 of 11
+  files-back         18 of 18
+  others-place       8 of 8
+  restore-cut        13 of 13
+  out-of-reach       29 of 29
+  name-moves         37 of 37
+  whose-container    3 of 3
+  door               24 of 24
+  compared           9 of 9
+  own-answers        2 of 2
+  to-app             18 of 18
+  firewall           19 of 19
+  started-again      19 of 19
+  plane-memory       5 of 5
+  put-back           7 of 7
+  proven             72 of 72
+  ends               12 of 12
+  own-tmp            12 of 12
+  services-apart     33 of 33
+  composevalues      109 of 109
+  comeup             43 of 43
+  lost-server        35 of 35
+  disk-away          34 of 34
+  docker-settings    21 of 21
+  gone-back          39 of 39
+  os-updates         43 of 43
+  own-docker         17 of 17
+  firewall-on        32 of 32
+  owner-settings     5 of 5
+  apt-taken          15 of 15
+  languages          10 of 10
+  proxy-kept         3 of 3
+  forwarding         19 of 19
+  ssh-forwards       4 of 4
+  forwarding-said    2 of 2
+  no-rsync           5 of 5
+  goes-on            23 of 23
+  unit-time          17 of 17
+  this-docker        8 of 8
+  updates-restart    4 of 4
+  waits-for-jobs     2 of 2
+  overload           45 of 45
+  loglost            21 of 21
+  leftout            17 of 17
+  startcmd           14 of 14
+  nodeapp            25 of 25
+  repokind           17 of 17
+  pywheels           8 of 8
+  buildwhy           7 of 7
+  dbmigrate          10 of 10
+  wizard             11 of 11
+
+noticed 2146 of 2146, and on e7a161c 49 of 49 (five of them new), on 51dde78 215 of 215 (five of them new),
+on 690519f and e1c1cda 106 of 106 (five of them new),
+on 6332bfd 15 of 15 and on 9faed58 178 of 178 (none new)

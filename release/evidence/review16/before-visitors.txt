@@ -1,0 +1,42 @@
+A new release is asked before anybody is sent to it (R14-278), and what a deploy waits for (R14-271)
+
+1. An app that serves well gets a release that its own health check likes and that does badly for visitors. Eight visitors a second
+   (ready.py on an installed lab host, 2026-12-25). 500, 404: it answers with that; hang: it takes the connection and never answers;
+   late6, late20: it says 503 for its first 6 or 20 seconds
+
+  before (e8eab3d)  500     deploy refused   after  14.9 s     168 requests,  111 of them failed, for 11.2 s
+  before (e8eab3d)  hang    deploy refused   after  40.7 s     421 requests,  362 of them failed, for 36.7 s
+  0.27.0            500     deploy refused   after  15.5 s     175 requests,    0 of them failed
+  0.27.0            late6   deploy went live after  10.2 s     122 requests,    0 of them failed
+  0.27.0            late20  deploy went live after  26.0 s     278 requests,    0 of them failed
+  0.27.0            404     deploy refused   after  17.3 s     191 requests,    0 of them failed
+  0.27.0            hang    deploy refused   after 121.0 s    1204 requests,    0 of them failed
+
+2. tests/realistic/comeup_e2e.py. waited_for: an app that ends as long as its MariaDB, in its first setup, does not answer is live after
+   one import; finished: a release that fails while its database sets itself up leaves the database whole, and the corrected one is live;
+   no_visitor: a release with errors only is refused, and no visitor saw it; not_yet: one that says 503 for 20 seconds is waited for;
+   at_work (R14-290): one that makes its tables longer than its health check has patience is left to it, and one that only sleeps is not
+
+before (e8eab3d)
+{"check": "waited_for", "ok": false, "rc": 1, "early": 3, "code": 0, "said": "comeupdb: committed 9b498095ae8e, NOT live: comeupdb/production: nothing serves: release d488acd3204b failed at health: 2026-12-25 5:01:00 0 [Warning] mariadbd: io_uring_queue_init() failed with errno 2; it is tried again 
+{"check": "finished", "ok": false, "first": "comeupdb: committed fb258db83fc9, NOT live: comeupdb/production: nothing serves: release 67a504cd66e8 failed at health: 2026-12-25 5:01:11 0 [Warning] mariadbd: io_uring_queue_init() failed with errno 0 / its settings are missing; it is tried again by its
+{"check": "no_visitor", "ok": false, "first": "{\n  \"result\": \"deployed\",\n  \"release\": \"f2484d47eeba66e4d69407e579a2f332f9adde48d8909930f15047cf171f2d52\"\n}\n{\"ts\": \"2026-12-25T05:01:20Z\", \"level\": \"info\", \"msg\": \"deploy.succeeded\", \"app\": \"comeupweb\", \"env\": \"production\
+{"check": "not_yet", "ok": false, "rc": 0, "said": "{\n  \"result\": \"deployed\",\n  \"release\": \"a6f10c7b7f2b366a0bc293e8b036cc5a72532ce210ed87830c0836908fda2bc0\"\n}\n{\"ts\": \"2026-12-25T05:01:52Z\", \"level\": \"info\", \"msg\": \"deploy.succeeded\", \"app\": \"comeupweb\", \"env\": \"produc
+what a deploy waits for: 0 of 4 passed; failed: waited_for, finished, no_visitor, not_yet
+
+before R14-290 (495eb84)
+{"check": "at_work", "ok": false, "took": {"works": 12.3, "sleeps": 13.2}, "works": "ction-f147da53fd28-web-1 Creating \\n Container comeupweb-production-f147da53fd28-web-1 Created \\n Container comeupweb-production-f147da53fd28-web-1 Starting \\n Container comeupweb-production-f147da53fd28-web-1 St
+what a deploy waits for: 4 of 5 passed; failed: at_work
+
+0.27.0
+what a deploy waits for: 5 of 5 passed
+
+3. The journeys around a deploy on its new order: canary_e2e.py, replicas_e2e.py, release_life_e2e.py
+{"test": "canary_e2e.py", "ok": true, "rc": 0, "checks": 9, "seconds": 11.7, "why": null}
+ok    realistic: canary_e2e.py (11s)
+{"summary": "ok"}
+{"test": "replicas_e2e.py", "ok": true, "rc": 0, "checks": 14, "seconds": 45.6, "why": null}
+ok    realistic: replicas_e2e.py (45s)
+the commands around a release: 11 of 11 passed
+{"test": "release_life_e2e.py", "ok": true, "rc": 0, "checks": 11, "seconds": 73.7, "why": null}
+ok    realistic: release_life_e2e.py (73s)

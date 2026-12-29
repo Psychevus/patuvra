@@ -3,34 +3,41 @@
 Each benchmark is a script in `tools/bench/` that anyone can run on their own server. Its raw output is kept in
 `release/evidence/bench/`, with a line saying which machine produced it. The figures on this page come from those files
 and nothing else. They were measured in a disposable sandbox (4 vCPU Xeon at 2.10 GHz, kernel 6.18, Docker 29.9.3),
-not on a production server, and they are not part of the VM release gate. Take them as orders of magnitude and the
-method as the point: run the script on your own hardware before relying on a number.
+not on a production server. Take them as orders of magnitude and the method as the point: run the script on your own
+hardware before relying on a number. From 0.27 the VM release gate runs all of them on its own machines too, and each has
+a limit there (`release/footprint-budget.json`, `release/routine-budget.json`), and the gate fails as well where a release is 15 %
+worse than the last one (`tools/bench/regress.py`). Memory is compared with the last release's evidence. Times are compared only
+with what the last release took on the same machine within the hour, because a machine is not equally fast every day: the start
+of a command in the install test, a deploy and the timers in the upgrade test, before and after the upgrade.
 
 | What | Script | Evidence | Status |
 |---|---|---|---|
 | Memory of the platform itself | `tools/bench/footprint.py` | `release/evidence/<version>.json` (`measurements`), measured in every VM release gate | measured per release (docs/footprint.md) |
-| Docker guard overhead | `tools/bench/guard_overhead.py` | `bench/guard_overhead-sandbox-run1.jsonl`, `-run2.jsonl` | sandbox |
-| Point-in-time restore time | `tools/bench/pitr_restore.py` | `bench/pitr_restore-sandbox.jsonl` | sandbox |
-| Deploy latency (push to serving) | `tools/bench/deploy_latency.py` | `release/evidence/<version>.json` (`measurements`), measured in every VM release gate since 0.24 | measured per release (below); no budget judges it yet (P-BENCH) |
+| What the timers cost at rest | `tools/bench/routine.py` | `release/evidence/<version>.json` (`measurements`) from 0.27 | judged per release (docs/footprint.md) |
+| Docker guard overhead | `tools/bench/guard_overhead.py` | `bench/guard_overhead-sandbox-run1.jsonl`, `-run2.jsonl` | sandbox; judged per release from 0.27: 1 ms a request |
+| Point-in-time restore time | `tools/bench/pitr_restore.py` | `bench/pitr_restore-sandbox.jsonl` | sandbox; judged per release from 0.27: 320 MiB in 30 s |
+| Deploy latency (push to serving) | `tools/bench/deploy_latency.py` | `release/evidence/<version>.json` (`measurements`), measured in every VM release gate since 0.24 | measured per release (below), judged from 0.27: a median of 6 s |
 
 ## Measured in the VM release gate
 
 <!-- generated:gate-measurements -->
-Generated from `release/evidence/0.24.0.json` (the newest sealed VM release gate before 0.25.0) by `tools/register.py render`.
+Generated from `release/evidence/0.25.0.json` (the newest sealed VM release gate before 0.27.0) by `tools/register.py render`.
 
 | Measured | Where | Runs | Median | Slowest |
 |---|---|---|---|---|
-| push of a signed commit to the new release answering, pctl reconcile started at once | fresh install, one app, debian 12 | 5 of 5 | 5.32 s | 5.52 s |
-| push of a signed commit to the new release answering, pctl reconcile started at once | fresh install, one app, ubuntu 24.04 | 5 of 5 | 4.9 s | 4.94 s |
+| push of a signed commit to the new release answering, pctl reconcile started at once | fresh install, one app, debian 12 | 5 of 5 | 5.37 s | 5.57 s |
+| push of a signed commit to the new release answering, pctl reconcile started at once | fresh install, one app, ubuntu 24.04 | 5 of 5 | 4.92 s | 5.04 s |
 <!-- /generated:gate-measurements -->
 
 The reference app is `poc/testapp` (its image built before the clock starts), on the gate's fresh install, with
 `pctl reconcile` started at once: a server's reconcile timer adds up to 60 s when nothing starts it.
+Up to 0.26 the clock stopped only when the old release was gone too, about 1.5 s after the new one had answered (4.4 s and
+6.1 s in the lab, one app); from 0.27 both moments are recorded, and the later one is compared with older releases.
 
 ## Docker guard overhead
 
 Every Docker API call that the console broker and the builds make goes through the guard (docs/docker-guard.md).
-The script runs the guard as its own process, the way `paas-dockerguard.service` runs it. It sends the same requests
+The script runs the guard as its own process, the way `paas-docker-guard.service` runs it. It sends the same requests
 directly to dockerd and through the guard, alternating between the two so that drift on the machine affects both
 equally.
 
@@ -79,6 +86,6 @@ benchmark is what exposed R9-7: on 0.21.0 this base backup failed outright (docs
 ## What is not measured yet
 
 * **Deploy latency with a real build.** The gate times a fixed reference app whose image exists before the clock
-  starts; an app's own build, which dominates a real deploy, is not timed, and no budget judges the figure (P-BENCH).
+  starts; an app's own build, which dominates a real deploy, is not timed.
 * **Anything on the production server or across two servers.** The standby's recovery point and recovery time
   between two real servers are open (X-STANDBY-2HOST, which needs a second server).

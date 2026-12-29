@@ -31,7 +31,7 @@
    {
     "actions": [
      {
-      "command": "replace allowed_signers with your own SSH signing key (approval A9)",
+      "command": "replace allowed_signers with your own SSH signing key",
       "risk": "changes-state",
       "why": "owner"
      }
@@ -39,7 +39,7 @@
     "hypotheses": [
      {
       "confidence": "high",
-      "text": "Expected for the synthetic test signer; real signers keep their key off the host"
+      "text": "Left from a test: whoever signs for this server keeps the key somewhere else"
      }
     ],
     "observations": [
@@ -55,13 +55,13 @@
      {
       "command": "connect Cloudflare R2 in Bridge > Integrations",
       "risk": "changes-state",
-      "why": "owner approval (A7)"
+      "why": "owner"
      }
     ],
     "hypotheses": [
      {
       "confidence": "high",
-      "text": "Fine for synthetic workloads; real data needs an off-server copy with deletion protection"
+      "text": "Fine while you only try it out; data you cannot lose needs a copy off this server that nobody can delete"
      }
     ],
     "observations": [
@@ -115,7 +115,7 @@
    {
     "actions": [
      {
-      "command": "move the state repository to GitHub (approval A5)",
+      "command": "move the state repository to a Git host (docs/repositories.md)",
       "risk": "changes-state",
       "why": "owner"
      }

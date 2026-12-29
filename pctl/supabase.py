@@ -31,17 +31,24 @@ Not claimed: Realtime, Studio, the connection pooler, branching, image transform
 from __future__ import annotations
 
 import base64
+import contextlib
 import hashlib
+import hmac
 import json
 import os
 import re
+import sys
 import secrets
 import shutil
 import tempfile
 import time
 import uuid
 from pathlib import Path
+import making
+import resticcmd
 import safefs
+import schemaproof
+import supabase_own as _own
 
 ENGINE = {"image": "docker.io/supabase/postgres:17.6.1.136@sha256:f371b5f3f2ac0a05703f33d6e6134515fb2498cab708fb948a0aeb7481467c00",
           "version": "17.6.1.136", "major": 17, "uid": 100, "gid": 101, "port": 5432, "data": "/var/lib/postgresql/data",
@@ -59,7 +66,7 @@ COMPONENTS = {
             "version": "2.11.9", "uid": 10204, "memory": "48m", "port": 443, "octet": 14},
     # Supabase Storage on a file volume (upstream self-hosting default, version as upstream's docker-compose pins it)
     "storage": {"image": "docker.io/supabase/storage-api:v1.98.7@sha256:4d72e2a446855a8c5e9c91b5772b39a28e9f492ef032bb30f2bb9e9749efca6f",
-                "version": "1.98.7", "uid": 10205, "memory": "192m", "port": 5000, "octet": 15},
+                "version": "1.98.7", "uid": 10205, "memory": "256m", "at_least": "192m", "port": 5000, "octet": 15},
     # the plane's only route out: CONNECT to an allowlist (same Envoy image as the gateway, its own uid and config)
     "egress": {"image": "docker.io/envoyproxy/envoy:v1.39.6@sha256:1fde8efee875e4e4f6a39a90fe49d9338e1caacce5762034ef9fb4bbb9ad6aed",
                "version": "1.39.6", "uid": 10206, "memory": "48m", "port": 3128, "octet": 16},
@@ -67,6 +74,27 @@ COMPONENTS = {
     "functions": {"image": "docker.io/supabase/edge-runtime:v1.79.2@sha256:24e7dcf98a5da18ee8bbb2f7ed9de8852bdc482a276d07a4a28312fc12b91deb",
                   "version": "1.79.2", "uid": 10207, "memory": "256m", "port": 9000, "octet": 17},
 }
+# A worker for every core of the host is upstream's default: each has its own copy of every filter (70 MB on 64 cores before the
+# first request). And 30,000 connections at once is more than 96 MiB hold: beyond these the next one is refused, and the
+# plane goes on
+ENVOY_ARGS = ["--disable-hot-restart", "--log-level", "warn", "--concurrency", "2"]
+# What waits in a connection is memory of the part that holds it, for the kernel too. With Linux's own buffers and Envoy's own
+# (1 MB for each connection to a part) 1,000 clients that read slowly needed 1,100 MB here, and a hundred were enough to have it
+# killed. With these 400 need 82 MB, and one client is served as fast as before: every part is on this server
+GATEWAY_CONNECTIONS = 400
+GATEWAY_BUFFER = 16384          # bytes Envoy keeps of one connection before it stops reading the other side
+SOCKET_BUFFERS = ["--sysctl", "net.ipv4.tcp_rmem=4096 16384 32768", "--sysctl", "net.ipv4.tcp_wmem=4096 16384 32768"]
+PART_CONNECTIONS = 200          # from the gateway to each part; more requests wait in the gateway, where they cost less than in PostgREST
+# Storage sends a file in pieces of 64 KB: four or five of them wait for each client that reads slowly, and what was sent stays in
+# memory until Node looks for it. 40 visitors with a file of 4 MB each, or 200 that do not read, take 65 to 85 MB for that, beside 110
+# of its own: with 192 MB it was killed within a minute. Node takes 262 MB for its own when nobody tells it what it has
+STORAGE_HEAP = 7 / 16           # of the part's memory, for Node's objects; the rest is for the pieces and the program itself
+# PostgREST takes a request whole before it looks at it, at ten to twenty times its size: one of 4 MB in small rows, from any
+# visitor of a published data API, had it killed for its memory. The front door turns away what is larger than the first number
+# (413), the plane's own HTTPS end, which the owner's apps use, what is larger than the second; more never got through
+DATA_PATH, DATA_BODY, DATA_BODY_OF_APPS = "/rest/v1/", 2 << 20, 5 << 20
+TLS_FILES = 288                 # open files of the plane's own TLS end, two for each client that is served: the next one waits
+TLS_HEAP = "36MiB"              # what Go keeps to, of the 48 MB it has: it knows nothing of a container's limit
 ORDER = ("egress", "auth", "rest", "storage", "functions", "gw", "tls")
 DEFAULT_COMPONENTS = ("auth", "rest", "gw", "tls")
 STORAGE_TENANT = "stub"           # upstream self-hosting values: files live at <volume>/stub/stub/<bucket>/<name>/<version>
@@ -201,9 +229,11 @@ SELECT format('SELECT vault.create_secret(%L, %L, %L);', decrypted_secret, name,
 COMMIT;
 SQL
 """
+# What the project added to the schemas `auth` and `storage`, which the CLI's dump leaves out (supabase_own.py): these two
+# are written when the dump is taken, for the schemas this plane has.
 DUMPS = (("roles", DUMP_ROLES_SH), ("schema", DUMP_SCHEMA_SH), ("data", DUMP_DATA_SH), ("cron", DUMP_CRON_SH),
-         ("vault", DUMP_VAULT_SH))
-RESTORE_ORDER = ("roles", "schema", "data", "cron", "vault")
+         ("vault", DUMP_VAULT_SH), ("own_functions", None), ("own", None))
+RESTORE_ORDER = ("roles", "own_functions", "schema", "data", "cron", "vault", "own")
 RESTORE_ROLE = "paas_restore"
 
 # Inside the restore transaction, before the schema: (1) the default privileges the dump restores (every role but
@@ -262,7 +292,6 @@ def opaque_key(prefix: str, project_ref: str = "supabase-self-hosted") -> str:
 
 
 def hs256_jwt(payload: dict, secret: str) -> str:
-    import hmac
     head = b64u(json.dumps({"alg": "HS256", "typ": "JWT"}, separators=(",", ":")).encode())
     body = b64u(json.dumps(payload, separators=(",", ":")).encode())
     sig = hmac.new(secret.encode(), f"{head}.{body}".encode(), hashlib.sha256).digest()
@@ -307,11 +336,15 @@ def parse_ec_text(text: str) -> tuple[bytes, bytes, bytes]:
 
 
 def memory_split(p, total: str, components: list[str]) -> dict:
-    """The service's memory is the whole data plane's; the engine gets what the components leave."""
-    tot = p.parse_size(total)
+    """The service's memory is the whole data plane's; the engine gets what the components leave. A plane that was made when a part had less
+    keeps its engine's least share: that part then has what is left for it, and never less than it had."""
+    tot, least = p.parse_size(total), p.parse_size("256m")
     parts = {c: p.parse_size(COMPONENTS[c]["memory"]) for c in components}
+    for c in parts:
+        if (short := least + sum(parts.values()) - tot) > 0 and (floor := COMPONENTS[c].get("at_least")):
+            parts[c] = max(parts[c] - short, p.parse_size(floor))
     db = tot - sum(parts.values())
-    if db < p.parse_size("256m"):
+    if db < least:
         raise SupabaseError(f"memory {total} leaves {db // 2**20} MiB for the engine (at least 256 MiB): raise --memory")
     return {"db": db, **parts}
 
@@ -324,16 +357,23 @@ def api_url(svc: dict) -> str:
     return f"https://{component_ip(svc, 'tls')}"
 
 
+def render_envoy() -> str:
+    from supabase_gateway import ENVOY_YAML
+    return re.sub(r"(max_active_downstream_connections: )\d+", rf"\g<1>{GATEWAY_CONNECTIONS}", ENVOY_YAML)
+
+
 def render_cds(svc: dict) -> str:
     from supabase_gateway import CDS_YAML
     have = set(svc.get("components") or [])
 
     def addr(m):
-        name, port = m.group(2), m.group(4)
+        name = m.group(2)
         if name in ("auth", "rest", "storage", "functions") and name in have:
             return f"{m.group(1)}{component_ip(svc, name)}{m.group(3)}{COMPONENTS[name]['port']}"
         return f"{m.group(1)}127.0.0.1{m.group(3)}9"           # not deployed: refused at once (503), never resolved
-    out = re.sub(r"(\n\s+address: )([a-z]+)(\n\s+port_value: )(\d+)", addr, CDS_YAML)
+    out = re.sub(r"(\n +address: )([a-z]+)(\n +port_value: )(\d+)", addr, CDS_YAML)
+    out = re.sub(r"( max_connections: )\d+", rf"\g<1>{PART_CONNECTIONS}", out)
+    out = re.sub(r"(?m)^( +)connect_timeout: .*$", rf"\g<0>\n\g<1>per_connection_buffer_limit_bytes: {GATEWAY_BUFFER}", out)
     if re.search(r"address: (?!127\.0\.0\.1|172\.)", out):
         raise SupabaseError("gateway cluster left with a DNS name")
     return out
@@ -342,12 +382,14 @@ def render_cds(svc: dict) -> str:
 def render_lds(keys: dict, public_url: str) -> str:
     """Exactly the substitutions of upstream's docker-entrypoint.sh (sed), done here so the result goes to tmpfs."""
     from supabase_gateway import LDS_TEMPLATE_YAML
-    dashboard = "disabled:{SHA}" + base64.b64encode(hashlib.sha1(secrets.token_bytes(32)).digest()).decode()  # no Studio: unusable
+    # no Studio: unusable. The same on every start: a new value each time was a new listener for Envoy, which keeps the old
+    # one for ten minutes; nine starts in that time and it was killed for its memory
+    dashboard = "disabled:{SHA}" + base64.b64encode(hashlib.sha1(hmac.digest(keys["secret_key"].encode(), b"dashboard", "sha256")).digest()).decode()
     values = {"ANON_KEY": keys["anon_key"], "ANON_KEY_ASYMMETRIC": keys["anon_key_asymmetric"],
               "SERVICE_ROLE_KEY": keys["service_role_key"], "SERVICE_ROLE_KEY_ASYMMETRIC": keys["service_role_key_asymmetric"],
               "SUPABASE_PUBLISHABLE_KEY": keys["publishable_key"], "SUPABASE_SECRET_KEY": keys["secret_key"],
               "SUPABASE_PUBLIC_URL": public_url, "DASHBOARD_BASIC_AUTH": dashboard}
-    out = LDS_TEMPLATE_YAML
+    out = re.sub(r"(per_connection_buffer_limit_bytes: )\d+.*", rf"\g<1>{GATEWAY_BUFFER}", LDS_TEMPLATE_YAML)
     for k, v in values.items():
         if not re.fullmatch(r"[A-Za-z0-9._:/{}=+-]+", v):
             raise SupabaseError(f"refusing to render {k}: unexpected characters")
@@ -374,12 +416,20 @@ def public_url(svc: dict) -> str:
 
 def render_caddyfile(svc: dict) -> str:
     ip, gw = component_ip(svc, "tls"), f"{component_ip(svc, 'gw')}:{COMPONENTS['gw']['port']}"
+    body = f"\trequest_body {DATA_PATH}* {{\n\t\tmax_size {DATA_BODY_OF_APPS}\n\t}}\n"
     out = ("{\n\tadmin off\n\tauto_https disable_redirects\n\tskip_install_trust\n\tpersist_config off\n"
            f"\tdefault_sni {ip}\n" + "}\n\n"
-           f"https://{ip} {{\n\ttls internal\n\treverse_proxy {gw}\n}}\n")
+           f"https://{ip} {{\n\ttls internal\n{body}\treverse_proxy {gw}\n}}\n")
     if public_host(svc):     # same private CA: bound apps that resolve the public name here trust it already
-        out += f"\nhttps://{public_host(svc)} {{\n\ttls internal\n\treverse_proxy {gw}\n}}\n"
+        out += f"\nhttps://{public_host(svc)} {{\n\ttls internal\n{body}\treverse_proxy {gw}\n}}\n"
     return out
+
+
+def data_bound(host: str, paths: list[str]) -> list[dict]:
+    """The front door's route that keeps a too large request from the data API, where it is published. It ends nothing: what it
+    lets through goes on to the plane's own routes."""
+    return [{"match": [{"host": [host], "path": [DATA_PATH + "*"]}], "handle": [{"handler": "request_body", "max_size": DATA_BODY}]}] \
+        if DATA_PATH in paths else []
 
 
 EGRESS_RE = re.compile(r"^(?=.{1,253}:)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}:(443|80)$")
@@ -613,7 +663,7 @@ def keygen(p, ctx) -> dict:
            "x": b64u(x), "y": b64u(y)}
     oct_key = {"kty": "oct", "k": b64u(jwt_secret.encode()), "alg": "HS256"}
     jwt_keys = [{**pub, "key_ops": ["sign", "verify"], "d": b64u(d)}, oct_key]
-    tmp = Path(tempfile.mkdtemp(prefix="paas-sbkey-"))  # root's own /tmp: the run tree is the broker's too (R11-10)
+    tmp = Path(tempfile.mkdtemp(prefix="paas-sbkey-"))  # root's own /tmp: the run tree is the broker's too
     try:
         os.chmod(tmp, 0o700)
         kf = tmp / "k.pem"
@@ -692,7 +742,7 @@ def materialize(S, p, ctx, svc: dict) -> dict:
                  "GOTRUE_JWT_KEYS": keys["jwt_keys"],
                  **({"GOTRUE_SMTP_PASS": smtp_password(S, p, ctx, svc)} if smtp_env(svc) else {})},
         "rest": {"db_uri": url("authenticator"), "jwks": keys["jwks"], "postgrest.conf": postgrest_conf()},
-        "gw": {"envoy.yaml": __import__("supabase_gateway").ENVOY_YAML, "cds.yaml": render_cds(svc),
+        "gw": {"envoy.yaml": render_envoy(), "cds.yaml": render_cds(svc),
                "lds.yaml": render_lds(keys, public_url(svc))},
         "tls": {"Caddyfile": render_caddyfile(svc)},
     }
@@ -706,10 +756,10 @@ def materialize(S, p, ctx, svc: dict) -> dict:
         files["functions"] = {"index.ts": _fx.ROUTER_TS, "functions.json": json.dumps(functions_conf(svc)),
                               "env.json": json.dumps(functions_env(S, p, ctx, svc, keys)), "jwks.json": keys["jwks"]}
     write_engine_certs(ctx, svc)
-    # a service's runtime files are not the broker's (A-BROKER-UID step 3: excluded, so private: no ACL). Every
+    # a service's runtime files are not the broker's (excluded, so private: no ACL). Every
     # directory on a descriptor: up to 0.23 they were chmodded (and the components' chowned, after an is_symlink
     # check) by name in the run tree, which the broker writes, so a link it left there gave its target a 0711 or the
-    # component's group (R11-11)
+    # component's group
     base = runtime_dir(ctx, svc)
     p.ensure_dir(base.parent, 0o711, private=True)
     p.ensure_dir(base, 0o711, private=True, expect_uid=0)
@@ -730,15 +780,18 @@ def materialize(S, p, ctx, svc: dict) -> dict:
     return written
 
 
-def probe_function(svc: dict, fn: str, wait: int = 30) -> dict:
-    """Call a function once (GET, no credentials) on the functions part: any answer that is not the router's own
-    proves the bundle loaded and the function ran. Nothing a function does on GET without its secret is assumed."""
+def probe_function(svc: dict, fn: str, token: str, wait: int = 30) -> dict:
+    """Call a function once (GET, as a visitor: the plane's own anon token) on the functions part: any answer that is not
+    the router's own proves the bundle loaded and the function ran. Nothing a function does on GET without its secret is
+    assumed. Up to 0.25 it was called without a token, so one that asks for a token (the default) was always reported as
+    not started: the answer was the router's 401."""
     import urllib.request
     url = f"http://{component_ip(svc, 'functions')}:{COMPONENTS['functions']['port']}/{fn}"
     end, last = time.time() + wait, None
+    here = urllib.request.build_opener(urllib.request.ProxyHandler({}))         # a container of this server: whatever http_proxy says
     while time.time() < end:
         try:
-            with urllib.request.urlopen(urllib.request.Request(url), timeout=20) as r:
+            with here.open(urllib.request.Request(url, headers={"Authorization": f"Bearer {token}"}), timeout=20) as r:
                 return {"booted": r.headers.get("x-paas-router") != "1", "status": r.status}
         except urllib.error.HTTPError as e:
             return {"booted": e.headers.get("x-paas-router") != "1", "status": e.code}
@@ -759,7 +812,7 @@ def write_engine_certs(ctx, svc: dict) -> str | None:
     d = runtime_dir(ctx, svc) / "engine-certs"
     # /run/paas is the broker's to write, and the broker is uid 0 too: an owner check proves nothing there. Every
     # step is opened without following a link, the modes are set on the opened directories and the list is
-    # replaced inside the one opened (0.21.0 ran chmod and wrote ".ca-certificates.crt.tmp" by name, R9-5)
+    # replaced inside the one opened (0.21.0 ran chmod and wrote ".ca-certificates.crt.tmp" by name)
     trees = {Path(ctx.run)}
     for path, mode in ((runtime_dir(ctx, svc), 0o711), (d, 0o755)):
         fd = safefs.open_dir(path, trees)
@@ -844,12 +897,13 @@ def engine_args(p, svc: dict, mem: int, name: str | None = None, network: str | 
              "--label", f"paas.service-name={svc['name']}", "--log-driver", "journald", "--log-opt", f"tag=paas/svc/{svc['name']}",
              "--tmpfs", f"/var/run/postgresql:uid={e['uid']},gid={e['gid']},mode=0775", "--tmpfs", "/tmp", "--shm-size", "128m",
              "-v", f"{v['data']}:{e['data']}", "-v", f"{v['config']}:{e['config']}", *(["-v", f"{v['scratch']}:/restore"] if v.get("scratch") else []),
-             "--health-cmd", "pg_isready -q -U postgres -h /var/run/postgresql", "--health-interval", "10s", "--health-retries", "6",
+             "--health-cmd", "pg_isready -q -U postgres -h /var/run/postgresql", "--health-interval", "10s", *making.SOON, "--health-retries", "6",
              # pg_net's only way out is the egress component's allowlist (absent: no route at all, as before)
              *(sum((["-e", f"{k}={val}"] for k, val in proxy_env(svc).items()), []) if name is None else []),
              *(["--add-host", f"{public_host(svc)}:{component_ip(svc, 'tls')}", "-v", f"{certs}:/etc/ssl/certs:ro"]
                if name is None and certs and public_host(svc) else []),
-             e["image"], "postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
+             # the record's, as for every engine: a release that pins a newer one changes no service by itself (svcupdate.py)
+             svc.get("image") or e["image"], "postgres", "-c", "config_file=/etc/postgresql/postgresql.conf"]
     for k, val in settings.items():
         args += ["-c", f"{k}={val}"]
     return args
@@ -863,7 +917,8 @@ def component_args(p, ctx, svc: dict, comp: str, mem: int) -> list[str]:
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", str(mem), "--memory-swap", str(mem),
             "--cpus", "0.5", "--pids-limit", "128", "--label", "paas.platform=true", "--label", "paas.stateful=supabase",
             "--label", f"paas.service-name={svc['name']}", "--label", f"paas.service-component={comp}",
-            "--log-driver", "journald", "--log-opt", f"tag=paas/svc/{svc['name']}/{comp}", "--tmpfs", "/tmp:size=16m"]
+            "--log-driver", "journald", "--log-opt", f"tag=paas/svc/{svc['name']}/{comp}", "--tmpfs", "/tmp:size=16m",
+            *(SOCKET_BUFFERS if comp != "egress" else [])]                    # its other end is the internet, where a buffer is speed
     if comp == "auth":
         env = []
         for k, v in auth_env(svc).items():
@@ -876,7 +931,7 @@ def component_args(p, ctx, svc: dict, comp: str, mem: int) -> list[str]:
             relay = ["--add-host", f"{smtp_of(svc)['host']}:{component_ip(svc, 'egress')}"]
         # secrets are files; this one-line shell exports them (names are fixed, values never on a command line)
         return base + env + relay + ["-v", f"{rdir}/auth:/run/secrets:ro",
-                                     "--health-cmd", "wget -q --spider http://127.0.0.1:9999/health", "--health-interval", "5s",
+                                     "--health-cmd", "wget -q --spider http://127.0.0.1:9999/health", "--health-interval", "5s", *making.SOON,
                                      "--health-retries", "12", "--entrypoint", "/bin/sh", c["image"], "-c",
                                      f'for k in {" ".join(names)}; do export "$k=$(cat /run/secrets/$k)"; done; exec auth']
     if comp == "storage":
@@ -885,33 +940,34 @@ def component_args(p, ctx, svc: dict, comp: str, mem: int) -> list[str]:
             env += ["-e", f"{k}={v}"]
         keys = ("DATABASE_URL", "AUTH_JWT_SECRET", "JWT_JWKS", "ANON_KEY", "SERVICE_KEY")
         return base + env + ["-v", f"{rdir}/storage:/run/secrets:ro", "-v", f"{volumes(svc)['storage']}:{STORAGE_DIR}",
-                             "--health-cmd", "wget -q --spider http://127.0.0.1:5000/status", "--health-interval", "5s",
+                             "--health-cmd", "wget -q --spider http://127.0.0.1:5000/status", "--health-interval", "5s", *making.SOON,
                              "--health-retries", "24", "--entrypoint", "/bin/sh", c["image"], "-c",
-                             f'for k in {" ".join(keys)}; do export "$k=$(cat /run/secrets/$k)"; done; exec node dist/start/server.js']
+                             f'for k in {" ".join(keys)}; do export "$k=$(cat /run/secrets/$k)"; done; '
+                             f'exec node --max-old-space-size={int(mem * STORAGE_HEAP) >> 20} dist/start/server.js']
     if comp == "functions":
         env = []
         for k, v in {"HOME": "/tmp", "DENO_DIR": "/tmp/deno", **proxy_env(svc)}.items():   # out only via the allowlist
             env += ["-e", f"{k}={v}"]
         return base + env + ["-v", f"{rdir}/functions:/etc/paas-functions:ro", "-v", f"{volumes(svc)['functions']}:{FUNCTIONS_DIR}:ro",
-                             "--health-cmd", "bash -c '</dev/tcp/127.0.0.1/9000'", "--health-interval", "5s",
+                             "--health-cmd", "bash -c '</dev/tcp/127.0.0.1/9000'", "--health-interval", "5s", *making.SOON,
                              "--health-retries", "12", "--entrypoint", "edge-runtime", c["image"], "start",
                              "--main-service", "/etc/paas-functions", "--port", str(c["port"]),
                              "--user-worker-request-idle-timeout", "150000", "--graceful-exit-timeout", "15"]
     if comp == "egress":
         return base + ["-v", f"{rdir}/egress:/etc/envoy:ro", "--health-cmd", "bash -c '</dev/tcp/127.0.0.1/3128'",
-                       "--health-interval", "5s", "--health-retries", "12", "--entrypoint", "/usr/local/bin/envoy", c["image"],
-                       "-c", "/etc/envoy/envoy.json", "--disable-hot-restart", "--log-level", "warn"]
+                       "--health-interval", "5s", *making.SOON, "--health-retries", "12", "--entrypoint", "/usr/local/bin/envoy", c["image"],
+                       "-c", "/etc/envoy/envoy.json", *ENVOY_ARGS]
     if comp == "rest":
         # the image has no shell, and `docker run --health-cmd` always needs one: readiness is probed with
         # `docker exec ... postgrest --ready` instead (component_ready)
         return base + ["-v", f"{rdir}/rest:/run/secrets:ro", c["image"], "postgrest", "/run/secrets/postgrest.conf"]
     if comp == "gw":
         return base + ["-v", f"{rdir}/gw:/etc/envoy:ro", "--health-cmd", "bash -c '</dev/tcp/127.0.0.1/8000'",
-                       "--health-interval", "5s", "--health-retries", "12", "--entrypoint", "/usr/local/bin/envoy", c["image"],
-                       "-c", "/etc/envoy/envoy.yaml", "--disable-hot-restart", "--log-level", "warn"]
+                       "--health-interval", "5s", *making.SOON, "--health-retries", "12", "--entrypoint", "/usr/local/bin/envoy", c["image"],
+                       "-c", "/etc/envoy/envoy.yaml", *ENVOY_ARGS]
     return base + ["-v", f"{rdir}/tls:/etc/caddy:ro", "-v", f"{volumes(svc)['tls']}:/data", "--tmpfs", "/config:size=4m",
-                   "--sysctl", "net.ipv4.ip_unprivileged_port_start=443",
-                   "--health-cmd", "nc -z 127.0.0.1 443", "--health-interval", "5s", "--health-retries", "12",
+                   "-e", f"GOMEMLIMIT={TLS_HEAP}", "--sysctl", "net.ipv4.ip_unprivileged_port_start=443", "--ulimit", f"nofile={TLS_FILES}:{TLS_FILES}",
+                   "--health-cmd", "nc -z 127.0.0.1 443", "--health-interval", "5s", *making.SOON, "--health-retries", "12",
                    c["image"], "caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]
 
 
@@ -951,15 +1007,19 @@ def start_components(S, p, ctx, svc: dict, only: list[str] | None = None) -> Non
     for comp in ORDER:
         if comp not in svc["components"] or (only and comp not in only):
             continue
-        cn = cname(svc, comp)
-        st = p.run(["docker", "inspect", "-f", "{{.State.Running}}", cn], check=False)
-        if st.returncode != 0:
-            p.run(component_args(p, ctx, svc, comp, mems[comp]))
-            if comp == "egress":
-                ensure_egress_network(p, svc)
-                p.run(["docker", "network", "connect", egress_network(svc), cn])
-        elif st.stdout.strip() != "true":
-            p.run(["docker", "start", cn])
+        cn, mem = cname(svc, comp), str(mems[comp])
+        st = p.run(["docker", "inspect", "-f", "{{.State.Running}} {{.HostConfig.Memory}}", cn], check=False)
+        runs, _, has = st.stdout.strip().partition(" ")
+        made = st.returncode != 0
+        if made or runs != "true":
+            with making.way(p, cn, {svc["network"]: component_ip(svc, comp), public_network(svc): public_gw_ip(svc) if comp == "gw" else None}):
+                if made := made or not making.started(p, cn):
+                    p.run(component_args(p, ctx, svc, comp, mems[comp]))
+                    if comp == "egress":
+                        ensure_egress_network(p, svc)
+                        p.run(["docker", "network", "connect", egress_network(svc), cn])
+        if not made and has.isdigit() and 0 < int(has) < mems[comp]:        # made by a release that gave this part less: more of it needs no new container
+            p.run(["docker", "update", "--memory", mem, "--memory-swap", mem, cn], check=False)
         if comp == "gw" and public_gw_ip(svc):
             ensure_public_network(p, svc)
         if not wait_ready(p, svc, comp, 120):
@@ -975,12 +1035,13 @@ def ensure_public_network(p, svc: dict) -> None:
     r = p.run(["docker", "network", "inspect", net], check=False)
     if r.returncode != 0:
         sub = svc["public"]["subnet"]
-        p.run(["docker", "network", "create", "--internal", "--subnet", sub, "--gateway", sub.replace(".0/24", ".1"),
-               "--label", "paas.platform=true", "--label", f"paas.service-name={svc['name']}", "--label", "paas.public=true", net])
+        p.run(["docker", "network", "create", "--internal", *making.subnet(sub), "--label", "paas.platform=true",
+               "--label", f"paas.service-name={svc['name']}", "--label", "paas.public=true", net])
         r = p.run(["docker", "network", "inspect", net])
     attached = json.loads(r.stdout)[0].get("Containers") or {}
     if not any(c.get("Name") == cname(svc, "gw") for c in attached.values()):
-        p.run(["docker", "network", "connect", "--ip", ip, net, cname(svc, "gw")])
+        with making.way(p, cname(svc, "gw"), {net: ip}):
+            p.run(["docker", "network", "connect", "--ip", ip, net, cname(svc, "gw")])
 
 
 def ensure_egress_network(p, svc: dict) -> None:
@@ -997,6 +1058,9 @@ def record_ca(S, p, ctx, svc: dict) -> str:
             pem = r.stdout.strip() + "\n"
             f = S.state_dir(ctx) / svc["name"] / "ca.crt"
             if not f.exists() or safefs.read_text(f) != pem:
+                if f.exists():                   # apps that run trust the former one, and read it only when they start
+                    import stale
+                    stale.ask(p, ctx, svc["name"], "the certificate")
                 p.write_atomic(f, pem, mode=0o644)
             return pem
         time.sleep(1)
@@ -1021,7 +1085,7 @@ def init_engine(p, svc: dict, vols: dict, admin_pw: str, name: str, wait: int = 
     empty data volume, with no network. Then stopped; the service runs it with the platform's settings."""
     e = ENGINE
     for vol in (vols["data"], vols["config"]):
-        p.run(["docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{vol}:/d",
+        p.run(["docker", "run", "--rm", "--label", "paas.step=true", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{vol}:/d",
                "--entrypoint", "chown", e["image"], f"{e['uid']}:{e['gid']}", "/d"])
     p.run(["docker", "rm", "-f", name], check=False)
     p.run(["docker", "run", "-d", "--name", name, "--network", "none", "--user", f"{e['uid']}:{e['gid']}", "--read-only",
@@ -1073,16 +1137,24 @@ def set_role_passwords(S, p, ctx, svc: dict, container: str | None = None) -> No
     psql(p, container or svc["container"], "\n".join(stmts))
 
 
+def last_words(r) -> str:
+    """Why a part of the plane ended: its own last line. Before it stand a hundred, one for each migration."""
+    text = (r.stderr or r.stdout or "").strip()
+    with contextlib.suppress(ValueError, KeyError, TypeError, IndexError):
+        return str(json.loads(text.splitlines()[-1])["msg"])
+    return text[-400:]
+
+
 def auth_migrate(p, svc: dict, container: str, network_ok: bool = True) -> str:
     """Auth's own schema migrations (GoTrue `migrate`) against an engine reached on its loopback (trust)."""
     c = COMPONENTS["auth"]
-    r = p.run(["docker", "run", "--rm", "--network", f"container:{container}", "--user", f"{c['uid']}:{c['uid']}", "--read-only",
+    r = p.run(["docker", "run", "--rm", "--label", "paas.step=true", "--network", f"container:{container}", "--user", f"{c['uid']}:{c['uid']}", "--read-only",
                "--cap-drop", "ALL", "--memory", "256m", "-e", "GOTRUE_DB_DRIVER=postgres",
                "-e", "GOTRUE_DB_DATABASE_URL=postgres://supabase_auth_admin@127.0.0.1:5432/postgres?sslmode=disable",
                "-e", "API_EXTERNAL_URL=http://localhost", "-e", "GOTRUE_SITE_URL=http://localhost", "-e", "GOTRUE_JWT_SECRET=migrate-only-" + secrets.token_hex(16),
                "-e", "GOTRUE_API_HOST=127.0.0.1", "--entrypoint", "auth", c["image"], "migrate"], timeout=600, check=False)
     if r.returncode != 0:
-        raise SupabaseError(f"auth migrate failed: {(r.stderr or r.stdout)[-400:]}")
+        raise SupabaseError(f"auth migrate failed: {last_words(r)}")
     return psql(p, container, "SELECT coalesce(max(version), '') FROM auth.schema_migrations").stdout.strip()
 
 
@@ -1096,7 +1168,7 @@ CREATE TABLE IF NOT EXISTS paas.migrations (name text PRIMARY KEY, sha256 text N
   applied_at timestamptz NOT NULL DEFAULT now(), applied_by text NOT NULL, mode text NOT NULL);
 REVOKE ALL ON paas.migrations FROM PUBLIC;"""
 MIGRATION_NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,120}\.sql$")
-TXN_CONTROL_RE = re.compile(r"^\s*(begin|start\s+transaction|commit|end|rollback)\b", re.I | re.M)
+TXN_CONTROL_RE = re.compile(r"^[ \t]*(begin|start\s+transaction|commit|end|rollback)\b", re.I | re.M)
 
 
 def migration_plan(files: list, applied: dict) -> tuple[list, list]:
@@ -1313,12 +1385,12 @@ def _scope_on(col: str, items: list[str]) -> str:
     return _ns_list(items).replace("n.nspname", col)
 
 
-def schema_fp_sql() -> str:
+def schema_fp_sql(sections: dict | None = None, storage: bool = False) -> str:
     """Schema fingerprint of the schemas a Supabase-format restore recreates from its dump (not the platform's
     internal ones, which come from the engine image and Auth's migrations). Strict sections must match after a
     restore; 'extensions' and 'database' are reported, not required (a hosted project differs there)."""
     from services import _section
-    return "SELECT jsonb_build_object(" + ", ".join(f"'{k}', {_section(v)}" for k, v in schema_sections().items()) + ")::text"
+    return "SELECT jsonb_build_object(" + ", ".join(f"'{k}', {_section(v)}" for k, v in (sections or proof_sections(storage)).items()) + ")::text"
 
 
 def _acl(col: str, kind: str, owner: str) -> str:
@@ -1373,18 +1445,24 @@ def schema_sections() -> dict:
     return sections
 
 
+def proof_sections(storage: bool = False) -> dict:
+    """What a copy's schema is compared by: the sections above with their expressions written alike, and what the project
+    added to the platform's own schemas."""
+    return schemaproof.loosened({**schema_sections(), _own.SECTION: _own.section_sql(storage)})
+
+
 INFORMATIONAL_SECTIONS = ("extensions", "database")
 SEQ_SQL = """SELECT coalesce(jsonb_object_agg(format('%I.%I', schemaname, sequencename), coalesce(last_value::text, 'unset')), '{}')::text
 FROM pg_sequences WHERE schemaname !~ '^pg_'"""
 
 
-def fp_definition(storage: bool = False) -> dict:
+def fp_definition(storage: bool = False, sections: dict | None = None) -> dict:
     from services import fp_definition as _d
     # the data scope is part of what was measured: a table that leaves the scope must not look like lost content
-    return _d(schema_sections(), TABLES_SQL.format(scope=f"n.nspname !~ '^pg_' AND {data_scope_sql(storage)}") + TABLE_FP_SQL, SEQ_SQL)
+    return _d(sections or proof_sections(storage), TABLES_SQL.format(scope=f"n.nspname !~ '^pg_' AND {data_scope_sql(storage)}") + TABLE_FP_SQL, SEQ_SQL)
 
 
-def fingerprint(q, storage: bool = False) -> dict:
+def fingerprint(q, storage: bool = False, sections: dict | None = None) -> dict:
     """Content of every table the restore carries, one query per table (a table the role cannot read is named,
     not fatal); the scoped schema; the carried sequences. Same queries on source and restored copy."""
     from services import FP_SET
@@ -1400,7 +1478,7 @@ def fingerprint(q, storage: bool = False) -> dict:
         except SupabaseError as e:
             unreadable.append(f"{t}: {str(e)[:100]}")
     seqs = {k: v for k, v in json.loads(q(SEQ_SQL)).items() if _carried_schema(k.split(".", 1)[0].strip('"'), storage)}
-    return {"data": data, "schema": json.loads(q(schema_fp_sql())), "sequences": seqs, "unreadable": unreadable}
+    return {"data": data, "schema": json.loads(q(schema_fp_sql(sections, storage))), "sequences": seqs, "unreadable": unreadable}
 
 
 def _carried_schema(schema: str, storage: bool = False) -> bool:
@@ -1440,27 +1518,27 @@ def _dump_cmd(kind: str, prefix: list[str], snapshot: str | None, storage: bool 
     if snapshot and kind != "roles":
         env["SNAPSHOT"] = snapshot
     flags = sum((["-e", f"{k}={v}"] for k, v in env.items()), [])       # schema lists, not secrets
-    script = dict(DUMPS)[kind]
+    script = dict(DUMPS)[kind] or _own.dump_script(kind, storage)
     return [*prefix[:2], *flags, *prefix[2:], "sh", "-c", script]
 
 
 def scratch_volume(p, name: str) -> str:
     e = ENGINE
     p.run(["docker", "volume", "create", "--label", "paas.platform=true", "--label", "paas.scratch=true", name])
-    p.run(["docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{name}:/d",
+    p.run(["docker", "run", "--rm", "--label", "paas.step=true", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{name}:/d",
            "--entrypoint", "chown", e["image"], f"{e['uid']}:{e['gid']}", "/d"])
     return name
 
 
 def _to_scratch(scratch: str, fname: str) -> list[str]:
     e = ENGINE
-    return ["docker", "run", "--rm", "-i", "--network", "none", "--user", f"{e['uid']}:{e['gid']}", "--read-only", "--cap-drop", "ALL",
+    return ["docker", "run", "--rm", "--label", "paas.step=true", "-i", "--network", "none", "--user", f"{e['uid']}:{e['gid']}", "--read-only", "--cap-drop", "ALL",
             "-v", f"{scratch}:/restore", "--entrypoint", "sh", e["image"], "-c", f"umask 077; cat > /restore/{fname}"]
 
 
 def _from_scratch(scratch: str, fname: str) -> list[str]:
     e = ENGINE
-    return ["docker", "run", "--rm", "--network", "none", "--user", f"{e['uid']}:{e['gid']}", "--read-only", "--cap-drop", "ALL",
+    return ["docker", "run", "--rm", "--label", "paas.step=true", "--network", "none", "--user", f"{e['uid']}:{e['gid']}", "--read-only", "--cap-drop", "ALL",
             "-v", f"{scratch}:/restore:ro", "--entrypoint", "cat", e["image"], f"/restore/{fname}"]
 
 
@@ -1477,17 +1555,18 @@ def restore_into(p, container: str, scratch: str, inventory: dict, kinds=RESTORE
                                           f"RAISE WARNING 'paas-ext-missing %', {_lit(st)}; END $x$;" for st in stmts), check=False)
         missing = [x.split("paas-ext-missing", 1)[1].strip() for x in (r.stderr or "").splitlines() if "paas-ext-missing" in x]
     e, t0 = ENGINE, time.time()
-    r = p.run(["docker", "run", "--rm", "--network", f"container:{container}", "--user", f"{e['uid']}:{e['gid']}", "--read-only",
+    r = p.run(["docker", "run", "--rm", "--label", "paas.step=true", "--network", f"container:{container}", "--user", f"{e['uid']}:{e['gid']}", "--read-only",
                "--cap-drop", "ALL", "--memory", "512m", "-v", f"{scratch}:/restore:ro", "--entrypoint", "psql", e["image"],
                "-X", "-q", "-v", "ON_ERROR_STOP=1", "--single-transaction", "-h", "127.0.0.1", "-U", "supabase_admin", "-d", "postgres",
                "-f", "/restore/roles.sql", "-c", RESTORE_PRELUDE,
-               *sum((["-f", f"/restore/{k}.sql"] for k in RESTORE_ORDER if k in kinds and k != "roles"), []),
-               "-c", RESTORE_POSTLUDE], timeout=7200, check=False)
+               *sum((["-f", f"/restore/{k}.sql"] for k in RESTORE_ORDER if k in kinds and k not in ("roles", "own")), []),
+               "-c", RESTORE_POSTLUDE, *(["-f", "/restore/own.sql"] if "own" in kinds else [])], timeout=7200, check=False)
     if r.returncode != 0:
         err = "\n".join(x for x in (r.stderr or "").splitlines() if "ERROR" in x)[-600:]
         raise SupabaseError(f"restore failed and was rolled back (nothing applied): {err or (r.stderr or '')[-400:]}")
     psql(p, container, "NOTIFY pgrst, 'reload schema';", check=False)
     return {"seconds": round(time.time() - t0, 1), "extensions_unavailable": missing,
+            "not_made": _own.failed(r.stderr or ""),
             "warnings": len([x for x in (r.stderr or "").splitlines() if "WARNING" in x])}
 
 
@@ -1526,14 +1605,14 @@ def roles_checks(src: dict, dst: dict) -> dict:
 
 # --------------------------------------------------------------------------- backup and drill
 
-def backup(S, p, ctx, svc: dict) -> dict:
+def backup(S, p, ctx, svc: dict, env: dict | None = None) -> dict:
     """Supabase-format role/schema/data dumps of one consistent snapshot, streamed into the encrypted restic
     repository, with the inventory and the content/schema proof taken inside that same snapshot."""
-    name, env = svc["name"], {**os.environ, **p.backup_env(ctx)}
+    name, env = svc["name"], env or {**os.environ, **p.backup_env(ctx)}
     prefix = ["docker", "exec", "-e", "PGHOST=/var/run/postgresql", "-e", "PGUSER=supabase_admin", "-e", "PGDATABASE=postgres",
               svc["container"]]
     sess = local_session(svc["container"])
-    parts, fp, fp_err = {}, None, None
+    parts, fp, fp_err, at = {}, None, None, p.iso()
     storage = "storage" in (svc.get("components") or [])
     try:
         sess.q("BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY")
@@ -1561,34 +1640,81 @@ def backup(S, p, ctx, svc: dict) -> dict:
         r = p.run(["restic", "backup", "--json", "--tag", f"svc:{name}", "--tag", "sb:files", str(root)], env=env, timeout=7200)
         files = {"path": str(root), "objects": inv.get("storage_objects"),
                  "snapshot": next((json.loads(x)["snapshot_id"] for x in r.stdout.splitlines() if '"summary"' in x), None)}
+        import planeparts
+        try:
+            if gone := planeparts.files_gone(sys.modules[__name__], p, svc):     # listed and not there: no failure of this backup, and not to be silent about
+                files["gone"] = {"count": len(gone), "names": planeparts.names(gone)}
+        except (SupabaseError, OSError) as e:
+            files["gone_unknown"] = str(e)[:200]
+    bundles = bundles_of(svc)
+    if bundles:                                   # the deployed functions: the service's record names them, this is their code
+        root = functions_root(p, svc)
+        r = p.run(["restic", "backup", "--json", "--tag", f"svc:{name}", "--tag", "sb:functions", str(root)], env=env, timeout=1800)
+        bundles = {"path": str(root), "bundles": bundles,
+                   "snapshot": next((json.loads(x)["snapshot_id"] for x in r.stdout.splitlines() if '"summary"' in x), None)}
     counts = {t: int(v.split(":")[0]) for t, v in ((fp or {}).get("data") or {}).items()}
-    return {"database": "postgres", "format": "supabase", "bytes": sum(x["bytes"] for x in parts.values()), "parts": parts,
+    return {"database": "postgres", "at": at, "format": "supabase", "bytes": sum(x["bytes"] for x in parts.values()), "parts": parts,
             "snapshot": parts["data"]["snapshot"], "sha256": parts["data"]["sha256"], "inventory": inv, "tables": counts,
             "fingerprint": fp, "fingerprint_def": fp_definition(storage) if fp else None, "fingerprint_error": fp_err,
             "consistent": fp is not None and (not storage or bool((files or {}).get("snapshot"))),
-            **({"storage": True, "files": files} if storage else {})}
+            **({"storage": True, "files": files} if storage else {}), **({"functions": bundles} if bundles else {})}
 
 
-def fresh_engine(S, p, ctx, svc: dict, tag: str, mem: int = 768 * 2**20) -> dict:
-    """An isolated engine (no network, its own volumes) initialised exactly like the service's, Auth migrated."""
-    vols = {"data": f"{tag}", "config": f"{tag}-config"}
-    for v in vols.values():
-        p.run(["docker", "volume", "create", "--label", "paas.drill=true", v])
-    init_engine(p, svc, vols, S._password(), name=f"{tag}-init")
+def seal_root_key(S, p, ctx, svc: dict) -> None:
+    """The root key of the Vault (pgsodium), which an engine makes for itself on its config volume: a sealed copy on this server,
+    so that losing the volume does not make the Vault unreadable."""
+    key = p.run(["docker", "run", "--rm", "--label", "paas.step=true", "--network", "none", "--user", f"{ENGINE['uid']}:{ENGINE['gid']}", "--cap-drop", "ALL",
+                 "-v", f"{volumes(svc)['config']}:/c:ro", "--entrypoint", "cat", ENGINE["image"], "/c/pgsodium_root.key"], check=False).stdout.strip()
+    if key:
+        S._seal(p, ctx, S.secret_dir(ctx) / svc["name"] / "pgsodium_root.key.age", key)
+
+
+def bundles_of(svc: dict) -> dict:
+    """{function: sha256 of its bundle}, as deployed."""
+    return {fn: f["sha256"] for fn, f in functions_conf(svc)["functions"].items()} if "functions" in (svc.get("components") or []) else {}
+
+
+def functions_root(p, svc: dict) -> Path:
+    return Path(json.loads(p.run(["docker", "volume", "inspect", volumes(svc)["functions"]]).stdout)[0]["Mountpoint"])
+
+
+def bundles_missing(root: Path, bundles: dict) -> list[str]:
+    """The functions whose code is not there, or is not what was deployed: the router refuses to run those."""
+    bad = []
+    for fn, sha in sorted(bundles.items()):
+        try:
+            if hashlib.sha256(safefs.read_bytes(root / f"{fn}.eszip")).hexdigest() != sha:
+                bad.append(fn)
+        except OSError:
+            bad.append(fn)
+    return bad
+
+
+def fresh_engine(S, p, ctx, svc: dict, tag: str, mem: int = 768 * 2**20, vols: dict | None = None,
+                 admin: str | None = None) -> dict:
+    """An isolated engine (no network, its own volumes) initialised exactly like the service's, Auth migrated. With
+    `vols` (made by the caller) it is the service's own data that is being put back (`service restore`)."""
+    if vols is None:
+        vols = {"data": f"{tag}", "config": f"{tag}-config"}
+        for v in vols.values():
+            p.run(["docker", "volume", "create", "--label", "paas.drill=true", v])
+    init_engine(p, svc, vols, admin or S._password(), name=f"{tag}-init")
     # restored jobs must not run in the copy: they would change the rows being compared
     p.run(engine_args(p, svc, mem, name=tag, network="none", vols=vols) + ["-c", "cron.launch_active_jobs=off"])
     if not wait_healthy(p, tag, 180):
         raise SupabaseError("isolated engine did not become healthy")
     auth_v = auth_migrate(p, svc, tag) if "auth" in svc.get("components", ORDER) else None
     storage_v = storage_migrate(p, svc, tag) if "storage" in svc.get("components", ()) else None
-    return {"volumes": [*vols.values()], "auth_migration": auth_v, "storage_migrations": storage_v}
+    return {"auth_migration": auth_v, "storage_migrations": storage_v}
 
 
-def drill(S, p, ctx, svc: dict, item: dict, tag: str) -> dict:
-    """Restore the latest Supabase-format backup into a fresh isolated engine and prove it."""
-    name, env = svc["name"], {**os.environ, **p.backup_env(ctx)}
+def drill(S, p, ctx, svc: dict, item: dict, tag: str, env: dict | None = None, vols: dict | None = None,
+          admin: str | None = None) -> dict:
+    """Restore the latest Supabase-format backup into a fresh isolated engine and prove it. With `vols`, that engine
+    runs on the service's own new volumes and stays as it is: `service restore` is this same function."""
+    name, env = svc["name"], env or {**os.environ, **p.backup_env(ctx)}
     scratch = scratch_volume(p, f"{tag}-restore")
-    eng = fresh_engine(S, p, ctx, svc, tag)
+    eng = fresh_engine(S, p, ctx, svc, tag, vols=vols, admin=admin)
     integrity = {}
     for kind, part in item["parts"].items():
         digest, _n, _ = S._pipe(["restic", "dump", part["snapshot"] or "latest", f"/services/{name}/{kind}.sql"],
@@ -1598,16 +1724,20 @@ def drill(S, p, ctx, svc: dict, item: dict, tag: str) -> dict:
         return {"database": "postgres", "proof": "content", "ok": False, "dump_integrity": integrity}
     res = restore_into(p, tag, scratch, item.get("inventory") or {}, kinds=tuple(item["parts"]))
     storage = bool(item.get("storage"))
+    from services import apply_comparability, comparable
+    now = proof_sections(storage)
+    used = schemaproof.as_measured(item.get("fingerprint_def"), now, schema_sections())
     sess = local_session(tag)
     try:
-        got = fingerprint(sess.q, storage)
+        got = fingerprint(sess.q, storage, used)
         inv = inventory(sess)
         objects = json.loads(sess.q(OBJECTS_SQL)) if storage else []
     finally:
         sess.close()
-    from services import apply_comparability, comparable
-    cmp = apply_comparability(compare(item["fingerprint"], got), comparable(item.get("fingerprint_def"), fp_definition(storage))) \
-        if item.get("fingerprint") else {"note": "backup had no fingerprint"}
+    cmp = schemaproof.judge(apply_comparability(compare(item["fingerprint"], got), comparable(item.get("fingerprint_def"), fp_definition(storage, used))),
+                            used, now) if item.get("fingerprint") else {"note": "backup had no fingerprint"}
+    if "own" not in item["parts"]:
+        cmp["not_in_backup"] = _own.NOT_IN_BACKUP
     invc = inventory_checks(item.get("inventory") or {}, inv, not_carried=() if storage else ("storage_objects", "storage_buckets"))
     files = None
     if storage:
@@ -1615,21 +1745,37 @@ def drill(S, p, ctx, svc: dict, item: dict, tag: str) -> dict:
         snap = (item.get("files") or {}).get("snapshot")
         if snap:
             # on disk (restored files can be large) and root's own: up to 0.22 below the state tree, where a link the
-            # broker left at tmp/ took the restore wherever it pointed (R11-10)
-            tmp = Path(tempfile.mkdtemp(dir=os.environ.get("PAAS_DRILL_TMP", "/var/tmp"), prefix="paas-drill-files-"))
+            # broker left at tmp/ took the restore wherever it pointed
+            tmp = Path(tempfile.mkdtemp(dir=os.environ.get("PAAS_DRILL_TMP", "/var/tmp"), prefix=f"{tag}-files-"))
             try:
                 rr = p.run(["restic", "restore", snap, "--target", str(tmp)], env=env, timeout=7200, check=False)
                 files = check_files(tmp / item["files"]["path"].lstrip("/"), objects) if rr.returncode == 0 else \
                     {"objects": len(objects), "complete": False, "problems": [f"restic restore: {(rr.stderr or '')[-200:]}"]}
             finally:
                 shutil.rmtree(tmp, ignore_errors=True)
-    good = bool(item.get("fingerprint")) and cmp["content_identical"] and cmp["schema_identical"] and invc["counts_equal"] \
-        and invc["cron_jobs_equal"] and invc["roles_equal"] is not False and (files is None or files["complete"])
-    return {"database": "postgres", "proof": "content", "format": "supabase", **cmp, "inventory": invc,
-            "restore_seconds": res["seconds"], "extensions_unavailable": res["extensions_unavailable"],
+    fns = None
+    if (item.get("functions") or {}).get("bundles"):
+        tmp = Path(tempfile.mkdtemp(dir=os.environ.get("PAAS_DRILL_TMP", "/var/tmp"), prefix=f"{tag}-files-"))
+        try:
+            fns = {"functions": len(item["functions"]["bundles"]), "missing": functions_back(p, env, item, tmp)}
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+    good = bool(item.get("fingerprint")) and cmp["content_identical"] and invc["counts_equal"] \
+        and invc["cron_jobs_equal"] and invc["roles_equal"] is not False and (files is None or files["complete"]) and not (fns or {}).get("missing")
+    return schemaproof.verdict({
+            "database": "postgres", "proof": "content", "format": "supabase", **cmp, "inventory": invc,
+            "restore_seconds": res["seconds"], "extensions_unavailable": res["extensions_unavailable"], "not_made": res["not_made"],
             "auth_migration_restored_on": eng["auth_migration"], "dump_integrity": integrity,
             "rows_restored": sum(int(v.split(":")[0]) for v in got["data"].values()),
-            **({"files": files} if files is not None else {}), "ok": good, "_cleanup": eng["volumes"] + [scratch]}
+            **({"files": files} if files is not None else {}), **({"functions": fns} if fns else {})}, good)
+
+
+def functions_back(p, env: dict, item: dict, root: Path) -> list[str]:
+    """The backup's function bundles into `root`; the names of those that are not in it as they were deployed."""
+    f = item["functions"]
+    if f.get("snapshot"):
+        resticcmd.put_tree(p, env, f["snapshot"], f["path"], str(root))
+    return bundles_missing(root, f["bundles"])
 
 
 # --------------------------------------------------------------------------- Storage files
@@ -1800,7 +1946,7 @@ def storage_migrate(p, svc: dict, container: str) -> str:
     c = COMPONENTS["storage"]
     pw = secrets.token_urlsafe(24)
     psql(p, container, f"ALTER ROLE supabase_storage_admin WITH LOGIN PASSWORD '{pw}';")
-    r = p.run(["docker", "run", "--rm", "--network", f"container:{container}", "--user", f"{c['uid']}:{c['uid']}", "--read-only",
+    r = p.run(["docker", "run", "--rm", "--label", "paas.step=true", "--network", f"container:{container}", "--user", f"{c['uid']}:{c['uid']}", "--read-only",
                "--cap-drop", "ALL", "--memory", "256m", "--tmpfs", "/tmp", "-e", "DATABASE_URL", "-e", "NODE_ENV=production",
                *sum((["-e", f"{k}={v}"] for k, v in storage_env(svc).items() if k not in ("NODE_ENV",)), []),
                "-e", "AUTH_JWT_SECRET=migrate-only", "--entrypoint", "node", c["image"], "dist/scripts/migrate-call.js"],
@@ -1808,7 +1954,7 @@ def storage_migrate(p, svc: dict, container: str) -> str:
               env={**os.environ, "DATABASE_URL": f"postgres://supabase_storage_admin:{pw}@127.0.0.1:5432/postgres?sslmode=disable"})
     psql(p, container, "ALTER ROLE supabase_storage_admin WITH PASSWORD NULL;", check=False)
     if r.returncode != 0:
-        raise SupabaseError(f"storage migrate failed: {(r.stderr or r.stdout)[-400:]}")
+        raise SupabaseError(f"storage migrate failed: {last_words(r)}")
     return psql(p, container, "SELECT count(*) FROM storage.migrations").stdout.strip()
 
 
@@ -1834,7 +1980,7 @@ def parse_pg_url(url: str) -> dict:
 def _remote_prefix(names: list[str], network: str = "bridge") -> list[str]:
     e = ENGINE
     flags = sum((["-e", k] for k in names), [])                       # values come from our environment, never argv
-    return ["docker", "run", *flags, "--rm", "-i", "--network", network, "--user", f"{e['uid']}:{e['gid']}", "--read-only",
+    return ["docker", "run", *flags, "--rm", "--label", "paas.step=true", "-i", "--network", network, "--user", f"{e['uid']}:{e['gid']}", "--read-only",
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "512m", "--tmpfs", "/tmp", e["image"]]
 
 
@@ -1865,16 +2011,18 @@ def jobs_state(p, svc: dict) -> dict:
 def import_hosted(S, p, ctx, svc: dict, source_url: str, dry_run: bool = False, accept: tuple = (),
                   network: str = "bridge", source_api: dict | None = None, sequence_gap: int | None = None) -> dict:
     """See _import_hosted. The scratch volume holds the source's dumps in plain text, so it is removed however the
-    import ends: a failed restore used to leave it behind. A proven import ends with the catch-up baseline (the
+    import ends, and by the next reconcile when it was killed (making.py). A proven import ends with the catch-up baseline (the
     copy's row hashes, taken before anything else writes to it): what `pctl service catch-up` later compares, to
     carry over what the source took while its app was still writing there."""
     import supabase_catchup as _cu
-    made: list = []
+    S._undo(p, ctx, "import", svc["name"])
+    scratch = f"paas-import-{svc['name']}-{secrets.token_hex(3)}"
+    making.begin(p, ctx, "import", svc["name"], f"service-{svc['name']}", volumes=[scratch])
     try:
-        report = _import_hosted(S, p, ctx, svc, source_url, dry_run, accept, network, made, source_api)
+        report = _import_hosted(S, p, ctx, svc, source_url, dry_run, accept, network, scratch, source_api)
     finally:
-        for vol in made:
-            p.run(["docker", "volume", "rm", "-f", vol], check=False)
+        with contextlib.suppress(S.ServiceError):      # written down, and tried again at the next reconcile
+            S._undo(p, ctx, "import", svc["name"])
     if report.get("ok") and not dry_run:
         report["catch_up_baseline"] = _cu.baseline(p, ctx, svc, _cu.DEFAULT_SEQUENCE_GAP if sequence_gap is None else sequence_gap)
     return report
@@ -1887,7 +2035,7 @@ def source_api_url(conn: dict) -> str | None:
 
 
 # tmpfs: a temporary login's URL never reaches a disk. Root's own: up to 0.23 it was /run/paas/import, in the run
-# tree the broker writes, chmodded by name (R11-11)
+# tree the broker writes, chmodded by name
 IMPORT_LOGIN_DIR = Path("/run/paas-import")
 
 
@@ -1975,7 +2123,7 @@ def source_dump_role(conn: dict) -> str | None:
                         "(pg_read_all_data, BYPASSRLS, SELECT on vault.decrypted_secrets)")
 
 
-def _import_hosted(S, p, ctx, svc: dict, source_url: str, dry_run: bool, accept: tuple, network: str, made: list,
+def _import_hosted(S, p, ctx, svc: dict, source_url: str, dry_run: bool, accept: tuple, network: str, scratch: str,
                    source_api: dict | None = None) -> dict:
     """Copy a hosted Supabase project's database into this (empty) data plane and prove the copy.
     The source is only read (one REPEATABLE READ snapshot); nothing is written there. network: where the dump
@@ -1991,7 +2139,6 @@ def _import_hosted(S, p, ctx, svc: dict, source_url: str, dry_run: bool, accept:
     t0, name = time.time(), svc["name"]
     sess = Session(_remote_prefix(list(conn), network) + ["psql", "-X", "-q", "-At"], env=conn)
     report = {"source_host": host, "source_network": network, "target": name, "dry_run": dry_run, "ts": p.iso()}
-    scratch = None
     # with a Storage component the bucket and object rows travel in the data dump and the files beside them
     storage = "storage" in (svc.get("components") or []) and "storage" not in accept
     objects: list = []
@@ -2032,9 +2179,9 @@ def _import_hosted(S, p, ctx, svc: dict, source_url: str, dry_run: bool, accept:
             report["ok"] = not blockers
             return report
         # stream each dump of the source snapshot into a scratch volume, then a copy into restic (encrypted)
-        scratch = scratch_volume(p, f"paas-import-{name}-{secrets.token_hex(3)}")
-        made.append(scratch)
         env = {**os.environ, **p.backup_env(ctx)}
+        resticcmd.ensure_repository(p, env)       # an import may be what uses it first: a new server, the first of a month
+        scratch_volume(p, scratch)
         parts = {}
         for kind, _ in DUMPS:
             digest, size, _ = S._pipe(_dump_cmd(kind, _remote_prefix(list(conn), network), snap, storage, dump_role),

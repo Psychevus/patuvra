@@ -3,17 +3,29 @@ runs between two Docker daemons and a real SSH hop in tests/realistic/standby_e2
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import brokeraccess  # noqa: E402
 import pctl  # noqa: E402
+import standalone  # noqa: E402
 import standby as sb  # noqa: E402
+
+
+def setUpModule():
+    """On an installed server Bridge's broker has a user of its own, and a takeover opens the server's own trees to it: not a test's."""
+    m = mock.patch.object(brokeraccess, "gid", lambda: None)
+    m.start()
+    unittest.addModuleCleanup(m.stop)
+
 
 KEY = "ssh-ed25519 " + "A" * 68 + " paas-standby"
 
@@ -28,6 +40,9 @@ def heard(inc: Path, age: float, **extra) -> None:
     (inc / "heartbeat" / "heartbeat.json").write_text(json.dumps(beat))
     (inc.parent / "observed.json").write_text(json.dumps({"epoch": beat["epoch"], "seen": now - age, "boot": boot,
                                                           "boottime": bt - age}))
+
+
+REACHES = sb._reaches             # the real one: Promote replaces it for every test
 
 
 class Shipping(unittest.TestCase):
@@ -58,6 +73,41 @@ class Shipping(unittest.TestCase):
         self.assertEqual(f, {"The standby is behind on heartbeat": "high", "The standby is behind on volumes/x": "medium",
                              "The standby is behind on state": "medium"})
 
+    def test_a_volume_whose_folder_is_not_found_is_a_copy_that_fails(self):
+        """Up to 0.26 it was left out: the standby went without it, and every status said that all was well."""
+        import backuprun
+        import services
+        with tempfile.TemporaryDirectory() as t:
+            ctx = types.SimpleNamespace(state=Path(t), conf={}, p={}, event=lambda kind, **kw: events.append((kind, kw)))
+            events, ran = [], []
+
+            def run(cmd, **kw):
+                if cmd[:3] == ["docker", "volume", "inspect"] and cmd[3] == "files":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps([{"Mountpoint": "/v/files", "Labels": None}]), "")
+                if cmd[:3] == ["docker", "volume", "inspect"] and cmd[3] == "wal-main":
+                    return subprocess.CompletedProcess(cmd, 0, json.dumps([{"Mountpoint": "/v/w", "Labels": {"paas.stateful": "postgres-wal"}}]), "")
+                if cmd[:3] == ["docker", "volume", "inspect"]:
+                    if kw.get("check") is False:
+                        return subprocess.CompletedProcess(cmd, 1, "", "no such volume")
+                    raise pctl.PctlError("Error response from daemon: get orders: no such volume")
+                if cmd[0] == "rsync":
+                    ran.append(cmd)
+                return subprocess.CompletedProcess(cmd, 0, "", "")
+            with mock.patch.object(pctl, "run", run), mock.patch.object(backuprun, "volumes", lambda p, c: ["files", "orders", "wal-main"]), \
+                    mock.patch.object(services, "all_services", lambda c: []), mock.patch.object(sb, "etc_dir", lambda c: Path("/etc/paas")), \
+                    mock.patch.object(sb, "load_conf", lambda c: {"host": "standby.example.org", "local_dir": t + "/in"}), \
+                    mock.patch.object(sb, "_public_hosts", lambda p, c: []), mock.patch.object(sb.standbycare, "facts", lambda p, c, v: {"v": 1}):
+                got = sb.ship(pctl, ctx, force=True)
+                status = sb.primary_status(pctl, ctx)
+        self.assertEqual(got["failed"], ["volumes/orders"])
+        self.assertIn("volumes/files", got["shipped"])
+        self.assertNotIn("volumes/wal-main", got["shipped"] + got["failed"])
+        self.assertFalse([c for c in ran if any("orders" in a for a in c)])
+        self.assertEqual(events, [("standby.ship_failed", {"streams": ["volumes/orders"]})])
+        f = next(x for x in status["findings"] if "volumes/orders" in x["title"])
+        self.assertIn("never copied", f["observations"][0])
+        self.assertIn("its folder was not found", f["observations"][1])
+
 
 class Accept(unittest.TestCase):
     def setUp(self):
@@ -65,11 +115,23 @@ class Accept(unittest.TestCase):
             self.skipTest("needs rrsync (rsync 3.2.4+)")
         self.t = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, self.t, True)
+        self.asked: list[list[str]] = []           # of systemd: this server's own timers are not the test's to start
+        run = pctl.run
+
+        def stand_in(cmd, *a, **k):
+            if cmd[0] != "systemctl":
+                return run(cmd, *a, **k)
+            self.asked.append(cmd)
+            return subprocess.CompletedProcess(cmd, 0, "", "")
+        p = mock.patch.object(pctl, "run", stand_in)
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_the_key_may_only_write_into_the_incoming_folder_from_the_primary(self):
         auth = self.t / "authorized_keys"
         auth.write_text("ssh-ed25519 BBBB owner@laptop\nrestrict,command=\"x\" ssh-ed25519 CCCC paas-standby\n")
         r = sb.accept(pctl, KEY, "203.0.113.10", incoming=self.t / "in", authorized=auth)
+        self.assertEqual([c for c in self.asked if c[1] == "enable"], [["systemctl", "enable", "--now", u] for u in (sb.standbycare.TIMER, *sb.standbycare.SENTRIES)])
         lines = auth.read_text().splitlines()
         self.assertEqual(lines[0], "ssh-ed25519 BBBB owner@laptop")              # other keys stay
         self.assertEqual(len(lines), 2)                                          # an older pairing is replaced
@@ -93,6 +155,9 @@ class Promote(unittest.TestCase):
         self.inc = self.t / "in"
         (self.inc / "heartbeat").mkdir(parents=True)
         (self.inc / "state").mkdir()
+        way_out = mock.patch.object(sb, "_reaches", return_value=True)       # no test asks the real internet
+        self.reaches = way_out.start()
+        self.addCleanup(way_out.stop)
 
     def beat(self, age):
         heard(self.inc, age)
@@ -151,6 +216,61 @@ class Promote(unittest.TestCase):
         self.assertTrue(any("still served" in b for b in plan["blockers"]))
         self.assertFalse(sb.plan_promote(None, pctl, None, incoming=self.inc, probe=lambda h, path: None)["blockers"])
 
+    def plan(self, answers, **kw):
+        with mock.patch.object(sb, "_probe", lambda host, path: answers.get(host)):
+            return sb.plan_promote(None, pctl, None, incoming=self.inc, **kw)
+
+    def test_a_standby_that_is_cut_off_itself_does_not_take_the_silence_for_the_primarys_end(self):
+        """No answer from the primary's names and no heartbeat: that is also what a standby sees whose own network is down.
+        Up to 0.26 it took over; the primary went on serving, and with no lease nothing stopped it."""
+        heard(self.inc, 900, hosts=[{"host": "shop.example.com", "path": "/"}, {"host": "blog.example.com", "path": "/"}])
+        plan = self.plan({})                                    # the names are silent, this server reaches the internet
+        self.assertEqual(plan["blockers"], [])
+        self.assertEqual(plan["outside"], "2 public names of the primary asked: none answered, and this server reaches the internet")
+        self.reaches.return_value = False
+        plan = self.plan({})
+        self.assertEqual(len(plan["blockers"]), 1)
+        self.assertRegex(plan["blockers"][0], "nothing outside answers this server.*the primary may be serving")
+        forced = self.plan({}, force=True)
+        self.assertEqual(forced["blockers"], [])
+        self.assertRegex(forced["overridden"][-1], "taken for down on its silence alone")      # on record, never silent
+        heard(self.inc, 900, hosts=[{"host": "shop.example.com", "path": "/"}], lease_seconds=600)
+        self.assertEqual(self.plan({}, now=time.time() + 900)["blockers"], [])     # its lease ran out: it stopped by itself
+
+    def test_the_plan_says_what_the_internet_said(self):
+        heard(self.inc, 900, hosts=[{"host": "shop.example.com", "path": "/"}, {"host": "blog.example.com", "path": "/"}])
+        self.reaches.side_effect = AssertionError("a name answered: that this server reaches the internet is known")
+        plan = self.plan({"shop.example.com": ""})              # the provider's error page, say
+        self.assertEqual((plan["blockers"], plan["served_elsewhere"]), ([], []))
+        self.assertEqual(plan["outside"], "2 public names of the primary asked: 1 answered, none of them from this platform")
+        plan = self.plan({"shop.example.com": "", "blog.example.com": "f" * 64})
+        self.assertEqual(plan["outside"], "2 public names of the primary asked: 2 answered")
+        self.assertRegex(plan["blockers"][0], "still served .*blog.example.com answers from release ffffffffffff")
+        heard(self.inc, 900)
+        self.reaches.side_effect = None
+        self.assertRegex(self.plan({})["outside"], "sent no public name to ask: only its silence says")
+
+    def test_an_answer_without_our_header_is_an_answer(self):
+        import http.client
+        reply = mock.Mock(getheader=lambda name: None)
+        with mock.patch.object(http.client, "HTTPSConnection", return_value=mock.Mock(getresponse=lambda: reply)):
+            self.assertEqual(sb._probe("shop.example.com", "/"), "")
+        with mock.patch.object(http.client, "HTTPSConnection", side_effect=OSError("no route")):
+            self.assertIsNone(sb._probe("shop.example.com", "/"))
+
+    def test_the_way_out_is_asked_twice_and_over_both_families(self):
+        import netintel
+        asked = []
+
+        def https(fam, timeout=4.0):
+            asked.append(fam)
+            return {"ok": len(asked) == 4}
+        with mock.patch.object(netintel, "_https", https):
+            self.assertTrue(REACHES())
+        self.assertEqual(asked, ["4", "6", "4", "6"])
+        with mock.patch.object(netintel, "_https", lambda fam, timeout=4.0: {"ok": False}):
+            self.assertFalse(REACHES())
+
     def test_promote_revokes_the_primarys_key_first(self):
         ak = self.t / "authorized_keys"
         ak.write_text("ssh-ed25519 AAAA mine\nrestrict,command=\"rrsync -wo /x\" ssh-ed25519 BBBB paas-standby\n")
@@ -162,6 +282,34 @@ class Promote(unittest.TestCase):
         f = sb.ship_findings({"heartbeat": {"ok": False, "age": 400, "error": "root@sb: Permission denied (publickey)."}})
         self.assertEqual(f[0]["severity"], "critical")
         self.assertIn("fence", f[0]["action"])
+
+    def test_a_server_whose_address_changed_is_not_told_to_stop(self):
+        """Seen on an installed pair: the primary had another address after a move, its standby refused it, and the doctor said that the
+        standby may have taken over and that this server's apps had to be stopped. They were the only ones that served."""
+        err = "root@sb: Permission denied (publickey).\r\nrsync: connection unexpectedly closed (0 bytes received so far) [sender]\nrsync error: unexplained error (code 255)"
+        row = {"ok": False, "age": 90, "error": err, "from": "203.0.113.7", "here": "203.0.113.8"}
+        f = sb.ship_findings({"heartbeat": row}, None, "ssh-ed25519 AAAA paas-standby")
+        self.assertEqual((f[0]["title"], f[0]["severity"]), ("The standby refuses this server: its address has changed", "high"))
+        self.assertIn("accept --primary-key 'ssh-ed25519 AAAA paas-standby' --from 203.0.113.8", f[0]["action"])
+        self.assertNotIn("stop", f[0]["action"] + f[0]["why"])
+        self.assertEqual(f[0]["observations"][0], "heartbeat: root@sb: Permission denied (publickey).")
+        for same in ({**row, "here": "203.0.113.7"}, {**row, "from": None}, {**row, "here": None}):
+            self.assertIn("may have taken over", sb.ship_findings({"heartbeat": same})[0]["title"])
+        self.assertEqual(sb.ship_findings({"heartbeat": {**row, "took_over": True}})[0]["severity"], "critical")      # it said so itself
+
+    def test_a_standby_that_is_away_is_not_asked_to_copy_more(self):
+        for err, want in (("ssh: connect to host 203.0.113.9 port 22: No route to host", "standby pair ADDRESS"), ("no answer within 120 s", "standby pair ADDRESS"),
+                          ("rsync: write failed on \"/x\": No space left on device (28)", "ship --force")):
+            f = sb.ship_findings({"wal/main": {"ok": False, "age": 400, "error": err}})[0]
+            self.assertIn(want, f["action"])
+            self.assertEqual(f["observations"][1], err)
+
+    def test_the_address_the_standby_sees(self):
+        with mock.patch.object(sb, "_from", lambda conf: "10.0.0.5"):
+            self.assertEqual(sb._seen_as({"host": "10.0.0.9"}), "10.0.0.5")
+            self.assertIsNone(sb._seen_as({"host": "8.8." + "8.8"}))                      # translated on the way: a person knows the outer one
+        self.assertEqual(sb._from({"host": "127.0.0.1", "port": 22}), "127.0.0.1")
+        self.assertIsNone(sb._from({"local_dir": "/x"}))
 
     def test_links_are_put_back_as_the_primary_had_them(self):
         d = self.t / "vol"
@@ -177,7 +325,18 @@ class FakeP:
     """pctl as promote uses it, with docker, rsync and systemctl recorded instead of run."""
     def __init__(self, fail_on=None):
         self.calls, self.fail_on, self.containers, self.volumes = [], fail_on, set(), {}
-        self.write_atomic, self.read_json, self.iso = pctl.write_atomic, pctl.read_json, pctl.iso
+        self.write_atomic, self.read_json, self.iso, self.redact = pctl.write_atomic, pctl.read_json, pctl.iso, pctl.redact
+        self.read_text = pctl.read_text
+
+    PctlError = pctl.PctlError
+
+    @staticmethod
+    def in_broker():
+        return False
+
+    @staticmethod
+    def all_active(ctx):
+        return []
 
     def run(self, argv, check=True, timeout=None):
         self.calls.append(argv)
@@ -239,6 +398,8 @@ class Ctx:
 
     def __init__(self, state):
         self.state, self.events = state, []
+        self.repo = Path(f"{state}-git/repo")
+        self.p = {"age_identity": str(state.parent / "own-etc" / "keys" / "host.agekey")}      # not the etc a test promotes into
 
     def host_uid(self, uid):
         return uid + self.remap
@@ -289,11 +450,15 @@ class WarmUnderRemap(unittest.TestCase):
         ctx = Ctx(t / "state")
         ctx.remap = 100000
         chowns = []
-        with mock.patch.object(os, "chown", lambda path, u, g: chowns.append((os.path.basename(str(path)), u, g))):
+        unpacked = []
+        with mock.patch.object(os, "chown", lambda path, u, g: chowns.append((os.path.basename(str(path)), u, g))), \
+                mock.patch.object(os, "fchown", lambda fd, u, g: chowns.append((os.path.basename(os.readlink(f"/proc/self/fd/{fd}")), u, g))), \
+                mock.patch.object(sb, "_piped", lambda argv, src, t: unpacked.append((src.name, argv[-1])) or (0, "")):
             out = sb.warm(svc, fp, ctx, incoming=inc)
         self.assertEqual(out["main"]["state"], "replaying", out)
         self.assertGreaterEqual(len(chowns), 4, chowns)          # the archive, the data volume, two WAL files
         self.assertEqual({(u, g) for _, u, g in chowns}, {(100070, 100070)}, chowns)
+        self.assertEqual(unpacked, [("base.tar.gz", "/var/lib/postgresql/data")])
 
 
 class ResumablePromote(unittest.TestCase):
@@ -345,6 +510,31 @@ class ResumablePromote(unittest.TestCase):
         self.assertEqual((r["promoted"], sb.promotion(self.inc)["status"]), ("complete", "done"))
         with self.assertRaisesRegex(sb.StandbyError, "was promoted at"):
             self.go(p, svc)
+
+    def test_git_is_the_primarys_from_here_on(self):
+        """The standby had been set up before it was paired: it has a state repository and a commit of its own, and a pass of
+        its own timer may come between two tries."""
+        home, theirs, own = self.t / "state-git", "a" * 40, "b" * 40
+        (self.inc / "git").mkdir()
+        (self.inc / "state/last_commit").write_text(theirs + "\n")
+        (home / "repo/.git").mkdir(parents=True)
+        (home / "last_commit").write_text(own + "\n")
+        (home / "refused-commit.json").write_text("{}")
+        p = FakeP(fail_on=lambda a: a[0] == "rsync" and str(self.inc / "git") in " ".join(a))
+        mine = mock.patch.object(standalone, "STATE_REPO", self.t / "srv/state.git")
+        (self.t / "srv/state.git").mkdir(parents=True)
+        mine.start()
+        self.addCleanup(mine.stop)
+        with mock.patch.object(standalone, "broker_entries", lambda ctx: None):
+            with self.assertRaisesRegex(sb.StandbyError, "stopped at git"):
+                self.go(p, FakeSvc(p, ["main", "shop"]))
+            keep = sb.promotion(self.inc)["keep"]
+            self.assertIn(["rsync", "-a", "--numeric-ids", f"{standalone.STATE_REPO}/", f"{keep}/state.git/"], p.calls)
+            self.ctx.state.mkdir(exist_ok=True)
+            (self.ctx.state / "last_commit").write_text(own + "\n")
+            self.go(p, FakeSvc(p, ["main", "shop"]))
+        self.assertEqual((home / "last_commit").read_text(), theirs + " adopted\n")
+        self.assertEqual([x.name for x in home.iterdir()], ["last_commit"])
 
     def test_the_primarys_record_of_older_releases_is_taken_over(self):
         (self.inc / "ledger").mkdir()
@@ -530,7 +720,7 @@ class ResumablePromote(unittest.TestCase):
     def test_the_warm_timer_is_turned_off_before_anything_moves(self):
         p = FakeP()
         self.go(p, FakeSvc(p, ["main", "shop"]))
-        first = [c for c in p.calls if c[0] in ("systemctl", "docker", "rsync")][0]
+        first = [c for c in p.calls if c[0] in ("systemctl", "docker", "rsync") and not {"inspect", "show", "ps"} & set(c)][0]     # what changes something
         self.assertEqual(first, ["systemctl", "disable", "--now", "paas-standby-warm.timer"])
 
 

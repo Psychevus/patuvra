@@ -7,7 +7,9 @@ import hashlib
 import json
 import os
 import socket
+import sqlite3
 import sys
+import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlparse
@@ -26,6 +28,25 @@ def secret_fingerprint():
             with open(os.path.join(d, name), "rb") as f:
                 out[name] = hashlib.sha256(f.read()).hexdigest()[:12]
     return out
+
+
+def ledger_db():
+    con = sqlite3.connect("/data/ledger.db", timeout=30)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("CREATE TABLE IF NOT EXISTS entries(id INTEGER PRIMARY KEY, ts REAL, debit INT, credit INT)")
+    return con
+
+
+def keep_writing():
+    """SQLITE_LOOP=1: a small app that never stops writing, for the backup's consistent copy. Every commit adds two rows
+    whose sums are equal; half of a commit would show."""
+    con = ledger_db()
+    while True:
+        n = int(time.time() * 1000) % 997
+        with con:
+            con.execute("INSERT INTO entries(ts, debit, credit) VALUES(?, ?, 0)", (time.time(), n))
+            con.execute("INSERT INTO entries(ts, debit, credit) VALUES(?, 0, ?)", (time.time(), n))
+        time.sleep(0.005)
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -77,9 +98,17 @@ class Handler(BaseHTTPRequestHandler):
         if p == "/files":
             files = {}
             for n in sorted(os.listdir("/data")):
+                if n.startswith("ledger.db"):
+                    continue
                 with open(f"/data/{n}", "rb") as f:
                     files[n] = hashlib.sha256(f.read()).hexdigest()
             return self.reply(200, files)
+        if p == "/sqlite":
+            con = ledger_db()
+            rows, first, last, debit, credit = con.execute("SELECT count(*), min(ts), max(ts), sum(debit), sum(credit) FROM entries").fetchone()
+            ok = con.execute("PRAGMA quick_check").fetchone()[0]
+            con.close()
+            return self.reply(200, {"rows": rows, "first": first, "last": last, "balanced": debit == credit, "check": ok})
         if p == "/probe":
             host, port = q.get("host", ""), int(q.get("port", "80"))
             try:
@@ -102,4 +131,6 @@ class Server(ThreadingHTTPServer):
 
 
 if __name__ == "__main__":
+    if os.environ.get("SQLITE_LOOP") == "1":
+        threading.Thread(target=keep_writing, daemon=True).start()
     Server(("0.0.0.0", 8080), Handler).serve_forever()

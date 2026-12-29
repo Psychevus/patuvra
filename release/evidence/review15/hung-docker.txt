@@ -1,0 +1,31 @@
+# Docker's daemon stopped with SIGSTOP: said within seconds, and no app stands still (R14-68 to R14-71)
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-22, tree 192da1e1e680 of 0.26.0
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+#
+# The app writes a line for each request. Up to 0.25 it stood still after 1,162 of them: the pipe to the daemon was full.
+
+== a silent Docker and a silent Git server
+ok    the watchdog starts it again, and every container stayed
+ok    pctl status says that Docker does not answer  (25 s)
+ok    pctl watchdog says that Docker does not answer  (20 s)
+ok    pctl doctor says that Docker does not answer  (61 s)
+ok    pctl reconcile says that Docker does not answer  (60 s)
+ok    no visitor noticed any of it  (2494 requests, 0 lost [], 0 closed by one of 0 reloads)
+ok    the next run goes on where it had stopped
+ok    a Git server that does not answer: the pass says so and ends  (46 s: vered": [],
+ok      and nobody waits behind it  (0 s)
+ok    no visitor noticed any of it  (817 requests, 0 lost [], 0 closed by one of 0 reloads)
+all checks passed
+
+== nobody there: the watchdog starts the daemon again after five minutes
+20:22:43 stopped 1061
+20:28:44 853093 answers
+requests 9519 lost 0 [] []
+{"ts": "2026-12-22T19:48:51Z", "event": "host.docker_up", "run": "78409b7130d7665bba09d1d98a235049", "since": "2026-12-22T19:35:54Z"}
+{"ts": "2026-12-22T20:24:34Z", "event": "host.docker_down", "run": "95b16a6eacef41bfa884b0ac8192dc87", "since": "2026-12-22T20:23:34Z", "error": "Docker did not answer `docker version --format` within 20 s", "next": "systemctl status docker"}
+{"ts": "2026-12-22T20:28:42Z", "event": "host.docker_restarted", "run": "cb7895d042dd4e60982890fa8dc41a9d", "silent_since": "2026-12-22T20:23:34Z", "was": "active", "ok": true}
+{"ts": "2026-12-22T20:28:42Z", "event": "host.docker_up", "run": "cb7895d042dd4e60982890fa8dc41a9d", "since": "2026-12-22T20:23:34Z"}
+proxy: up (live switches)  memory committed 352 MB/13 GB  available 13.3 GB
+automation: off (0/11 timers)  console: listening on loopback
+dbapp/production   34279a564f6e  healthy            0 B  dbapp.upgrade-test.example
+hello/production   28e78d29de1d  healthy            0 B  hello.upgrade-test.example

@@ -19,14 +19,14 @@ table.
 `/var/lib/paas/services/<name>/service.json` can be written by the Bridge broker, so root reads it as a claim: the
 container, volume and network names must be the ones pctl derives from the name, the image the official repository
 pinned by digest, the address inside the service's own /24 of 172.30.0.0/16, CPU and memory in range. A record that
-differs is refused ("changed outside pctl") and the service is left alone. `pctl service check` lists such records;
-run it before upgrading a server to 0.20.
+differs is refused ("changed outside pctl") and the service is left alone. `pctl service check` lists such records.
 
 ## Model
 | Decision | Choice | Why |
 |---|---|---|
 | Tenancy | **One engine instance per service**, many databases inside it; apps share a service by choice | Isolation (crash, configuration, upgrade blast radius, memory limit) at about 30–45 MB idle per Postgres instance on a 12 GiB host. One shared cluster would save little and couple every app's upgrade and restore. |
-| Network | Its own **internal** Docker network (no egress, no published port, no host route); a **fixed address** chosen by the platform | Only bound apps can reach it. Apps connect by address, so Docker's DNS is not needed on the data path (lesson of 0.6). |
+| Network | Its own **internal** Docker network (no egress, no published port, no host route); a **fixed address** chosen by the platform | Only bound apps can reach it. Apps connect by address, so Docker's DNS is not needed on the data path (lesson of 0.6). Docker gives the apps their addresses out of the upper half (127 containers at the same time), so none ever has the service's. |
+| Between the apps | In that network an app reaches the service and its own containers, no other app's: a **fence** in the kernel (nftables, table `bridge paas_services`), loaded before Docker starts | Sharing a database is no reason to share anything else. An app that is to call another one uses its public name. `pctl audit` says when the fence is not there; `pctl registry-fence apply` loads it. |
 | Data | Its own named volume, used by exactly **one** container | The single-writer guard refuses to start the service while any other container (running or stopped) mounts the volume. Drills restore into a separate, throw-away volume. |
 | Privileges | Engine runs as its own uid (postgres 70, valkey 10079, reserved by policy), `--read-only`, `cap-drop ALL`, no-new-privileges, memory, CPU and pids limits | The superuser cannot log in over the network (`pg_hba`: reject, ahead of every allow rule). Valkey's default user is disabled. |
 | Credentials | Generated, never chosen; **age-encrypted on disk** (`/etc/paas/services/<name>/`); delivered like any secret | Bindings default to a file in `/run/secrets/<NAME>` (tmpfs, 0400). `inject = "env"` is opt-in for frameworks that only read environment variables. The boot path restores them without Docker. |
@@ -48,9 +48,14 @@ checks = ["SELECT count(*) > 0 FROM orders"]   # optional: restore checks, run a
 service = "cache"
 inject = "env"          # optional: environment variable instead of /run/secrets/CACHE_URL
 ```
+`scheme = "postgresql"` (0.27, PostgreSQL only) lets the address begin with `postgresql://`, which SQLAlchemy asks for; without it
+it begins with `postgres://`, as it always did. PostgreSQL's own programs and drivers take both.
 `checks`: up to 10 single `SELECT`/`WITH` expressions (no `;`, at most 500 characters), each must
 return true. They run in the drill's throw-away copy, as the app's own role, in a read-only
 transaction.
+Bridge > Launch writes such lines for an app whose code asks for a database: the services this server runs stand under the variable, and
+you choose one ([onboarding.md](onboarding.md#an-app-with-a-database)).
+
 On deploy, the platform creates the database and role (idempotent), seals the credentials, attaches the
 release's containers to the service network and delivers the URL. Bindings are part of the release
 identity, so changing one is a new, health-gated release. Previews never get the app's bindings: only what
@@ -67,7 +72,8 @@ A release that ran an irreversible migration needs a forward fix or a restore.
 
 ## Backups, drills, recovery
 - **Backup** (`pctl service backup NAME`; nightly with the platform backup):
-  - Postgres, per database: a psql session opens `REPEATABLE READ, READ ONLY` and exports its
+  - Postgres, per database (the engine's own `postgres` included, once something is in it: some apps are pointed at it,
+    and until 0.25 it was left out without a word): a psql session opens `REPEATABLE READ, READ ONLY` and exports its
     snapshot; `pg_dump -Fc --snapshot=<id>` streams the dump **from that snapshot** while the same
     transaction records the evidence the drill will check:
     - a content fingerprint of every table (row count plus an order-independent sum of 64-bit row
@@ -111,13 +117,114 @@ A release that ran an irreversible migration needs a forward fix or a restore.
   the data never had, and it proves nothing it could not compare. This came from a real false alarm:
   a backup taken before the CHECK-constraint fix "differed" in five sections after the upgrade.
   Backups from before this record keep failing such a comparison, with a note saying why it may be a
-  measurement change.
+  measurement change. Since 0.26 a release measures a section with the query the backup was made with when it still
+  knows it (all of 0.9 to 0.25), and `pctl service restore` keeps data whose only flaw is a section that could not be
+  compared: it names the section in `to_know`.
+
+  **The same schema, written in two ways.** PostgreSQL keeps an expression parsed, and what it writes after a dump and a
+  restore can differ from what it wrote before: `CHECK (status IN ('new', 'paid'))` on a `varchar` column moves a cast,
+  `a BETWEEN 1 AND 5 AND b = 1` loses a pair of parentheses. So default values, constraints, indexes, views, triggers and
+  policies are compared without casts, parentheses and spaces: every name, operator and literal, in its order. Up to 0.25
+  a database with such a constraint had a drill that failed each time, although its backup was sound.
 - **Recovery levels this gives** (single server; no claims beyond them):
   - logical restore of any database to its last backup (RPO: the backup interval, nightly by default);
-  - whole-host loss is covered once the restic repository is off the server (R2).
-  - **Not provided yet:** point-in-time recovery (WAL archiving), replicas, high availability.
+  - any second inside a window you choose, for a Postgres service with point-in-time recovery on: [pitr.md](pitr.md);
+  - whole-host loss is covered once the restic repository is off the server (R2) and the recovery kit is confirmed:
+    [runbooks/disaster-recovery.md](runbooks/disaster-recovery.md);
+  - a warm standby with minutes of loss: [standby.md](standby.md). There are no replicas and there is no high availability
+    inside one server.
+  - A setting made with `ALTER DATABASE postgres SET …` is not in a dump of that database; make it again after a restore.
 - **Deletion protection:** `pctl service delete NAME --confirm NAME` refuses while any app is
-  bound. It keeps the data volume. `--purge` also needs a successful backup from the last 24 h.
+  bound. It keeps the service's volumes (a Supabase plane has up to five), names them all and says how the service comes back
+  (`pctl service restore NAME --kept`) and how its data goes for good. `--purge` also needs a backup of every database from the last 24 h, and asks the
+  repository whether it really holds them (0.26: before, the service's own record was enough). A service nothing was ever
+  put in can be purged without one. The backups stay, and so do the service's record and its sealed passwords
+  (`/var/lib/paas/services/.retired-NAME-*` and `/etc/paas/services/.retired-NAME-*`), because a restore needs them. When nobody
+  will ever want that data back, remove these directories and the service's snapshots.
+
+## Putting a service back (`pctl service restore NAME`)
+For a service whose record is here and whose data is not: its volume was removed, its disk is damaged, or the whole
+server was restored ([disaster-recovery.md](runbooks/disaster-recovery.md) calls this for every service).
+
+```bash
+pctl service restore main                      # the last complete backup
+pctl service restore main --from 2026-12-21    # an earlier one: a day, a time (2026-12-21T03:15) or a snapshot's id
+pctl service restore main --to latest          # no backup: its own point-in-time archive, to the last write it can read
+pctl service restore main --to 2026-12-21T03:15:00Z   # the engine as it was at a moment (point-in-time recovery must be on)
+pctl service restore main --replace --confirm main    # into the place of what it holds now, damaged or not (kept beside it)
+pctl service restore main --kept --confirm main       # go back to what it held before such a restore
+```
+
+The first two also bring back a service that was deleted with `--purge`. `--from` and `--to` exclude each other;
+`--to` needs point-in-time recovery ([pitr.md](pitr.md)). When the archive holds more than the last backup, a plain
+`restore` names both ways and does nothing until you pick one.
+
+It never writes over data: it stops while the service's volume exists. It fills an engine that has no network, compares
+what is in it with what the backup recorded about itself (the drill's own levels, above), and only then starts the service
+under its own address. The other parts of a Supabase plane are stopped until then. A difference stops it and removes what it made; `--accept-differences` keeps the result and
+names them. Release commands that ran after that backup are marked, and the next deploy asks ([rollback.md](rollback.md#restores)).
+
+**A restore that is cut off.** An SSH connection that breaks ends nothing: like every command that has begun to change the
+server, a restore goes on without its terminal. When it is killed or the server loses its power, the service never starts on
+half a volume, and within a minute or two the watchdog does what is still possible, three times an hour at most:
+- the backup's data was whole already: it does what was missing (`service.restored`); a new base backup for point-in-time
+  recovery is taken by itself (`systemctl status paas-base-NAME`);
+- it was not, and the service held something before (`--replace`): that is put back and started, and you are told
+  (`service.restore_undone`). Give the command again for the backup;
+- it was not, and there was nothing before: the service stays down until you give the same command again, which starts over.
+  `pctl doctor` names it.
+
+**A Supabase plane whose database is there and something beside it is not:** the root key of its Vault, the files of its Storage,
+the code of its functions or its certificate, each in a volume of its own. Such a plane does not start (Docker would make an
+empty volume, and the engine a new key, with which no secret of the Vault can be read), and `pctl service restore NAME`
+brings back only what is gone: the key from its sealed copy on this server, files and code from the newest backup that has
+them. The database stays as it is. After a new certificate, the watchdog starts the environments that use the plane again,
+one after another and within a minute or two: an app reads it when it starts (`app.restarted`; by hand: `pctl restart APP ENV`).
+
+**Files of Storage that its database lists and the disk does not have** are looked for in each backup, which keeps what is there
+and says the rest; the doctor names them. The same command brings each one back from the newest backup that has it. What
+no backup has is named; delete those objects through the Storage API, and the next backup is quiet about them.
+
+**A database whose files are damaged, while apps still use it.** The engine does not come up; `pctl service show NAME`
+shows what the engine itself says (`FATAL: database files are incompatible with server`, and the like). The service cannot
+be stopped the ordinary way (its apps are bound to it, and the backup a clean stop takes cannot be made of a broken engine),
+and so its volume cannot be removed either. Instead, put another state in its place and keep what is there:
+
+```bash
+pctl service restore main --replace --confirm main              # the last backup, in place of the damaged data
+pctl service restore main --to latest --replace --confirm main  # every write up to the last the archive can read (point-in-time recovery on)
+```
+
+What was there moves into a volume of its own (`paas-svc-main-data-before-<time>`), by name and at once, whatever it weighs;
+it is in no backup, so the doctor names it and it stays until you remove it (`docker volume rm …`). `pctl service restore main
+--kept --confirm main` puts it back, so a restore that was the wrong answer costs nothing. The bound apps keep
+their address and password: they go on without a new deploy as soon as their code connects again. (Should the address be another one, on a
+server whose networks were made anew, the answer says so, and the watchdog starts them again.) A restore that is cut off is settled as
+above, and `--kept` still leads back to the original. The same command given before the watchdog came by does it too. When only the last steps
+are missing and a newer backup has been made since, `--replace` does neither by itself: it names the command that ends the first restore, and
+the one for the newer backup. `pctl service stop NAME --confirm NAME` stops a
+service under its apps, or when no backup can be taken, for the rare case where that is what you want.
+
+## Engine updates (`pctl service update NAME`)
+A service runs the engine image it was created with. When a platform release pins a newer build of the same major version
+(security fixes come this way), the doctor names the services that are behind:
+
+```bash
+pctl service update main                  # what it runs, what this release has, whose apps wait: changes nothing
+pctl service update main --confirm main   # does it
+```
+
+A fresh backup is taken, restored in a throw-away engine of the **new** version and compared. Only then the service is
+stopped and started on the same volume with the new image: seconds, and the only time its apps wait. It has to be healthy,
+say the new version, and hold the databases it held; otherwise the old image is started again. Nothing updates an engine
+by itself.
+
+**A new major version** (17 to 18) has another data directory, so it is a new service and a copy, never an update:
+1. create the new service beside the old one and bind a staging environment to it;
+2. stop the app and copy: `docker exec paas-svc-old pg_dump -Fc -U postgres DB`, restored into the new one with
+   `pg_restore`;
+3. test staging, then change `[env.production]`'s binding in paas.toml and deploy; keep the old service until you are
+   sure, then delete it.
 
 ## Resizing (`pctl service resize NAME --memory SIZE`)
 The engine's memory limit changes in place, with no restart and no interruption. The engine settings sized from it
@@ -128,9 +235,8 @@ plane: the engine gets what Auth, Data API, gateway, TLS, Storage and the others
 - **Higher:** admitted against `platform.memory_budget`, like a create.
 - **Not yet for Valkey:** it fixes `maxmemory` when it starts.
 
-Measured on a production host (2026-12-04): five small planes went from 4.6 to
-3.6 GiB, and the committed budget from 8.5 to 7.5 GiB. Their databases are 23-28 MB, and their engines peaked at
-95-135 MiB. A sixth plane stays at 1300m: its engine peaked at 354 MiB during an import.
+What it can give back, on a server with five small planes (databases of 23-28 MB, engines that peaked at 95-135 MiB): from
+4.6 to 3.6 GiB for the planes. A sixth one had to stay at 1300m, because its engine had peaked at 354 MiB during an import.
 
 ## Stopping and starting (`pctl service stop|start NAME`)
 `stop` takes a service out of use on purpose and keeps it out: a fresh backup first (no backup, no stop), then a
@@ -140,8 +246,15 @@ environment off first, below). While it is stopped:
 - boot leaves it stopped, and the nightly backup skips it (nothing changes while it is down; the backup taken at
   the stop is the latest);
 - the doctor and Bridge report it as stopped on purpose (info), not as down.
+- no other service gets its address, also when Docker's own clean-up (`docker network prune`, `docker system prune`) took
+  its network or its container away; `start` makes both again. `docker volume prune -a` is another matter: it removes every volume no
+  container uses, this one's data too, and then only the backup is left (`pctl service restore NAME`).
 
 `start` admits it against the memory budget again, waits for it to be healthy and clears the mark.
+
+A service that was **not** stopped this way and has no running container (a command that was making its container anew was
+cut off) is started by the watchdog within a minute or two, three times an hour at most; each time is a `service.revived` event.
+One whose creation did not end is left alone: `pctl doctor` names the command that ends it. A restore that did not end is above.
 
 To park a whole environment, such as a staging copy, switch it off in Git and stop its planes:
 ```toml
@@ -151,9 +264,6 @@ enabled = false     # nothing deploys here: reconcile skips it; push-to-deploy r
 then `pctl destroy APP staging` (its containers; releases and images stay) and `pctl service stop` for each plane it
 bound. Reverse it in the opposite order: start the planes, `enabled = true` (and the env back in `[autodeploy]
 envs`), `pctl deploy APP staging`.
-
-Done on a production host (2026-12-04): an app's staging environment and its two planes are
-parked this way (1.6 GiB less reserved).
 
 ## Supabase-compatible data plane (`kind = "supabase"`)
 For an app written against Supabase: Auth (password, refresh rotation, TOTP MFA, admin API), the Data API
@@ -173,7 +283,8 @@ staging and production never share users, keys or data.
 | functions (`--functions`) | Supabase edge-runtime 1.79.2, prebuilt eszip bundles | 10207 | `.17` |
 
 - Every part runs `--read-only`, `cap-drop ALL`, no-new-privileges, with its own memory share
-  (`--memory` covers the plane; the engine gets what the others leave, at least 256 MiB). The network is
+  (`--memory` covers the plane: auth, rest and gw take 96 MiB each, tls and egress 48, storage and functions 256; the engine gets what they
+  leave, at least 256 MiB. A plane made before 0.27 that is too small for storage's share goes on with 192 there). The network is
   internal; the app reaches `https://<tls address>` and trusts the plane's own root through
   `/run/secrets/PAAS_SUPABASE_CA` (`NODE_EXTRA_CA_CERTS`).
 - Keys come from OpenSSL and the standard library: an ES256 signing key for Auth (the Data API
@@ -251,22 +362,38 @@ file with its own `BEGIN`/`COMMIT` runs as written; any other file runs in one t
 recorded in `paas.migrations` with its SHA-256; a recorded file that changed is refused. A backup is taken
 first, every time. `--baseline` records files without running them, for a database imported with them.
 
-**Backups** are four parts from one exported snapshot, in Supabase's CLI dump format:
+**Backups** are seven parts from one exported snapshot. The first three are in Supabase's CLI dump format:
 - `roles`;
 - `schema`;
 - `data`;
 - `cron`: pg_cron's jobs and run history with their ids and sequence positions. A schema-filtered
-  pg_dump leaves extension tables out, so without this part a restore would lose every scheduled job.
+  pg_dump leaves extension tables out, so without this part a restore would lose every scheduled job;
+- `vault`: Vault's secrets as statements that encrypt them again under the restoring engine's key;
+- `own` and `own_functions` (0.26): what your project added to the schemas that Supabase maintains. The CLI's dump leaves
+  the definitions of `auth` and `storage` out, and [Supabase's guide](https://supabase.com/docs/guides/self-hosting/restore-from-platform)
+  says that a restore does not report what is missing. These parts carry:
+  - the policies on `storage.objects` and on Auth's tables, and the triggers on them that call a function of yours
+    (the one on `auth.users` that makes a new user's profile);
+  - what you granted on them, and functions of yours in `auth` (old projects have such);
+  - event triggers, the settings of the roles every request runs as (`statement_timeout`, `pgrst.*`), and those of the database.
+
+Storage's files and the bundles of the deployed functions are in the same backup, each as a snapshot of its volume.
+
+**A backup from before 0.26** has no `own` part. `pctl service restore` says so in `to_know`: run the statements on
+`storage` and `auth` from your project's migrations again. The next backup has them.
 
 **Restore** (drills, import, recovery) runs in one transaction into a fresh engine whose Auth schema is
 migrated. Objects are created by a temporary superuser that has no default privileges, and the carried
 default privileges first return to the built-in state. pg_dump writes privileges as changes to the
 built-in defaults. Restoring under Supabase's own defaults would make a function the source had revoked
-from `anon` executable by `anon` again: the first drill caught exactly that.
+from `anon` executable by `anon` again: the first drill caught exactly that. The `own` part runs last, each statement
+by itself: one that this engine cannot run (a trigger that calls a function of a part the plane does not have) is named
+in `not_made` and fails the proof, and the data stays.
 
 **A drill proves** (`proved`):
 - content of every carried table, Auth's included;
-- the schema in 12 sections, comparing effective privileges and default privileges;
+- the schema in 12 sections, comparing effective privileges and default privileges, and `additions`: what the project
+  added to `auth` and `storage`, as the statements that make it;
 - sequences;
 - `roles`: every role the dump carries (all but `pg_*` and the engine's reserved roles) with its
   attributes, memberships and settings. These are read from `pg_roles`, which a hosted project's
@@ -282,8 +409,7 @@ proves nothing about them either way (`roles_equal: null`). Bridge shows a plane
 "App login": an app reaches a plane through its API with JWT keys, not with a database role.
 
 Restored jobs do not run in the copy (`cron.launch_active_jobs=off`). The fingerprint pins `search_path`:
-`supabase_admin` and `postgres` see different paths, so names would render differently. CHECK constraints
-are compared without parentheses, because Postgres re-deparses nested `AND` groups after a restore.
+`supabase_admin` and `postgres` see different paths, so names would render differently.
 
 **Import from a hosted project** (`pctl service import NAME --source-url-file FILE|-`):
 - **Source.** The Session pooler string; the direct host is IPv6-only. The source is only read, in one
@@ -304,7 +430,7 @@ are compared without parentheses, because Postgres re-deparses nested `AND` grou
 - **Roles.** Every `GRANT … TO` an engine-reserved role is left to the engine. That covers role memberships
   and, since PostgreSQL 15, privileges on configuration parameters: a hosted project grants
   `SET ON PARAMETER` to `supabase_realtime_admin`, which an engine without Realtime does not have.
-- **Order.** The four parts go into a scratch volume and an encrypted restic copy. Then the restore runs
+- **Order.** The parts go into a scratch volume and an encrypted restic copy. Then the restore runs
   with the plane's API parts stopped and jobs paused, and the same proofs as a drill compare the copy
   with the source snapshot.
 - **Local sources.** `--source-network NAME` reads a source on this machine (a self-hosted stack, a
@@ -339,11 +465,10 @@ traffic moves; this carries those writes over without stopping it.
   printed.
 - **Cutover order:** reset, import, `migrate`, the app's Vault changes, deploy the app bound to the plane,
   `catch-up` (report, then `--apply`), `jobs --resume`.
-- **Measured on the production host (2026-12-03).** A 160-table, 21 000-row app took 9 s to baseline and 23 s to
-  diff against its hosted source. The ten-minute gap of one switch held 2 inserts and 2 deletes, applied in
-  one pass, with nothing left after.
+- **Measured with a real app** (160 tables, 21 000 rows): 9 s to baseline and 23 s to diff against its hosted source. The
+  ten-minute gap of its switch held 2 inserts and 2 deletes, applied in one pass, with nothing left after.
 
-Measured (test VM and production host, 2026-12-03):
+Measured (a test VM and a rented server, 2026-12-03):
 - create: 29–60 s;
 - a 35-migration app schema: 10 s;
 - backup: 6–7 s;
@@ -361,6 +486,8 @@ Measured (test VM and production host, 2026-12-03):
 - **Measured** on a Next.js app (2026-12-03): a sealed switch under load lost 0 of 6,804 requests. Inside the
   container, DNS for outside names fails (`EAI_AGAIN`) and every outside address, the host's public one included, is
   `ENETUNREACH`; both bound data planes stay reachable.
+- **Names stay at home.** `web` in such an environment is its own `web`, also when another app on the same data service has one:
+  Docker asks its own networks first, which are called `0.<project>_default` for that where it is needed.
 - **A first version was decorative.** It sealed only the app network, and compose's own `default` network still routed
   out. The test that connected to 1.1.1.1 found it; the unit test now checks both networks.
 
@@ -386,7 +513,7 @@ MEDIA_STORAGE_BACKEND = "database"
   preview never receives the app's secrets, so before this it had no way to learn that it is a preview.
 - **Where they go.** To the services that receive the environment's secrets (the route service unless `secrets_for`
   names others). The values are part of the release, so changing one deploys a new release.
-- **What is refused.** Names other than upper-case letters, digits and `_`; names the platform sets itself (`PAAS_*`,
+- **What is refused.** Names other than letters, digits and `_`; names the platform sets itself (`PAAS_*`,
   the release aliases, the `compat` names); values that are not single-line strings of at most 4096 bytes; more than
   64 variables. A name that is also a secret or a binding stops the deploy, so one name never has two sources.
 - **Never for secrets.** They stay readable in the state repository and in the rendered override. Secrets go in
@@ -397,11 +524,16 @@ MEDIA_STORAGE_BACKEND = "database"
 secrets_env = { DATABASE_PASSWORD = "DB_PASSWORD" }
 ```
 - Each entry names a variable and the secret (a key of `secrets.<env>.env.age`) that fills it, for the services in
-  `secrets_for`. The values go into a root-only file on tmpfs that Docker reads when it creates the containers;
+  `secrets_for`. `"worker.DATABASE_PASSWORD" = "DB_PASSWORD"` gives it to the service `worker` alone: for two services that
+  need different values under one name, and for one that has no use for the others' (0.27). The values go into a root-only file on tmpfs that Docker reads when it creates the containers;
   they never appear in `compose.yaml`, the rendered override or the release record. The files in `/run/secrets`
   stay as they are. Previews receive no secrets, so none of these either.
 - With `secrets_env`, the services that receive secrets may run as different users (the one-uid rule exists for the
-  secret files). The Compose import writes it for you: see `docs/compose-import.md`.
+  secret files).
+- Launch, the Compose import ([compose-import.md](compose-import.md)) and the import of another platform's file
+  ([migrate.md](migrate.md)) write it for you, `pctl secrets set` keeps it up to date
+  ([onboarding.md](onboarding.md#change-a-secret)). A value may hold quotes, `#`, `$` and a backslash; it arrives as it was
+  typed. It is one line: a key file goes in as base64.
 
 ## Explained health (no AI, no external service)
 `pctl service show NAME` and Bridge > Data read the engine's own statistics and explain them:
@@ -423,7 +555,7 @@ Each finding says what was observed, why it matters and the next action.
 | Drill (restore, verify, throw away) | 55,000 / 55,000 rows exact in 4.8 s |
 | T36 adversarial checks | the superuser over the network, another database, another app's container, a published port, Valkey FLUSHALL with the app user, a second writer on the volume, and deleting while bound are all refused; the index hint is produced; no leftovers |
 
-## Measured on the production host (2026-12-02, isolated test service, deleted afterwards)
+## Measured on a rented server (2026-12-02)
 | What | Result |
 |---|---|
 | Backup + drill of a 152,952-row database **while 1,298 write TPS ran against it** | all 8 levels proven; drill 4.1 s; sequences moved during the backup and were reported as "ahead of their data" |
@@ -431,12 +563,7 @@ Each finding says what was observed, why it matters and the next action.
 | App password rotated after the backup | roles proven identical to the backup, then the login re-synced and proven; noted in the result |
 | pgbench scale 50 (755 MB) backup / drill | 5.7 s / 11.3 s |
 
-## Next
-1. Point-in-time recovery: WAL archiving to the restic or R2 repository, with a measured RPO.
-2. Major-version upgrades as a rehearsal: restore the latest dump into the new major version, run the
-   app's health check against it, then cut over with a measured downtime.
-3. Migration risk: read an app's migration files at deploy time (locking DDL, irreversible changes) and
-   hold the release for approval.
-4. Import from external providers (Neon, Supabase) into a native service: pg_dump in, drill-verified,
-   cut over by binding.
-5. A connection pooler (PgBouncer) only when connection pressure is measured.
+## Not planned here
+Replicas and automatic failover inside one server: they would share its disk and power. Migration risk (locking DDL,
+irreversible changes) is declared by the app and checked after the release command:
+[rollback.md](rollback.md#migration-declarations). A connection pooler only when connection pressure is measured.

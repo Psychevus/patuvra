@@ -35,7 +35,7 @@ class Upgrade(unittest.TestCase):
         base.Upgrade.sh, base.Upgrade.release, base.Upgrade.upgrade, base.Upgrade.trust, base.Upgrade.installed)
 
     def tag(self, version, key, signers, date=None):
-        (self.repo / "pctl" / "pctl.py").write_text(f'VERSION = "{version}"\n')
+        (self.repo / "pctl" / "pctl.py").write_text(base.program(version))
         (self.repo / "release-signers").write_text("# release keys\n" + signers)
         self.git("add", "-A"); self.git("commit", "-q", "-m", f"release {version}")
         env = {**os.environ, **base.HERMETIC, **({"GIT_COMMITTER_DATE": date} if date else {})}

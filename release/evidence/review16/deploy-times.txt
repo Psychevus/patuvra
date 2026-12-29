@@ -1,0 +1,7 @@
+How long a deploy takes, the last release beside this one
+
+On one temporary virtual machine of the release gate, 2026-12-28: 0.25.0 and 69b58eb in turns (A B B A A B), eight deploys in each turn.
+Median: 0.25.0 5.33 s, 69b58eb 5.50 s, 3 % more; the gate's limit is 15 %.
+It was measured this way because round 5 of the gate had compared today's times with figures written down on another day. Since then the
+upgrade test measures both releases on the same machine, one before and one after the upgrade: "deploys and timers no slower than with the
+previous release" (poc/upgrade-test-guest.sh).

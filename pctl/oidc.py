@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import base64
 import hashlib
+import http.client
 import json
 import re
 import secrets
@@ -25,6 +26,7 @@ import urllib.parse
 import urllib.request
 
 from signatures import SignatureError, b64u, jwk_verify, unb64u
+import redaction
 
 ALGS = ("RS256", "ES256", "EdDSA")
 SCOPES = "openid email profile"
@@ -36,6 +38,10 @@ _lock = threading.Lock()
 
 class OidcError(Exception):
     pass
+
+
+class ProviderAway(OidcError):
+    """The provider did not answer, or not now. It says nothing about who asked."""
 
 
 def _https(url: str, what: str) -> str:
@@ -64,17 +70,17 @@ def _get_json(url: str, *, data: bytes | None = None, headers: dict | None = Non
         with_err = ""
         try:
             j = json.loads(body)
-            with_err = f": {j.get('error')} {j.get('error_description') or ''}".rstrip()
-        except ValueError:
+            with_err = f": {j['error']} {j.get('error_description') or ''}".rstrip()
+        except (ValueError, KeyError, TypeError, AttributeError, RecursionError):
             pass
-        raise OidcError(f"the provider answered HTTP {e.code}{with_err}") from e
-    except (urllib.error.URLError, OSError) as e:
-        raise OidcError(f"cannot reach the provider: {getattr(e, 'reason', e)}") from e
+        raise (ProviderAway if e.code >= 500 else OidcError)(f"the provider answered HTTP {e.code}{with_err}") from e
+    except (OSError, http.client.HTTPException) as e:                 # URLError and a timeout are OSErrors
+        raise ProviderAway(f"cannot reach the provider: {getattr(e, 'reason', None) or e or type(e).__name__}") from e
     if len(raw) > MAX_DOC:
         raise OidcError("the provider's answer is too large")
     try:
         doc = json.loads(raw)
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise OidcError("the provider's answer is not JSON") from e
     if not isinstance(doc, dict):
         raise OidcError("the provider's answer is not a JSON object")
@@ -152,8 +158,10 @@ def public(conf: dict) -> dict:
 
 # --------------------------------------------------------------------------------------------- the flow
 def pkce() -> tuple[str, str]:
-    verifier = b64u(secrets.token_bytes(32))
-    return verifier, b64u(hashlib.sha256(verifier.encode()).digest())
+    def pair():
+        verifier = b64u(secrets.token_bytes(32))
+        return verifier, b64u(hashlib.sha256(verifier.encode()).digest())
+    return redaction.clean(pair, lambda made: made)
 
 
 def authorize_url(conf: dict, redirect_uri: str, state: str, nonce: str, challenge: str, login_hint: str | None = None) -> str:
@@ -189,11 +197,11 @@ def _keys(conf: dict, refresh: bool, fetch=None) -> list[dict]:
     uri = conf["endpoints"]["jwks_uri"]
     with _lock:
         at, keys = _jwks.get(uri, (0.0, []))
-        if refresh and time.time() - at > 60 or not keys or time.time() - at > 3600:
-            doc = fetch(uri)
-            keys = [k for k in doc.get("keys") or [] if isinstance(k, dict)]
+    if refresh and time.time() - at > 60 or not keys or time.time() - at > 3600:
+        keys = [k for k in fetch(uri).get("keys") or [] if isinstance(k, dict)]      # not under the lock: it may take its time
+        with _lock:
             _jwks[uri] = (time.time(), keys)
-        return keys
+    return keys
 
 
 def verify_id_token(conf: dict, token: str, nonce: str, now: float | None = None, fetch=None) -> dict:
@@ -202,7 +210,7 @@ def verify_id_token(conf: dict, token: str, nonce: str, now: float | None = None
         raise OidcError("malformed ID token")
     try:
         header, claims, sig = json.loads(unb64u(parts[0])), json.loads(unb64u(parts[1])), unb64u(parts[2])
-    except (ValueError, SignatureError) as e:
+    except (ValueError, RecursionError, SignatureError) as e:
         raise OidcError("malformed ID token") from e
     if not isinstance(header, dict) or not isinstance(claims, dict):
         raise OidcError("malformed ID token")

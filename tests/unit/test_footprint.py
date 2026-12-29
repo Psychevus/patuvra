@@ -104,6 +104,14 @@ class Budget(unittest.TestCase):
         self.assertEqual(j["unmeasured"], ["timer:paas-jobs"])
         self.assertNotIn("timer:paas-jobs", j["over"])
 
+    def test_a_platform_that_does_not_run_is_not_within_its_budget(self):
+        """The 0.26 lab: the installer had failed, nothing was there, and "at rest, within its budget" passed."""
+        nothing = {"state": "at-rest", "components": {"platform": {"median_mb": 0.0}}, "units": {}}
+        j = fp.judge(nothing, {"states": {"at-rest": {"platform": 100, "unit:paas-docker-guard": 30}}, "any": {"timer:paas-jobs": 64}})
+        self.assertFalse(j["ok"])
+        self.assertEqual(j["over"], ["platform", "unit:paas-docker-guard"])
+        self.assertEqual(j["unmeasured"], ["timer:paas-jobs"])
+
     def test_an_unknown_figure_fails(self):
         j = fp.judge(self.RES, {"any": {"platfrom": 100}})
         self.assertFalse(j["ok"])
@@ -127,7 +135,7 @@ class Budget(unittest.TestCase):
             self.assertIn(f'--state {state}', text)
         self.assertEqual(text.count('--budget "$P/release/footprint-budget.json"'), 2)
         gate = (ROOT / "poc" / "release-gate.sh").read_text()
-        self.assertIn("for f in footprint footprint-bridge startup", gate)
+        self.assertIn("for f in footprint footprint-bridge routine startup", gate)
 
 
 if __name__ == "__main__":

@@ -57,9 +57,9 @@ class Unconfigured(unittest.TestCase):
         return rc, out.getvalue()
 
     def test_the_nightly_run_and_its_check_succeed_and_touch_nothing(self):
-        for action in ("run", "verify"):
-            rc, out = self.cli("backup", action, "--if-configured")
-            self.assertEqual(rc, 0, action)
+        for words in (("run",), ("run", "--verify"), ("verify",)):
+            rc, out = self.cli("backup", *words, "--if-configured")
+            self.assertEqual(rc, 0, words)
             self.assertEqual(json.loads(out)["skipped"], "backups are not configured")
         self.assertFalse((self.ctx.state / "events.jsonl").exists())     # no backup.failed, no backup.verify
 
@@ -75,10 +75,9 @@ class Unconfigured(unittest.TestCase):
         self.assertEqual((rc, json.loads(out)), (0, {"snapshot": "abc"}))
         ran.assert_called_once()
 
-    def test_the_unit_passes_the_flag_to_both_commands(self):
+    def test_the_unit_runs_both_in_one_command_with_the_flag(self):
         lines = [x.split("=", 1)[1] for x in UNIT.read_text().splitlines() if x.startswith(("ExecStart=", "ExecStartPost="))]
-        self.assertEqual(lines, ["/usr/local/sbin/pctl backup run --if-configured",
-                                 "/usr/local/sbin/pctl backup verify --if-configured"])
+        self.assertEqual(lines, ["/usr/local/sbin/pctl backup run --verify --if-configured"])
 
     def test_the_doctor_says_not_configured_not_failed(self):
         st = {"proxy": True, "apps": []}

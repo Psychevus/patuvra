@@ -1,15 +1,16 @@
 #!/usr/bin/env python3
-"""Builds without a Dockerfile, for real: sample apps of every recipe, built with Docker and run the way the platform
-runs them (uid 10001, read-only root, /tmp on tmpfs, no capabilities), then asked for a page and for their health.
+"""Builds without a Dockerfile, for real: the sample apps below, one of every recipe, and those of recipe_samples.py, built with Docker and
+run the way the platform runs them (uid 10001, read-only root, /tmp on tmpfs, no capabilities), then asked for their pages and for their health. A
+sample with a database gets one in a PostgreSQL container, and the release command that its recipe proposes runs in its image before it starts.
 
     python3 tests/realistic/recipe_builds.py [--only next,vite,...] [--keep] [--mirror HOST] [--ca FILE]
-                                              [--proxy URL] [--workdir DIR]
+                                              [--proxy URL] [--workdir DIR] [--host-network]
 
 Needs Docker with Buildx and the tools that write each sample's lockfile (npm, pnpm, yarn, uv, poetry); a sample
 whose tool is missing is skipped. On a host that reaches the internet through a TLS-inspecting proxy:
 --proxy (build steps use the host network and these proxy settings), --ca (the proxy's CA bundle, added to every
 build stage) and --mirror (a registry mirror with the same digests, for example mirror.gcr.io). Those three only
-change the copy that is built, never the recipe. Prints one JSON line per sample and a summary; exit 1 on a failure.
+change the copy that is built, never the recipe. --host-network is for a Docker without a bridge. Prints one JSON line per sample and a summary; exit 1 on a failure.
 """
 from __future__ import annotations
 
@@ -22,14 +23,18 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.error
 import urllib.request
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-sys.path.insert(0, str(ROOT / "pctl"))
+sys.path[:0] = [str(ROOT / "pctl"), str(Path(__file__).resolve().parent)]
+import migrate  # noqa: E402
+import recipe_samples  # noqa: E402
 import recipes  # noqa: E402
 
-SAY = "patuvra-recipe-ok"
+SAY = recipe_samples.SAY
+NET = DB = "patuvra-recipe-test"
 APPS: dict[str, dict] = {
     "next": {"tool": ["npm", "install", "--package-lock-only", "--no-audit", "--no-fund"], "files": {
         "package.json": json.dumps({"name": "n", "private": True, "scripts": {"build": "next build", "start": "next start"},
@@ -132,11 +137,14 @@ def prepare(name: str, spec: dict, work: Path) -> Path:
     for rel, text in spec["files"].items():
         (d / rel).parent.mkdir(parents=True, exist_ok=True)
         (d / rel).write_text(text)
-    if spec["tool"]:
+    if spec.get("tool"):
         p = sh(spec["tool"], cwd=d, timeout=900)
         if p.returncode != 0:
             raise RuntimeError(f"{spec['tool'][0]}: {(p.stderr or p.stdout)[-400:]}")
-        shutil.rmtree(d / "node_modules", ignore_errors=True)
+        for made in ("node_modules", ".yarn"):
+            shutil.rmtree(d / made, ignore_errors=True)
+        for made in (".pnp.cjs", ".pnp.loader.mjs"):
+            (d / made).unlink(missing_ok=True)
     return d
 
 
@@ -151,14 +159,27 @@ def localize(dockerfile: str, mirror: str | None, ca: bool) -> str:
             out.append("COPY --from=recipe test-ca.crt /etc/ssl/test-ca.crt")
             out.append("ENV NODE_EXTRA_CA_CERTS=/etc/ssl/test-ca.crt SSL_CERT_FILE=/etc/ssl/test-ca.crt "
                        "PIP_CERT=/etc/ssl/test-ca.crt REQUESTS_CA_BUNDLE=/etc/ssl/test-ca.crt "
-                       "CARGO_HTTP_CAINFO=/etc/ssl/test-ca.crt UV_NATIVE_TLS=1")
+                       "CARGO_HTTP_CAINFO=/etc/ssl/test-ca.crt GIT_SSL_CAINFO=/etc/ssl/test-ca.crt UV_NATIVE_TLS=1 "
+                       "COREPACK_NPM_REGISTRY=https://registry.npmjs.org")        # Yarn 2 and later come from a host of their own, else
     return "\n".join(out) + "\n"
 
 
-def build_and_run(name: str, spec: dict, src: Path, args) -> dict:
-    p = recipes.plan(recipes.DirTree(src))
+def planned(spec: dict, src: Path) -> tuple[dict, list[list[str]]]:
+    """The recipe, and what is run from its image before the app: the image has to hold the programs of both."""
+    tree, settings = recipes.DirTree(src), spec.get("settings")
+    p = recipes.plan(tree, ".", settings)
     if p["label"] != spec["expect"]:
-        return {"ok": False, "detail": f"recipe {p['label']!r}, expected {spec['expect']!r}"}
+        raise RuntimeError(f"recipe {p['label']!r}, expected {spec['expect']!r}")
+    if not spec.get("release"):
+        return p, []
+    said = [d["command"] for d in p.get("database") or []]
+    if said[:1] != [spec["release"]]:
+        raise RuntimeError(f"release command {said}, expected {spec['release']!r}")
+    runs = [migrate.argv(said[0]), *spec.get("runs", [])]
+    return recipes.plan(tree, ".", settings, runs), runs
+
+
+def image_of(name: str, p: dict, src: Path, args) -> tuple[str, int]:
     rdir = src.parent / "recipe"
     shutil.rmtree(rdir, ignore_errors=True)
     rdir.mkdir()
@@ -170,52 +191,84 @@ def build_and_run(name: str, spec: dict, src: Path, args) -> dict:
     cmd = ["docker", "buildx", "build", "--load", "-t", tag, "-f", str(rdir / "Dockerfile"),
            "--build-context", f"recipe={rdir}", "--build-arg", "REVISION=test"]
     if args.proxy:
-        cmd += ["--network", "host", "--build-arg", f"HTTPS_PROXY={args.proxy}", "--build-arg", f"https_proxy={args.proxy}",
-                "--build-arg", f"NO_PROXY={os.environ.get('no_proxy', '')}", "--build-arg", f"no_proxy={os.environ.get('no_proxy', '')}"]
+        around = os.environ.get("no_proxy", "")
+        cmd += ["--network", "host", *(x for k, v in (("HTTPS_PROXY", args.proxy), ("https_proxy", args.proxy), ("NO_PROXY", around), ("no_proxy", around))
+                                       for x in ("--build-arg", f"{k}={v}"))]
     t = time.time()
-    b = sh(cmd + [str(src)], timeout=2400)
+    b = sh([*cmd, str(src)], timeout=2400)
     took = round(time.time() - t)
     (src.parent / "build.log").write_text(b.stdout + b.stderr)
     if b.returncode != 0:
-        tail = [l for l in (b.stderr or "").splitlines() if l.strip()][-6:]
-        return {"ok": False, "detail": f"build failed after {took}s: " + " | ".join(tail)[-600:]}
+        tail = [ln for ln in (b.stderr or "").splitlines() if ln.strip()][-6:]
+        raise RuntimeError(f"build failed after {took}s: " + " | ".join(tail)[-600:])
+    return tag, took
+
+
+def database(name: str, args) -> str:
+    """An empty database in the one PostgreSQL container of this run: its address."""
+    if sh(["docker", "container", "inspect", DB]).returncode != 0:
+        image = re.sub(r"^docker\.io", args.mirror or "docker.io", "docker.io/library/postgres:17-alpine")
+        r = sh(["docker", "run", "-d", "--name", DB, "--network", args.net, "--tmpfs", "/var/lib/postgresql/data", "-e", "POSTGRES_PASSWORD=pg", "-e", "PGPORT=5544", image])
+        if r.returncode != 0:
+            raise RuntimeError(f"no PostgreSQL: {r.stderr[-300:]}")
+    db = re.sub(r"\W", "_", name)
+    for _ in range(60):                 # over TCP: while it sets itself up it answers on its socket only, and starts once more
+        r = sh(["docker", "exec", "-e", "PGPASSWORD=pg", DB, "createdb", "-h", "127.0.0.1", "-U", "postgres", db])
+        if r.returncode == 0:
+            return f"postgresql://postgres:pg@{'127.0.0.1' if args.host_network else DB}:5544/{db}"
+        time.sleep(1)
+    raise RuntimeError(f"no database: {r.stderr[-300:]}")
+
+
+def fetch(url: str) -> tuple[int, str]:
+    try:
+        with urllib.request.urlopen(url, timeout=5) as r:
+            return r.status, r.read().decode(errors="replace")
+    except urllib.error.HTTPError as e:
+        return e.code, e.read().decode(errors="replace")
+    except OSError as e:
+        return 0, str(e)
+
+
+def build_and_run(name: str, spec: dict, src: Path, args) -> dict:
+    p, runs = planned(spec, src)
+    tag, took = image_of(name, p, src, args)
     size = sh(["docker", "image", "inspect", "-f", "{{.Size}}", tag]).stdout.strip()
-    port = p["port"]
-    cname = f"patuvra-recipe-{name}"
-    sh(["docker", "rm", "-f", cname])
-    hc = recipes.healthcheck(p, port, "/")
-    run = ["docker", "run", "-d", "--name", cname, "--user", "10001:10001", "--read-only", "--cap-drop", "ALL",
-           "--security-opt", "no-new-privileges", "--tmpfs", "/tmp:size=64m,uid=10001,gid=10001",
-           "-e", f"PORT={port}", "-p", f"127.0.0.1::{port}", tag]
-    r = sh(run)
+    port, cname, env = p["port"], f"patuvra-recipe-{name}", {"PORT": str(p["port"]), **spec.get("env", {})}
+    if runs:
+        env[spec["url"]] = database(name, args)
+    limits = ["--network", args.net, "--init", "--user", "10001:10001", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges",
+              "--tmpfs", "/tmp:size=64m,uid=10001,gid=10001", *(x for k, v in env.items() for x in ("-e", f"{k}={v}"))]
+    for command in runs:
+        r = sh(["docker", "run", "--rm", *limits, tag, *command], timeout=300)
+        if r.returncode != 0:
+            return {"ok": False, "detail": f"{' '.join(command)}: exit {r.returncode}: {(r.stdout + r.stderr)[-500:]}"}
+    sh(["docker", "rm", "-f", "-v", cname])
+    r = sh(["docker", "run", "-d", "--name", cname, *limits, *([] if args.host_network else ["-p", f"127.0.0.1::{port}"]), tag])
     if r.returncode != 0:
         return {"ok": False, "detail": f"run failed: {r.stderr[-300:]}"}
-    host_port = sh(["docker", "port", cname, str(port)]).stdout.strip().split(":")[-1]
-    body, health, last = "", None, ""
+    at = port if args.host_network else sh(["docker", "port", cname, str(port)]).stdout.strip().split(":")[-1]
+    pages, bad = {**(spec.get("pages") or {spec.get("page", "/"): "about" if spec.get("page") else SAY}), **({spec["spa"]: SAY} if spec.get("spa") else {})}, []
     for _ in range(60):
         time.sleep(1)
-        try:
-            body = urllib.request.urlopen(f"http://127.0.0.1:{host_port}{spec.get('page', '/')}", timeout=3).read().decode()
+        if fetch(f"http://127.0.0.1:{at}{next(iter(pages))}")[0]:
             break
-        except Exception as e:  # noqa: BLE001 - still starting
-            last = str(e)
-    h = sh(["docker", "exec", cname, *hc[1:]])
-    health = h.returncode == 0
-    spa_ok = True
-    if spec.get("spa"):
-        try:
-            spa_ok = SAY in urllib.request.urlopen(f"http://127.0.0.1:{host_port}{spec['spa']}", timeout=3).read().decode()
-        except Exception:  # noqa: BLE001
-            spa_ok = False
+    for path, text in pages.items():
+        status, body = fetch(f"http://127.0.0.1:{at}{path}")
+        if status != 200 or text not in body:
+            bad.append(f"{path}: {status} {body[:90]!r}")
+    for path in spec.get("hidden", []):
+        status, body = fetch(f"http://127.0.0.1:{at}{path}")
+        if status == 200 or "hunter2" in body:
+            bad.append(f"{path} can be read: {status} {body[:40]!r}")
+    h = sh(["docker", "exec", cname, *recipes.healthcheck(p, port, "/")[1:]])
+    if h.returncode != 0:
+        bad.append("health check: " + (h.stderr or h.stdout)[-160:])
     logs = sh(["docker", "logs", "--tail", "20", cname])
     if not args.keep:
-        sh(["docker", "rm", "-f", cname])
-    want = SAY if spec.get("page") is None else "about"
-    ok = want in body and health and spa_ok
-    return {"ok": ok, "detail": f"{p['label']}, built in {took}s, {int(size) // 1_000_000 if size.isdigit() else '?'} MB; "
-            f"page {'ok' if want in body else 'MISSING: ' + (body[:80] or last[:120])}; health check "
-            f"{'ok' if health else 'FAILED: ' + (h.stderr or h.stdout)[-160:]}" + ("" if spa_ok else "; SPA fallback FAILED")
-            + ("" if ok else f"; logs: {(logs.stdout + logs.stderr)[-300:]}")}
+        sh(["docker", "rm", "-f", "-v", cname])
+    return {"ok": not bad, "detail": f"{p['label']}, built in {took}s, {int(size) // 1_000_000 if size.isdigit() else '?'} MB; {len(pages)} page(s)"
+            + (f", {len(runs)} command(s) before it" if runs else "") + ("" if not bad else f"; {'; '.join(bad)}; logs: {(logs.stdout + logs.stderr)[-300:]}")}
 
 
 def main() -> int:
@@ -226,13 +279,18 @@ def main() -> int:
     ap.add_argument("--ca")
     ap.add_argument("--proxy")
     ap.add_argument("--workdir")
+    ap.add_argument("--host-network", action="store_true")
     args = ap.parse_args()
+    args.net = "host" if args.host_network else NET
+    if not args.host_network:
+        sh(["docker", "network", "create", NET])
     work = Path(args.workdir or tempfile.mkdtemp(prefix="recipe-builds-"))
-    names = args.only.split(",") if args.only else list(APPS)
+    apps = {**APPS, **recipe_samples.APPS}
+    names = args.only.split(",") if args.only else list(apps)
     fails = 0
     for name in names:
-        spec = APPS[name]
-        if spec["tool"] and not shutil.which(spec["tool"][0]):
+        spec = apps[name]
+        if spec.get("tool") and not shutil.which(spec["tool"][0]):
             print(json.dumps({"sample": name, "ok": None, "detail": f"skipped: {spec['tool'][0]} is not installed"}))
             continue
         try:
@@ -242,6 +300,10 @@ def main() -> int:
             res = {"ok": False, "detail": f"{type(e).__name__}: {e}"[:600]}
         fails += res["ok"] is False
         print(json.dumps({"sample": name, **res}), flush=True)
+    if not args.keep:
+        sh(["docker", "rm", "-f", "-v", DB])
+        if not args.host_network:
+            sh(["docker", "network", "rm", NET])
     print(json.dumps({"summary": True, "failed": fails, "workdir": str(work)}))
     return 1 if fails else 0
 

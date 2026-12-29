@@ -8,16 +8,22 @@ One primary with a lease (LEASE_MIN seconds), one standby, one clock of true tim
 up to N events long, is explored breadth-first. The decisions are the tree's own: the primary's fencing.renewed,
 fencing.check (and enforce) on real files, with Docker a table of containers; the standby's observe, heartbeat_age
 and fencing.required_silence on real files. What ship() does around them is mirrored here in its order: the
-heartbeat's epoch is the primary's wall clock when the ship starts, the lease's stamp is taken just before the
+heartbeat's epoch is the primary's wall clock when the ship starts (0.26 reads it when each heartbeat leaves, which is
+never earlier: the older clock is the harder case), the lease's stamp is taken just before the
 heartbeat leaves, the lease is renewed only when the heartbeat's rsync returned 0. The probe of the primary's names
 and the other promote blockers are left out: the model checks what the lease rule itself guarantees.
 
-The invariant, after every event:
+The invariants, after every event:
 
   F1  no split brain: never is the standby promoted (it decided the primary had been silent long enough) while the
       primary's app containers still run and its host is not frozen
+  L1  a healthy primary keeps serving (DR-07): never is it fenced while the standby, never promoted, answered at some
+      moment of every lease period. Explored on its own, with these events up to 6 long (--no-liveness leaves it out):
+      copy:900 and copy:7200 (one copy of that many seconds; a heartbeat a minute leaves beside it, on a tree that
+      sends them so), off:180 (the standby does not answer for that long), p_reboot (boot asks the standby first),
+      s_reboot, s_step. Up to 0.25 copy:900 alone violates it.
 
-Events:
+Events of F1:
   wait:S       S seconds of true time pass in steps of 60: at each step the primary's timer runs fencing.check
                (unless its host is frozen) and the standby's warm timer runs observe
   ship_start   the primary starts a ship: the heartbeat's epoch is its wall clock now; the streams run
@@ -52,6 +58,7 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--tree", default=str(Path(__file__).resolve().parents[2]))
 ap.add_argument("--depth", type=int, default=8)
 ap.add_argument("--freeze", action="store_true", help="also pause the primary's host (a documented limit)")
+ap.add_argument("--no-liveness", action="store_true", help="F1 only")
 ap.add_argument("--json", action="store_true")
 ARGS = ap.parse_args()
 sys.path.insert(0, str(Path(ARGS.tree) / "pctl"))
@@ -258,6 +265,63 @@ def apply(w: World, ev: str) -> str | None:
     return check(w)
 
 
+def liveness(w: World, depth: int = 6) -> tuple[int, dict[str, list[str]]]:
+    """L1, breadth first. `silent` is how long the standby has not answered; a primary that was silent for a whole lease
+    may be fenced, and that branch ends."""
+    beats = hasattr(standby, "beat")                # this tree sends heartbeats while a copy runs, and one before it
+
+    def heard():
+        if not fencing.fenced(w.ctx):
+            fencing.renewed(w.p, w.ctx, now=w.t, sent=fencing.stamp())
+
+    def step(answers: bool, silent: int) -> int:
+        w.t += STEP
+        if answers:
+            heard()
+        fencing.check(w.p, w.ctx)
+        return 0 if answers else silent + STEP
+
+    start = initial(w, 0)
+    todo, seen, bad = collections.deque([(start, 0, [])]), set(), {}
+    while todo:
+        snap, silent0, trace = todo.popleft()
+        if len(trace) >= depth:
+            continue
+        for ev in ("copy:900", "copy:7200", "off:180", "p_reboot", "s_reboot", "s_step"):
+            w.restore(snap)
+            silent, longest = silent0, silent0
+            if ev.startswith("copy:"):
+                for _ in range(int(ev[5:]) // STEP):
+                    silent = step(beats, 0)                  # a tree without them is busy, and the standby is there
+                heard()                                       # the one that comes last
+                fencing.check(w.p, w.ctx)
+            elif ev.startswith("off:"):
+                for _ in range(int(ev[4:]) // STEP):
+                    silent = step(False, silent)
+                longest = silent
+            elif ev == "p_reboot":
+                w.pboot, w.pboot_at, w.running = w.pboot + 1, w.t, w.policy
+                heard()                                       # boot asks before it checks
+                silent = 0
+                fencing.check(w.p, w.ctx)
+            else:
+                apply(w, ev)
+            tr = trace + [ev]
+            if longest > LEASE - STEP:
+                continue
+            if fencing.fenced(w.ctx):
+                bad.setdefault(f"L1 [{ev}]", tr + ["L1: a primary whose standby answers fenced itself: "
+                                                   + str(fencing.fenced(w.ctx).get("why"))])
+                continue
+            # what the primary decides from: how old its lease is, in which boot, and how long the standby was silent
+            k = (silent, tuple(sorted((x, y) for x, y in fencing.lease_state(w.ctx).items() if x != "why")), w.running,
+                 w.paths["fenced"].exists())
+            if k not in seen:
+                seen.add(k)
+                todo.append((w.snapshot(), silent, tr))
+    return len(seen), bad
+
+
 def initial(w: World, poff: int):
     for p in w.paths.values():
         p.unlink(missing_ok=True)
@@ -300,9 +364,13 @@ def main() -> int:
                 if k not in seen:
                     seen.add(k)
                     frontier.append((w.snapshot(), tr))
+        alive = 0
+        if not ARGS.no_liveness:
+            alive, bad = liveness(w)
+            violations.update(bad)
     finally:
         shutil.rmtree(w.tmp, ignore_errors=True)
-    res = {"tree": ARGS.tree, "depth": ARGS.depth, "freeze": ARGS.freeze, "states": len(seen),
+    res = {"liveness_states": alive, "tree": ARGS.tree, "depth": ARGS.depth, "freeze": ARGS.freeze, "states": len(seen),
            "transitions": explored, "violations": violations}
     if ARGS.json:
         print(json.dumps(res, indent=2))
@@ -311,7 +379,7 @@ def main() -> int:
         for kind, tr in sorted(violations.items()):
             print(f"VIOLATION {kind}: " + " -> ".join(tr))
         if not violations:
-            print("no violation of F1")
+            print("no violation of F1" + ("" if ARGS.no_liveness else f", none of L1 ({alive} states)"))
     return 1 if violations else 0
 
 

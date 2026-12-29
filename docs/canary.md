@@ -9,7 +9,7 @@ it retreats on its own when they do not.
 strategy = "canary"
 canary_steps = [10, 50]        # percent of traffic at each step; promotion follows the last one
 canary_step_seconds = 300      # how long each step is watched (60 .. 86400)
-canary_min_requests = 50       # requests per release and step before a step can pass
+canary_min_requests = 50       # requests per release and step before a step can pass (10 or more)
 canary_require_traffic = false # true: never pass a step on thin evidence
 canary_slo_error_rate = 0.01   # optional objective: at most 1 % of answers may be 5xx
 canary_slo_p95_ms = 800        # optional objective: p95 latency at most 800 ms
@@ -17,10 +17,13 @@ canary_slo_p95_ms = 800        # optional objective: p95 latency at most 800 ms
 
 ## What happens
 
-1. The new release starts beside the live one and must pass its health checks, exactly as in blue/green.
+1. The new release starts beside the live one, must pass its health checks and answer `health_path`, exactly as in blue/green.
 2. The edge splits the environment's hosts: `canary_steps[0]` percent of new browsers get the canary. The split is
    sticky (a cookie names the release), so nobody flips between versions mid-session. Every answer's
-   `X-Paas-Release` header names the release that really produced it.
+   `X-Paas-Release` header names the release that really produced it. These are the names the live release answers on: a
+   name that only the new release has answers from its promotion on. When the two have no name in common there is
+   nothing to split, and the new release goes live without a canary, as in blue/green. So does the release that opens an
+   environment which was private until then: it had no visitors to share.
 3. Every 30 seconds the watchdog compares the two releases over the current step. It uses the edge's own access
    log, which is the same comparison `pctl signals` and Bridge's Signals tab show:
    * **regression**: the canary's 5xx rate is significantly above what the previous release would allow, or its p95
@@ -31,7 +34,8 @@ canary_slo_p95_ms = 800        # optional objective: p95 latency at most 800 ms
      retreats at once.
    * **objective broken** (only when `canary_slo_*` is set): the canary's own numbers are significantly worse than
      the objective, whatever the previous release does (see [Objectives](#objectives)). The canary retreats at once.
-   * **unhealthy containers**: the canary also retreats at once.
+   * **unhealthy containers**: the canary also retreats at once. Not while the server itself is short of time and no app's
+     check can pass ([rollback.md](rollback.md#when-the-server-itself-is-short-of-time)): then it stays where it is.
    * **ok**: when the step's time is up, the next step starts.
    * **too few requests**: no finding could be made either way (no significant error rate, too few requests for a
      latency comparison). The step waits up to three times its length and then passes, with its evidence marked
@@ -90,9 +94,11 @@ saw, under the same rule as a rollback (`datastate.retreat_decision`, [rollback.
 | the database | the watchdog (regression, unhealthy canary) | a person (`pctl canary abort`, Bridge's **Retreat**) |
 |---|---|---|
 | the canary's release declares a `destructive` or `irreversible` migration (0.25) | **holds** the canary, whatever the fingerprint shows | refused unless `--schema-changed-ok` |
-| the same, or no PostgreSQL binding | retreats | retreats |
+| the same, or no data that a release command could have changed | retreats | retreats |
+| not seen (0.26): the canary's release ran a release command and the app has no PostgreSQL binding | holds, unless the release declares `kind = "none"` or `recovery = "availability"` | retreats, and says so |
 | changed | **holds** the canary | refused unless `--schema-changed-ok` (Bridge: the box) |
-| could not be compared | holds, unless `recovery = "availability"` | retreats, and says so |
+| changed, the release declares `kind = "expand"`, and everything the previous release ran with is still there | holds, unless `recovery = "availability"` | retreats, and says so |
+| could not be compared | holds, unless `recovery = "availability"` | retreats, and says so; refused when a database the previous release ran on cannot be read now |
 
 A held canary keeps its containers and its share of traffic, stops stepping, and is not judged again;
 `deploy.canary_held` is sent (urgent) and `pctl canary status` and Bridge show why. You decide: promote it (the
@@ -112,8 +118,9 @@ and never redeploys the canary), then the routes, then the canary's containers, 
 0.23 changed the routes and removed the canary first and compared the database last.
 
 To make retreats safe on purpose, use expand/contract migrations: a release only adds (columns, tables, indexes)
-and the release after it, once nothing older can come back, removes. The platform cannot tell an addition from a
-removal by the fingerprint alone, so a changed schema always needs a person's word.
+and the release after it, once nothing older can come back, removes. Say it with `[migration] kind = "expand"`: the platform
+checks that everything the previous release ran with is still there, but not what a release did to the data, so a changed
+schema that nobody declared always needs a person's word.
 
 `tools/model/canary_model.py` drives `canary.abort` and `pctl.deploy` through every sequence of up to three events
 (the watchdog's or a person's retreat with or without `--schema-changed-ok`, a newer release that waits for approval,

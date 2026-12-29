@@ -15,12 +15,15 @@ import threading
 import time
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 sys.path.insert(0, str(ROOT / "templates" / "github"))
 import intake  # noqa: E402
 import ship  # noqa: E402
+import uploads  # noqa: E402
 
 from cryptography.hazmat.primitives import hashes, serialization  # noqa: E402
 from cryptography.hazmat.primitives.asymmetric import padding, rsa  # noqa: E402
@@ -193,23 +196,17 @@ class FakeRegistry:
     def __init__(self):
         self.blobs = {}        # (repo, digest) -> bytes
         self.manifests = {}    # (repo, ref) -> bytes
+        self.pushed = []       # digests, in order
 
     def has(self, repo, d):
         return (repo, d) in self.blobs
 
-    def repositories(self):
-        return sorted({r for r, _ in self.blobs})
-
-    def mount(self, repo, d, src):
-        if (src, d) in self.blobs:
-            self.blobs[(repo, d)] = self.blobs[(src, d)]
-            return True
-        return False
-
-    def push_blob(self, repo, d, path):
-        data = Path(path).read_bytes()
-        assert "sha256:" + hashlib.sha256(data).hexdigest() == d
+    def push_file(self, repo, d, f, size):
+        data = f.read()
+        if (len(data), "sha256:" + hashlib.sha256(data).hexdigest()) != (size, d):
+            raise intake.Refused(502, "the registry refuses it")
         self.blobs[(repo, d)] = data
+        self.pushed.append(d)
 
     def get_blob(self, repo, d):
         if (repo, d) not in self.blobs:
@@ -236,9 +233,14 @@ class Base(unittest.TestCase):
         self.feed = self.tmp / "feed"
         intake.write_feed(self.feed, CFG["repos"], AUD)
         self.reg = FakeRegistry()
-        self.it = intake.Intake(self.tmp / "state", self.feed, self.reg, KEYS)
+        self.it = intake.Intake(self.tmp / "state", self.feed, KEYS)
+        self.free = 100 << 30                              # not this machine's: a small /tmp has less than the reserve
+        self.total = 1 << 40
+        disk = mock.patch.object(intake.shutil, "disk_usage", lambda _p: SimpleNamespace(free=self.free, total=self.total))
+        disk.start()
+        self.addCleanup(disk.stop)
 
-    def upload_all(self, text, blobs, tok=None):
+    def upload_all(self, text, blobs, tok=None, proof=None):
         c, app, e = self.it.identify(f"Bearer {tok or token()}")
         s = self.it.begin(c, app, {"manifest": text})
         for d in s["missing"]:
@@ -246,7 +248,7 @@ class Base(unittest.TestCase):
             for off in range(0, len(data), 4000):
                 part = data[off:off + 4000]
                 self.it.upload(c, app, s["session"], d, off, io.BytesIO(part), len(part))
-        return s, self.it.commit(c, app, s["session"], e["token"])
+        return s, self.it.commit(c, app, s["session"], e["token"], proof)
 
 
 class TestIntake(Base):
@@ -256,9 +258,10 @@ class TestIntake(Base):
         self.assertEqual(len(s["missing"]), 3)
         self.assertEqual(out["tree"], TREE)
         self.assertTrue(out["image"].endswith(out["digest"]))
-        rec = intake.records("app", self.tmp / "state")[0]
+        rec = uploads.records(self.tmp / "state", "app")[0]
         self.assertEqual((rec["sha"], rec["tree"], rec["digest"]), (SHA, TREE, out["digest"]))
         self.assertTrue((self.tmp / "state" / "trigger").exists())
+        self.assertEqual(self.reg.manifests, {})           # it has no way into the registry: root takes it (test_outbox.py)
         # the same layers again: nothing to send but the new config
         text2, blobs2 = image(labels={"paas.tree": TREE, "org.opencontainers.image.source": f"https://github.com/{REPO}",
                                       "org.opencontainers.image.revision": SHA, "x": "y"})
@@ -267,12 +270,109 @@ class TestIntake(Base):
         self.assertEqual(len(s2["missing"]), 1)
         self.assertGreater(s2["reused"], 0)
 
-    def test_mount_from_other_app(self):
+    def test_what_root_says_the_registry_has_is_not_asked_for(self):
         text, blobs = image()
-        for d, b in blobs.items():
-            self.reg.blobs[("other", d)] = b
+        config, *layers = [blob(b)[0] for b in blobs.values()]
         c, app, _ = self.it.identify(f"Bearer {token()}")
-        self.assertEqual(self.it.begin(c, app, {"manifest": text})["missing"], [])
+        intake._write(self.feed / "known" / "other.json", {"images": [], "blobs": [config, *layers]})
+        self.assertEqual(self.it.begin(c, app, {"manifest": text})["missing"], [config, *layers])   # another app's
+        intake._write(self.feed / "known" / "app.json", {"images": [], "blobs": [config, layers[0], 7, "x"]})
+        self.assertEqual(self.it.begin(c, app, {"manifest": text})["missing"], [config, layers[1]])   # the config always
+
+    def delivered(self):
+        return sorted(p.name for p in (self.tmp / "state" / "delivered").glob("*/*"))
+
+    def test_the_newest_deliveries_are_kept_and_for_a_week(self):
+        got, now = [], time.time()
+        for n in range(5):
+            text, blobs = image(layers=(b"shared" * 99, b"%d" % n))
+            s, out = self.upload_all(text, blobs)
+            got.append(out["digest"].split(":")[1])
+            os.utime(self.tmp / "state" / "delivered" / "app" / got[-1], (now + n - 10, now + n - 10))
+            self.assertEqual(len(s["missing"]), 3 if n == 0 else 2)      # the shared layer is there already
+        self.assertEqual(self.delivered(), sorted(got[-3:]))
+        box = self.tmp / "state" / "delivered" / "app" / got[-1] / "blobs"
+        self.assertEqual({p.read_bytes() for p in box.iterdir()}, set(blobs.values()))     # whole without the others
+        self.assertEqual(list((self.tmp / "state" / "sessions").iterdir()), [])
+        os.utime(box.parent.with_name(got[-2]), (1, 1))
+        self.it._sweep()
+        self.assertEqual(self.delivered(), sorted([got[-3], got[-1]]))
+
+    def test_the_same_image_can_be_delivered_again(self):
+        text, blobs = image()
+        first = self.upload_all(text, blobs)[1]
+        self.assertEqual(self.upload_all(text, blobs)[1]["digest"], first["digest"])
+        self.assertEqual(self.delivered(), [first["digest"].split(":")[1]])
+        self.assertEqual(list((self.tmp / "state" / "sessions").iterdir()), [])
+
+    def test_a_session_of_the_version_before_is_begun_anew(self):
+        text, blobs = image()
+        c, app, _ = self.it.identify(f"Bearer {token()}")
+        s = self.it.begin(c, app, {"manifest": text})
+        f = self.tmp / "state" / "sessions" / s["session"] / "session.json"
+        meta = json.loads(f.read_text())
+        f.write_text(json.dumps({**meta, "missing": {}}))           # 0.26 did not ask for a config the registry had
+        with self.assertRaises(intake.Refused) as e:
+            self.it.commit(c, app, s["session"], "t")
+        self.assertEqual((e.exception.code, "run the job again" in str(e.exception)), (404, True))
+
+    def test_an_image_that_would_fill_the_disk_is_not_begun(self):
+        text, blobs = image()
+        c, app, _e = self.it.identify(f"Bearer {token()}")
+        self.free = intake.DISK_RESERVE + sum(map(len, blobs.values())) - 1
+        with self.assertRaises(intake.Refused) as cm:
+            self.it.begin(c, app, {"manifest": text})
+        self.assertEqual((cm.exception.code, "free disk" in str(cm.exception)), (507, True))
+        self.free += 1
+        self.assertTrue(self.it.begin(c, app, {"manifest": text})["missing"])
+
+    def test_a_small_disk_takes_images_as_long_as_an_eighth_of_it_is_free(self):
+        """10 GB had to be free on any disk: a server of 40 GB refused every image from CI from three quarters on (R14-298)."""
+        text, blobs = image()
+        c, app, _e = self.it.identify(f"Bearer {token()}")
+        self.total = 40 << 30
+        self.free = (5 << 30) + sum(map(len, blobs.values())) - 1
+        with self.assertRaises(intake.Refused) as cm:
+            self.it.begin(c, app, {"manifest": text})
+        self.assertIn("5 GB have to stay free", str(cm.exception))
+        self.free += 1
+        self.assertTrue(self.it.begin(c, app, {"manifest": text})["missing"])
+
+    def test_uploads_that_begin_together_do_not_fill_the_disk_together(self):
+        """Each of four was measured against the same free room, and four of 8 GB each filled a disk with 18 GB free (R14-298)."""
+        text, blobs = image()
+        c, app, _e = self.it.identify(f"Bearer {token()}")
+        size = sum(map(len, blobs.values()))
+        self.free = intake.DISK_RESERVE + 2 * size - 1
+        first = self.it.begin(c, app, {"manifest": text})
+        with self.assertRaises(intake.Refused) as cm:
+            self.it.begin(c, app, {"manifest": text})
+        self.assertEqual(cm.exception.code, 507)
+        for d in first["missing"]:                                   # what has arrived is not free any more, and is not waited for either
+            self.it.upload(c, app, first["session"], d, 0, io.BytesIO(blobs[d]), len(blobs[d]))
+        self.free += 1 - size
+        self.assertTrue(self.it.begin(c, app, {"manifest": text})["missing"])
+
+    def test_an_upload_whose_job_was_stopped_keeps_no_room(self):
+        text, blobs = image()
+        c, app, _e = self.it.identify(f"Bearer {token()}")
+        self.free = intake.DISK_RESERVE + sum(map(len, blobs.values()))
+        self.it.begin(c, app, {"manifest": text})
+        for later, taken in ((intake.UPLOAD_QUIET - 60, False), (intake.UPLOAD_QUIET + 60, True)):
+            with self.subTest(later=later), mock.patch.object(self.it, "clock", lambda at=time.time() + later: at):
+                if taken:
+                    self.it.begin(c, app, {"manifest": text})
+                else:
+                    self.assertRaises(intake.Refused, self.it.begin, c, app, {"manifest": text})
+
+    def test_only_what_is_new_needs_room(self):
+        """An image of 2 GB of which one small layer is new was refused for want of room for all of it."""
+        text, blobs = image()
+        self.upload_all(text, blobs)
+        c, app, _e = self.it.identify(f"Bearer {token()}")
+        config = json.loads(text)["config"]
+        self.free = intake.DISK_RESERVE + config["size"]             # the rest is there: an earlier upload of the app has it
+        self.assertEqual(self.it.begin(c, app, {"manifest": text})["missing"], [config["digest"]])
 
     def test_resume_offsets(self):
         text, blobs = image()
@@ -300,7 +400,7 @@ class TestIntake(Base):
         with self.assertRaises(intake.Refused) as e:
             self.it.commit(c, app, s["session"], "t")
         self.assertEqual((e.exception.code, e.exception.extra["offset"]), (422, 0))
-        self.assertEqual(self.reg.manifests, {})
+        self.assertEqual(self.delivered(), [])
 
     def test_labels_must_match_the_token(self):
         for why, labels in {
@@ -318,7 +418,7 @@ class TestIntake(Base):
         text, blobs = image(arch="arm64")
         with self.assertRaises(intake.Refused):
             self.upload_all(text, blobs)
-        self.assertEqual(self.reg.manifests, {})
+        self.assertEqual(self.delivered(), [])
 
     def test_session_bound_to_commit(self):
         text, blobs = image()
@@ -348,10 +448,10 @@ class TestIntake(Base):
             self.it.ci(c, app, {"sha": SHA, "conclusion": "maybe"}, e["token"])
         self.it.ci(c, app, {"sha": SHA, "conclusion": "failure", "run_url": "https://github.com/o/r/actions/runs/1"},
                    e["token"])
-        self.assertFalse(intake.ci_passed(intake.ci_marks("app", self.tmp / "state")[SHA]))
+        self.assertFalse(intake.ci_passed(uploads.ci_marks(self.tmp / "state", "app")[SHA]))
         self.assertFalse(self.it.status(c, app, None)["ci"])
         self.it.ci(c, app, {"sha": SHA, "conclusion": "success"}, e["token"])     # a re-run that passed wins
-        self.assertTrue(intake.ci_passed(intake.ci_marks("app", self.tmp / "state")[SHA]))
+        self.assertTrue(intake.ci_passed(uploads.ci_marks(self.tmp / "state", "app")[SHA]))
         self.assertTrue(self.it.status(c, app, None)["ci"])
         self.assertEqual(self.it.status(c, app, None)["state"], "queued")
         intake.write_feed(self.feed, CFG["repos"], AUD, {"app": {"commit": SHA, "state": "live", "envs": {}, "order": []}})
@@ -372,7 +472,7 @@ class TestIntake(Base):
         self.assertFalse((self.feed / "build-env" / "app.json").exists())
 
     def test_not_configured(self):
-        it = intake.Intake(self.tmp / "s2", self.tmp / "empty", self.reg, KEYS)
+        it = intake.Intake(self.tmp / "s2", self.tmp / "empty", KEYS)
         with self.assertRaises(intake.Refused) as e:
             it.identify(f"Bearer {token()}")
         self.assertEqual(e.exception.code, 503)
@@ -611,7 +711,9 @@ class TestClientGitHubDeployments(unittest.TestCase):
 # ---------------------------------------------------------------------------------- autodeploy's side
 class Ctx:
     def __init__(self, tmp):
-        self.p = {"intake_state_dir": str(tmp / "state"), "intake_feed_dir": str(tmp / "feed"), "intake_audience": AUD}
+        self.p = {"intake_state_dir": str(tmp / "state"), "intake_feed_dir": str(tmp / "feed"), "intake_audience": AUD,
+                  "ledger_dir": str(tmp / "ledger")}
+        self.state = tmp / "paas"
         self.run = tmp / "run"
         self.actives = {}
 
@@ -634,57 +736,51 @@ class TestAutodeploySide(Base):
             self.ad.validate("app", {"repo": "gh:Owner/App.git", "require_ci": "yes"},
                              {"route_service": "web", "env": {"production": {}}})
 
+    def look(self, cfg=None, sha=SHA):
+        return self.ad.intake_lookup(self.ctx, "app", cfg or self.cfg, sha, TREE, registry=self.reg)
+
+    def bring(self, entry, mark=None, cfg=None, tree=TREE, keys=KEYS):
+        return self.ad.bring_in_intake(self.ctx, "app", cfg or self.cfg, entry, mark, tree, registry=self.reg, keys=keys)
+
     def test_lookup_and_bring_in(self):
-        orig = intake.Jwks
-        intake.Jwks = lambda *a, **k: KEYS
-        try:
-            self.assertEqual(self.ad.intake_lookup(self.ctx, "app", self.cfg, SHA, TREE)[2], "waiting-for-build")
-            text, blobs = image()
-            _, out = self.upload_all(text, blobs)
-            entry, mark, st, _ = self.ad.intake_lookup(self.ctx, "app", self.cfg, SHA, TREE)
-            self.assertEqual(entry["digest"], out["digest"])
-            ref, named = self.ad.bring_in_intake(self.ctx, "app", self.cfg, entry, mark, TREE, registry=self.reg)
-            self.assertEqual((ref, named), (f"{intake.REGISTRY}/app@{out['digest']}", SHA))
-            # same content under a newer commit: found by tree
-            self.assertIsNotNone(self.ad.intake_lookup(self.ctx, "app", self.cfg, "e" * 40, TREE)[0])
-            # a forged record (token for another commit) is refused
-            with self.assertRaises(self.ad.AutodeployError):
-                self.ad.bring_in_intake(self.ctx, "app", self.cfg, {**entry, "token": token(sha="f" * 40)}, None, TREE,
-                                        registry=self.reg)
-            # the head's tree must be the image's tree
-            with self.assertRaises(self.ad.AutodeployError):
-                self.ad.bring_in_intake(self.ctx, "app", self.cfg, entry, None, "c" * 40, registry=self.reg)
-            # CI gate
-            ci = {**self.cfg, "require_ci": True}
-            self.assertEqual(self.ad.intake_lookup(self.ctx, "app", ci, SHA, TREE)[2], "waiting-for-ci")
-            c, app, e = self.it.identify(f"Bearer {token()}")
-            self.it.ci(c, app, {"sha": SHA, "conclusion": "failure", "run_url": "https://github.com/o/r/actions/runs/7"},
-                       e["token"])
-            got = self.ad.intake_lookup(self.ctx, "app", ci, SHA, TREE)
-            self.assertEqual((got[0], got[2]), (None, "ci-failed"))
-            self.assertIn("actions/runs/7", got[3])
-            self.it.ci(c, app, {"sha": SHA, "conclusion": "success"}, e["token"])
-            entry, mark, _, _ = self.ad.intake_lookup(self.ctx, "app", ci, SHA, TREE)
-            self.assertEqual(mark["sha"], SHA)
-            self.ad.bring_in_intake(self.ctx, "app", ci, entry, mark, TREE, registry=self.reg)
-        finally:
-            intake.Jwks = orig
+        self.assertEqual(self.look()[2], "waiting-for-build")
+        text, blobs = image()
+        _, out = self.upload_all(text, blobs)
+        entry, mark, st, _ = self.look()
+        self.assertEqual(entry["digest"], out["digest"])
+        ref, named = self.bring(entry)
+        self.assertEqual((ref, named), (f"{intake.REGISTRY}/app@{out['digest']}", SHA))
+        # same content under a newer commit: found by tree
+        self.assertIsNotNone(self.look(sha="e" * 40)[0])
+        # a forged record (token for another commit) is refused
+        with self.assertRaises(self.ad.AutodeployError):
+            self.bring({**entry, "token": token(sha="f" * 40)})
+        # the head's tree must be the image's tree
+        with self.assertRaises(self.ad.AutodeployError):
+            self.bring(entry, tree="c" * 40)
+        # CI gate
+        ci = {**self.cfg, "require_ci": True}
+        self.assertEqual(self.look(ci)[2], "waiting-for-ci")
+        c, app, e = self.it.identify(f"Bearer {token()}")
+        self.it.ci(c, app, {"sha": SHA, "conclusion": "failure", "run_url": "https://github.com/o/r/actions/runs/7"},
+                   e["token"])
+        got = self.look(ci)
+        self.assertEqual((got[0], got[2]), (None, "ci-failed"))
+        self.assertIn("actions/runs/7", got[3])
+        self.it.ci(c, app, {"sha": SHA, "conclusion": "success"}, e["token"])
+        entry, mark, _, _ = self.look(ci)
+        self.assertEqual(mark["sha"], SHA)
+        self.bring(entry, mark, ci)
 
     def test_pinned_workflow_rechecked_by_root(self):
-        orig = intake.Jwks
-        intake.Jwks = lambda *a, **k: KEYS
-        try:
-            text, blobs = image()
-            self.upload_all(text, blobs)              # a push run of deploy.yml: the intake had no pin yet
-            entry = self.ad.intake_lookup(self.ctx, "app", self.cfg, SHA, TREE)[0]
-            pinned = {**self.cfg, "workflow": "deploy.yml", "events": ["workflow_dispatch"]}
-            with self.assertRaises(self.ad.AutodeployError):     # root refuses it once the pin is in the config
-                self.ad.bring_in_intake(self.ctx, "app", pinned, entry, None, TREE, registry=self.reg)
-            ok = {**entry, "token": token(event_name="workflow_dispatch")}
-            ref, _ = self.ad.bring_in_intake(self.ctx, "app", pinned, ok, None, TREE, registry=self.reg)
-            self.assertTrue(ref.startswith(f"{intake.REGISTRY}/app@"))
-        finally:
-            intake.Jwks = orig
+        text, blobs = image()
+        self.upload_all(text, blobs)              # a push run of deploy.yml: the intake had no pin yet
+        entry = self.look()[0]
+        pinned = {**self.cfg, "workflow": "deploy.yml", "events": ["workflow_dispatch"]}
+        with self.assertRaises(self.ad.AutodeployError):     # root refuses it once the pin is in the config
+            self.bring(entry, cfg=pinned)
+        ref, _ = self.bring({**entry, "token": token(event_name="workflow_dispatch")}, cfg=pinned)
+        self.assertTrue(ref.startswith(f"{intake.REGISTRY}/app@"))
 
     def test_workflow_and_events_config(self):
         paas = {"route_service": "web", "env": {"production": {}}}

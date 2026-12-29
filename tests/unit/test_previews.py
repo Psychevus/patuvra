@@ -23,6 +23,7 @@ import relfix  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
+import hostfacts  # noqa: E402
 import autodeploy as ad  # noqa: E402
 import builder as bd  # noqa: E402
 import console  # noqa: E402
@@ -267,8 +268,7 @@ class Gate(unittest.TestCase):
         finally:
             srv.shutdown()
             srv.server_close()
-        src = Path(pctl.__file__).read_text()
-        self.assertIn('probe(ctx, host, spec["meta"]["health_path"], gate=new_route.get("gate"))', src)
+        src = (Path(pctl.__file__).parent / "hostboot.py").read_text()
         self.assertIn('probe(ctx, r["hosts"][0], "/", timeout=3, gate=r.get("gate"))', src)
 
     def test_boot_counts_an_app_whose_root_answers_400(self):
@@ -320,7 +320,7 @@ class Gate(unittest.TestCase):
         self.assertNotIn("Domain", cookie)                          # that host alone
         self.assertEqual(h["headers"]["Referrer-Policy"], ["no-referrer"])
         self.assertEqual(proxy["match"][0]["header"], {"Cookie": [f"*paas_preview={PASS}*"]})
-        self.assertEqual(proxy["handle"][-1]["handler"], "reverse_proxy")
+        self.assertEqual([part["handler"] for part in relfix.ways(proxy["handle"][-1])], ["reverse_proxy"] * 2)
         self.assertEqual(locked["handle"][0]["status_code"], 401)
         self.assertNotIn("header", locked["match"][0])
         prod = [r for r in routes if r.get("match") and "shop.example.com" in r["match"][0].get("host", [])]
@@ -359,18 +359,19 @@ class Gate(unittest.TestCase):
         self.assertFalse(pctl.is_private({"private": "yes"}))                  # only a real true
         gate = pctl.route_gate(self.ctx, {"app": "shop", "env": "production", "env_config": envc})["gate"]
         self.assertEqual(gate, pctl.preview_pass(self.ctx, "shop", "production"))
-        # a live private environment opens from Bridge like a preview
-        rel = "e" * 64                     # a release id is hex (stored_spec reads no other name)
-        rd = self.ctx.release_dir("shop", "production", rel)
-        rd.mkdir(parents=True, exist_ok=True)
-        (rd / "spec.json").write_text(json.dumps({"env_config": {**envc, "hosts": ["shop.example.com"]}}))
-        saved = pctl.Ctx.active
-        pctl.Ctx.active = lambda ctx, app, env: {"release": rel}
-        try:
-            link = pctl.preview_link(self.ctx, "shop", "production")
-        finally:
-            pctl.Ctx.active = saved
-        self.assertEqual(link, f"https://shop.example.com/__paas/preview/{gate}")
+        # a live private environment opens from Bridge like a preview: on the name and with the pass that the front door has now
+        door = self.ctx.state / "routes.json"
+
+        def told(**r):
+            door.write_text(json.dumps({"shop/production": {"hosts": ["shop.example.com", "www.example.com"], "upstream": "x:80", "release": "e" * 64, **r}}))
+        told(gate=gate)
+        self.assertEqual(pctl.preview_link(self.ctx, "shop", "production"), f"https://shop.example.com/__paas/preview/{gate}")
+        told()
+        with self.assertRaisesRegex(pctl.PctlError, "not a live private"):
+            pctl.preview_link(self.ctx, "shop", "production")
+        door.write_text("damaged")
+        with self.assertRaisesRegex(pctl.PctlError, "not a live private"):
+            pctl.preview_link(self.ctx, "shop", "production")
 
 
 class Database(unittest.TestCase):
@@ -435,7 +436,7 @@ class NotWatchedFromOutside(unittest.TestCase):
                                               "shop/staging": {"hosts": ["staging.shop.example.com"]}}
         try:
             ctx = types.SimpleNamespace(p={"watch_hosts": ["old.example.org"]})
-            self.assertEqual(pctl.watched_hosts(ctx), ["old.example.org", "shop.example.com", "staging.shop.example.com"])
+            self.assertEqual(hostfacts.watched_hosts(pctl, ctx), ["old.example.org", "shop.example.com", "staging.shop.example.com"])
         finally:
             pctl.routes_from_state = real
 

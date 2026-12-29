@@ -18,7 +18,7 @@
      "sudo pctl setup            # shows the plan and what it means",
      "sudo pctl setup --apply"
     ],
-    "or": "keep the repository and your signing key off the server (docs/runbooks/bootstrap.md)",
+    "or": "keep the repository and your signing key off the server (docs/repositories.md)",
     "title": "Desired state has a home and a signing key",
     "waiting": false
    },

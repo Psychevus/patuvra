@@ -1,0 +1,24 @@
+# Release gate of 0.26.0, rounds 1 to 9 (2026-12-22 and 2026-12-23, UTC). None was sealed.
+# 0.26.0 was therefore never released by itself: all of it, and what the rounds found, is in 0.27.0, whose own gate judges it.
+# Logs of the rounds, text only: branches gate-logs/0.26.0-r1 to -r9 (round 3 wrote none).
+
+round  commit   digest        result
+r1     d33b4bc  b60804e60dbd  failed
+r2     58c5f96  9156c6dbf444  failed, 343 passed and 7 failed
+r3     -        -             stopped early, replaced by the next commit
+r4     9798dc9  6907e70ac1bb  stopped early after 87 passed steps and no failure, replaced by the next commit
+r5     8cab0ea  db85085bd958  stopped early after 86 passed steps and 1 failure: a race in a test (step 52)
+r6     7a341ce  e786f161b31d  stopped early after 77 passed steps: a test left a file open, which fails the unit step later
+r7     ed921f0  e60e5461e787  352 passed, 3 failed: acceptance T44 on both systems (the relay's 64 MB), step 88 on Debian
+                              (a step that could not pass on Python 3.11)
+r8     698cc35  de3839b6aebb  stopped early after 1 failure: ci_upload_e2e.py's stand-in key was replaced by GitHub's own,
+                              which the guests can fetch and the lab could not
+r9     c8a5de1  88076b02769a  356 passed, 3 failed: a unit test needed GITHUB_TOKEN (step 90 on both systems), and Debian's
+                              curl 7.88 loses, over HTTP/2, an answer that comes before the upload has ended (step 84)
+
+Round 9, suite by suite (passed/failed)
+  install-ubuntu 96/1, acceptance-ubuntu 45/0, faults-ubuntu 12/0, reboot-ubuntu 1/0, realistic-ubuntu 16/0,
+  install-debian 95/2, acceptance-debian 45/0, upgrade from 0.25.0 33/0, lost server 13/0
+
+What the rounds found in the platform itself (the rest were faults of tests or of the gate's own steps) is in the register:
+R14-93 (the relay's memory) from round 7 on, and the items that name a gate round.

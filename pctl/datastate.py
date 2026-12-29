@@ -8,6 +8,8 @@ the wrong thing. The platform cannot know which; it can know whether anything ch
 For every PostgreSQL database an environment is bound to (`[bindings]`, docs/services.md), a deploy records:
 * the schema fingerprint: tables, columns, types, constraints, indexes, views, functions, triggers, types and
   extensions, each section as a count and a digest (the same queries the backup drills use, services.FP_SCHEMA);
+* which database it is (its cluster and its number there): one that was put back from a backup since is a copy, and
+  PostgreSQL writes some expressions in another way in a copy, so there they are compared as the drills do (0.27);
 * the migration ledgers it finds: Prisma, Django, Alembic, Rails and golang-migrate, Knex, Drizzle, Flyway,
   Sequelize, TypeORM and `pctl service migrate` (paas.migrations): how many entries and the last ones.
 
@@ -20,8 +22,10 @@ Before a rollback, the database as it is now is compared with what the target re
 * changed: a rollback by hand needs an explicit "yes, the schema changed" (`--schema-changed-ok`, or the box in
   Bridge), and the watchdog does not roll back on its own but alerts: an outage is visible, data written by code
   that misreads its schema may not be;
-* unknown (recorded before 0.17, or not measurable): the rollback goes ahead, by hand and by the watchdog, and
-  says that it could not compare (docs/rollback.md, the table "Before a rollback").
+* unknown: nothing was recorded (before 0.17), a database it ran on cannot be measured now, or the app keeps its data
+  where the platform cannot look: a volume (SQLite, uploads), or a database outside this server (0.26, with_unseen).
+  The watchdog holds and calls a person; a person goes ahead and is told what was not compared, and has to say so
+  explicitly when the older release's own database cannot be read (docs/rollback.md, the table "Before a rollback").
 A deploy that fails its health check after its containers changed the schema is reported too: the previous
 release keeps serving, now on the changed schema.
 """
@@ -29,6 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+from words import a
 
 # (name, table, SQL for its entries in the order they were applied). Each runs only when the table exists.
 LEDGERS = (
@@ -79,6 +84,13 @@ def measure_db(q, schema_sql: str, items_sql: str | None = None) -> dict:
     found = set(filter(None, (q("SELECT string_agg(t, E'\\n') FROM unnest(ARRAY[" +
                                 ", ".join("'" + t.replace("'", "''") + "'" for t in names) +
                                 "]) AS t WHERE to_regclass(t) IS NOT NULL") or "").split("\n")))
+    copy = {}
+    try:
+        import services
+        got = json.loads(q(services.FP_COPY) or "{}")
+        copy = {k: got[k] for k in ("id", "alike") if got.get(k)}
+    except Exception:                              # noqa: BLE001 - without it a restored copy is compared by its text, as up to 0.26
+        copy = {}
     ledgers = {}
     for name, table, sql in LEDGERS:
         if table not in found:
@@ -89,13 +101,13 @@ def measure_db(q, schema_sql: str, items_sql: str | None = None) -> dict:
             continue
         ledgers[name] = {"count": len(entries), "digest": _digest(entries), "tail": entries[-TAIL:]}
     return {"schema": _digest(sections), "sections": sections, "ledgers": ledgers,
-            **({"items": items} if items is not None else {})}
+            **({"items": items} if items is not None else {}), **copy}
 
 
 def measure(p, ctx, spec: dict) -> dict | None:
     """{binding: state} for every PostgreSQL binding of a release; None when it has no binding at all. Never raises.
 
-    A binding whose service cannot be found or read is recorded as unknown, never left out (Review #8 R8-5): 0.20
+    A binding whose service cannot be found or read is recorded as unknown, never left out: 0.20
     skipped it, so a release whose only database service had been removed, renamed or refused looked like a release
     with no database, and a rollback onto it went ahead as "nothing to compare". A binding to a kind without a schema
     (Valkey) is recorded as such and not compared."""
@@ -143,8 +155,8 @@ def note(p, ctx, app: str, env: str, release: str, data) -> None:
         jobs._own_dir(jobs.mirror_dir(ctx))
         jobs._own_dir(jobs.mirror_dir(ctx) / app)
         path = _copy_path(ctx, app, env)
-        cur = p.read_json(path, {}) or {}
-        runs = [r for r in (cur.get("runs") or []) if isinstance(r, dict) and r.get("release") != release]
+        cur = (p.read_json(path, {}) or {}).get("runs")
+        runs = [r for r in (cur if isinstance(cur, list) else []) if isinstance(r, dict) and r.get("release") != release]
         cur = {"runs": [{"release": release, "ts": p.iso(), "data": data}, *runs][:DATA_KEPT]}
         p.write_atomic(path, json.dumps(cur, sort_keys=True), mode=0o600)
     except Exception as e:  # noqa: BLE001
@@ -156,12 +168,17 @@ def recorded_for(p, ctx, app: str, env: str, release: str) -> dict | None:
     """What the release saw the last time it went live: root's own copy when it has one (and the history's must agree
     with it), else the history's (a release that went live before 0.25, or a reader that is not root). A history that
     disagrees with root's copy is reported as {MISMATCH: ...}, which compare() reads as "could not compare"."""
+    import safefs
     hist = recorded(ctx.history(app, env), release)
     try:
-        cur = p.read_json(_copy_path(ctx, app, env), {}) or {}
-    except Exception:  # noqa: BLE001 - not readable (the broker): the history alone, as before 0.25
-        cur = {}
-    mine = next((r for r in (cur.get("runs") or []) if isinstance(r, dict) and r.get("release") == release), None)
+        runs = (safefs.record(_copy_path(ctx, app, env)) or {}).get("runs", [])
+    except safefs.Damaged:
+        runs = None
+    except OSError:                    # the broker, who may not read it: the history alone, as before 0.25
+        runs = []
+    if not isinstance(runs, list):     # that was taken for "root has no copy", and the history's word for enough
+        return {MISMATCH: f"root's own record of what {release[:12]} ran on cannot be read; the next deploy writes it again"}
+    mine = next((r for r in runs if isinstance(r, dict) and r.get("release") == release), None)
     if mine is None:
         return hist
     if hist is not None and _digest(hist) != _digest(mine.get("data")):
@@ -232,6 +249,21 @@ def strongest(kinds) -> str:
     return "expand" if "expand" in kinds else "none"
 
 
+def is_copy(old: dict, cur: dict) -> bool:
+    """The database that was measured then is gone and this one is in its place: it was put back from a backup or a point in time."""
+    return bool(old.get("id") and cur.get("id") and old["id"] != cur["id"])
+
+
+def section_same(old: dict, cur: dict, section: str) -> bool:
+    """Is a section of the schema what it was? In one and the same database by its text; in a copy of it also by the text without the
+    casts and parentheses that a dump and a restore change (schemaproof): CHECK (status IN (...)) on a varchar column, for one."""
+    a, b = (d.get("sections") or {} for d in (old, cur))
+    if a.get(section) == b.get(section):
+        return True
+    a, b = (d.get("alike") or {} for d in (old, cur))
+    return is_copy(old, cur) and a.get(section) is not None and a.get(section) == b.get(section)
+
+
 def expand_consistent(then: dict | None, now: dict | None) -> tuple[bool, list[str]]:
     """Does what changed look like an expansion? Every schema item the older release ran with is still there,
     unchanged (a column with its type, default and NOT NULL; a constraint, an index, a view, a function, a grant...),
@@ -259,7 +291,11 @@ def expand_consistent(then: dict | None, now: dict | None) -> tuple[bool, list[s
         else:
             for sec, vals in sorted(oi.items()):
                 gone = set(vals or []) - set(ci.get(sec) or [])
-                if gone:
+                if gone and is_copy(old, cur) and sec in (old.get("alike") or {}):
+                    if not section_same(old, cur, sec):
+                        why.append(f"{name}: its database was put back from a backup since, so an expansion cannot be told from a removal "
+                                   f"in its {SECTION_NAMES.get(sec, sec)}")
+                elif gone:
                     why.append(f"{name}: {len(gone)} of the {SECTION_NAMES.get(sec, sec)} the older release ran with "
                                "are gone or changed")
         for tool, was in (old.get("ledgers") or {}).items():
@@ -290,8 +326,9 @@ def retreat_decision(check: dict, *, automatic: bool, accepted: bool = False,
     * same / none: go.
     * changed: hold unless a person accepted it (--schema-changed-ok, Bridge's box). Never automatic: older code on a
       newer schema can fail or write wrong data, and only the app's authors know which.
-    * unknown: a person goes ahead (they see that it could not be compared); the watchdog holds unless the environment
-      chose recovery = "availability".
+    * unknown: a person goes ahead (they see that it could not be compared), except when the older release had a database
+      that cannot be read now ("unreadable", 0.26: docs/rollback.md promised that refusal, the code did not make it);
+      the watchdog holds unless the environment chose recovery = "availability".
     0.23 applied this to rollbacks only; a canary's retreat (the watchdog's, and Bridge's) routed every request back to
     the previous release and removed the canary before it looked at the database at all.
 
@@ -301,7 +338,11 @@ def retreat_decision(check: dict, *, automatic: bool, accepted: bool = False,
       that data the newer release rewrote can be read by the older one.
     * changed and declared "none": the declaration is contradicted; held as any change is.
     * changed, declared "expand" and consistent with it: a person may go back without --schema-changed-ok (told what
-      was and was not checked); the watchdog only where the environment chose recovery = "availability"."""
+      was and was not checked); the watchdog only where the environment chose recovery = "availability".
+
+    0.26: "unseen" (with_unseen: data in a volume or a database outside this server) is an unknown that nothing can
+    contradict, so here the authors' word is all there is: when every release being left declared kind = "none", the
+    watchdog goes back."""
     state = (check or {}).get("state") or "unknown"
     consistent = bool((check or {}).get("expand_ok")) if consistent is None else consistent
     out = {"state": state, "kind": kind, "why": None, "note": None}
@@ -310,11 +351,15 @@ def retreat_decision(check: dict, *, automatic: bool, accepted: bool = False,
             out["note"] = "the newer release declared an irreversible migration: older code may need a restore"
         return {**out, "go": True}
     if kind in HARD:
-        return {**out, "go": False, "why": f"a release being left declared a {kind} migration: going back to older "
+        return {**out, "go": False, "why": f"a release that ran since then declared {a(kind)} migration: going back to older "
                                             "code needs a person, whatever the schema fingerprint shows"}
     if state in ("same", "none"):
         return {**out, "go": True}
     if state == "changed":
+        if ((check or {}).get("epoch") or {}).get("ok") is False:
+            return {**out, "go": False, "why": "the older release does not read the data as it is now"}
+        if (check or {}).get("rehearsed"):
+            return {**out, "go": False, "why": "going back was tried on a copy of the data, and the older release did not work as before"}
         if kind == "none":
             return {**out, "go": False, "why": "the database changed since the older release ran, although the "
                                                 "newer release declared no schema change"}
@@ -327,24 +372,152 @@ def retreat_decision(check: dict, *, automatic: bool, accepted: bool = False,
                     "why": "the database changed since the older release ran (declared an expansion; the watchdog "
                            "goes back on a declaration only with recovery = \"availability\")"}
         return {**out, "go": False, "why": "the database changed since the older release ran"}
+    unseen = bool((check or {}).get("unseen"))
+    if unseen and kind == "none":
+        return {**out, "go": True, "note": "this app's data was not compared; every release being left declared that it "
+                                           "changes none ([migration] kind = \"none\")"}
     if automatic and recovery == "integrity":
-        return {**out, "go": False, "why": "the database could not be compared with what the older release ran on"}
-    return {**out, "go": True}
+        return {**out, "go": False, "why": "this app keeps data where the platform cannot compare it" if unseen else
+                "the database could not be compared with what the older release ran on"}
+    if not automatic and (check or {}).get("unreadable"):
+        return {**out, "go": False, "why": "a database the older release ran on cannot be read now"}
+    return {**out, "go": True, **({"note": "not compared: " + "; ".join((check or {}).get("changes") or [])[:400]}
+                                  if unseen else {})}
+
+
+def unseen_data(target: dict | None, left: list, volumes: bool = True) -> list[str]:
+    """Where a release or one of the releases being left keeps data that no measurement covers, in words: volumes and
+    host directories a service can write to, and a release command (`prisma migrate deploy` against a database that is
+    not a binding). Up to 0.25 an app without a PostgreSQL binding counted as an app without data: the watchdog put v1
+    back on an SQLite file v2 had rewritten from euros to cents, and v1 served 2500 for 25."""
+    vols, step = set(), None
+    for spec in (target, *left):
+        spec = spec or {}
+        for svc in ((spec.get("compose") or {}).get("services") or {}).values() if volumes else ():
+            for m in (svc or {}).get("volumes") or []:
+                if isinstance(m, dict) and m.get("type") == "volume" and not m.get("read_only") and m.get("source"):
+                    vols.add(f"volume {m['source']}")
+        for m in ((spec.get("meta") or {}).get("host_dirs") or []) if volumes else ():
+            if isinstance(m, dict) and not m.get("read_only"):
+                vols.add(f"host directory {m.get('source')}")
+    for spec in left:
+        if ((spec or {}).get("meta") or {}).get("release_step"):
+            step = step or str(spec.get("release") or "")[:12]
+    out = [f"it keeps data in {', '.join(sorted(vols)[:4])}{' and more' if len(vols) > 4 else ''}, which the platform does "
+           "not read"] if vols else []
+    if step:
+        out.append(f"release {step} ran a release command, and the app has no database binding that shows what it changed")
+    if any(s is None for s in left):
+        out.append("what a release in between used is not known: its stored specification is missing or refused")
+    return out
+
+
+def with_unseen(check: dict, target: dict | None, left: list, volumes: bool = True) -> dict:
+    """compare() for the whole app: "none" only when there is nothing the platform fails to see. "This app has no data"
+    and "I cannot see this app's data" were one word until 0.26. A measured database decides for the app as before."""
+    if check.get("state") != "none":
+        return check
+    why = unseen_data(target, left, volumes)
+    return {"state": "unknown", "changes": why, "unseen": True} if why else check
+
+
+def said(check: dict) -> str:
+    """What foreseen() found, in one line, for `pctl rollback --dry-run`."""
+    ep, needs = check.get("epoch") or {}, " (a rollback needs --schema-changed-ok)"
+    if check.get("kind") in HARD:
+        return f"data: {check['why']}{needs}"
+    if check.get("rehearsed"):
+        return f"data: {check['changes'][0]}{needs}"
+    if ep and not (ep["ok"] and check.get("state") == "changed"):
+        return f"data: {ep['said']}" + ("" if ep["ok"] else needs)
+    if check.get("state") == "changed" and not check.get("why", True):
+        return "databases: changed since that release ran, by an expansion as the releases since then declared: every item it ran with is still there"
+    return {"same": "databases: unchanged since that release ran", "changed": f"databases: CHANGED since that release ran{needs}",
+            "none": ""}.get(check.get("state"),
+                            "data: not compared (the watchdog does not go back on its own; a person can)" if check.get("unseen")
+                            else f"databases: cannot be read now{needs}" if check.get("unreadable")
+                            else "databases: not recorded when that release ran")
+
+
+def foreseen(p, ctx, app: str, env: str, spec: dict, *, automatic: bool = False, accepted: bool = False) -> tuple[dict, dict]:
+    """(what going back to `spec` meets, what the one rule says to that): for the rollback itself and for whoever asks
+    beforehand. The first carries `why` (what a person would be asked for, else None) and `kind`. Up to 0.26 the dry run looked at the
+    database alone: past a destructive release that left the schema as it was it saw nothing, and past an expansion it asked
+    for a word that nobody needs (R14-236)."""
+    check, kind = p.schema_check(ctx, app, env, spec), strongest(p.kinds_left(ctx, app, env, spec["release"]))
+    d = retreat_decision(check, automatic=automatic, accepted=accepted, kind=kind,
+                         recovery=p.active_spec_env(ctx, app, env).get("recovery", "integrity"))
+    return {**check, "why": d["why"], "kind": kind}, d
+
+
+def admit_rollback(p, ctx, app: str, env: str, spec: dict, *, automatic: bool, accepted: bool = False) -> None:
+    """A rollback to release `spec`, by the one rule (retreat_decision): returns when it may go ahead, raises
+    RollbackHeld with the reason and what a person can do when it may not."""
+    rid, name = spec["release"][:12], f"{app}/{env}"
+    check, d = foreseen(p, ctx, app, env, spec, automatic=automatic, accepted=accepted)
+    kind = check["kind"]
+    if check["state"] != "none":
+        ctx.event("rollback.schema", app=app, env=env, release=spec["release"], state=check["state"],
+                  changes=check["changes"][:10], accepted=bool(accepted))
+    if d.get("note"):
+        p.step(ctx, "database", d["note"])
+    if d["go"]:
+        return
+    force = f"pctl rollback {app} {env} --schema-changed-ok"
+    by_itself = " automatically" if automatic else ""
+    what = "; ".join(check["changes"][:5])
+    if kind in HARD:
+        restore = " (an irreversible one needs a restore: pctl service backup list)" if kind == "irreversible" else ""
+        raise p.RollbackHeld(f"{name}: not rolled back to {rid}{by_itself}: {d['why']}", check,
+                             hint=f"{a(kind)} migration: check that {rid} reads the database as it is now{restore}, then "
+                                  f"{force}; or fix forward (docs/rollback.md, \"Migration declarations\")")
+    if check.get("unseen"):
+        raise p.RollbackHeld(f"{name}: not rolled back to {rid} automatically: {d['why']} ({what})", check,
+                             hint=f"decide: pctl rollback {app} {env}, or fix forward. For the next time: [migration] kind = "
+                                  f"\"none\" in paas.toml on releases that change no data, or recovery = \"availability\" "
+                                  f"in [env.{env}], lets the watchdog go back (docs/rollback.md)")
+    if check["state"] == "unknown" and automatic:
+        raise p.RollbackHeld(f"{name}: not rolled back to {rid} automatically: the database could not be compared with "
+                             f"what it ran on ({what})", check,
+                             hint=f"decide: pctl rollback {app} {env} (a person sees the comparison), or fix forward; "
+                                  f"recovery = \"availability\" in paas.toml lets the watchdog go ahead (docs/rollback.md)")
+    if check["state"] == "unknown":
+        raise p.RollbackHeld(f"{name}: {d['why']}: {what}", check,
+                             hint=f"bring the database back first (pctl service list), or, if {rid} works without that "
+                                  f"comparison: {force} (docs/rollback.md)")
+    if check.get("rehearsed"):
+        raise p.RollbackHeld(f"{name}: not rolled back to {rid}{by_itself}: {what}", check,
+                             hint=f"fix forward, or put the data back first (pctl recovery list); if the difference does not matter: {force} "
+                                  "(docs/rollback.md, \"Rehearsal\")")
+    if (check.get("epoch") or {}).get("ok") is False:
+        raise p.RollbackHeld(f"{name}: not rolled back to {rid}{by_itself}: {what}", check,
+                             hint=f"put the data back first (a recovery point, then pctl data {app} {env} --set N), fix forward, or, "
+                                  f"if {rid} does read it: {force} (docs/rollback.md, \"Data epochs\")")
+    if automatic:
+        raise p.RollbackHeld(f"{name}: not rolled back to {rid} automatically: the database changed since it ran ({what})",
+                             check, hint=f"decide: {force}, or fix forward (docs/rollback.md)")
+    raise p.RollbackHeld(f"{name}: the database changed since {rid} ran: {what}"
+                         + (" (the newer release declared no schema change)" if kind == "none" else ""), check,
+                         hint=f"older code on a newer schema can fail or write wrong data. If it is compatible: {force} "
+                              "(docs/rollback.md)")
 
 
 def compare(then: dict | None, now: dict | None) -> dict:
-    """{'state': 'same' | 'changed' | 'unknown' | 'none', 'changes': [plain sentences]}."""
+    """{'state': 'same' | 'changed' | 'unknown' | 'none', 'changes': [plain sentences]}; an unknown carries
+    'unreadable' when a database that was measured then cannot be now."""
     if isinstance(then, dict) and MISMATCH in then:
         return {"state": "unknown", "changes": [str(then[MISMATCH])]}
     def schema(d):
         return {k: v for k, v in (d or {}).items() if isinstance(v, dict) and not v.get("schemaless")}
     now_s, then_s = schema(now), schema(then)
     if not now_s and not then_s:
-        return {"state": "none", "changes": []}           # no PostgreSQL binding then or now: nothing to compare
+        return {"state": "none", "changes": []}   # no PostgreSQL binding then or now: with_unseen says what that means
     if then is None:
         return {"state": "unknown", "changes": ["no schema was recorded when this release ran (before 0.17, or not measured)"]}
     changes, unknown = [], False
-    for name in sorted(set(then_s) - set(now_s)):          # R8-5: a database it ran with that cannot be seen now
+    unreadable = {"unreadable": True} if any("unknown" not in was and (n not in now_s or "unknown" in now_s[n])
+                                             for n, was in then_s.items()) else {}
+    for name in sorted(set(then_s) - set(now_s)):          # a database it ran with that cannot be seen now
         was = then_s[name]
         unknown = True
         changes.append(f"{name} ({was.get('service')}/{was.get('database')}): it ran with this database, which cannot "
@@ -358,9 +531,9 @@ def compare(then: dict | None, now: dict | None) -> dict:
                                                         f"now ({cur['unknown']})"))
             continue
         if old["schema"] != cur["schema"]:
-            diff = sorted(k for k in set(old.get("sections") or {}) | set(cur.get("sections") or {})
-                          if (old.get("sections") or {}).get(k) != (cur.get("sections") or {}).get(k))
-            changes.append(f"{where}: schema changed ({', '.join(SECTION_NAMES.get(k, k) for k in diff) or 'details'})")
+            diff = sorted(k for k in set(old.get("sections") or {}) | set(cur.get("sections") or {}) if not section_same(old, cur, k))
+            if diff or not is_copy(old, cur):
+                changes.append(f"{where}: schema changed ({', '.join(SECTION_NAMES.get(k, k) for k in diff) or 'details'})")
         for tool, led in (cur.get("ledgers") or {}).items():
             was = (old.get("ledgers") or {}).get(tool)
             if was and was["digest"] == led["digest"]:
@@ -381,8 +554,25 @@ def compare(then: dict | None, now: dict | None) -> dict:
             if tool not in (cur.get("ledgers") or {}):
                 changes.append(f"{where}: the {tool} migration ledger is gone (it had {was['count']} entries)")
     if unknown and not any("schema changed" in c or "migrations" in c for c in changes):
-        return {"state": "unknown", "changes": changes}
+        return {"state": "unknown", "changes": changes, **unreadable}
     if not changes:
         return {"state": "same", "changes": changes}
     ok, why = expand_consistent(then, now)
     return {"state": "changed", "changes": changes, "expand_ok": ok, **({"not_expand": why[:5]} if why else {})}
+
+
+def on_another(p, ctx, service: str) -> list[dict]:
+    """The releases that serve on a database of `service` whose schema is not the one they went live on, each with what differs. Asked
+    once its data was put back: a migration made since is not in it, and no ledger need know of it (an app may migrate when it starts)."""
+    out = []
+    for app, env in p.all_active(ctx):
+        rid = (ctx.active(app, env) or {}).get("release") or "-"
+        binds = ((p.stored_spec(ctx, app, env, rid) or {}).get("meta") or {}).get("bindings") or {}
+        binds = {k: b for k, b in binds.items() if isinstance(b, dict) and b.get("service") == service}
+        then = recorded_for(p, ctx, app, env, rid) if binds else None
+        if not isinstance(then, dict):
+            continue
+        cmp = compare({k: v for k, v in then.items() if k in binds or k == MISMATCH}, measure(p, ctx, {"meta": {"bindings": binds}}))
+        if cmp["state"] == "changed":
+            out.append({"app": app, "env": env, "release": rid, "changes": cmp["changes"][:4]})
+    return out

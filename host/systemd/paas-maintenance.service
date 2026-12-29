@@ -3,6 +3,7 @@ Description=Patuvra maintenance window: Docker CE upgrade with verification
 After=docker.service network-online.target
 [Service]
 Type=oneshot
-ExecStart=/usr/local/lib/patuvra/maintenance.sh docker --if-pending
+ExecStart=/usr/local/lib/patuvra/current/host/maintenance.sh docker --if-pending
+ExecStopPost=/usr/local/lib/patuvra/current/host/maintenance.sh resume
 TimeoutStartSec=30min
 Nice=5

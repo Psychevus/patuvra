@@ -1,0 +1,21 @@
+tests/realistic/hostile_install_e2e.py, 2026-12-23, systemd in a container (Ubuntu 24.04, Docker 29.10), not a virtual machine.
+
+== 0.27.0, installed
+{"check": "measured", "ok": true, "names": 2268, "places": 130, "points": 38, "users": ["paas-broker"]}
+{"check": "control", "ok": true, "found": 3, "told": 1}
+{"check": "traps 1", "ok": true, "traps": 19, "came_to": 19, "exit": 0}
+{"check": "traps 2", "ok": true, "traps": 19, "came_to": 19, "exit": 0}
+{"check": "reached", "ok": true, "points": 38, "reached": 38, "rounds": 2}
+{"check": "whole", "ok": true, "exit": 0}
+{"summary": "PASS", "checks": 6, "failed": []}
+rc=0
+
+== 0.26.0, installed
+{"check": "measured", "ok": true, "names": 2010, "places": 16, "points": 36, "users": ["paas-broker", "paas-intake"]}
+{"check": "control", "ok": true, "found": 3, "told": 1}
+{"check": "traps 1", "ok": true, "traps": 18, "came_to": 17, "exit": 0}
+{"check": "traps 2", "ok": true, "traps": 19, "came_to": 19, "exit": 0}
+{"check": "reached", "ok": true, "points": 36, "reached": 36, "rounds": 2}
+{"check": "whole", "ok": true, "exit": 0}
+{"summary": "PASS", "checks": 6, "failed": []}
+rc=0

@@ -6,6 +6,7 @@ import http.client
 import importlib.util
 import json
 import os
+import re
 import socket
 import sys
 import tempfile
@@ -13,6 +14,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -41,6 +43,17 @@ class Ctx:
         return [{"result": "active"}, {"result": "failed"}, {"result": "active"}]
 
 
+class Stub(types.SimpleNamespace):
+    """What the snapshot is made from; the rest is the platform's own. A part of it that breaks breaks the test: while the
+    errors were swallowed, the jobs' metrics had never been made here (0.27)."""
+
+    def __getattr__(self, name):
+        return getattr(pctl, name)
+
+    def log(self, level, msg, /, **kw):
+        raise AssertionError(f"{msg} {kw}")
+
+
 class Snapshot(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -50,7 +63,7 @@ class Snapshot(unittest.TestCase):
         (self.ctx.state / "doctor-counts.json").write_text(json.dumps({"ts": now, "counts": {"high": 2, "low": 1}}))
         reqs = [{"host": "shop.example.com", "release": REL, "ts": now - 30, "status": 500 if i < 3 else 200, "ms": 20 + i}
                 for i in range(100)]
-        self.p = types.SimpleNamespace(
+        self.p = Stub(
             VERSION="9.9.9", dt=dt, read_json=pctl.read_json,
             backup_record=lambda ctx: pctl.read_json(ctx.state / "backup" / "status.json", {}),
             status=lambda ctx: {"host": {"mem_total": 8 << 30, "mem_available": 5 << 30, "disk_total": 100 << 30,
@@ -84,6 +97,52 @@ class Snapshot(unittest.TestCase):
         self.assertIn("paas_backup_last_success_timestamp_seconds ", t)
         self.assertIn('paas_http_latency_5m_seconds{app="shop",env="prod",quantile="95",release="eeeeeeeeeeee"}', t)
         self.assertTrue(t.endswith("# EOF\n"))
+
+    # --------------------------------------------------------------------------------- what is not there at all
+    def up(self, services=(), ps="", rc=0, spec=None, **status):
+        """The `_up` families of a snapshot: {sample: value}."""
+        st = {**self.p.status(self.ctx), "docker": True, "proxy": True, **status}
+        d, asked = om.Doc(), []
+
+        def run(argv, **kw):
+            asked.append(argv)
+            return types.SimpleNamespace(returncode=rc, stdout=ps, stderr="")
+        self.p.run, self.p.stored_spec = run, lambda ctx, a, e, r: spec
+        import services as S
+        with mock.patch.object(S, "all_services", return_value=[{"name": n, "kind": "postgres", "container": f"paas-svc-{n}", **more} for n, more in services]):
+            om._up(self.p, self.ctx, d, st)
+        self.asked = asked
+        return dict(line.rsplit(" ", 1) for line in d.text().splitlines() if not line.startswith("#"))
+
+    def test_an_app_that_has_lost_its_containers_is_down(self):
+        """It had no container that was unhealthy, so no alert on this page ever fired for it."""
+        app = 'paas_app_up{app="shop",env="prod"}'
+        self.assertEqual(self.up(), {"paas_docker_up": "1", "paas_edge_up": "1", app: "1"})
+        self.assertEqual(self.asked, [], "no data service: Docker is not asked again")
+        one = self.p.status(self.ctx)["apps"][0]
+        self.assertEqual(self.up(apps=[{**one, "containers": []}])[app], "0")
+        for bad in ({"state": "exited"}, {"health": "unhealthy"}, {"health": "starting"}):
+            self.assertEqual(self.up(apps=[{**one, "containers": [{**one["containers"][0], **bad}]}])[app], "0", bad)
+        two = {"compose": {"services": {"web": {"image": "a"}, "worker": {"image": "a"}}}, "env_config": {}}
+        self.assertEqual(self.up(spec=two)[app], "0", "one of two runs")
+        self.assertEqual(self.up(spec=two, apps=[{**one, "containers": one["containers"] * 2}])[app], "1")
+
+    def test_what_docker_cannot_say_is_left_out(self):
+        self.assertEqual(self.up(services=[("db", {})], docker=False, proxy=False), {"paas_docker_up": "0"})
+        self.assertNotIn("_up", self.text, "a status that says nothing about Docker")
+        self.assertEqual(self.up(services=[("db", {})], rc=1, apps=[], proxy=False), {"paas_docker_up": "1", "paas_edge_up": "0"})
+
+    def test_a_data_service_that_should_run(self):
+        svcs = [("a", {}), ("b", {}), ("c", {}), ("gone", {}), ("rest", {"stopped": {"ts": "x"}}), ("purged", {"purging": True})]
+        got = self.up(services=svcs, apps=[], ps="paas-svc-a Up 2 hours (healthy)\npaas-svc-b Up 2 hours (unhealthy)\n"
+                                                  "paas-svc-c Up 3 seconds (health: starting)\npaas-svc-rest Up 1 hour\n")
+        self.assertEqual({k.split('service="')[1][:-2]: v for k, v in got.items() if "service" in k}, {"a": "1", "b": "0", "c": "0", "gone": "0"})
+
+    def test_every_rule_of_the_page_names_a_family_there_is(self):
+        text = (ROOT / "docs" / "metrics-export.md").read_text()
+        named = set(re.findall(r"paas_[a-z0-9_]+", text.split("```yaml")[1].split("```")[0]))
+        code = (ROOT / "pctl" / "openmetrics.py").read_text()
+        self.assertEqual({n for n in named if f'"{n.removesuffix("_total")}"' not in code}, set())
 
     def test_is_valid_openmetrics(self):
         try:

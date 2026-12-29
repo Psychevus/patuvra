@@ -1,12 +1,16 @@
 """Remote MCP (docs/mcp.md): OAuth 2.1 with sign-in through Bridge, and the MCP endpoint on its own host name."""
 import base64
+import contextlib
 import hashlib
 import importlib.util
 import json
 import os
 import secrets
+import socket
 import sys
 import tempfile
+import threading
+import time
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -37,9 +41,9 @@ class Remote(unittest.TestCase):
         t = self.tmp.name
         conf = Path(t) / "platform.toml"
         conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\nmemory_budget = "1g"\ndomain = "poc.test"\n')
-        os.environ["PAAS_CONFIG"] = str(conf)
+        os.environ["PAAS_CONF"] = str(conf)
         os.environ["PAAS_DOCKER_DAEMON_JSON"] = str(Path(t) / "nodaemon.json")
-        (Path(t) / "state").mkdir()
+        (Path(t) / "state" / pctl.EDGE_STATE).parent.mkdir(parents=True)
         (Path(t) / "state" / pctl.EDGE_STATE).write_text(json.dumps({"console": {
             "console_hosts": [BRIDGE], "access_team": "team.cloudflareaccess.com", "access_aud": "a" * 64}}))
         self.real_ctx = pctl.Ctx
@@ -51,7 +55,7 @@ class Remote(unittest.TestCase):
 
     def tearDown(self):
         pctl.Ctx = self.real_ctx
-        os.environ.pop("PAAS_CONFIG", None)
+        os.environ.pop("PAAS_CONF", None)
         self.tmp.cleanup()
 
     # ------------------------------------------------------------------ helpers
@@ -162,6 +166,44 @@ class Remote(unittest.TestCase):
         raw = (pctl.Ctx().state / "mcp" / "oauth.json").read_text()
         self.assertNotIn(tok["access_token"], raw)
         self.assertNotIn(tok["refresh_token"], raw)
+
+    def test_whatever_a_stranger_sends_is_their_mistake_not_ours(self):
+        """Found with ten thousand requests at random: JSON nested a thousand deep (Python 3.11), half a character, a token whose
+        parts are lists. Each was "internal error" and a fault of the platform in the journal."""
+        import access
+        import intake
+        import oidc
+        import webauthn
+        seg = lambda text: base64.urlsafe_b64encode(text.encode()).decode().rstrip("=")
+        deep, odd = "[" * 3900, ["[]", '"x"', "7", "null", "{", ""]
+        code, out, _ = self.call("/oauth/register", "POST", deep, **{"Content-Type": "application/json"})
+        self.assertEqual((code, out["error"]), (400, "invalid_client_metadata"))
+        issuer = {"issuer": "https://id.example.com", "client_id": "c"}
+        for part in [deep, *odd]:
+            token = f"{seg(part)}.{seg('{}')}.{seg('x')}"
+            turned = f"{seg('{}')}.{seg(part)}.{seg('x')}"
+            for t in (token, turned):
+                with self.assertRaises(access.AccessError):
+                    access.verify(t, "team.cloudflareaccess.com", "a" * 64)
+                with self.assertRaises(intake.Refused):
+                    intake.verify_token(t, {}, "x")
+                with self.assertRaises(oidc.OidcError):
+                    oidc.verify_id_token(issuer, t, "n")
+            with self.assertRaises(webauthn.WebAuthnError):
+                webauthn._client_data(seg(part), "webauthn.get", "c", f"https://{BRIDGE}")
+
+    def test_a_signed_in_client_that_asks_wrongly(self):
+        _, tok, _, _ = self.sign_in()
+        h = {"Content-Type": "application/json", "Authorization": f"Bearer {tok['access_token']}"}
+        ask = lambda method, params: json.dumps({"jsonrpc": "2.0", "id": 1, "method": method, "params": params})
+        for body, code, rpc in (("[" * 3900, 400, -32700), ("7", 400, -32600), (ask("tools/list", "x"), 400, -32602),
+                                (ask("tools/call", {"name": ["doctor"]}), 200, -32602), (ask("tools/call", {"name": None}), 200, -32602),
+                                (ask("tools/call", {"name": "doctor", "arguments": "x"}), 200, -32602)):
+            c, out, _ = self.call("/mcp", "POST", body, **h)
+            self.assertEqual((c, out["error"]["code"]), (code, rpc), body[:80])
+        c, out, _ = self.call("/mcp", "POST", ask("tools/call", {"name": "app_logs", "arguments": {}}), **h)
+        self.assertEqual((c, out["result"]["isError"]), (200, True))
+        self.assertIn("is missing", out["result"]["content"][0]["text"])
 
     def test_read_only_grant_has_no_rollback_and_never_above_the_session(self):
         # a read-only session cannot approve at all
@@ -278,6 +320,154 @@ class Remote(unittest.TestCase):
                                                        "code_challenge": pkce()[1], "code_challenge_method": "S256"})
         self.assertEqual(c, 400)
 
+    # ------------------------------------------------------------------ what a stranger can hold up: nothing
+    def open(self, cid, ip="203.0.113.9", **more):
+        """/oauth/authorize, which anybody can open: (the answer's code, the id of the sign-in that waits, or the answer)."""
+        code, out, meta = self.call("/oauth/authorize", query={"client_id": cid, "redirect_uri": CB, "response_type": "code",
+                                    "code_challenge": pkce()[1], "code_challenge_method": "S256", **more}, **{"Cf-Connecting-Ip": ip})
+        to = (meta.get("headers") or {}).get("Location", "")
+        return code, to.split("/#/authorize/")[1] if "/#/authorize/" in to else to or out
+
+    def waiting(self):
+        with mr._store(pctl, pctl.Ctx()) as st:
+            return {k: v["from"] for k, v in st["pending"].items()}
+
+    def test_a_strangers_slow_document_holds_up_no_connected_client(self):
+        """It was read under the lock that every call takes: one address nobody knows, sent once, stopped every AI client."""
+        _, tok, _, _ = self.sign_in()
+        asked, go = threading.Event(), threading.Event()
+
+        def slow(url):
+            asked.set()
+            go.wait(20)
+            return {"client_id": url, "redirect_uris": [CB]}
+        self.b.mcp.fetch = slow
+        url, got = "https://app.example.com/slow.json", []
+        th = threading.Thread(target=lambda: got.append(self.open(url)))
+        th.start()
+        try:
+            self.assertTrue(asked.wait(10))
+            done = []
+            call = threading.Thread(target=lambda: done.append(self.rpc(tok["access_token"], "ping")[0]))
+            call.start()
+            call.join(10)
+            self.assertEqual(done, [200], "a call waited for the stranger's document")
+            code, why = self.open("https://app.example.com/two.json")
+            self.assertEqual(code, 400)
+            self.assertIn("another client's document is being read", why)
+            with mock.patch.object(mr, "READING", 1):
+                self.assertEqual(self.open("https://app.example.com/two.json", ip="198.51.100.9")[0], 400)
+        finally:
+            go.set()
+            th.join()
+        self.assertEqual(got[0][0], 302)
+        self.assertEqual(self.b.mcp.reading, set())
+        self.b.mcp.fetch = lambda u: self.fail("its document of this day is known")
+        self.assertEqual(self.open(url)[0], 302)
+
+    def test_documents_read_for_one_address(self):
+        self.b.mcp.fetch = lambda url: {}
+        with mock.patch.object(mr, "DOCUMENTS", (3, 600)):
+            said = [self.open(f"https://app.example.com/{i}.json", ip="2001:db8::%d" % i)[1] for i in range(4)]
+            self.assertEqual(["does not name itself" in s for s in said], [True, True, True, False], said)
+            self.assertIn("wait ten minutes", said[3])
+            self.assertIn("does not name itself", self.open("https://app.example.com/x.json", ip="198.51.100.9")[1])
+
+    def test_a_document_that_comes_a_byte_at_a_time_is_given_up(self):
+        ours, theirs = socket.socketpair()
+        stop = threading.Event()
+
+        def drip():
+            with contextlib.suppress(OSError):
+                while not stop.wait(0.05):
+                    theirs.sendall(b"H")
+        th = threading.Thread(target=drip)
+        plain = mock.Mock(wrap_socket=lambda raw, server_hostname: raw)
+        try:
+            with mock.patch.object(mr.socket, "create_connection", return_value=ours), \
+                    mock.patch.object(mr.ssl, "create_default_context", return_value=plain), \
+                    mock.patch.object(mr, "READ_S", 0.6):
+                th.start()
+                t = time.monotonic()
+                with self.assertRaisesRegex(mr.McpError, "took longer than 0.6 seconds"):
+                    mr.fetch_metadata("https://app.example.com/c.json", resolve=lambda n: ["203.0.113.5"])
+                self.assertLess(time.monotonic() - t, 5)
+        finally:
+            stop.set()
+            th.join()
+            ours.close()
+            theirs.close()
+
+    def test_a_whole_document_is_read(self):
+        url, answers = "https://app.example.com/c.json", {}
+        doc = json.dumps({"client_id": url, "redirect_uris": [CB]}).encode()
+        head = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n"
+        for name, raw in {"length": head + b"Content-Length: %d\r\n\r\n" % len(doc) + doc,
+                          "chunked": head + b"Transfer-Encoding: chunked\r\n\r\n%x\r\n" % len(doc) + doc + b"\r\n0\r\n\r\n",
+                          "until the end": head + b"\r\n" + doc, "large": head + b"\r\n" + b" " * 9000,
+                          "not there": b"HTTP/1.1 404 Not Found\r\n\r\n"}.items():
+            ours, theirs = socket.socketpair()
+            plain = mock.Mock(wrap_socket=lambda sock, server_hostname: sock)
+            with ours, theirs, mock.patch.object(mr.socket, "create_connection", return_value=ours), \
+                    mock.patch.object(mr.ssl, "create_default_context", return_value=plain):
+                theirs.sendall(raw)
+                theirs.shutdown(socket.SHUT_WR)
+                try:
+                    answers[name] = mr.fetch_metadata(url, resolve=lambda n: ["203.0.113.5"])["redirect_uris"]
+                except mr.McpError as e:
+                    answers[name] = str(e).split("document ")[1]
+        self.assertEqual(answers, {"length": [CB], "chunked": [CB], "until the end": [CB], "large": "is too large",
+                                   "not there": "answered HTTP 404"})
+
+    def test_a_strangers_sign_ins_keep_nobody_out(self):
+        """Fifty that wait were all there could be, and anybody opens them: then no AI client could be connected."""
+        cid = self.register()
+        mine = self.open(cid, ip="198.51.100.9")[1]
+        for i in range(60):
+            self.assertEqual(self.open(cid)[0], 302)
+        have = self.waiting()
+        self.assertIn(mine, have)
+        self.assertEqual(sorted(have.values()), ["198.51.100.9"] + ["203.0.113.9"] * mr.PENDING_EACH)
+        with mock.patch.object(mr, "MAX_PENDING", 10):
+            for i in range(12):
+                last = self.open(cid, ip=f"192.0.2.{i}")
+                self.assertEqual(last[0], 302)
+            have = self.waiting()
+        self.assertEqual(len(have), 10)
+        self.assertIn(last[1], have, "the newest is there")
+        self.assertNotIn(mine, have, "the oldest made room")
+        self.assertIn("its state is longer", self.open(cid, state="x" * 5000)[1])
+
+    def test_a_strangers_registrations_keep_nobody_out(self):
+        """Ten an hour from everybody together, and a full list for thirty days."""
+        cid, _, _, _ = self.sign_in()
+        first = self.register()
+        self.open(first)                                  # its person is about to approve it
+        body, kind = json.dumps({"client_name": "x", "redirect_uris": [CB]}), {"Content-Type": "application/json"}
+
+        def reg(ip):
+            code, out, _ = self.call("/oauth/register", "POST", body, **kind, **{"Cf-Connecting-Ip": ip})
+            return code, out.get("client_id")
+        self.assertEqual([reg("203.0.113.9")[0] for _ in range(9)], [201] * 8 + [429])
+        self.assertEqual(reg("198.51.100.9")[0], 201)
+        with mock.patch.object(mr, "MAX_CLIENTS", 5):
+            for i in range(12):
+                code, last = reg(f"192.0.2.{i}")
+                self.assertEqual(code, 201)
+            url = "https://app.example.com/oauth/client.json"
+            self.fetched[url] = {"client_id": url, "redirect_uris": [CB]}
+            self.assertEqual(self.open(url)[0], 302)
+            with mr._store(pctl, pctl.Ctx()) as st:
+                have = set(st["clients"])
+        self.assertEqual(have & {cid, first, last, url}, {cid, first, last, url}, "in use, or new")
+        self.assertEqual(len(have), 5 + 2)
+
+    def test_the_counts_of_addresses_that_came_once_are_dropped(self):
+        book = {f"a{i}": [time.time() - 700] for i in range(1500)}
+        book["busy"] = [time.time()]
+        self.assertFalse(self.b.mcp._limited(book, "me", 3, 600))
+        self.assertEqual(set(book), {"busy", "me"})
+
     def test_metadata_fetch_refuses_private_addresses(self):
         with self.assertRaises(mr.McpError):
             mr._public_addresses("localhost")
@@ -350,6 +540,17 @@ class Remote(unittest.TestCase):
         c, out = self.bridge("/api/mcp/remote", "POST", {**on, "bridge": "https://evil.example.net"}, role="admin")
         self.assertEqual(c, 400)                                                           # only an address of this console
         self.assertIn("console answers on", out["error"])
+
+    def test_the_tunnels_route_follows_the_setting(self):
+        # `pctl mcp remote off` left the public name routed to Bridge's listener: the setting keeps its name while it is off
+        import mcptools
+        done = []
+        with mock.patch.object(mcptools, "through_tunnel", lambda p, ctx, host, remove=False: done.append((host, remove)) or {"ok": True, "host": host}):
+            for before, now, want in ((None, (True, "a"), [("a", False)]), ("a", (True, "a"), [("a", False)]), ("a", (True, "b"), [("a", True), ("b", False)]),
+                                      ("a", (False, "a"), [("a", True)]), (None, (False, "a"), [])):
+                done.clear()
+                got = mcptools.reroute(pctl, None, before, {"enabled": now[0], "host": now[1]})
+                self.assertEqual((done, bool(got)), (want, bool(want)), (before, now))
 
     def test_configure_checks(self):
         ctx = pctl.Ctx()

@@ -1,0 +1,25 @@
+Private access over a real WireGuard connection, 2026-12-23, in a lab container (Ubuntu 24.04, systemd, Docker inside).
+The kernel there has no WireGuard, so wg-quick used its userspace implementation (wireguard-go, built from its source);
+the two devices are network namespaces with keys of their own. The container has no udev, so the entry that it writes for a
+new interface was written by hand. In the release gate the same script runs in virtual machines, with the kernel's WireGuard.
+
+Before (0.27 at 3c471e8), without any WireGuard in the kernel:
+  pctl access enable   -> "paas-wg up on 10.147.83.1, UDP 51820", paas-wg.service failed, 51820/udp open in ufw
+  pctl access add      -> the device registered, its key made and lost: "no public endpoint known"
+  pctl access disable, then status -> "enabled": true; then psk or remove -> the units enabled and the port open again
+After:
+  pctl access enable   -> exit 1, "WireGuard does not start here: Error: Unknown device type; Unable to access interface: Protocol not supported (this kernel has no WireGuard: `modprobe wireguard` must work)"; units disabled, no failed unit, no firewall rule
+
+tests/realistic/private_access.sh, 11 checks:
+{"scenario":"enable","ok":true,"detail":"paas-wg.service/socket: active/active; endpoint ADDRESS"}
+{"scenario":"registered-device","ok":true,"detail":"index 200, session role admin, overview 200, certificate verified (0)"}
+{"scenario":"unregistered-key","ok":true,"detail":"http 000, handshake 0 (WireGuard answers nothing)"}
+{"scenario":"bound-to-interface","ok":true,"detail":"same address outside the tunnel: http 000"}
+{"scenario":"no-forwarding","ok":true,"detail":"container ADDRESS: http 000; routed neighbour: none, dropped 3 packets at the paas_wg forward hook"}
+{"scenario":"device-bound-tokens","ok":true,"detail":"SSH session token through WireGuard: 401"}
+{"scenario":"live-sync","ok":true,"detail":"phone added without restarting paas-wg; laptop meanwhile 200; phone 200"}
+{"scenario":"revocation","ok":true,"detail":"downgraded role read (rollback 403); removed: 1 session(s) revoked, connection 000"}
+{"scenario":"ssh-recovery-path","ok":true,"detail":"127.0.0.1:7070 with a CLI token: 200"}
+{"scenario":"another-port","ok":true,"detail":"moved: yes; a taken port: exit 1 ({ts: 2026-12-23T09:32:27Z, level: error, msg: WireGuard does not start here: Error: Unknown device type; [!] Missing WireGuard kernel module. Falling), the old one kept: yes; back: yes"}
+{"scenario":"off-stays-off","ok":true,"detail":"after disable and the removal of a device: inactive/gone/firewall:/false; enabled again: active"}
+{"summary":"ALL PASSED"}

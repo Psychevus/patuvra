@@ -25,10 +25,12 @@ counted (Doctor reports them: they mean that something tried to leave the policy
 """
 from __future__ import annotations
 
+import collections
 import contextlib
 import json
 import os
 import re
+import select
 import socket
 import stat
 import struct
@@ -47,6 +49,8 @@ MIN_API = (1, 40)                      # older APIs took HostConfig on start and
 MAX_HEADER = 64 * 1024
 MAX_CONNECTIONS = 192                  # below the unit's TasksMax=256: logs and events streams hold a thread each
 MAX_BODY = 4 * 1024 * 1024             # a container definition; image and build bodies are streamed unread
+RENEW, LOOK = 600, 60                  # seconds: how long this process runs at least, and how often it looks whether its libraries were replaced
+RECHECK = 30                           # seconds between two looks whether a command's output is still read
 
 # capabilities that stay inside the container's own namespaces (no CAP_SYS_ADMIN, NET_ADMIN, SYS_PTRACE, ...)
 SAFE_CAPS = frozenset({"CHOWN", "DAC_OVERRIDE", "FOWNER", "FSETID", "KILL", "SETGID", "SETUID", "SETPCAP",
@@ -73,6 +77,9 @@ WRITE = {
     "HEAD": re.compile(r"^/(_ping|containers/[^/]+/archive)$"),
     "DELETE": re.compile(r"^/(containers/[^/]+|images/[^/]+(/[^/]+)*|networks/[^/]+|volumes/[^/]+)$"),
 }
+EXEC = re.compile(r"/exec/([^/]+)/(start|json)")
+CUT = ("what this command said was cut off, because the Docker guard was started anew: how it ended is not known, and what came of it is "
+       "not whole")
 # operations that reach into an existing container: checked against what that container is (Policy.target)
 TARGETED_WRITE = re.compile(r"/containers/[^/]+/(start|restart|unpause|attach|exec|archive)")
 TARGETED_READ = re.compile(r"^/containers/[^/]+/(archive|export)$")
@@ -177,7 +184,8 @@ UNCHECKED = "unchecked"           # Guard.inspect: dockerd could not be asked (c
 class Quiet(Denied):
     """Refused like any other request, but not counted as an alarm: the routine probes of the platform's own tools.
     Docker Compose dials BuildKit's gRPC endpoint on every command (and some clients follow with HTTP/2 prior
-    knowledge); counting those made Doctor raise a high finding on every server (release gate 0.18.0 r1)."""
+    knowledge); counting those made Doctor raise a high finding on every server (release gate 0.18.0 r1). So is a request
+    that never came to its end: a `docker` command that was killed or timed out asked for nothing."""
 
 
 class Policy:
@@ -186,7 +194,7 @@ class Policy:
     def __init__(self, bind_roots=(), inspect=None, secret_roots=("/run/paas/secrets",)):
         self.bind_roots = tuple(sorted({os.path.normpath(r) for r in bind_roots if str(r).startswith("/") and
                                         os.path.normpath(r) != "/"}))
-        # where the apps' secrets are rendered: a client other than root may not mount them (R11-58)
+        # where the apps' secrets are rendered: a client other than root may not mount them
         self.secret_roots = tuple(sorted({os.path.normpath(r) for r in secret_roots if str(r).startswith("/")}))
         # the connecting process's uid (SO_PEERCRED), set by the guard for each connection: 0 is root's pctl (deploys,
         # release commands, jobs, backups); anything else (the console's broker) does not reach into an app's
@@ -195,7 +203,7 @@ class Policy:
         self.peer_uid: int | None = 0
         self.inspect = inspect or (lambda kind, name: None)     # (kind, name) -> dict from dockerd, or None
         self.lstat = os.lstat
-        self.pinned: str | None = None      # the container id target() checked: what the request is sent for (R8-3)
+        self.pinned: str | None = None      # the container id target() checked: what the request is sent for
 
     @classmethod
     def for_host(cls, conf: dict | None = None, inspect=None) -> "Policy":
@@ -317,7 +325,7 @@ class Policy:
                 raise Denied("images/create may not fetch a URL (fromSrc); pull by name or load a file")
         return None
 
-    # ------------------------------------------------------------------ what only root reaches (R11-58)
+    # ------------------------------------------------------------------ what only root reaches
     def root_peer(self) -> bool:
         return self.peer_uid == 0
 
@@ -334,7 +342,7 @@ class Policy:
     def not_into_an_app(self, method: str, path: str, query: dict) -> None:
         """A client other than root does not read an app's secret values through Docker: no exec, attach, copy in or
         out, export, logs or commit of an app's container (R4-1's residual: the console's broker, taken over, read any
-        app's secrets with an exec; R11-58). Root's pctl needs none of these on an app's container from the broker
+        app's secrets with an exec). Root's pctl needs none of these on an app's container from the broker
         (its jobs, release commands and logs run in root's units); a service's container stays reachable (Bridge's
         reads of a database), and inspect answers with the environment's values hidden (Guard.relay_redacted)."""
         m = re.fullmatch(r"/containers/([^/]+)/(exec|attach|archive|export|logs|attach/ws)", path)
@@ -361,11 +369,11 @@ class Policy:
         c = self.inspect("container", name)
         if c is None:
             # 0.20 forwarded the request by name, and dockerd answered 404 itself; but a container of that name can
-            # appear between the check and the forward. Nothing checked, nothing forwarded (R8-3).
+            # appear between the check and the forward. Nothing checked, nothing forwarded.
             raise Denied(f"{what}: no container {name[:64]!r}", status=404)
         if not isinstance(c, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(c.get("Id") or "")):
             raise Denied(f"{what}: container {name[:64]!r} could not be checked")
-        self.pinned = c["Id"]       # names can be swapped by another connection meanwhile; an id cannot (R8-3)
+        self.pinned = c["Id"]       # names can be swapped by another connection meanwhile; an id cannot
         hc = c.get("HostConfig") or {}
         why = None
         if hc.get("Privileged"):
@@ -461,9 +469,10 @@ class Policy:
             raise Denied("Volumes must be an object")
 
     def update(self, b: dict) -> None:
-        bad = {"Devices", "DeviceRequests", "DeviceCgroupRules", "CgroupParent"} & set(b)
-        if bad:
-            raise Denied(f"update of {', '.join(sorted(bad))} is refused")
+        """The docker command names every resource in each update, with nothing in those it leaves as they are."""
+        for k in ("Devices", "DeviceRequests", "DeviceCgroupRules", "CgroupParent"):
+            if b.pop(k, None):
+                raise Denied(f"update of {k} is refused")
 
     def volume(self, b: dict) -> None:
         driver = str(b.get("Driver") or "local")
@@ -572,7 +581,7 @@ def split_target(target: str) -> tuple[str, dict, tuple | None]:
 
 
 def pin_target(target: str, cid: str) -> str:
-    """The request target with the container it names replaced by the id the guard checked (R8-3): in the path
+    """The request target with the container it names replaced by the id the guard checked: in the path
     (/containers/NAME/...) or, for a commit, in the query (container=NAME). Everything else is kept as sent."""
     if not re.fullmatch(r"[0-9a-f]{64}", cid):
         raise Denied("internal: not a container id")
@@ -602,8 +611,10 @@ class _Reader:
 
     def until(self, sep: bytes, limit: int) -> bytes:
         while sep not in self.buf:
-            if len(self.buf) > limit or not self.fill():
-                raise Denied("incomplete or oversized request")
+            if len(self.buf) > limit:
+                raise Denied("oversized request")
+            if not self.fill():
+                raise Quiet("the connection ended before the request did")
         i = self.buf.index(sep) + len(sep)
         out, self.buf = self.buf[:i], self.buf[i:]
         return out
@@ -611,7 +622,7 @@ class _Reader:
     def exact(self, n: int) -> bytes:
         while len(self.buf) < n:
             if not self.fill():
-                raise Denied("request body cut short")
+                raise Quiet("the connection ended before the request did")
         out, self.buf = self.buf[:n], self.buf[n:]
         return out
 
@@ -665,6 +676,22 @@ class Guard:
         self.last = time.time()
         self.active = 0
         self._lock = threading.Lock()
+        self.execs: collections.OrderedDict[str, None] = collections.OrderedDict()     # whose output went through this process
+
+    def cut_off(self, path: str) -> bool:
+        """`docker exec` asks how its command ended once the output has. When that went through another guard, which was started anew
+        meanwhile, dockerd says that the command still runs, and `docker exec` took that for an exit code of 0: half a dump was stored
+        and called the night's backup (R14-331)."""
+        at = EXEC.fullmatch(path)
+        if at is None:
+            return False
+        with self._lock:
+            if at[2] == "json":
+                return at[1] not in self.execs
+            self.execs[at[1]] = None
+            while len(self.execs) > 4096:
+                self.execs.popitem(last=False)
+        return False
 
     def inspect(self, kind: str, name: str):
         """dockerd's view of a container or volume: a dict, None when it does not exist, UNCHECKED when it could
@@ -768,6 +795,9 @@ class Guard:
         except Denied as e:
             self._refuse(client, method, path, str(e), status=getattr(e, "status", 403), record=not isinstance(e, Quiet))
             return
+        if self.cut_off(path):
+            self._refuse(client, method, path, CUT, status=410, record=False)
+            return
         upgrade = (_hget(headers, "upgrade") or "").lower() in ("tcp", "h2c") and \
             "upgrade" in (_hget(headers, "connection") or "").lower()
         up = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
@@ -816,7 +846,7 @@ class Guard:
             with contextlib.suppress(Exception):
                 self.record(method, path, reason)
         body = json.dumps({"message": f"docker guard: {reason}"}).encode()
-        word = {400: "Bad Request", 403: "Forbidden", 502: "Bad Gateway"}[status]
+        word = {400: "Bad Request", 403: "Forbidden", 410: "Gone", 502: "Bad Gateway"}[status]
         with contextlib.suppress(OSError):
             client.sendall(f"HTTP/1.1 {status} {word}\r\nContent-Type: application/json\r\nContent-Length: "
                            f"{len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
@@ -911,7 +941,7 @@ def redact_inspect(policy, obj):
 
 
 def relay_redacted(up: socket.socket, client: socket.socket, policy) -> None:
-    """Relay dockerd's answer to an inspect, rewritten by redact_inspect (R11-58). Read whole (the request was sent
+    """Relay dockerd's answer to an inspect, rewritten by redact_inspect. Read whole (the request was sent
     with Connection: close), at most INSPECT_MAX."""
     up.settimeout(60)
     data = b""
@@ -966,11 +996,22 @@ def _pipe_down(up: socket.socket, client: socket.socket) -> None:
     stop.set()
     with contextlib.suppress(OSError):
         client.shutdown(socket.SHUT_RDWR)
+    # until 0.25 the caller closed both sockets with `drain` still on its way to up.shutdown(): the kernel gives the number of
+    # a closed socket to the next connection at once, and that one was cut off without an answer ("EOF", once in thousands
+    # of requests on a busy server; a rollback failed on it)
+    t.join(timeout=60)
 
 
-def _pipe_both(a: socket.socket, b: socket.socket) -> None:
-    a.settimeout(None)
-    b.settimeout(None)
+def _left(s: socket.socket) -> bool:
+    """Whether whoever had the other end has closed it. One that only sends nothing more has not."""
+    look = select.poll()
+    look.register(s, 0)
+    return bool(look.poll(0))
+
+
+def _pipe_both(client: socket.socket, up: socket.socket) -> None:
+    client.settimeout(None)
+    up.settimeout(None)
 
     def one(src, dst):
         with contextlib.suppress(OSError):
@@ -982,10 +1023,17 @@ def _pipe_both(a: socket.socket, b: socket.socket) -> None:
         with contextlib.suppress(OSError):
             dst.shutdown(socket.SHUT_WR)
 
-    t = threading.Thread(target=one, args=(b, a), daemon=True)
+    t = threading.Thread(target=one, args=(up, client), daemon=True)
     t.start()
-    one(a, b)
-    t.join(timeout=3600)
+    one(client, up)
+    # to its end, however long that takes. `docker exec` sends nothing, so this wait began with the command, and up to 0.26 it was for an hour:
+    # a dump that took longer was cut off there, with an exit code of 0 (R14-331)
+    while t.is_alive() and not _left(client):
+        t.join(timeout=RECHECK)
+    if t.is_alive():                             # nobody reads any more: dockerd hears of it, and the thread ends
+        with contextlib.suppress(OSError):
+            up.shutdown(socket.SHUT_RDWR)
+        t.join(timeout=60)
 
 
 # ---------------------------------------------------------------------------- refusals, Doctor, serving
@@ -995,7 +1043,7 @@ def recorder(state_dir: Path):
 
     def record(method, path_, reason):
         with lock:
-            try:                                   # the state tree: bounded, no FIFO (R9-5)
+            try:                                   # the state tree: bounded, no FIFO
                 data = safefs.load_json(path, 1 << 20)
                 data = data if isinstance(data, dict) else {}
             except (OSError, ValueError, RecursionError):
@@ -1081,6 +1129,16 @@ def direct_env(env: dict | None = None) -> dict:
     return e
 
 
+def outdated(maps: str = "/proc/self/maps") -> bool:
+    """Whether a library of this process was replaced since it began, by an update of the system. needrestart, which Ubuntu Server has, would
+    start such a service anew at once, whatever goes through it; the platform's are left to themselves (host/files/needrestart-paas.conf)."""
+    try:
+        with open(maps, encoding="utf-8", errors="replace") as f:
+            return any(ln.endswith(" (deleted)\n") and (".so" in ln or "/bin/" in ln) for ln in f)
+    except OSError:
+        return False
+
+
 def serve(*, path: str = GUARD_SOCKET, upstream: str = UPSTREAM, idle: int = 0, state_dir: Path = Path("/var/lib/paas"),
           policy_factory=None, ready=None, log=None) -> int:
     policy_factory = policy_factory or (lambda inspect: Policy.for_host(inspect=inspect))
@@ -1102,12 +1160,18 @@ def serve(*, path: str = GUARD_SOCKET, upstream: str = UPSTREAM, idle: int = 0, 
     srv.settimeout(1.0)
     if ready:
         ready(guard)
+    look = time.monotonic() + RENEW
     while True:
         try:
             c, _ = srv.accept()
         except socket.timeout:
-            if idle and guard.active == 0 and time.time() - guard.last > idle:
-                return 0
+            if guard.active == 0:                # a quiet second: the socket is systemd's, and the next request starts a new one
+                if idle and time.time() - guard.last > idle:
+                    return 0
+                if fds and time.monotonic() > look:
+                    look = time.monotonic() + LOOK
+                    if outdated():
+                        return 0
             continue
         except OSError:
             return 1

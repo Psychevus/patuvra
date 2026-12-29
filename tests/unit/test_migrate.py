@@ -16,6 +16,7 @@ import autodeploy  # noqa: E402
 import jobs  # noqa: E402
 import migrate as mg  # noqa: E402
 import onboarding as ob  # noqa: E402
+import manifest  # noqa: E402
 import pctl  # noqa: E402
 import yamlsub  # noqa: E402
 
@@ -143,6 +144,28 @@ class Formats(unittest.TestCase):
         self.assertEqual(pl["env"], {"RAILS_ENV": "production", "RAILS_LOG_TO_STDOUT": "1"})
         self.assertTrue(any("auto_stop" in u for u in pl["unsupported"]))
         self.assertTrue(any("primary_region" in u for u in pl["unsupported"]))
+        one = mg.from_fly(FLY.replace("[[mounts]]", "[mounts]"))               # the form with one table: up to 0.26 no word of the disk
+        self.assertEqual((one["volumes"], one["mapped"]), (pl["volumes"], pl["mapped"]))
+        self.assertTrue(pl["volumes"])
+
+    def test_nothing_in_the_file_is_left_out_without_a_word(self):
+        said = lambda pl: next((u for u in pl["unsupported"] if u.startswith("not read here: ")), "")  # noqa: E731
+        got = said(mg.from_fly('app = "x"\nswap_size_mb = 512\n[mounts]\nsource = "d"\ndestination = "/d"\ninitial_size = "10gb"\n[http_service]\n'
+                                    'internal_port = 8080\nforce_https = true\n[[services]]\ninternal_port = 9000\n[[statics]]\nguest_path = "/a"\n'))
+        self.assertEqual(got, "not read here: swap_size_mb, mounts.initial_size, services[1]")
+        got = said(mg.from_render("services:\n  - type: web\n    name: a\n    startCommand: x\n    disk:\n      name: d\n      mountPath: /d\n      sizeGB: 5\n"
+                                       "  - type: pserv\n    name: search\n    image:\n      url: x\n    disk:\n      mountPath: /q\n"))
+        self.assertEqual(got, "not read here: services[1].disk.sizeGB, services[2].image, services[2].disk")
+        self.assertEqual(said(mg.from_kamal(KAMAL)), "")
+        self.assertIn("variables:   RAILS_ENV, RAILS_LOG_TO_STDOUT", mg.human(mg.from_fly(FLY)))
+
+    def test_a_file_of_another_form_is_a_sentence(self):
+        for name, text in (("fly.toml", 'build = "x"\n'), ("fly.toml", 'processes = ["a"]\n'), ("railway.json", "[]"), ("netlify.toml", "build = 3\n"),
+                           ("app.json", '{"env": ["A"]}')):
+            with self.subTest(name), tempfile.TemporaryDirectory() as d:
+                (Path(d) / name).write_text(text)
+                with self.assertRaisesRegex(mg.MigrateError, f"{name}: not the form"):
+                    mg.read_dir(Path(d))
 
     def test_render(self):
         pl = mg.from_render(RENDER)
@@ -197,8 +220,9 @@ class Formats(unittest.TestCase):
 
     def test_helpers(self):
         self.assertEqual(mg.argv("node dist/server.js --port 3000"), ["node", "dist/server.js", "--port", "3000"])
-        self.assertEqual(mg.argv("npm ci && npm run build"), ["sh", "-c", "npm ci && npm run build"])
-        self.assertEqual(mg.argv("echo $HOME"), ["sh", "-c", "echo $HOME"])
+        self.assertEqual(mg.argv("npm ci && npm run build"), ["sh", "-c", "npm ci && exec npm run build"])
+        self.assertEqual(mg.argv("echo $HOME"), ["sh", "-c", "exec echo $HOME"])
+        self.assertEqual(mg.argv("RAILS_ENV=production rake db:migrate"), ["sh", "-c", "RAILS_ENV=production exec rake db:migrate"])
         self.assertEqual(mg.argv(["a", "b"]), ["a", "b"])
         self.assertIsNone(mg.argv("  "))
         for v, want in (("1gb", "1024m"), ("512MB", "512m"), (1024, "1024m"), ("2 GB", "2048m"), (0.5, "512m"), ("1.5g", "1536m"), ("x", None)):
@@ -285,7 +309,7 @@ class IntoTheProposal(unittest.TestCase):
         self.assertEqual(autodeploy.validate("shop", paas["autodeploy"], paas)["also"], ["worker"])
         self.assertEqual(jobs.check(paas, compose, "production")[1], [])
         self.assertEqual(jobs.check_release(paas, compose, "production", False)[1], [])
-        self.assertEqual(pctl.replicas_violations({"replicas": paas["defaults"]["replicas"]}, compose, paas), [])
+        self.assertEqual(manifest.replicas_violations({"replicas": paas["defaults"]["replicas"]}, compose, paas), [])
         texts = " | ".join(r["text"] for r in pr["risk"]["items"])
         self.assertIn("DATABASE_URL needs a postgres service", texts)     # none on this server yet
         self.assertIn("not carried over: addon papertrail", texts)
@@ -301,7 +325,7 @@ class IntoTheProposal(unittest.TestCase):
         finally:
             services.all_services = orig
         paas = tomllib.loads(pr["files"]["apps/shop/paas.toml"])
-        self.assertEqual(paas["bindings"]["DATABASE_URL"], {"service": "main", "kind": "postgres", "inject": "env"})
+        self.assertEqual(paas["bindings"]["DATABASE_URL"], {"service": "main", "kind": "postgres", "inject": "env", "scheme": "postgresql"})
 
     @unittest.skipIf(ROOT_WITHOUT_SYSTEMD, "root without systemd as init (run as a normal user, or on a systemd host)")
     def test_the_policy_accepts_the_merged_proposal(self):

@@ -1,0 +1,26 @@
+What 0.25.0 accepts and 0.27.0 refuses, and the other way round (2026-12-24)
+
+Question: an app that has been running for months is upgraded with its server. Does the newer release refuse a paas.toml or
+compose.yaml the older one took? And did a rule get lost on the way, so that something is accepted now that was refused before?
+
+How: 6,579 configurations of one app, each as files, read by build_spec of both releases (v0.25.0 as published, 0.27.0 as of
+commit 87979ee) with the same platform.toml, for two environments: 13,158 decisions of each release. 826 of the configurations
+are every value of a list, alone (all settings of paas.toml that 0.25.0 knew, 81 keys of a Compose service, the top-level keys of
+a Compose file; for each: usual values, the limits, just past the limits, the wrong type, nonsense); the others combine one to
+three of them at random, with and without a second service. `docker compose config`, which both call with the same options, ran
+once for each file and both were given its answer.
+
+Decisions, one for each environment:
+
+                                  0.25.0 accepts     refuses     cannot read it
+  0.27.0 accepts                       4,288           0              0
+  0.27.0 refuses                          28       7,218              0
+  0.27.0 cannot read it                    3           5          1,616
+
+The 28 (15 configurations): a table [data] without anything in it. [data] is new in 0.26.0; 0.25.0 did not know the word and
+passed over it.
+The 3 (2 configurations): `hosts = "a.example"`, a text instead of a list, in the app's other environment or under [defaults],
+where 0.25.0 looked at one environment by itself. The environment the text applied to was refused by 0.25.0 too.
+Nothing that 0.25.0 refused is accepted by 0.27.0.
+
+Not looked at here: apps whose files 0.25.0 read from a state repository of an even older release, and the server's own settings.

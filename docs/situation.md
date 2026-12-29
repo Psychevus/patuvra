@@ -34,6 +34,9 @@ now, and what waits for the next restart or deploy.
   it *would* take with it as "at risk".
 * Failures propagate together: with IPv4 and IPv6 both down, the tunnel is lost although neither alone
   takes it. Each failure is credited with what it adds given the others.
+* The way out and the way in are two things. The network probe tests outbound HTTPS, and what hangs on its answer is what
+  this server fetches (Git, images, updates, off-site backups). SSH and direct visitors hang on the address itself. A tunnel
+  that is seen connected has its way out, whatever the probe says.
 * What-if scenarios and tripwires are evaluated on top of what is already down, so "keeps serving"
   never lists an app that is already down.
 * Facts that could not be read (app state when the container engine is down, backup state, network
@@ -70,7 +73,7 @@ degraded" are not changes.
 changes upstream of it in the graph in the two days before the onset. They are ranked by graph
 distance, then time.
 * The onset is the first failure event since the component's last success (`watchdog.giveup`,
-  `deploy.failed`, `external.down`, `backup.failed`, `service.failed`, `network.degraded`). Without one,
+  `deploy.failed`, `boot.app_failed`, `external.down`, `backup.failed`, `service.failed`, `network.degraded`). Without one,
   the onset is "now" and Bridge says so.
 * Only edges that matter to a running system count: `serving` edges, and `on_restart` edges for changes
   made before the last boot (a kernel upgrade matters once it has booted). Recovery-time and deploy-time
@@ -79,6 +82,9 @@ distance, then time.
 * **high**: adjacent, within an hour;
 * **medium**: within two hops and 12 hours;
 * **low**: everything else.
+
+The grade says how near a change is, in the graph and in time. It is not a proof that the change did it, and the
+headline does not say so: it names the change to look at first.
 
 Changes in the same window that are not upstream are counted as *cleared*, with examples, so nobody
 re-checks them. With no suspect, the answer says so: look outside (provider, network, dependency).
@@ -120,8 +126,7 @@ Privileged runs write `run/cache/situation.json`:
 * the metrics timer refreshes it at most every 5 minutes;
 * `pctl situation` as root refreshes it immediately.
 
-The broker serves the cache up to 15 minutes old, else "pending". Collecting takes about 0.7 s on
-the production host.
+The broker serves the cache up to 15 minutes old, else "pending". Collecting takes about 0.7 s on a server with six apps.
 
 ## Limits (known, deliberate)
 * Suspects are correlation in the graph and in time, not proof. The grade says how much to trust a

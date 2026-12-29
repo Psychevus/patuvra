@@ -3,8 +3,8 @@
 Every deploy, rollback, backup, sign-in change and failure is an event. `pctl events` lists the newest ones from
 `events.jsonl` in the state tree, which is what Bridge shows too.
 
-That file is in a tree the console broker can write. A broker taken over could add a line to it, change one, or remove
-one. So each event is also sent to the systemd journal over journald's native socket, as `SYSLOG_IDENTIFIER=paas-event`.
+The console broker writes that file too: its own events go there. A broker taken over could add a line to it, change one, or
+remove one. So each event is also sent to the systemd journal over journald's native socket, as `SYSLOG_IDENTIFIER=paas-event`.
 journald adds fields that the sender cannot set: the process (`_PID`, `_COMM`), the user (`_UID`), the systemd unit
 it runs in (`_SYSTEMD_UNIT`) and the boot. An event that the broker wrote says it came from the broker's unit, whatever
 its text claims. The journal's files are outside every tree the broker may write.

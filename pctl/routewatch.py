@@ -3,7 +3,8 @@ reconnects a container, instead of up to a minute later in the watchdog.
 
 The proxy dials containers by address because Docker's embedded DNS stops answering while dockerd
 restarts. Docker does not always keep an address when it restarts a container (measured after an OOM
-kill), so every container start and network (dis)connect triggers `pctl routes refresh`, debounced.
+kill), so every container start and network (dis)connect triggers `pctl routes refresh`, debounced. So does a health check that turns:
+of an app with copies only those that are well get requests (transitions._in_place_of).
 After a lost event stream (dockerd restart) it refreshes once, because events may have been missed.
 Stdlib only, talks to the Docker API socket directly; idle cost is one sleeping Python process.
 """
@@ -20,7 +21,7 @@ import urllib.parse
 
 DOCKER_SOCK = os.environ.get("PAAS_DOCKER_SOCK", "/var/run/docker.sock")
 PCTL = os.environ.get("PAAS_PCTL", "/usr/local/sbin/pctl")
-FILTERS = {"type": ["container", "network"], "event": ["start", "restart", "connect", "disconnect"]}
+FILTERS = {"type": ["container", "network"], "event": ["start", "restart", "connect", "disconnect", "health_status"]}      # the last: ": healthy", ...
 DEBOUNCE = 0.3
 
 
@@ -38,7 +39,7 @@ def relevant(ev: dict) -> bool:
     attrs = (ev.get("Actor") or {}).get("Attributes") or {}
     if ev.get("Type") == "container":
         return attrs.get("paas.managed") == "true"
-    return str(attrs.get("name", "")).startswith("paas.")
+    return str(attrs.get("name", "")).startswith(("paas.", "paas-svc-"))           # the second: of a data service, whose fence goes by addresses
 
 
 def refresh(reason: str) -> None:

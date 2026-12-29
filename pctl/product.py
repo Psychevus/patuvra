@@ -1,10 +1,9 @@
-"""Product identity: the one place that names the SOFTWARE (docs/brand-architecture.md).
+"""Product identity: the one place that names the SOFTWARE (docs/licensing.md says why there is one).
 
 Three identities are kept apart:
-* product  - the software (this file). Today it carries the working name; the public name is chosen
-             later by the owner and changes here only.
-* instance - one installation (platform.toml: instance_name, instance_id, domain, organization). The
-             owner's installation is called "Patuvra" and keeps that name whatever the product is called.
+* product  - the software (this file).
+* instance - one installation (platform.toml: instance_name, instance_id, domain, organization). It keeps its
+             name whatever the product is called.
 * runtime  - neutral internal identifiers that never carry a brand: units paas-*, labels paas.*,
              /etc/paas, /var/lib/paas, schema ids paas.*.
 """
@@ -32,6 +31,12 @@ PRODUCT = {
 # FROZEN compatibility names: what earlier releases put into public interfaces. They describe the past,
 # so a product rename must NOT change them (docs/interfaces.md lists each one and its removal plan).
 LEGACY_APP_ENV: tuple[str, ...] = ()   # no earlier public names
+
+
+def host_script(command: str) -> str:
+    """How to run one of the scripts of host/ on this server: they are part of the installed release, wherever the
+    checkout is, and whether there still is one."""
+    return f"sudo /usr/local/lib/{PRODUCT['id']}/current/host/{command}"
 
 
 def slug(text: str, fallback: str = "instance") -> str:

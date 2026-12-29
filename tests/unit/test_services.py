@@ -6,6 +6,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
@@ -59,6 +60,33 @@ class Bindings(unittest.TestCase):
         out, bad = S.parse_bindings({"CACHE_URL": {"service": "main", "kind": "valkey"}}, "a", "pr-7", True)
         self.assertEqual(out, {})
         self.assertIn("PostgreSQL only", bad[0])
+
+    def test_how_the_address_begins(self):
+        """SQLAlchemy takes no `postgres://`; an app that turns that one into something else itself goes on doing so (R14-361)."""
+        def one(**more):
+            out, bad = S.parse_bindings({"DB": {"service": "main", **more}}, "a", "production", False)
+            return out["DB"], bad
+        plain, new = one()[0], one(kind="postgres", scheme="postgresql")[0]
+        self.assertNotIn("scheme", plain)                             # the ids of the releases that are there stay the same
+        url = S.connection_url("postgres", "10.0.0.10", "a_p", "pw", "a_p")
+        self.assertEqual((S.begins_with(url, plain), S.begins_with(url, {**plain, "scheme": "postgres"})), (url, url))
+        self.assertEqual(S.begins_with(url, new), "postgresql://a_p:pw@10.0.0.10:5432/a_p?sslmode=disable")
+        self.assertEqual(S.begins_with("redis://a:b@10.0.0.10:6379/0", {"scheme": "postgresql"}), "redis://a:b@10.0.0.10:6379/0")
+        for wrong in ({"scheme": "mysql"}, {"scheme": 1}, {"scheme": ["postgresql"]}, {"kind": "valkey", "scheme": "postgresql"}):
+            self.assertIn("scheme is how the address", one(**wrong)[1][0], wrong)
+
+    def test_a_release_gets_the_address_that_its_binding_asks_for(self):
+        with tempfile.TemporaryDirectory() as d:
+            ctx = mock.Mock()
+            cred = Path(d) / "main" / "roles"
+            cred.mkdir(parents=True)
+            (cred / "a_production.age").write_text("")
+            bound, bad = S.parse_bindings({"NEW": {"service": "main", "scheme": "postgresql", "inject": "env"}, "OLD": {"service": "main"}}, "a", "production", False)
+            with mock.patch.object(S, "secret_dir", lambda c: Path(d)), mock.patch.object(S, "_open", lambda *a: "pw\n"), \
+                    mock.patch.object(S, "load", lambda c, n: {"kind": "postgres", "ip": "10.0.0.10", "name": n}):
+                files, envs = S.binding_secrets(mock.Mock(), ctx, bound)
+        self.assertEqual((bad, files, envs), ([], {"OLD": "postgres://a_production:pw@10.0.0.10:5432/a_production?sslmode=disable"},
+                                              {"NEW": "postgresql://a_production:pw@10.0.0.10:5432/a_production?sslmode=disable"}))
 
     def test_urls_and_acl(self):
         self.assertEqual(S.connection_url("postgres", "10.0.0.10", "a_p", "pw", "a_p"),
@@ -201,6 +229,7 @@ class StopStart(unittest.TestCase):
         class P:
             parse_size, fmt_bytes, PctlError = staticmethod(P_.parse_size), staticmethod(P_.fmt_bytes), P_.PctlError
             iso = staticmethod(lambda: "2026-12-04T11:00:00Z")
+            fenced_now = staticmethod(lambda ctx: None)
 
             def run(self, a, check=True, **k):
                 calls.append(a)
@@ -246,6 +275,17 @@ class StopStart(unittest.TestCase):
             self.assertEqual((out["backup"], out["memory_freed"]), ("2026-12-04T10:59:00Z", "640m"))
             self.assertEqual(events[-1][0], "service.stopped")
 
+    def test_a_fenced_server_starts_no_database(self):
+        """It would write beside the server that took over, until the next check stops it."""
+        with tempfile.TemporaryDirectory() as t:
+            p, ctx, _, calls = self._setup(t)
+            S.stop(p, ctx, "shop-stg")
+            calls.clear()
+            p.fenced_now = lambda ctx: {"why": "the standby took over"}
+            with self.assertRaisesRegex(S.ServiceError, "fenced .the standby took over.: it starts nothing"):
+                S.start(p, ctx, "shop-stg", wait=2)
+            self.assertEqual(calls, [])
+
     def test_stop_refused_while_an_app_uses_it_or_without_a_backup(self):
         with tempfile.TemporaryDirectory() as t:
             p, ctx, _, calls = self._setup(t, bound=["shop/staging"])
@@ -274,6 +314,45 @@ class StopStart(unittest.TestCase):
             S.start(p, ctx, "shop-stg", wait=2)
             self.assertNotIn("stopped", S.load(ctx, "shop-stg"))
             self.assertEqual(events[-1][0], "service.started")
+
+    def test_start_after_an_uninstall_that_kept_the_data_makes_the_network_again(self):
+        """`host/uninstall.sh` removes the containers and their networks and keeps the volumes: docker run then had no
+        network to join, and an installation on kept data could not start its services (OPX-7)."""
+        with tempfile.TemporaryDirectory() as t:
+            p, ctx, _, calls = self._setup(t)
+            svc, run = S.load(ctx, "shop-stg"), p.run
+
+            def gone(a, check=True, **k):
+                r = run(a, check, **k)
+                missing = a[:3] == ["docker", "network", "inspect"] or (a[:2] == ["docker", "inspect"] and "{{.State.Running}}" in a)
+                return type("R", (), {"returncode": int(missing), "stdout": r.stdout})()
+            p.run = gone
+            with mock.patch.object(S, "run_args", lambda *a: ["docker", "run", "engine"]):
+                S.start(p, ctx, "shop-stg", wait=2)
+            made = next(i for i, c in enumerate(calls) if c[:3] == ["docker", "network", "create"])
+            self.assertLess(made, calls.index(["docker", "run", "engine"]))
+            self.assertIn(svc["network"], calls[made])
+            self.assertIn("--internal", calls[made])
+
+    def test_an_app_that_has_the_engines_address_makes_way_for_its_start(self):
+        """R14-258: Docker gave it away while the engine was stopped, also when that one is made anew."""
+        for there in (True, False):
+            with self.subTest(there=there), tempfile.TemporaryDirectory() as t:
+                p, ctx, _, calls = self._setup(t)
+                svc, run = S.load(ctx, "shop-stg"), p.run
+
+                def docker(a, check=True, **k):
+                    r = run(a, check, **k)
+                    stopped = a[:2] == ["docker", "inspect"] and "{{.State.Running}}" in a
+                    out = json.dumps([{"Containers": {"1": {"Name": "blog-web-1", "IPv4Address": svc["ip"] + "/24"}}}]) if a[:3] == ["docker", "network", "inspect"] else \
+                        ("false" if there else "") if stopped else r.stdout
+                    return type("R", (), {"returncode": int(stopped and not there), "stdout": out, "stderr": ""})()
+                p.run = docker
+                with mock.patch.object(S, "run_args", lambda *a: ["docker", "run", "engine"]):
+                    S.start(p, ctx, "shop-stg", wait=2)
+                did = [c[1:] for c in calls if c[:3] in (["docker", "network", "disconnect"], ["docker", "network", "connect"]) or c[1] in ("start", "run")]
+                self.assertEqual(did, [["network", "disconnect", svc["network"], "blog-web-1"], ["start", svc["container"]] if there else ["run", "engine"],
+                                       ["network", "connect", svc["network"], "blog-web-1"]])
 
     def test_a_stopped_service_reserves_no_memory(self):
         import pctl as P_

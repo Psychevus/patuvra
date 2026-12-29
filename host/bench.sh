@@ -4,12 +4,14 @@
 # Writes /root/platform-evidence/bench-LABEL.json and prints a summary. Root, on the host.
 # Disk: fio on a 1 GiB file in /var/tmp (direct I/O, libaio), 20 s per test, after a 1 GiB warm-up write.
 # Platform: pctl status/doctor latency (median of 5), restic backup + verify, a release switch round
-# trip on a disposable app (rollback, then rollback back; skipped without one), proxy latency through Caddy.
+# trip on a disposable app (rollback, then rollback --to where it was; skipped without one), proxy latency through Caddy.
 # It writes ~2 GiB of temporary data, takes ~4 minutes and runs at nice 10. Nothing is left behind.
 set -euo pipefail
+export LC_ALL=C.UTF-8 PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"; unset LANGUAGE CDPATH; umask 022      # the same for whoever calls (host/os.sh)
+for v in ${!DOCKER_@} ${!COMPOSE_@}; do [[ $v == DOCKER_CONFIG ]] || unset "$v"; done; export DOCKER_CONTEXT=default
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
 LABEL=${1:?label}; OUT=/root/platform-evidence/bench-$LABEL.json; F=/var/tmp/patuvra-bench.fio
-command -v fio >/dev/null || { echo "fio missing: apt-get install -y fio" >&2; exit 1; }
+for c in fio jq; do command -v "$c" >/dev/null || { echo "$c missing: apt-get install -y $c" >&2; exit 1; }; done
 trap 'rm -f "$F"' EXIT
 med() { sort -n | awk '{a[NR]=$1} END {print (NR%2 ? a[(NR+1)/2] : (a[NR/2]+a[NR/2+1])/2)}'; }
 ms() { date +%s%3N; }
@@ -37,7 +39,8 @@ BA=${BENCH_APP:-hello} BE=${BENCH_ENV:-staging} BH=${BENCH_HOST:-hello-staging.p
 if [[ -f /var/lib/paas/apps/$BA/$BE/active.json ]]; then
   before=$(jq -r .release "/var/lib/paas/apps/$BA/$BE/active.json")
   t=$(ms); pctl rollback "$BA" "$BE" >/dev/null; r1=$(( $(ms) - t ))
-  t=$(ms); pctl rollback "$BA" "$BE" >/dev/null; r2=$(( $(ms) - t ))
+  t=$(ms); pctl rollback "$BA" "$BE" --to "$before" >/dev/null; r2=$(( $(ms) - t ))   # named: 0.26 never goes forward by itself
+  pctl resume "$BA" "$BE" >/dev/null
   after=$(jq -r .release "/var/lib/paas/apps/$BA/$BE/active.json")
   px=$(for _ in $(seq 1 41); do curl -s -o /dev/null -w '%{time_total}\n' -H "Host: $BH" http://127.0.0.1:8080/; done | awk '{print $1*1000}' | med)
 else

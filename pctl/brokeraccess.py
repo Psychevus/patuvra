@@ -1,8 +1,8 @@
-"""The console broker's own user, and what it may reach of root's files (A-BROKER-UID step 3).
+"""The console broker's own user, and what it may reach of root's files.
 
 Up to 0.23 the broker ran as root (sandboxed, with five capabilities, CAP_DAC_READ_SEARCH and CAP_DAC_OVERRIDE among
 them): it read and wrote every file its mount namespace showed, whatever the file's mode, and root's state files are
-0600 because pctl's umask is 0077 (review L3). As the user paas-broker with no capabilities it needs those files to
+0600 because pctl's umask is 0077. As the user paas-broker with no capabilities it needs those files to
 say so. They do, through POSIX ACLs on the trees it shares with root:
 
 * the trees it writes (the state and run trees, and the /etc/paas directories Bridge manages) carry a default ACL
@@ -23,9 +23,12 @@ Debian's kernels) keep them. `pctl broker-access apply` (bootstrap, every upgrad
 without following links; `check` lists what the broker could not reach; the run tree, which is empty after a boot,
 gets its ACL from the first pctl run as root (ensure_root).
 
-What this gives the broker is what it had as root in these trees, no more: it still reads and replaces the state
-files, and root still treats everything there as written by someone else (safefs, R8-12). What it takes away is the
-rest of the host: a broker that is not root reads nothing outside these entries but what any user may read.
+What this takes away is the rest of the host: a broker that is not root reads nothing outside these entries but what any
+user may read. Since 0.26 it also takes away most of the state tree (OPX-20 of the reassessment of 0.25.0): root decides by
+the records there (what serves, what a person left or approved, which releases failed, what Git asked for), and until
+then the broker could write every one of them, so root had to distrust its own files. Now the broker reads the tree and
+writes only the directories in WRITES and the event log; an approval is a root action like a rollback (rootcall.py). Root
+still opens everything there as written by someone else (safefs): a server that ran 0.25 has files it was.
 """
 from __future__ import annotations
 
@@ -36,6 +39,7 @@ import json
 import os
 import stat
 import struct
+import time
 from pathlib import Path
 
 USER = "paas-broker"
@@ -51,7 +55,7 @@ VERSION = 2
 ETC = Path("/etc/paas")
 # the proxy's access log (pctl.EDGE_ACCESS_LOG's directory): Bridge's traffic and release signals fold it. The proxy
 # writes it as its own uid; up to 0.23 the broker read it as root with CAP_DAC_READ_SEARCH, its own user reads it
-# through this entry and the proxy's file mode 0640 (render_caddy), never writes it (A-BROKER-UID step 3b)
+# through this entry and the proxy's file mode 0640 (render_caddy), never writes it
 EDGE_LOGS = Path("/var/log/paas-edge")
 
 
@@ -62,12 +66,11 @@ def etc_plan(etc: Path = ETC) -> tuple:
         (etc / "allowed_signers", "r", False),
         (etc / "vault.json", "r", False),
         (etc / "access", "r", True),
+        (etc / "ingress", "r", True),        # which names direct HTTPS serves: the setup guide says whether visitors get in
         (etc / "integrations", "rw", True),
         (etc / "services", "rw", True),
         (etc / "keys", "x", False),          # the broker's unit shows it a tmpfs here; without that unit, traverse only
-        (etc / "keys" / "tunnel", "rw", True),
-        (etc / "keys" / "deploy", "rw", True),
-        (etc / "keys" / "users", "rw", True),
+        *((etc / "keys" / d, "rw", True) for d in ("tunnel", "deploy", "users")),
         (etc / "keys" / "integrations.agekey", "r", False),
         (etc / "keys" / "weblogin.json", "r", False),
     )
@@ -139,15 +142,27 @@ def default_acl(g: int, perm: int = 7) -> bytes:
 
 
 # ------------------------------------------------------------------------------------------------- the plan
+# below the state tree, what Bridge writes itself: requests a person confirms or a timer takes, the catalog's and an
+# import's progress, what an integration last said, the remote MCP's clients, what its owner is to hear (unsent.py), the vault's proof of deletion
+WRITES = ("actions", "autodeploy/retry", "catalog", "imports", "integrations", "mcp", "notices", "vault")
+EVENTS = "events.jsonl"          # appended by both; the journal keeps a copy the broker cannot change (docs/audit.md)
+EVENTS_MAX = 5 << 20
+
+
+def build_plan(build: Path) -> tuple:
+    """What Bridge reads of the builds: what is queued, what was built and the logs."""
+    return ((build, "x", False), (build / "records", "r", True), (build / "logs", "r", True), (build / "queue", "r", True))
+
+
 def plan(ctx) -> list[tuple[Path, str, bool]]:
     """Every path the broker gets something on, with what and whether below it too. A path below another's tree is
     its own entry: the outer walk leaves it to it."""
     build, state = Path(ctx.build_root), Path(ctx.state)
-    out = [(state, "rw", True), (Path(ctx.run), "rw", True),
+    out = [(state, "r", True), (Path(ctx.run), "rw", True), (state / EVENTS, "rw", False),
+           *((state / w, "rw", True) for w in WRITES),
            (state / "caddy" / "live", "r", True), (state / "www", "r", True),
-           (build, "x", False), (build / "records", "r", True), (build / "logs", "r", True),
-           (build / "queue", "r", True), (EDGE_LOGS, "r", True)]
-    md = getattr(ctx, "metrics_dir", None)          # root's samples (R11-23): Bridge's charts read them
+           *build_plan(build), (EDGE_LOGS, "r", True)]
+    md = getattr(ctx, "metrics_dir", None)          # root's samples: Bridge's charts read them
     return out + ([(Path(os.path.abspath(md)), "r", True)] if md else []) + repo_plan(ctx) \
         + list(etc_plan(Path(getattr(ctx, "etc_dir", None) or ETC)))
 
@@ -159,7 +174,7 @@ STANDALONE_REPO = Path("/srv/git/state.git")
 def repo_plan(ctx) -> list[tuple[Path, str, bool]]:
     """The state repository root applies, read (Bridge lists its apps, their settings, what autodeploy follows; up to
     0.23 the broker read it as root), and traverse on root's git home above it. Nothing else there: the apps' source
-    caches and root's applied-commit floor stay root's alone, and the broker never writes any of it (R8-11). Release
+    caches and root's applied-commit floor stay root's alone, and the broker never writes any of it. Release
     gate 0.23.0 r1: without these entries every page that reads the repository answered 500 on an installed server."""
     repo = getattr(ctx, "repo", None)
     if not repo:
@@ -170,7 +185,7 @@ def repo_plan(ctx) -> list[tuple[Path, str, bool]]:
         out.insert(0, (Path(os.path.abspath(home)), "x", False))
     # and a standalone server's own state repository, which the setup guide and Bridge's first steps read (the one
     # root's clone above follows, so nothing the broker does not already read): up to 0.23's release gate the
-    # broker's own user could not open it and the guide said steps were missing that were done (gate r2, R11-26)
+    # broker's own user could not open it and the guide said steps were missing that were done (gate r2)
     sa = Path(os.path.abspath(STANDALONE_REPO))
     if sa != repo and sa.parent not in (p for p, _h, _b in out):
         out += [(sa.parent, "x", False), (sa, "r", True)]
@@ -200,7 +215,7 @@ def changeable_by_broker(path, g: int | None = None, u: int | None = None) -> Pa
     """The first directory on the way to `path` (itself included, links resolved) whose entries the broker's own user
     can change: it owns it, its owning group or its named-group entry has write, or anyone may write it without the
     sticky bit. Whoever holds the broker can then rename or remove whatever is below it (a local backup repository
-    there, B-BACKUP). None when no directory on the way lets it."""
+    there). None when no directory on the way lets it."""
     g = gid() if g is None else g
     u = uid() if u is None else u
     p = Path(os.path.realpath(path))
@@ -365,7 +380,52 @@ def _strip(root: Path, g: int, trees) -> int:
 
 
 def _roots(ctx) -> frozenset:
-    return frozenset(Path(os.path.abspath(p)) for p, how, below in plan(ctx) if how == "rw")
+    """Where links the broker left may lie: what it writes, and the state tree, all of which it wrote until 0.25."""
+    return frozenset(Path(os.path.abspath(p)) for p, how, below in plan(ctx) if how == "rw" and below) | {Path(os.path.abspath(ctx.state))}
+
+
+def _own(ctx) -> None:
+    """Root: what Bridge writes is there before Bridge is (it can make nothing beside it)."""
+    import safefs
+    for w in WRITES:
+        with contextlib.suppress(OSError):
+            os.close(safefs.open_dir(Path(ctx.state) / w, _roots(ctx), mode=0o700))
+    turn(Path(ctx.state) / EVENTS)
+
+
+def turn(path: Path, root: bool = True, limit: int = EVENTS_MAX) -> None:
+    """Before an event is written: the log is there, with the broker's entry, and below its limit (one generation before it
+    is kept). Only root makes and turns it; everybody else waits the moment it takes."""
+    path, new = Path(path), Path(f"{path}.new")
+    for _ in range(100):
+        try:
+            if os.stat(path).st_size <= limit or not root:
+                return
+            there = True
+        except FileNotFoundError:
+            there = False
+        if root:
+            try:
+                fd = os.open(new, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            except FileExistsError:                # another process is at it, or one was killed at it
+                with contextlib.suppress(OSError):
+                    if time.time() - os.lstat(new).st_mtime > 60:
+                        os.unlink(new)
+            else:
+                try:
+                    if (g := gid()) is not None and os.geteuid() == 0:
+                        with contextlib.suppress(OSError):         # a file system without ACLs: `check` says so
+                            _set(fd, os.fstat(fd), g, "rw", inherit=False)
+                    if there and os.stat(path).st_size > limit:
+                        os.replace(path, f"{path}.1")
+                    if not os.path.lexists(path):
+                        os.replace(new, path)
+                    return
+                finally:
+                    os.close(fd)
+                    with contextlib.suppress(FileNotFoundError):
+                        os.unlink(new)
+        time.sleep(0.01)
 
 
 def _inner(root: Path, entries) -> frozenset:
@@ -383,12 +443,18 @@ def apply(ctx, g: int | None = None) -> dict:
     excl = frozenset(excluded(ctx))
     trees = _roots(ctx)
     entries = plan(ctx)
+    state, u = Path(os.path.abspath(ctx.state)), uid()
+    if os.path.isdir(state):
+        _own(ctx)
     for root in excl:
         changed += _strip(root, g, trees)
     for root, how, below in entries:
         skip = excl | _inner(root, entries)
         for _path, fd, st in _walk(root, skip, trees, deep, below):
             try:
+                if how == "r" and u is not None and st.st_uid == u and os.geteuid() == 0:
+                    os.fchown(fd, 0, 0)            # its owner could change it, whatever the entry says (until 0.25)
+                    changed += 1
                 changed += _set(fd, st, g, how, inherit=below and how in ("rw", "r"))
             except OSError as e:
                 if e.errno in (errno.EOPNOTSUPP, errno.ENOTSUP):
@@ -400,9 +466,55 @@ def apply(ctx, g: int | None = None) -> dict:
     return {"applied": True, "changed": changed, "unsupported": sorted(set(unsupported)), "left_alone": deep[:20]}
 
 
-def check(ctx, g: int | None = None, limit: int = 50) -> list[dict]:
-    """What the broker cannot reach that the plan gives it: one entry per path, at most `limit`."""
+def forget(ctx, g: int) -> int:
+    """Take the entries of a group number off the plan's paths: files restored from another server carry the number its
+    broker's group had, and here it may be somebody else's."""
+    trees, n = _roots(ctx), 0
+    for root, _how, _below in plan(ctx):
+        n += _strip(root, g, trees)
+    return n
+
+
+def _wrong(path: Path, fd: int, st: os.stat_result, how: str, g: int, u: int | None) -> dict | None:
+    """What the broker lacks on this one entry, or has and should not. A file it owns is reached as its owner, whatever
+    its ACL says of the group: up to 0.25 the files it writes itself with mode 0600 were named after every upgrade."""
+    want = _perm_for(how, stat.S_ISDIR(st.st_mode), st.st_mode)
+    own = u is not None and st.st_uid == u
+    if own and how != "r" and (st.st_mode >> 6) & want == want:
+        return None
+    try:
+        got = group_perm(fd, g)
+    except OSError as e:
+        got, why = None, e.strerror
+    else:
+        why = "no entry for the broker" if got is None else f"{got:o} where {want:o} is needed"
+    if how == "r" and (own or (got or 0) & 2):
+        return {"path": str(path), "needs": "none", "why": "the broker can write what root decides by"}
+    if got is None or got & want != want:
+        return {"path": str(path), "needs": how, "why": why}
+    return None
+
+
+def _again(path: Path, how: str, trees, g: int, u: int | None) -> dict | None:
+    """The same path, opened and looked at once more: None when it is gone, or right by now."""
+    fd = _open_root(path, trees)
+    if fd is None:
+        return None
+    try:
+        return _wrong(path, fd, os.fstat(fd), how, g, u)
+    finally:
+        os.close(fd)
+
+
+AGAIN = 0.5                                    # s until what was found is looked at once more
+
+
+def check(ctx, g: int | None = None, limit: int = 50, u: int | None = None) -> list[dict]:
+    """What the broker cannot reach that the plan gives it: one entry per path, at most `limit`. Said is only what is
+    still so half a second later (0.27, R14-215): a file that is being written has another name and mode 0600 until it
+    is whole, and one look at that moment stood in the doctor's record for an hour."""
     g = gid() if g is None else g
+    u = uid() if u is None else u
     if g is None:
         return []
     out = [{"path": str(sock), "needs": "connect", "why": why} for sock in SOCKETS
@@ -414,19 +526,15 @@ def check(ctx, g: int | None = None, limit: int = 50) -> list[dict]:
         for path, fd, st in _walk(root, trees=trees):
             if group_perm(fd, g):
                 out.append({"path": str(path), "needs": "none", "why": "excluded, but the broker has an entry"})
-    for root, how, below in entries:
-        for path, fd, st in _walk(root, excl | _inner(root, entries), trees, below=below):
-            want = _perm_for(how, stat.S_ISDIR(st.st_mode), st.st_mode)
-            try:
-                got = group_perm(fd, g)
-            except OSError as e:
-                got, why = None, e.strerror
-            else:
-                why = "no entry for the broker" if got is None else f"{got:o} where {want:o} is needed"
-            if got is None or got & want != want:
-                out.append({"path": str(path), "needs": how, "why": why})
-                if len(out) >= limit:
-                    return out
+    seen = [(path, how) for root, how, below in entries
+            for path, fd, st in _walk(root, excl | _inner(root, entries), trees, below=below) if _wrong(path, fd, st, how, g, u)]
+    if seen:
+        time.sleep(AGAIN)
+    for path, how in seen:
+        if len(out) >= limit:
+            break
+        if still := _again(path, how, trees, g, u):
+            out.append(still)
     return out
 
 
@@ -434,7 +542,7 @@ def check(ctx, g: int | None = None, limit: int = 50) -> list[dict]:
 # /run/paas-guard): every directory on the way must let its group through, and the socket must be its group's to write.
 # systemd makes the directory once per boot with the socket unit's DirectoryMode and leaves one that is there alone, so
 # an upgrade from 0.22 (DirectoryMode=0700, the broker was root) kept /run/paas-hostctl 0700 until the next boot: every
-# systemctl, systemd-run and log read of Bridge failed with "permission denied" (R11-47).
+# systemctl, systemd-run and log read of Bridge failed with "permission denied".
 SOCKETS = (Path("/run/paas-hostctl/ctl.sock"),)
 # the Docker guard's directory was kept 0700 from 0.22 in the same way (seen on the live server); the broker reaches that
 # socket through its unit's bind, so it is only given its unit's mode again, not checked
@@ -497,10 +605,11 @@ RECORD_FRESH = 3 * 3600
 def record(ctx, write_atomic, now: float, every: float = RECORD_EVERY) -> bool:
     """Root (metrics collect, at most hourly): what `check` finds, kept for the doctor. The broker's own user cannot
     walk root's trees to see what it lacks, and a doctor run should not walk them each time. Paths only, at most 20."""
+    import clock
     import safefs
     path = Path(ctx.state) / RECORD
     with contextlib.suppress(OSError, ValueError, AttributeError, TypeError):
-        if now - float(safefs.load_json(path, 1 << 16).get("t", 0)) < every:
+        if clock.within(safefs.load_json(path, 1 << 16).get("t", 0), every, now):
             return False
     g = gid()
     probs = check(ctx, g, limit=20) if g is not None else []
@@ -512,10 +621,11 @@ def findings(ctx, now: float) -> list[dict]:
     """The doctor's findings from root's last record: what the broker reaches though it is kept from it (high), what
     it needs and cannot reach (medium: a page of Bridge fails), no group for it. Nothing when the record is older than
     three hours or missing (the metrics timer writes it; no record is no evidence either way, so nothing is claimed)."""
+    import clock
     import safefs
     try:
         rec = safefs.load_json(Path(ctx.state) / RECORD, 1 << 16)
-        if now - float(rec.get("t", 0)) > RECORD_FRESH:
+        if not clock.within(rec.get("t", 0), RECORD_FRESH, now):
             return []
     except (OSError, ValueError, AttributeError, TypeError):
         return []
@@ -523,7 +633,7 @@ def findings(ctx, now: float) -> list[dict]:
     if not rec.get("group"):
         return [{"severity": "high", "title": "The console broker's own user is missing",
                  "observations": [f"no group {USER}: the broker's unit runs as {USER} (A-BROKER-UID) and cannot start"],
-                 "action": "sudo host/bootstrap.sh (it makes the user), then " + fix}]
+                 "action": "sudo ./install.sh --repair in the checkout (it makes the user), then " + fix}]
     probs = [p for p in rec.get("problems") or [] if isinstance(p, dict)]
     leaks = [p for p in probs if p.get("needs") == "none"]
     conns = [p for p in probs if p.get("needs") == "connect"]
@@ -538,9 +648,9 @@ def findings(ctx, now: float) -> list[dict]:
                     "action": fix + " (it opens the directory, 0711, as systemd makes it at boot)"})
     if leaks:
         out.append({"severity": "high", "title": "The console broker can reach files kept from it",
-                    "observations": [f"{len(leaks)} path(s) with an entry for {USER} where none belongs: "
+                    "observations": [f"{len(leaks)} path(s) {USER} can read or write and should not: "
                                      + ", ".join(str(p.get("path"))[:120] for p in leaks[:5])],
-                    "action": fix + " (it strips them)"})
+                    "action": fix + " (it takes that away)"})
     if lacks:
         out.append({"severity": "medium", "title": "Bridge cannot reach files it needs",
                     "observations": [f"{len(lacks)} path(s) without the entry the broker needs"
@@ -551,14 +661,19 @@ def findings(ctx, now: float) -> list[dict]:
     return out
 
 
-def ensure_root(path: Path, g: int | None = None, how: str = "rw") -> bool:
+def ensure_root(path: Path, g: int | None = None, how: str = "rw", make: bool = False) -> bool:
     """The run tree is a tmpfs, empty after every boot: its first creation by root gives it the broker's entries, so
     what is created below inherits them. Cheap when they are there (two getxattr calls). how="r": a directory root
-    is about to fill for the broker to read (the state repository, before root clones into it)."""
+    is about to fill for the broker to read (the state repository, before root clones into it). make: it is made when it is
+    not there. Whoever opens a lock below it would make it as well, and the lock itself had no entry then (R14-292)."""
     g = gid() if g is None else g
     if g is None or os.geteuid() != 0:
         return False
     fd = _open_at(None, Path(path))
+    if fd is None and make:
+        with contextlib.suppress(OSError):
+            os.mkdir(path, 0o700)
+        fd = _open_at(None, Path(path))
     if fd is None:
         return False
     try:
@@ -572,13 +687,34 @@ def ensure_root(path: Path, g: int | None = None, how: str = "rw") -> bool:
         os.close(fd)
 
 
+def share_build(build: Path, made, g: int | None = None) -> bool:
+    """Root, after making the directories `made` of the build tree: the plan's entries on them, which what is written
+    below them inherits. `pctl build setup` and the first queued build come after bootstrap has set the entries, on
+    every server that turns builds on later: until 0.26 Bridge then showed no build and no log of one."""
+    g = gid() if g is None else g
+    if g is None or os.geteuid() != 0:
+        return False
+    changed = False
+    for path, how, below in build_plan(Path(build)):
+        fd = _open_at(None, path) if path in made else None
+        if fd is None:
+            continue
+        try:
+            changed |= _set(fd, os.fstat(fd), g, how, inherit=below)
+        except OSError:
+            return changed                     # a filesystem without ACLs: `pctl broker-access check` says so
+        finally:
+            os.close(fd)
+    return changed
+
+
 def share(path, g: int | None = None, etc: Path | None = None) -> bool:
     """Root, after writing a file below /etc/paas: the broker's entries the plan gives `path`, and the plan's
     directory it lies in (with what it hands down) when that directory was made after bootstrap. A file root replaces
     is a new inode without the old one's entries, and a directory made later has none to hand down: up to 0.23.0's
     third gate round `pctl notify --set` (or `pctl ingress --apply`) left the broker unable to read platform.toml, so
     Bridge stopped starting, and `pctl access enable` and `pctl access web` wrote files it could not read: private
-    access over WireGuard and web sign-in never worked on a 0.23 install (R11-31). Nothing outside the plan; two
+    access over WireGuard and web sign-in never worked on a 0.23 install. Nothing outside the plan; two
     getxattr calls a level where the entries are there already; a level that is a link is left alone."""
     g = gid() if g is None else g
     if g is None or os.geteuid() != 0:

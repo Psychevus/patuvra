@@ -84,11 +84,15 @@ signing key.
 
 ## Making a release (maintainers)
 
+On the machine that has the release key, in a clean checkout of the public main, after the release gate passed and its
+evidence is committed:
+
 ```bash
-# on the release commit, after the release gate passed and release/evidence/X.Y.Z.json is committed:
-git tag -s vX.Y.Z -m "Patuvra X.Y.Z" && git verify-tag vX.Y.Z
-tools/release/attest.py --tag vX.Y.Z --out ../release-X.Y.Z
-ssh-keygen -Y sign -f ~/.ssh/patuvra_release -n patuvra-release ../release-X.Y.Z/SHA256SUMS
-tools/release/verify.sh ../release-X.Y.Z
-git push origin vX.Y.Z      # then a GitHub release with the CHANGELOG section and every file of ../release-X.Y.Z
+tools/release/publish.sh --check       # everything that must be true first; changes nothing, signs nothing
+tools/release/publish.sh --publish     # the same checks, then the signed tag, the release files, the GitHub release
 ```
+
+It refuses when the checkout is not the public main, when the gate did not prove this very tree, when something is open
+before publication, when GitHub does not enforce the rulesets ([governance.md](governance.md)) or when the tag names
+another commit. The key's passphrase is asked for by git and `ssh-keygen` and goes nowhere else. After a failure, run it
+again: what is done already is checked and not done twice.

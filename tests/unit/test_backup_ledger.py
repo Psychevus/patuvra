@@ -24,6 +24,7 @@ sys.path.insert(0, str(ROOT / "pctl"))
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
+import backupstate  # noqa: E402
 import intel  # noqa: E402
 
 
@@ -53,7 +54,7 @@ class Ledger(unittest.TestCase):
 
     def plant(self, data: dict):
         """What a broker taken over writes: the state tree's copy, and an event."""
-        f = self.ctx.state / pctl.BACKUP_STATUS
+        f = self.ctx.state / backupstate.BACKUP_STATUS
         f.parent.mkdir(parents=True, exist_ok=True)
         f.write_text(json.dumps(data))
 
@@ -73,12 +74,12 @@ class Ledger(unittest.TestCase):
 
     def test_a_planted_success_event_does_not_make_an_old_backup_new(self):
         pctl.backup_note(self.ctx, "run", ok=True, snapshot="abc")
-        led = json.loads(pctl.backup_ledger(self.ctx).read_text())
+        led = json.loads(backupstate.backup_ledger(self.ctx).read_text())
         led["run"]["ts"] = pctl.iso(time.time() - 50 * 3600)                 # the last real backup, 50 h ago
-        pctl.backup_ledger(self.ctx).write_text(json.dumps(led))
+        backupstate.backup_ledger(self.ctx).write_text(json.dumps(led))
         self.ctx.event("backup.succeeded", snapshot="planted")              # the broker's line in events.jsonl
         self.plant({"run": {"ts": pctl.iso(), "ok": True}})
-        age = pctl.backup_age_h(self.ctx, pctl.read_events(self.ctx))
+        age = pctl.backup_age_h(self.ctx)
         self.assertGreater(age, 49)
         self.assertIn("Last backup is 50 h old", self.findings({"configured": True, "keys_escrowed": True}, age))
 
@@ -88,16 +89,25 @@ class Ledger(unittest.TestCase):
         with mock.patch.object(pctl, "_snapshots", lambda ctx: snaps), mock.patch.object(pctl, "offsite_status", lambda c: None):
             pctl.record_backup_facts(self.ctx)
         self.quiet.start()
-        age = pctl.backup_age_h(self.ctx, [])
+        age = pctl.backup_age_h(self.ctx)
         self.assertAlmostEqual(age, 2.0, delta=0.1)
-        self.assertEqual(json.loads(pctl.backup_ledger(self.ctx).read_text())["snapshots"]["listed"], 1)
+        self.assertEqual(json.loads(backupstate.backup_ledger(self.ctx).read_text())["snapshots"]["listed"], 1)
+
+    def test_bridge_does_not_take_a_backup_of_the_old_server_for_one_of_this(self):
+        """After a takeover the event log still names the old primary's backups. Bridge took the newest of them, and did not say
+        that this server has no complete backup yet; the command line did."""
+        self.ctx.event("backup.succeeded", snapshot="of the old primary")
+        with mock.patch.object(pctl, "in_broker", return_value=True):
+            self.assertIsNone(pctl.backup_age_h(self.ctx))
+            self.plant({"run": {"ts": pctl.iso(time.time() - 7200), "ok": True}})          # root's copy for Bridge
+            self.assertAlmostEqual(pctl.backup_age_h(self.ctx), 2.0, delta=0.1)
 
     def test_the_ledger_is_roots_own_and_bridge_still_sees_the_same(self):
         pctl.backup_note(self.ctx, "verify", ok=True)
-        led = pctl.backup_ledger(self.ctx)
+        led = backupstate.backup_ledger(self.ctx)
         self.assertEqual(oct(led.stat().st_mode & 0o777), "0o600")
         self.assertEqual(oct(led.parent.stat().st_mode & 0o777), "0o700")
-        view = json.loads((self.ctx.state / pctl.BACKUP_STATUS).read_text())
+        view = json.loads((self.ctx.state / backupstate.BACKUP_STATUS).read_text())
         self.assertEqual(view, json.loads(led.read_text()))
         with mock.patch.dict(os.environ, {"PAAS_SANDBOXED": "1"}):         # the broker reads the copy it is given
             self.assertEqual(pctl.backup_record(self.ctx)["verify"]["ok"], True)
@@ -110,12 +120,12 @@ class Ledger(unittest.TestCase):
                     "run": {"ts": pctl.iso(), "ok": True}})
         self.assertEqual(pctl.backup_record(self.ctx), {})                  # read before the first write: empty
         pctl.backup_note(self.ctx, "verify", ok=True)
-        led = json.loads(pctl.backup_ledger(self.ctx).read_text())
+        led = json.loads(backupstate.backup_ledger(self.ctx).read_text())
         self.assertEqual(sorted(led), ["imported", "kit", "restore_test", "verify"])
         self.assertEqual(led["imported"]["kinds"], ["kit", "restore_test"])
         self.plant({"kit": {"ts": pctl.iso(), "digests": {"restic.pass": "planted"}}})
         pctl.backup_note(self.ctx, "verify", ok=True)
-        self.assertEqual(json.loads(pctl.backup_ledger(self.ctx).read_text())["kit"]["digests"], {"restic.pass": "x"})
+        self.assertEqual(json.loads(backupstate.backup_ledger(self.ctx).read_text())["kit"]["digests"], {"restic.pass": "x"})
 
     def test_the_backup_metric_comes_from_roots_ledger(self):
         import datetime as dt
@@ -123,13 +133,12 @@ class Ledger(unittest.TestCase):
         import openmetrics
         then = time.time() - 50 * 3600
         pctl.backup_note(self.ctx, "run", ok=True, snapshot="abc")
-        led = json.loads(pctl.backup_ledger(self.ctx).read_text())
+        led = json.loads(backupstate.backup_ledger(self.ctx).read_text())
         led["run"]["ts"] = pctl.iso(then)
-        pctl.backup_ledger(self.ctx).write_text(json.dumps(led))
+        backupstate.backup_ledger(self.ctx).write_text(json.dumps(led))
         self.plant({"run": {"ts": pctl.iso(), "ok": True}})
-        p = types.SimpleNamespace(VERSION="9.9.9", dt=dt, read_json=pctl.read_json, BACKUP_STATUS=pctl.BACKUP_STATUS,
-                                  backup_record=getattr(pctl, "backup_record", None), status=lambda ctx: {},
-                                  signals_store=lambda ctx, m: {}, routes_table=lambda ctx: {})
+        p = types.SimpleNamespace(**{**vars(pctl), "VERSION": "9.9.9", "dt": dt, "status": lambda ctx: {},
+                                     "signals_store": lambda ctx, m: {}, "routes_table": lambda ctx: {}})
         line = next(x for x in openmetrics.build(p, self.ctx).splitlines()
                     if x.startswith("paas_backup_last_success_timestamp_seconds "))
         self.assertAlmostEqual(float(line.split()[1]), then, delta=2)

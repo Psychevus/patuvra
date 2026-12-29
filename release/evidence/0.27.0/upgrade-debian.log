@@ -1,0 +1,44 @@
+host: 9387 MB memory available, 68604 MB disk free; VM debian12, 4096 MB, 2 vCPU, ssh 127.0.0.1:47222
+Running as unit: paas-install-test-vm.service; invocation ID: f76fe5833c3344b48d6dd8c4cd195dbf
+synced uncommitted -> poc:/opt/platform
+ok     1  repository with the previous release (0.25.0) and this one (0.27.0), signed (38s)
+ok     2  the previous release, installed and set up (59s)
+ok     3  apps in use: a web app and one with a database of 20,000 rows (43s)
+ok     4  how fast the previous release is on this server (measured) (70s)
+ok     5  a failed upgrade goes back to the previous release: files, /etc/paas, apps, data (21s)
+ok     6  upgrade to this tree while visitors keep arriving: no failed request (15s)
+ok     7  nothing lost: data, apps, releases, services (1s)
+ok     8  timers run again; no platform unit failed during the upgrade (0s)
+ok     9  doctor after the upgrade: nothing high or critical, nothing new (1s)
+ok    10  a deploy after the upgrade records the database (8s)
+ok    11  deploys and timers no slower than with the previous release (52s)
+ok    12  a person's rollback holds until they end it (32s)
+ok    13  an image staging rejected never reaches production (56s)
+ok    14  a crash loop waits for a person when the data cannot be compared (110s)
+ok    15  a release that declares its data's version goes back only where it can (111s)
+ok    16  the way back tried on a copy says beforehand that it does not work (127s)
+ok    17  a manifest that cannot be read keeps its previews (16s)
+ok    18  a backup that lost a part says so (102s)
+ok    19  SQLite files an app is writing are whole in the backup; old snapshots go (116s)
+ok    20  after a point-in-time replace the next backup is whole (32s)
+ok    21  a data service on an older engine moves to this release's (75s)
+ok    22  pctl killed at eight points of a release switch: no lost request (71s)
+ok    23  pctl killed while a canary starts, is promoted, retreats (83s)
+ok    24  pctl killed while a preview is taken away: nothing of it stays (39s)
+ok    25  pctl killed while a lost database is put back: the same command ends it (88s)
+ok    26  pctl killed while a database service is made, proved, recovered: no half of it stays (142s)
+ok    27  pctl killed while a new environment is copied: it starts on a whole copy (133s)
+ok    28  a migration that loses its pctl, or Docker, goes on and runs once (102s)
+ok    29  a full disk: the old release serves on, the new one comes with room (17s)
+ok    30  a Docker that does not answer: every command says so, the next run goes on (192s)
+ok    31  an upgrade that was killed half way goes back by itself (18s)
+ok    32  an upgrade that was killed with the release in place ends by itself (12s)
+ok    33  back to the release before: one command, no network, Bridge in use (13s)
+
+upgrade test: 33 of 33 steps passed (0.25.0 -> 0.27.0); logs in /var/lib/paas-test/upgrade
+ok    the power went away in the middle of a deploy, time 1: everything that had ended is there (56s)
+ok    the power went away in the middle of a deploy, time 2: everything that had ended is there (59s)
+ok    the power went away in the middle of a deploy, time 3: everything that had ended is there (73s)
+timings: vm_boot=20s test=2185s; guest logs in /var/lib/paas-install-test/logs
+logs kept in /var/log/paas-release-gate/0.27.0-51634832b499/vm-logs
+removed paas-install-test-vm and /var/lib/paas-install-test

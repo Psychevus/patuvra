@@ -1,8 +1,7 @@
 """The host's minutely samples: where they are kept, root's collection, and what is read from them (A-MODULES,
 the first responsibility taken out of pctl.py in 0.25; §13 of the review after 0.24.0).
 
-Root's `pctl metrics collect` (paas-metrics.timer) writes them into root's own directory beside the state tree
-(R11-23); the doctor, the capacity forecast, the situation and Bridge's charts read them read-only. The functions
+Root's `pctl metrics collect` (paas-metrics.timer) writes them into root's own directory beside the state tree; the doctor, the capacity forecast, the situation and Bridge's charts read them read-only. The functions
 that need the rest of the platform (its errors, its log, the status of the host) take it as `p`, the pctl module,
 as every other module here does; nothing here imports pctl.
 """
@@ -18,6 +17,7 @@ import time
 import urllib.parse
 from pathlib import Path
 
+import issues  # noqa: E402
 import safefs
 
 DB = "metrics.db"
@@ -31,7 +31,7 @@ IMPORT_SECONDS = 120           # what sqlite may spend taking its samples (a pla
 
 def db_path(ctx) -> Path:
     """Where the minutely samples are: root's own directory beside the state tree (/var/lib/paas-metrics), which
-    root alone writes and the broker reads through its entry (R11-23). Up to 0.23 they were in the state tree."""
+    root alone writes and the broker reads through its entry. Up to 0.23 they were in the state tree."""
     d = getattr(ctx, "metrics_dir", None) or Path(str(ctx.state).rstrip("/") + "-metrics")
     return Path(d) / DB
 
@@ -45,9 +45,9 @@ def root_db(p, ctx) -> Path:
     """The samples' database, for root's minutely collection. sqlite opens a database by name and follows a link
     there, then makes its journal beside what the link names: up to 0.23 the database was in the state tree, which
     the broker writes, so a link it left at state/metrics.db made root create (or write into an empty) file anywhere,
-    every minute (R11-23). Its directory is now root's own, made 0700 with the broker's read entry; a link or anything
+    every minute. Its directory is now root's own, made 0700 with the broker's read entry; a link or anything
     but a directory there is refused. The file is made by root (O_EXCL, no link followed) with the group's read, as
-    sqlite would make it 0644 (R11-22); an empty file is an empty database to sqlite. The samples of the old
+    sqlite would make it 0644; an empty file is an empty database to sqlite. The samples of the old
     database are taken once (import_legacy)."""
     path = db_path(ctx)
     d = path.parent
@@ -143,8 +143,27 @@ def import_legacy(p, ctx, path: Path) -> int | None:
 
 
 def collect(p, ctx) -> int:
+    """One sample of everything. A database that is damaged (torn by a power cut or a full disk) ended every later run
+    in a traceback, and with it the capacity forecast and Bridge's charts: it is put aside and a new one begun."""
+    try:
+        n = _store(p, ctx)
+    except sqlite3.DatabaseError as e:
+        if getattr(e, "sqlite_errorcode", 0) & 0xFF not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
+            raise                               # locked, a full disk, no permission: the samples are still good
+        import setaside
+        path = db_path(ctx)
+        setaside.away(p, ctx, path, str(e))
+        for side in ("-journal", "-wal", "-shm"):               # never replayed into the new database
+            with contextlib.suppress(FileNotFoundError):
+                os.unlink(f"{path}{side}")
+        n = _store(p, ctx)
+    _records_for_bridge(p, ctx)
+    return n
+
+
+def _store(p, ctx) -> int:
     db = sqlite3.connect(root_db(p, ctx))
-    try:                                        # closed on every path, a failed status() included (§14)
+    try:                                        # closed on every path, a failed status() included
         db.execute("CREATE TABLE IF NOT EXISTS samples (ts INTEGER, scope TEXT, key TEXT, value REAL)")
         db.execute("CREATE INDEX IF NOT EXISTS s_idx ON samples(scope, key, ts)")
         ts = int(p.now())
@@ -170,21 +189,32 @@ def collect(p, ctx) -> int:
         db.commit()
     finally:
         db.close()
-    with contextlib.suppress(Exception):        # Valkey's memory and keys for Bridge, which cannot read them (services.py)
+    return len(rows)
+
+
+def _records_for_bridge(p, ctx) -> None:
+    import aside
+    with aside.part(p, ctx, "Valkey's numbers"):       # its memory and keys for Bridge, which cannot read them (services.py)
         import services as _svc
         _svc.record_valkey_info(p, ctx)
-    with contextlib.suppress(Exception):        # and sshd's settings, which need the host keys Bridge cannot see (R11-7)
+    with aside.part(p, ctx, "the archives' reach"):    # to which moments a database can be restored: the same
+        import pitr
+        import services as _svc
+        pitr.record(_svc, p, ctx)
+    with aside.part(p, ctx, "what the journal did not take"):
+        import loglost
+        loglost.record(p, ctx)
+    with aside.part(p, ctx, "sshd's settings"):        # they need the host keys Bridge cannot see
         import cryptoposture as _cp
         _cp.record_sshd(ctx.state, p.write_atomic, p.now())
-    with contextlib.suppress(Exception):        # the counts Bridge's own user may not read for the posture (A-BROKER-UID)
+    with aside.part(p, ctx, "the host's posture"):     # the counts Bridge's own user may not read
         import cryptoposture as _cp
         import wgaccess as _wg
         _cp.record_host(ctx.state, p.write_atomic, p.now(), _wg.IFACE)
-    with contextlib.suppress(Exception):        # and what the broker's own user lacks of its entries, for the doctor
+    with aside.part(p, ctx, "Bridge's access"):        # what the broker's own user lacks of its entries, for the doctor
         import brokeraccess as _ba
         if not p.in_broker():
             _ba.record(ctx, p.write_atomic, p.now())
-    return len(rows)
 
 
 def robust_forecast(points: list[tuple[float, float]], limit: float, min_hours: float = 48,
@@ -233,6 +263,28 @@ def robust_forecast(points: list[tuple[float, float]], limit: float, min_hours: 
     return res
 
 
+# Where growth begins to hurt: hardly any memory left for a new release, a disk on which the next backup or image may not fit
+LIMIT = {"mem_used": 0.9, "disk_used": 0.85}
+
+
+def growth(db, key: str, total: float, now: float) -> dict:
+    """The last week of `key` on this host: when it reaches its limit, and when nothing is left. `pctl capacity`, the doctor and
+    Situation all read this one: up to 0.26 Situation drew a line of its own through the same samples, across a cleanup too,
+    and said fourteen days beside the doctor's one."""
+    pts = db.execute("SELECT ts, value FROM samples WHERE scope='host' AND key=? AND ts>=? ORDER BY ts", (key, int(now) - 7 * 86400)).fetchall()
+    f = robust_forecast(pts, total * LIMIT[key], reset_drop=0.1 if key == "disk_used" else None)        # memory falls often: no resets
+    full = max(0.0, (total - pts[-1][1]) / f["slope_per_day"]) if f["status"] == "growing" else None
+    return {**f, "limit_pct": round(100 * LIMIT[key]), "days_to_full": full}
+
+
+def pressing(f: dict) -> str | None:
+    """How serious a forecast is, None when it is too far off or too unsure to bother anybody with."""
+    d, conf = f.get("days_to_limit"), f.get("confidence")
+    if d is None or d >= 14 or conf not in ("medium", "high"):
+        return None
+    return "high" if d < 3 and conf == "high" else "medium"
+
+
 def linear_forecast(points: list[tuple[float, float]], limit: float) -> float | None:
     """Days until `limit` given (ts, value) samples; None if flat/decreasing or too few points."""
     if len(points) < 10:
@@ -276,7 +328,6 @@ def throttle_findings(mdb: sqlite3.Connection, apps: list[dict], t_now: float) -
     """An app that keeps hitting its CPU limit stalls all its requests for the rest of each 100 ms period
     (measured with host/bench-mixed.py: 0.5 CPU, 80 req/s, 20 % of them with 10 ms of work -> stalled
     6-9 % of the time, p99 57-66 ms instead of 2.5 ms). Needs 15 minutes of samples."""
-    import intel
     out = []
     for a in apps:
         key = f"{a['app']}/{a['env']}"
@@ -292,14 +343,14 @@ def throttle_findings(mdb: sqlite3.Connection, apps: list[dict], t_now: float) -
                + (f"; limit {lim} CPU" if lim else ""),
                "while throttled, every request of the app waits for the next period: tail latency grows "
                "even for cheap requests (measured here: p99 2.5 ms -> 57 ms at 6 % stalled)"]
-        acts = [intel.act(f"raise `cpus` for {a['app']} in its compose file in the desired state, then deploy",
+        acts = [issues.act(f"raise `cpus` for {a['app']} in its compose file in the desired state, then deploy",
                           "changes-state", "or reduce the CPU work per request")]
         if hc:
             obs.append(f"its healthcheck starts {hc['interpreter']} every {hc['every_s']} s inside the same limit; "
                        "with no traffic that alone measured 1.5 % stalled at 0.5 CPU and 4.7 % at 0.25 CPU")
-            acts.insert(0, intel.act(f"give {a['app']} a healthcheck that starts no interpreter, or a longer interval",
+            acts.insert(0, issues.act(f"give {a['app']} a healthcheck that starts no interpreter, or a longer interval",
                                      "changes-state", "if the app is mostly idle, this is the likely cause"))
-        out.append(intel.finding(
+        out.append(issues.finding(
             "medium" if w["stalled_pct"] >= 10 else "low",
             f"{key} keeps hitting its CPU limit: stalled {w['stalled_pct']:.0f} % of the last {w['span_s'] / 60:.0f} min",
             obs, [], acts, subject=key))

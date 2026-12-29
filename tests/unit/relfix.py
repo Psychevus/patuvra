@@ -13,3 +13,8 @@ def trust(case, pctl) -> None:
             patch = mock.patch.object(pctl, name, fake)
             patch.start()
             case.addCleanup(patch.stop)
+
+
+def ways(way: dict) -> tuple[dict, dict]:
+    """The two parts of the proxy's way to an app (routing.to_app): the first try, and the one that waits for the app."""
+    return way["routes"][0]["handle"][0], way["errors"]["routes"][0]["handle"][0]

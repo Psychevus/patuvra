@@ -23,6 +23,7 @@
   },
   "services": [
    {
+    "archives": false,
     "backup": {
      "bytes": 150336,
      "databases": [

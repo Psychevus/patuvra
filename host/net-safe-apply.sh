@@ -14,6 +14,8 @@
 # 6. Disarms the rollback only when every check passed; on a failed check it rolls back immediately.
 # The interface name is read from the file, never assumed. Works for IPv4-only files too.
 set -euo pipefail
+export LC_ALL=C.UTF-8 PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"; unset LANGUAGE CDPATH; umask 022      # the same for whoever calls (host/os.sh)
+for v in ${!DOCKER_@} ${!COMPOSE_@}; do [[ $v == DOCKER_CONFIG ]] || unset "$v"; done; export DOCKER_CONTEXT=default
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
 NEW=${1:?usage: net-safe-apply.sh NEW.yaml [--target FILE] [--rollback-after SECONDS]}; shift
 TARGET=""; AFTER=300; CHECK=0
@@ -23,7 +25,7 @@ while [[ $# -gt 0 ]]; do case $1 in --target) TARGET=$2; shift 2 ;; --rollback-a
 REPO=$(cd "$(dirname "$0")/.." && pwd)
 # the copy the rollback timer puts back, and the log, live where only root writes: up to 0.21.0 they were in
 # /var/lib/paas/net-changes, so the console broker could replace before.yaml in the 300 s before root installed it
-# into /etc/netplan, or plant links at the predictable names root then wrote through (R9-4)
+# into /etc/netplan, or plant links at the predictable names root then wrote through
 NET_KEEP=${PAAS_NET_KEEP:-/var/lib/paas-net-changes}
 [[ -L $NET_KEEP ]] && { echo "$NET_KEEP is a symbolic link: refusing it" >&2; exit 1; }
 install -d -m 700 "$NET_KEEP" && chmod 700 "$NET_KEEP"
@@ -65,7 +67,7 @@ log "applied"; sleep 4
 
 # --- 5. verify
 fails=0; chk() { local what=$1; shift; if "$@" >/dev/null 2>&1; then log "  ok   $what"; else log "  FAIL $what"; fails=$((fails+1)); fi; }
-for _ in 1 2 3 4 5; do ip -6 neigh show "$gw6" 2>/dev/null | grep -q REACHABLE && break; [[ -z $gw6 ]] && break; ping -6 -c1 -W1 "$gw6" >/dev/null 2>&1 || sleep 1; done
+for _ in 1 2 3 4 5; do [[ $(ip -6 neigh show "$gw6" 2>/dev/null) == *REACHABLE* ]] && break; [[ -z $gw6 ]] && break; ping -6 -c1 -W1 "$gw6" >/dev/null 2>&1 || sleep 1; done
 if [[ -n $want4 ]]; then
   chk "IPv4 address $want4 present" sh -c "ip -4 addr | grep -q 'inet $want4/'"
   chk "IPv4 default route" sh -c "ip -4 route show default | grep -q ."

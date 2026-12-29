@@ -1,0 +1,25 @@
+# A backup repository's server stopped with SIGSTOP: it takes the connection and does not answer (R14-80)
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, systemd, rest-server as the target), 2026-12-22
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+
+== before, tree of commit 72862fc: `pctl backup run --verify --if-configured`, as paas-backup.service runs it
+exit 1 after 900 s, with a traceback:
+  subprocess.TimeoutExpired: Command '['restic', '--retry-lock', '5m', 'cat', 'config']' timed out after 900 seconds
+pctl --json backup status, `.last_run` afterwards (the run of five hours earlier, still good):
+  {"ts":"2026-12-22T17:22:43Z","ok":true,"status":"ok","failed":[], ...}
+
+== how long restic itself asks again, `restic cat config` alone
+a server that does not answer (SIGSTOP)   exit 1 after 904 s
+a port nobody listens on                  exit 1 after 895 s
+a name that does not resolve              exit 1 after 854 s
+
+== after, commit 4daf37d, with the limit of 20 minutes set to 40 s and the wait of an hour to 36 s for this run
+systemctl start paas-backup.service: failed; `.last_run`:
+  {"ts":"2026-12-22T22:52:09Z","ok":false,"status":"failed","failed":[{"part":"repository","error":"the backup target took the
+   connection and did not answer for 1 minutes"}],"last_ok":{"ts":"2026-12-22T17:22:43Z", ...},"seconds":40.1,"away":1}
+pctl doctor: [high] The last backup failed; "the target was away; it is tried again by itself"
+the server goes on (SIGCONT), then two passes of the watchdog:
+  ["backup: started again, the target was away 0 h ago"]
+  []
+and `.last_run` of the run it started:
+  {"ts":"2026-12-22T22:53:31Z","ok":true,"status":"ok", ... ,"files":256,"bytes":1019466,"seconds":4.3}

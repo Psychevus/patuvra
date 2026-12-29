@@ -1,0 +1,17 @@
+# Accounts from the first invitation on, and uploads from GitHub Actions, on an installed server (tests/realistic/accounts_e2e.py, ci_upload_e2e.py), 2026-12-22 and 23
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd). This is not the VM release gate (docs/release-gate.md).
+
+== accounts, commit 28aee07
+{"check": "invited", "ok": false, "status": 503, "answer": {"error": "console back end unavailable - retry in a moment"}}
+{"check": "joined", "ok": false, "answer": [503, {"error": "console back end unavailable - retry in a moment"}]}
+{"check": "again", "ok": false, "answer": [503, {"error": "web sign-in is not set up yet: run `pctl access web setup` over SSH"}]}
+{"check": "second_person", "ok": false, "invited": {"error": "missing or expired console token - run: pctl console"}, "answer": [503, {"error": "console back end unavailable - retry in a moment"}]}
+{"check": "passkey", "ok": false, "answer": [503, {"error": "web sign-in is not set up yet: run `pctl access web setup` over SSH"}]}
+{"check": "completed", "ok": false, "error": "RuntimeError: pctl users role kim@example.com read: {\"ts\": \"2026-12-23T03:00:56Z\", \"level\": \"error\", \"msg\": \"no account 'kim@example.com'\"}", "trace": "Traceback (most recent call last):\n  File \"/opt/platform/tests/realistic/accounts_e2e.py\", line 154, in main\n    people(args.host)\n  File \"/opt/platform/tests/realistic/accounts_e2e.py\", line 121, in people\n    pctl(\"users\", \"role\", \"kim@example.com\", \"read\")\n  File \"/opt/platform/tests/realistic/accounts_e2e.py\", line 57, in pctl\n    raise RuntimeError(f\"pctl {' '.join(args)}: {(r.stderr or r.stdout).strip()[-300:]}\")\nRuntimeError: pctl users role kim@example.com read: {\"ts\": \"2026-12-23T03:00:56Z\", \"level\": \"error\", \"msg\": \"no account 'kim@example.com'\"}\n"}
+accounts on an installed server: 0 of 6 passed; failed: invited, joined, again, second_person, passkey, completed
+
+== uploads, commit ed921f0
+{"check": "feed", "ok": false, "how": "under systemd with the unit's restrictions", "build_env": "", "status": "{\"error\": \"internal error\"}"}
+{"check": "upload", "ok": false, "said": ["::error::POST /begin: internal error"]}
+{"check": "ran_to_the_end", "ok": false, "error": "ModuleNotFoundError: No module named 'cryptography'", "intake": "\", \"status\": 500, \"ms\": 0, \"bytes\": 0}\n{\"msg\": \"intake error\", \"error\": \"ModuleNotFoundError: No module named 'cryptography'\"}\n{\"msg\": \"intake\", \"method\": \"POST\", \"path\": \"/_paas/v1/begin\", \"status\": 500, \"ms\": 0, \"bytes\": 0}\n{\"msg\": \"intake error\", \"error\": \"ModuleNotFoundError: No module named 'cryptography'\"}\n{\"msg\": \"intake\", \"method\": \"POST\", \"path\": \"/_paas/v1/begin\", \"status\": 500, \"ms\": 0, \"bytes\": 0}\n{\"msg\": \"intake error\", \"error\": \"ModuleNotFoundError: No module named 'cryptography'\"}\n{\"msg\": \"intake\", \"method\": \"POST\", \"path\": \"/_paas/v1/begin\", \"status\": 500, \"ms\": 0, \"bytes\": 0}\n"}
+{"passed": 0, "of": 3, "failed": ["feed", "upload", "ran_to_the_end"]}

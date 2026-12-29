@@ -1,10 +1,17 @@
 """Network intelligence (pctl/netintel.py): dual-stack parsing and findings, no network access."""
+import json
 import sys
+import tempfile
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pctl"))
+import hostfacts  # noqa: E402
 import netintel as n  # noqa: E402
+import situation  # noqa: E402
+import ufwrules  # noqa: E402
 
 UFW = """Status: active
 
@@ -24,6 +31,8 @@ LISTEN 0 128 [::1]:5432 [::]:* users:(("postgres",pid=7,fd=5))
 LISTEN 0 128 [fe80::1%eth0]:9000 [::]:* users:(("x",pid=7,fd=5))
 """
 
+PROBE = n.probe
+
 
 def snap(fams_up=("4", "6"), ipv6_filtered=True, exposure=None, docker_v6=(), gw_state="REACHABLE", default6=True):
     def fam(f):
@@ -31,7 +40,7 @@ def snap(fams_up=("4", "6"), ipv6_filtered=True, exposure=None, docker_v6=(), gw
         return {"addresses": [{"addr": "2001:db8::1" if f == "6" else "198.51.100.7", "prefixlen": 128 if f == "6" else 32, "dev": "ens3"}] if up or (f == "6" and not default6) else [],
                 "uplink": "ens3", "default_route": {"via": "gw", "dev": "ens3", "onlink": True} if up and (f == "4" or default6) else None,
                 "gateway": {"addr": "gw", "state": gw_state, "host_route": True} if up else None, "up": up and (f == "4" or default6)}
-    ufw = n.parse_ufw_status(UFW)
+    ufw = ufwrules.read(UFW)
     return {"families": {"4": fam("4"), "6": fam("6")}, "stack": "x",
             "firewall": {"ufw_active": True, "ipv6_filtered": ipv6_filtered, "rules": ufw["rules"], "parity_gaps": n.firewall_parity(ufw)},
             "exposure": exposure or [], "docker": {"ipv6_networks": list(docker_v6)}, "resolvers": []}
@@ -39,7 +48,7 @@ def snap(fams_up=("4", "6"), ipv6_filtered=True, exposure=None, docker_v6=(), gw
 
 class Parsing(unittest.TestCase):
     def test_ufw_rules_are_split_by_family(self):
-        u = n.parse_ufw_status(UFW)
+        u = ufwrules.read(UFW)
         self.assertTrue(u["active"])
         fam = [(r["family"], r["to"], r["from"]) for r in u["rules"]]
         self.assertIn(("4", "22/tcp", "Anywhere"), fam)
@@ -48,7 +57,7 @@ class Parsing(unittest.TestCase):
         self.assertEqual(u["rules"][1]["comment"], "SSH")
 
     def test_parity_gap_only_for_family_neutral_rules(self):
-        gaps = n.firewall_parity(n.parse_ufw_status(UFW))
+        gaps = n.firewall_parity(ufwrules.read(UFW))
         self.assertEqual([(g["rule"], g["only"]) for g in gaps], [("ALLOW IN 8443/tcp", "4")])   # 172.30/16 deny is v4 by nature
 
     def test_listeners_families_and_loopback(self):
@@ -63,7 +72,7 @@ class Parsing(unittest.TestCase):
         self.assertFalse(any(r["port"] == 9000 for r in rows))                 # link-local
 
     def test_exposure_is_bound_x_firewall_x_family(self):
-        u = n.parse_ufw_status(UFW)
+        u = ufwrules.read(UFW)
         rows = n.parse_listeners(SS_TCP, "tcp")
         exp = {r["port"]: r["reachable"] for r in n.exposure(rows, u, True, {"4", "6"}) if r["addr"] == "*"}
         self.assertEqual(exp[8443], ["4"])                                     # allowed for IPv4 only
@@ -144,6 +153,83 @@ class Findings(unittest.TestCase):
         sev = {f["kind"]: f["severity"] for f in n.findings(snap(), pr, {22})}
         self.assertEqual(sev["egress_broken"], "high")                         # IPv4 still works: degraded, not down
 
+    def test_the_only_address_is_never_advised_away(self):
+        def advice(error, **other):
+            pr = {"families": {"4": {"https": {"ok": False, "error": error}}, **other}}
+            return next(f["next"] for f in n.findings(snap(), pr, {22}) if f["kind"] == "egress_broken")
+        self.assertNotIn("remove the address", advice("timeout"))
+        self.assertIn("remove the address", advice("timeout", **{"6": {"https": {"ok": True}, "full_size_packets": {"ok": True}}}))
+        self.assertIn("nameservers", advice("gaierror: [Errno -2] Name or service not known"))
+
+
+
+class OneAfterTheOther(unittest.TestCase):
+    """hostfacts.network_intel: what the timer and `pctl net` make of the looks, and what they tell."""
+    OK = {"https": {"ok": True}, "dns": [{"server": "a", "ok": True}], "full_size_packets": {"ok": True}, "source_is_global": True}
+    BAD = {**OK, "https": {"ok": False, "error": "timeout"}}
+
+    def setUp(self):
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.t, self.events, self.probes, self.snap = 1_800_000_000.0, [], [], snap(fams_up=("4",))
+        self.answers = {"4": self.OK}
+        self.ctx = SimpleNamespace(state=Path(d.name), p={"allowed_public_ports": [22]},
+                                   event=lambda name, **k: self.events.append((name, k.get("title"))))
+        self.p = SimpleNamespace(now=lambda: self.t, iso=lambda: str(self.t), managed_public=lambda ctx: set(),
+                                 write_atomic=lambda f, text: Path(f).write_text(text),
+                                 read_json=lambda f, default: json.loads(Path(f).read_text()) if Path(f).exists() else default)
+        for name, value in (("snapshot", lambda: self.snap),
+                            ("probe", lambda s: self.probes.append(self.t) or {"families": dict(self.answers)})):
+            patch = mock.patch.object(n, name, value)
+            patch.start()
+            self.addCleanup(patch.stop)
+
+    def look(self, after=600, **kw):
+        self.t += after
+        return hostfacts.network_intel(self.p, self.ctx, **kw)
+
+    def test_a_look_without_a_probe_does_not_end_an_outage(self):
+        self.answers = {"4": self.BAD}
+        self.look()
+        r = self.look(5, force=True, probe=False)                 # `pctl net`
+        self.assertIn("egress_broken", [x["kind"] for x in r["findings"]])
+        self.assertEqual(self.events, [("network.degraded", "Outbound HTTPS over IPv4 fails")])
+
+    def test_an_outage_is_looked_at_again_soon_and_a_healthy_network_once_an_hour(self):
+        for _ in range(12):
+            self.look()
+        self.assertEqual(len(self.probes), 2)
+        self.answers = {"4": self.BAD}
+        self.look(3600)
+        self.answers = {"4": self.OK}
+        self.look()
+        self.assertEqual([e for e, _ in self.events], ["network.degraded", "network.recovered"])
+
+    def test_the_end_of_one_trouble_is_told_while_another_stays(self):
+        self.answers = {"4": self.BAD}
+        self.snap = {**self.snap, "exposure": [{"proto": "tcp", "addr": "*", "port": 5432, "process": "postgres", "reachable": ["4"]}]}
+        self.look()
+        self.answers = {"4": self.OK}
+        self.look()
+        self.assertEqual([e for e in self.events if e[0] == "network.recovered"], [("network.recovered", "Outbound HTTPS over IPv4 fails")])
+        evs = [{"ts": f"2026-12-23T0{i}:00:00Z", "event": e, "title": t} for i, (e, t) in enumerate(self.events)]
+        self.assertNotIn("net:v4", situation.onsets(evs))
+        self.assertIn("net:v6", situation.onsets([{"ts": "2026-12-23T00:00:00Z", "event": "network.degraded", "title": "Outbound HTTPS over IPv6 fails"}, *evs]))
+
+    def test_a_new_address_is_probed_by_the_timer_even_after_a_look_by_hand(self):
+        self.look()
+        self.snap = json.loads(json.dumps(self.snap).replace("198.51.100.7", "198.51.100.8"))
+        self.look(5, force=True, probe=False)
+        self.look()
+        self.assertEqual(len(self.probes), 2)
+        self.assertIn("network.changed", [e for e, _ in self.events])
+
+    def test_one_lost_packet_is_no_outage(self):
+        with mock.patch.object(n, "_https", side_effect=[{"ok": False, "error": "timeout"}, {"ok": True}]), \
+             mock.patch.object(n, "_run", return_value=SimpleNamespace(stdout="", stderr="", returncode=1)), \
+             mock.patch.object(n, "_ipj", return_value=[]), mock.patch.object(n.time, "sleep"), \
+             mock.patch.object(n, "dependency_families", return_value=[]):
+            self.assertTrue(PROBE({**self.snap})["families"]["4"]["https"]["ok"])
 
 
 class AddressScopes(unittest.TestCase):

@@ -1,4 +1,4 @@
-"""Where root may run git (Review #8, R8-11).
+"""Where root may run git.
 
 git reads the config of the repository it works in, and that config names programs git runs: `core.fsmonitor`
 (checkout, add, status), `core.alternateRefsCommand` (fetch and push, with an alternate object store),
@@ -22,19 +22,76 @@ Inside the broker's sandbox (PAAS_SANDBOXED=1) nothing is refused: there git can
 """
 from __future__ import annotations
 
+import contextlib
 import os
+import re
+import shutil
+import subprocess
 from pathlib import Path
 
 VERBS_WITH_TARGET = ("clone", "init")
 VERBS_WITH_SOURCE = ("clone", "fetch", "push", "ls-remote", "pull")
+DURABLE = ("-c", "core.fsync=all")
+"""git writes the objects of a small push or fetch without waiting for the disk (its default), so for half a minute after it
+a power cut leaves files of length zero under names that a branch already points to: the repository is damaged for good, and
+on a standalone server it is the only copy of what should run. Measured on ext4: seven seconds after three pushes, 12 of the
+objects were empty (docs/threat-model.md, NEW-7)."""
+
+PATIENT = ("-c", "http.lowSpeedLimit=1", "-c", "http.lowSpeedTime=60")
+SSH_PATIENT = "-o ConnectTimeout=20 -o ServerAliveInterval=15 -o ServerAliveCountMax=3"
+"""A server that answers and then falls silent: git waits for it without an end, and so does the helper it leaves behind when
+it is stopped. With these both end by themselves (R14-70); for one that never answered at all curl's own limit holds, 300
+seconds, which nothing here waits for."""
+
+DAMAGE = re.compile(r"is empty|corrupt|bad object|bad tree object|unable to (?:read|mmap|unpack)|loose object|missing (?:blob|tree|commit)"
+                    r"|not a git repository|bad signature|index file|cannot lock ref|local refs could not be updated|reference broken|unknown index entry format", re.I)
+"""What git says when a repository on this server is not whole."""
+
+REFUSED = "refused-commit.json"                # root's own record below its git home; a copy in the state tree for Bridge
+
+
+def lock_files(top: Path) -> list[Path]:
+    """Git's lock files in the git directory `top` (no ref and no object can have such a name). Git takes each for a git that is
+    at work: one that was killed, or that lost its power, has everything after it refused until somebody deletes the file."""
+    return [*top.glob("*.lock"), *(top / "objects").glob("*.lock"),
+            *(f for d in ("refs", "logs", "objects/info", "objects/pack") for f in (top / d).rglob("*.lock"))]
 
 
 class GitTrustError(Exception):
     pass
 
 
+@contextlib.contextmanager
+def answered(url: str, error: type[Exception]):
+    """What git was asked of the repository at `url` ended in its time, or `error` says whose answer did not come. Up to 0.25
+    this was a traceback, five minutes into a pass that did nothing else."""
+    try:
+        yield
+    except subprocess.TimeoutExpired as e:
+        m = re.match(r"(?:[a-z+]+://)?(?:[^/@]*@)?([^/:]+)", url)              # never the address as it is: it may hold a password
+        host = m[1] if m else "the disk"
+        verb = next((w for w in e.cmd if w in (*VERBS_WITH_SOURCE, "init")), "git")
+        raise error(f"git {verb}: {host} did not answer within {e.timeout:.0f} seconds") from e
+
+
 def sandboxed() -> bool:
     return os.environ.get("PAAS_SANDBOXED") == "1"
+
+
+def ssh_command(ctx) -> str | None:
+    """How git reaches the state repository over SSH: with the server's own deploy key and pinned host keys. The units say so in
+    their environment; a command typed by a person has none, because sudo clears it, and up to 0.25 `sudo pctl reconcile` could
+    not read a private state repository that the timer read a minute later. The same key now, when there is one."""
+    said = os.environ.get("GIT_SSH_COMMAND")
+    if said and said.startswith("ssh ") and "ConnectTimeout" not in said:
+        said = f"{said} {SSH_PATIENT}"
+    if said or sandboxed():
+        return said
+    etc = Path(getattr(ctx, "etc_dir", None) or "/etc/paas")
+    key = etc / "keys" / "deploy_key"
+    if not key.is_file():
+        return None
+    return f"ssh -i {key} -o IdentitiesOnly=yes -o UserKnownHostsFile={etc}/ssh_known_hosts -o StrictHostKeyChecking=yes {SSH_PATIENT}"
 
 
 def broker_trees(ctx) -> list[Path]:
@@ -150,3 +207,16 @@ def ensure_home(ctx) -> Path:
     if st.st_mode & 0o022:
         os.chmod(home, 0o700)
     return home
+
+
+def take_history(p, ctx, said: Path) -> None:
+    """From here on the desired state is the one of the server whose place this one takes (hostrestore.py, standby.py), and `said`
+    is where it wrote down the commit it had applied. This machine may have had a state repository of its own, its first setup makes one, and no
+    commit of the other's descends from what was applied of that. Up to 0.26 each was refused as a rewritten history: no change
+    reached the apps any more, and the doctor offered to destroy them, as Git did not seem to ask for them."""
+    was, home = p.read_text(said), ensure_home(ctx)
+    shutil.rmtree(ctx.repo, ignore_errors=True)                  # a clone: the next pass makes it anew
+    for x in ("last_commit", REFUSED):
+        (home / x).unlink(missing_ok=True)
+    if re.fullmatch(r"[0-9a-f]{40}\s*", was or ""):
+        p.write_atomic(home / "last_commit", was.strip() + " adopted\n")          # a floor, no proof: its signature is checked once

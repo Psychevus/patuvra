@@ -41,13 +41,14 @@ import sys
 import time
 
 TIMER_UNITS = ("paas-reconcile", "paas-watchdog", "paas-metrics", "paas-audit", "paas-backup", "paas-autodeploy",
-               "paas-jobs", "paas-maintenance", "paas-vault", "paas-standby-ship", "paas-standby-warm", "paas-image-gc")
+               "paas-jobs", "paas-maintenance", "paas-vault", "paas-standby-ship", "paas-standby-warm", "paas-image-gc", "paas-proof")
 # up to 0.22.0 the platform part was this list alone (legacy_platform: comparable with those releases' evidence)
 LEGACY_PLATFORM_UNITS = ("paas-routes", "paas-intake", "paas-edge-relay", "paas-console", "paas-console-broker",
                          "paas-tunnel", "paas-ingress")
 TRANSIENT_PREFIXES = ("paas-bridge-", "paas-job-", "paas-release-gate")   # rootcall units, scheduled jobs, the gate
 BRIDGE_UNITS = ("paas-console", "paas-console-broker", "paas-hostctl")     # hostctl serves the broker alone
-CGROUP = "/sys/fs/cgroup/system.slice"
+CGROUP = next((d for d in ("/sys/fs/cgroup/system.slice", "/sys/fs/cgroup/unified/system.slice") if os.path.isdir(d)),
+              "/sys/fs/cgroup/system.slice")            # the second: a host still on both cgroup versions
 PROXY_PREFIX = "paas-edge-"                     # the edge project: the proxy
 PLATFORM_CONTAINERS = ("paas-registry",)          # the local registry (standalone setup)
 
@@ -239,9 +240,11 @@ def figure(res: dict, name: str):
 
 def judge(res: dict, budget: dict, source: str = "") -> dict:
     """Each limit the budget names for this state (and for every state: "any"), against the median measured.
-    A figure that was not measured (a timer that has not run yet) is reported as such, never as within budget."""
+    A figure that was not measured (a timer that has not run yet) is reported as such, never as within budget. What the
+    state itself is about has to be there: a platform that does not run at all passed every limit until 0.26."""
     limits = dict(budget.get("any") or {})
-    limits.update((budget.get("states") or {}).get(res["state"]) or {})
+    of_state = (budget.get("states") or {}).get(res["state"]) or {}
+    limits.update(of_state)
     checks = []
     for name, limit in sorted(limits.items()):
         try:
@@ -249,6 +252,9 @@ def judge(res: dict, budget: dict, source: str = "") -> dict:
         except KeyError:
             checks.append({"figure": name, "limit_mb": limit, "measured_mb": None, "ok": False,
                            "why": "the budget names a figure this tool does not know"})
+            continue
+        if not v and name in of_state:
+            checks.append({"figure": name, "limit_mb": limit, "measured_mb": v, "ok": False, "why": "nothing of it runs"})
             continue
         if v is None:
             checks.append({"figure": name, "limit_mb": limit, "measured_mb": None, "ok": None, "why": "not measured"})

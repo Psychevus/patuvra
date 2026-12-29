@@ -27,7 +27,8 @@ before it is used (numeric user 1000 or higher, a healthcheck without shell, nam
    relaxed for the catalog. The proposal is always rebuilt from the reviewed file, never from a stored copy.
 3. **Private first.** Both apps give the first visitor the admin account. Until you remove `private = true`, the
    edge serves the app only to a browser that holds its pass (the app page's "Open private app" button), and
-   answers everyone else with a short 401 page. Claim the admin account, then delete the line and commit.
+   answers everyone else with a short 401 page. Claim the admin account, then open it to everybody in the app's
+   **Settings** (or delete the line from `paas.toml` and commit).
 
 Apps run from this server's registry, so a changed or deleted tag upstream, an outage of GHCR or a rate limit
 cannot change or stop what runs here. Launching from Bridge needs the local state repository of

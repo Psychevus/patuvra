@@ -23,14 +23,15 @@ GROUP_ROLE = (("paas-admin", "admin"), ("sudo", "admin"), ("admin", "admin"), ("
 CMD_ROLE = {"version": "none", "init": "none", "convert": "none", "status": "read", "releases": "read", "logs": "read", "plan": "read",
             "drift": "read", "capacity": "read", "doctor": "read", "explain": "read", "signals": "read",
             "diff": "read", "events": "read", "validate": "read", "audit": "read", "mcp": "read",
-            "deploy": "deploy", "rollback": "deploy", "approve": "deploy", "reconcile": "deploy",
+            "deploy": "deploy", "rollback": "deploy", "approve": "deploy", "resume": "deploy", "restart": "deploy", "reconcile": "deploy",
             "console": "read", "destroy": "admin", "edge": "admin", "boot": "admin", "backup": "admin",
             "secrets": "admin", "secrets-restore": "admin", "watchdog": "admin", "metrics": "admin",
             "dashboard": "admin", "serve": "admin", "broker": "admin", "routes": "deploy", "watch": "read", "net": "read", "host": "admin", "service": "admin", "actions": "read", "confirm": "deploy",
             "automation": "read", "recovery-kit": "admin", "export": "admin", "integrations": "read", "readiness": "read", "domain": "read", "context": "read", "situation": "read",
             "access": "read", "vault": "read", "crypto": "read", "autodeploy": "read", "build": "read", "setup": "read",
             "ingress": "read", "guide": "read", "notify": "read", "ask": "read", "catalog": "read", "config": "read", "import": "admin",
-            "repo": "read", "users": "read", "report": "read", "jobs": "read", "bridge": "admin", "image-gc": "read"}
+            "repo": "read", "users": "read", "report": "read", "jobs": "read", "bridge": "admin", "image-gc": "read", "data": "read",
+            "rehearse": "deploy"}
 
 
 # A command whose actions need different roles lists them here; an action that is not listed needs admin, so a new
@@ -39,7 +40,7 @@ ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "broker-access":
                "domain": {"status": "read"}, "integrations": {"list": "read"}, "automation": {"status": "read"},
                "autodeploy": {"status": "read", "run": "deploy"},
                "build": {"status": "read", "log": "read", "recipe": "read", "run": "deploy", "work": "deploy",
-                         "stop": "deploy", "reset-cache": "deploy"},
+                         "stop": "deploy", "reset-cache": "deploy", "cache": "read"},             # cache --apply: admin
                "catalog": {"list": "read"}, "config": {"show": "read"}, "repo": {"check": "read"},
                "users": {"list": "read", "sso": "read"}, "routes": {"refresh": "deploy"},
                "jobs": {"list": "read", "history": "read", "run": "deploy"},                 # tick, exec: admin
@@ -48,6 +49,7 @@ ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "broker-access":
                "canary": {"status": "read", "promote": "deploy", "abort": "deploy"},
                "release-step": {"status": "read", "rerun": "deploy", "done": "deploy"},
                "metrics": {"export": "read"},
+               "recovery": {"list": "read", "show": "read"},                                 # prove, files, images, restore: admin
                "standby": {"status": "read"},
                "service": {"check": "read"}}                                               # the rest: admin                                               # collect: admin
 
@@ -63,10 +65,12 @@ def required_role(args) -> str:
     if c in ACTION_ROLE:
         need = ACTION_ROLE[c].get(getattr(args, "action", None), "admin")
     flags = {"users": args.cmd == "users" and args.action == "sso" and (args.target or "status") != "status",
-             "build": c == "build" and args.action == "recipe" and bool(args.eject),
+             "build": c == "build" and (args.action == "recipe" and bool(args.eject)
+                                        or args.action == "cache" and bool(args.apply)),
              "ingress": c == "ingress" and bool(args.apply or args.off),
              "notify": c == "notify" and bool(args.set or args.off or args.test),
              "setup": c == "setup" and bool(args.apply or args.move_signer),
+             "data": c == "data" and args.set_epoch is not None,
              "console": c == "console" and bool(args.list or args.revoke),
              "ask": c == "ask" and bool(args.words) and args.words[0] == "engine",
              "image-gc": c == "image-gc" and bool(args.apply or args.grace_days is not None or args.settle)}

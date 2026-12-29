@@ -88,18 +88,19 @@ def attest(repo: Path, tag: str, out: Path, require_evidence: bool = True) -> di
         tree = Path(t)
         tar = git(repo, "archive", "--format=tar", tag, binary=True)
         with tarfile.open(fileobj=io.BytesIO(tar)) as tf:
+            modes = {m.name: "100755" if m.mode & 0o100 else "100644" for m in tf.getmembers() if m.isfile()}
             extract(tf, tree)
         ev_mod = load("evidence", tree / "tools" / "release" / "evidence.py")
         version = ev_mod.tree_version(tree)
         if tag != f"v{version}":
             raise SystemExit(f"{tag} holds version {version}: the tag must be v{version}")
-        digest = ev_mod.digest(tree)
+        digest = ev_mod.digest(tree, modes)      # as the tag has them: files unpacked on Windows have none
         files: dict[str, bytes] = {f"patuvra-{version}.tar.gz": archive(repo, tag, version)}
         os.environ["SOURCE_DATE_EPOCH"] = str(when)
         files[f"patuvra-{version}.sbom.cdx.json"] = (json.dumps(load("sbom", tree / "tools" / "release" / "sbom.py").sbom(tree),
                                                                  indent=1) + "\n").encode()
         evidence = ev_mod.load(version, tree)
-        bad = ev_mod.problems(evidence, version, tree)
+        bad = ev_mod.problems(evidence, version, tree, digest)
         if bad and require_evidence:
             raise SystemExit("the release gate has not proved this tag:\n  " + "\n  ".join(bad))
         if evidence is not None:

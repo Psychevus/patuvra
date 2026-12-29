@@ -1,0 +1,54 @@
+tests/realistic/sso_e2e.py in the lab (a server installed in a container), 2026-12-23
+
+== 0.26 as it was: what R14-111 is about (used_once: the wrong words; hangs, gone: everybody waits, and it is counted)
+{"check": "configured", "ok": true}
+{"check": "joined", "ok": true}
+{"check": "used_once", "ok": false, "answer": [401, {"error": "this passkey request has expired: try again"}]}
+{"check": "known", "ok": true}
+{"check": "refused", "ok": true}
+{"check": "not_invited", "ok": true}
+{"check": "unverified", "ok": true}
+{"check": "invited", "ok": true}
+{"check": "linked", "ok": true}
+{"check": "once_more", "ok": true}
+{"check": "new_key", "ok": true}
+{"check": "hangs", "ok": false, "answer": [200, {"token": "(taken out)", "role": "admin", "expires_in": 3600}], "took": 10.1, "hung_meanwhile": false, "late": {"got": [401, {"error": "cannot reach the provider: The read operation timed out"}], "took": 10.1}}
+{"check": "gone", "ok": false, "answer": [401, {"error": "cannot reach the provider: [Errno 111] Connection refused"}], "took": 0.1, "counted": [0, 2]}
+{"check": "disabled", "ok": true}
+{"check": "off", "ok": true}
+{"check": "reach", "ok": true}
+single sign-on on an installed server: 13 of 16 passed; failed: used_once, hangs, gone
+
+== 0.27 with the fix
+{"check": "configured", "ok": true}
+{"check": "joined", "ok": true}
+{"check": "used_once", "ok": true}
+{"check": "known", "ok": true}
+{"check": "refused", "ok": true}
+{"check": "not_invited", "ok": true}
+{"check": "unverified", "ok": true}
+{"check": "invited", "ok": true}
+{"check": "linked", "ok": true}
+{"check": "once_more", "ok": true}
+{"check": "new_key", "ok": true}
+{"check": "hangs", "ok": true}
+{"check": "gone", "ok": true}
+{"check": "disabled", "ok": true}
+{"check": "off", "ok": true}
+{"check": "reach", "ok": true}
+single sign-on on an installed server: 16 of 16 passed
+
+== deliberate errors in it (tools/mutation/run.py --area sso)
+slowest modules: test_team 3s
+SS01  sso          noticed by test_a_provider_that_hangs_holds_up_no_other_sign_in (test_team.Broker.test_a_provider_that_hangs_holds_up_no_other_sign_in)
+SS02  sso          noticed by test_what_the_provider_says_is_judged_and_counted (test_team.Broker.test_what_the_provider_says_is_judged_and_counted)
+SS03  sso          noticed by test_what_the_provider_says_is_judged_and_counted (test_team.Broker.test_what_the_provider_says_is_judged_and_counted)
+SS04  sso          noticed by test_a_provider_that_hangs_holds_up_no_other_sign_in (test_team.Broker.test_a_provider_that_hangs_holds_up_no_other_sign_in)
+SS05  sso          noticed by test_a_provider_that_is_away_is_nobodys_failed_sign_in (test_team.Broker.test_a_provider_that_is_away_is_nobodys_failed_sign_in)
+SS06  sso          noticed by test_what_is_the_providers_fault_and_what_is_the_answers (test_team.Broker.test_what_is_the_providers_fault_and_what_is_the_answers)
+SS07  sso          noticed by test_what_is_the_providers_fault_and_what_is_the_answers (test_team.Broker.test_what_is_the_providers_fault_and_what_is_the_answers)
+SS08  sso          noticed by test_what_the_provider_says_is_judged_and_counted (test_team.Broker.test_what_the_provider_says_is_judged_and_counted)
+SS09  sso          noticed by test_what_the_provider_says_is_judged_and_counted (test_team.Broker.test_what_the_provider_says_is_judged_and_counted)
+SS10  sso          noticed by test_wrong_logins_look_the_same_and_count_towards_the_limit (test_team.Broker.test_wrong_logins_look_the_same_and_count_towards_the_limit)
+  sso           10 of  10  100%
+noticed 10 of 10

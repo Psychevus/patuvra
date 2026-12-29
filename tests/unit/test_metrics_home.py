@@ -15,6 +15,7 @@ Run as root on a filesystem with POSIX ACLs, with the group paas-broker; otherwi
 """
 import os
 import re
+import shutil
 import sqlite3
 import subprocess
 import sys
@@ -54,8 +55,9 @@ class SamplesHome(Installed):
             for n in ("metrics.db", "metrics.db-journal"):
                 if os.path.lexists(self.state / n):
                     os.unlink(self.state / n)
-            self.assertTrue(as_broker(self.g, "ln", "-s", str(target), str(self.state / "metrics.db")),
-                            "the broker writes the state tree")
+            self.assertFalse(as_broker(self.g, "ln", "-s", str(target), str(self.state / "metrics.db")),
+                             "the broker makes names in the state tree itself")
+            os.symlink(target, self.state / "metrics.db")     # one it left while it could (up to 0.25)
             collect(self.ctx)
             self.assertFalse(made.exists(), "root's sqlite made a database where the broker's link pointed")
             self.assertEqual(empty.stat().st_size, 0, "root's sqlite wrote a database into the file the link named")
@@ -82,7 +84,10 @@ class SamplesHome(Installed):
         self.assertEqual([m for m in ba.check(self.ctx, self.g) if str(db.parent) in m["path"]], [])
         code = ("import sys; sys.path.insert(0, sys.argv[1]); import metrics; from pathlib import Path; "
                 "s = metrics.series(Path(sys.argv[2]), 'host', '6h'); sys.exit(0 if s['series'].get('mem_used') else 3)")
-        self.assertTrue(as_broker(self.g, sys.executable, "-I", "-c", code, str(ROOT / "pctl"), str(db)))
+        ours = self.t / "code"                          # the checkout may lie in somebody's home (CI's /home/runner), which the broker cannot enter
+        shutil.copytree(ROOT / "pctl", ours, ignore=shutil.ignore_patterns("__pycache__"))
+        os.chmod(ours, 0o755)
+        self.assertTrue(as_broker(self.g, sys.executable, "-I", "-c", code, str(ours), str(db)))
 
     def test_a_link_at_root_s_directory_is_refused(self):
         d = samples.db_path(self.ctx).parent
@@ -193,8 +198,7 @@ class Readers(unittest.TestCase):
 
     ALLOWED = {
         ("pctl/samples.py", 'DB = "metrics.db"'),
-        ("pctl/pctl.py", 'if "metrics.db" in fn or len(man) >= cap_files:'),
-        ("pctl/standby.py", '"exclude": ["/repo/", "/cache/", "/metrics.db", "/metrics.db-*", "/standby/"]})'),
+        ("pctl/standby.py", '"exclude": ["/repo/", "/cache/", "/metrics.db", "/metrics.db-*", "/standby/", "/" + lostdata.STATE]})'),
     }
 
     def test_no_reader_names_the_state_tree_s_file(self):
@@ -204,7 +208,7 @@ class Readers(unittest.TestCase):
                 if re.search(r"""["']/?metrics\.db""", line):
                     seen.add((str(f.relative_to(ROOT)), line.strip()))
         self.assertEqual(seen, self.ALLOWED)
-        src = "".join((ROOT / "pctl" / f).read_text() for f in ("pctl.py", "situation.py", "samples.py"))
+        src = "".join((ROOT / "pctl" / f).read_text() for f in ("pctl.py", "overview.py", "readmodels.py", "situation.py", "samples.py"))
         self.assertEqual(re.findall(r"sqlite3\.connect\((?!f\"file:)[^)\n]*\)+", src), ["sqlite3.connect(root_db(p, ctx))"],
                          "root's collection is the only writer; every reader opens read-only")
 
@@ -220,7 +224,7 @@ class Readers(unittest.TestCase):
         now = int(time.time())
         old_db(samples.db_path(ctx), [(now - 3600 * i, "host", "disk_used", 1e9 - i) for i in range(30)])
         seen = []
-        with mock.patch.object(samples, "robust_forecast", side_effect=lambda pts, *a, **k: seen.append(len(pts))):
+        with mock.patch.object(samples, "robust_forecast", side_effect=lambda pts, *a, **k: seen.append(len(pts)) or {"status": "stable"}):
             pctl.capacity(ctx, {"host": {"memory_budget": 0, "committed_app_memory": 0, "mem_available": 1,
                                          "mem_total": 1}})
         self.assertEqual(seen, [0, 30])

@@ -15,7 +15,8 @@ import os
 import struct
 import subprocess
 import time
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
+from product import host_script  # noqa: E402
 
 BIOS_BOOT = "21686148-6449-6E6F-744E-656564454649"
 ESP = "C12A7328-F81F-11D2-BA4B-00A0C93EC93B"
@@ -117,7 +118,7 @@ def findings(f: dict) -> list[dict]:
     return [{"severity": sev, "kind": "boot_path", "title": "Bootloader: boots, but updates do not reach it",
              "detail": "; ".join(obs),
              "next": "leave it as is (it boots); to refresh it, follow docs/runbooks/grub-boot.md with the provider's "
-                     "console open (host/grub-refresh.sh check, then apply only with the owner's approval)"}]
+                     "console open; " + host_script("grub-refresh.sh check") + " says what it would change"}]
 
 
 if __name__ == "__main__":

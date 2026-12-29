@@ -198,6 +198,16 @@ class Cli(unittest.TestCase):
                     "no_proxy": "127.0.0.1,localhost", "NO_PROXY": "127.0.0.1,localhost"})
         return subprocess.run([sys.executable, str(ROOT / "pctl" / "pctl.py"), *a], env=env, capture_output=True, text=True)
 
+    def test_an_event_goes_out_when_the_log_takes_nothing_more(self):
+        """R14-73: a full or read-only disk ended the event at its line in the log, and its own alert was never sent."""
+        with self.conf.open("a") as f:
+            f.write(f'notify_url = "http://127.0.0.1:{self.srv.server_address[1]}/t"\nnotify_format = "ntfy"\n')
+        ctx = pctl.Ctx(self.conf)
+        (ctx.state / "events.jsonl").mkdir(parents=True)                 # nothing can be appended to it
+        with self.assertRaises(OSError):
+            ctx.event("deploy.failed", app="shop", env="production", reason="no space left")
+        self.assertEqual([h["Title"] for _, h, _ in Receiver.got], ["Test Box: Deploy failed"])
+
     @unittest.skipUnless(os.geteuid() == 0, "changing notifications needs the admin role (root here)")
     def test_set_test_and_off(self):
         url = f"http://127.0.0.1:{self.srv.server_address[1]}/my-private-topic"

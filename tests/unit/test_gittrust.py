@@ -16,6 +16,7 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pctl"))
 import autodeploy as ad  # noqa: E402
 import gittrust  # noqa: E402
+import signers  # noqa: E402
 import pctl  # noqa: E402
 
 GIT_ENV = {"PATH": "/usr/bin:/bin", "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": "/dev/null", "HOME": "/"}
@@ -39,6 +40,42 @@ class Base(unittest.TestCase):
         env.start()
         self.addCleanup(env.stop)
         os.environ.pop("PAAS_SANDBOXED", None)
+
+
+class TheStateRepositorysKey(Base):
+    """A private state repository is read with /etc/paas/keys/deploy_key. Only the units named it, so the same command typed
+    by a person could not read what the timer reads."""
+
+    def setUp(self):
+        super().setUp()
+        self.ctx.etc_dir = self.t / "etc"
+        (self.ctx.etc_dir / "keys").mkdir(parents=True)
+        os.environ.pop("GIT_SSH_COMMAND", None)
+
+    def test_a_command_typed_by_a_person_uses_the_key_of_the_units(self):
+        self.assertIsNone(gittrust.ssh_command(self.ctx))                      # no key: git's own way, as before
+        (self.ctx.etc_dir / "keys" / "deploy_key").write_text("x")
+        got = gittrust.ssh_command(self.ctx).replace(str(self.ctx.etc_dir), "/etc/paas")
+        units = Path(__file__).resolve().parents[2] / "host" / "systemd"
+        self.assertTrue(got.endswith(" " + gittrust.SSH_PATIENT))              # which a unit's own is given as well: below
+        got = got.removesuffix(" " + gittrust.SSH_PATIENT)
+        self.assertIn(f'Environment="GIT_SSH_COMMAND={got}"', (units / "paas-reconcile.service").read_text())
+
+    def test_git_gets_it_and_the_units_word_comes_first(self):
+        (self.ctx.etc_dir / "keys" / "deploy_key").write_text("x")
+        seen, ctx = [], types.SimpleNamespace(**vars(self.ctx), p={})
+        with mock.patch.object(pctl, "run", lambda cmd, **k: seen.append(k["env"].get("GIT_SSH_COMMAND"))), \
+                mock.patch.object(gittrust, "ensure_home", lambda ctx: self.t):
+            pctl.git(ctx, "ls-remote", "git@git.example.com:me/state.git")
+            os.environ["GIT_SSH_COMMAND"] = "ssh -i /other"
+            pctl.git(ctx, "ls-remote", "git@git.example.com:me/state.git")
+        self.assertIn("deploy_key", seen[0])
+        self.assertEqual(seen[1], f"ssh -i /other {gittrust.SSH_PATIENT}")
+
+    def test_not_in_the_broker(self):
+        (self.ctx.etc_dir / "keys" / "deploy_key").write_text("x")
+        os.environ["PAAS_SANDBOXED"] = "1"
+        self.assertIsNone(gittrust.ssh_command(self.ctx))
 
 
 class Check(Base):
@@ -172,8 +209,8 @@ class Signatures(Base):
     def test_commit_signature_reads_the_header_only(self):
         body = ("tree 1\nauthor a\ngpgsig -----BEGIN SSH SIGNATURE-----\n abc\n -----END SSH SIGNATURE-----\n\n"
                 "msg -----BEGIN PGP SIGNATURE-----\n")
-        self.assertTrue(pctl.commit_signature(body).startswith("-----BEGIN SSH SIGNATURE-----"))
-        self.assertIsNone(pctl.commit_signature("tree 1\n\n-----BEGIN SSH SIGNATURE-----\n"))
+        self.assertTrue(signers.commit_signature(body).startswith("-----BEGIN SSH SIGNATURE-----"))
+        self.assertIsNone(signers.commit_signature("tree 1\n\n-----BEGIN SSH SIGNATURE-----\n"))
 
     def test_a_pgp_commit_with_the_ssh_marker_is_not_trusted_whatever_the_keyring(self):
         att = self.t / "attacker-gnupg"

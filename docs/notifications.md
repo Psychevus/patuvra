@@ -33,10 +33,39 @@ the same proxy.
 
 ## What is sent
 
-Failures and waits: `deploy.failed`, `rollback.auto`, `watchdog.giveup`, `backup.failed`, `vault.failed`,
+Failures and waits: `deploy.failed` (`health`: what the app's health check answered last), `rollback.auto` (the crashing release was taken back: it is over),
+`rollback.held` and `rollback.failed` (it was not: the crashing release still serves and you decide), `watchdog.giveup`,
+`watchdog.revive_failed` and `watchdog.revive_refused` (an app lost its containers, and the watchdog could not start them again in two
+passes, or may not, because this server's rules refuse its release now: once in six hours), `backup.failed`, `vault.failed`,
 `audit.violation`, `external.down`, `autodeploy.failed`, `autodeploy.ci_failed`, `autodeploy.build_failed`,
 `preview.build_failed`, `deploy.awaiting_approval`, `autodeploy.awaiting_approval`, `upgrade.rolled_back`,
-`boot.edge_failed` (the apps were started anyway and boot runs again in a minute).
+`boot.edge_failed` (the apps were started anyway and boot runs again in a minute), `boot.app_failed` and `service.failed` (an app, or a
+data service, did not come up with this server; up to 0.26 the first was sent as `deploy.failed`, and the second not at all), `edge.down` (the proxy in front of every app
+does not start or does not answer, in two passes of the watchdog; `edge.up` when it does again), `registry.down` (this server's own
+image registry does not come back, so nothing new can be deployed; once in six hours, `registry.up` when it runs again),
+`host.docker_networks_lost` (no app could be reached: Docker and every container were started again, or only you can do that),
+`host.docker_rules_lost` (another program took Docker's own rules out of the firewall: Docker was started again for them, or only you can do that),
+`host.docker_data_away` (Docker runs, and none of this server's data is in its directory: its disk is not mounted, or it was given another directory;
+nothing is started or deployed until it is, `host.docker_data_back`), `volume.lost` (a volume was gone that no backup takes, and the app's deploy began
+on a new, empty one),
+`host.overloaded` (this server is short of processor time, or its disk answers after seconds: no health check ends in its time, and nothing is started
+again for that; it says what takes the time where that is known; once in an hour, and `host.overload_over` when it has been well for five minutes),
+`app.unreached` (its containers run, and nobody gets through to it: seen from where the proxy stands, three times in a row; once in six hours,
+one message for several at once; `app.reached` when they do again),
+`service.restore_undone` (a restore was cut off before its data was whole, and the service holds what it held before), `container.out_of_memory` (an app, a database or a
+part of the platform reached its memory limit, or the server had none left, and the kernel stopped a process of it; once in
+six hours for each) and
+`container.keeps_restarting` (a database or a part of the platform that Docker started again in three minutes of one hour).
+A backup run with a missing part sends one `backup.failed` for each part that is missing; a crash loop sends one message
+in six hours for each way its rollback ends.
+A second server (docs/standby.md): `standby.primary_silent` and `standby.primary_back` come from the standby itself, the first
+after five minutes without a word from the primary, unless that one has ended the pair; `standby.fenced` and `standby.fence_unconfirmed` from a server that stopped its
+own writes, because the standby took over or because its lease ran out; `standby.unsafe_override` when a standby was promoted past a check.
+Who can get in: `console.signin_closed` (twenty wrong passwords in an hour closed the sign-in with a password; a passkey still works, and
+`pctl access web unlock` opens it), `mcp.code_reuse` and `mcp.refresh_reuse` (an AI client's sign-in was used twice, so somebody may have a copy: it
+is ended), `mcp.granted`, `access.device.added`, `user.joined`, `user.reset_done`, `user.passkey_added` and
+`user.password_changed`. If one of them is not yours, `sudo pctl console --revoke all` ends every session. E-mail
+addresses are shortened in these messages.
 Good news you asked for by connecting a repository: `autodeploy.deployed`, `preview.deployed`.
 
 Serious problems the platform finds itself: `doctor.finding` and `doctor.resolved`. The hourly security audit
@@ -46,5 +75,33 @@ exhausted, a security violation). A finding that lasts is repeated once a day, a
 when it disappears, one "Resolved" message follows. Low host memory is told only when two hourly runs in a row see
 it, because a build can take memory for a few minutes. Medium and low findings stay in `pctl doctor` and Bridge.
 
-Every message is redacted (secret values of your apps never leave the server). Sending is one attempt with a
-five-second limit; a failed send is logged and never holds up a deploy.
+Every message is redacted (secret values of your apps never leave the server). Sending never holds up a deploy: it is one
+attempt with a five-second limit.
+
+## When a message does not arrive
+
+It waits on the server (`notify-unsent.jsonl` in the state directory, 256 KB and seven days at most) and the watchdog
+sends it again, every minute at first, then every ten minutes, until the address answers. It then says from when it is. More
+than three that waited arrive as one message, the most urgent first. A message the address answers with "this is not
+valid" (HTTP 400, 413, 422) is dropped, so that it does not hold the others.
+
+While nothing gets through, `pctl notify` says "NOT ARRIVING", and after ten minutes the doctor has it as a finding of
+high severity, in `pctl doctor` and in Bridge: a webhook that was deleted cannot tell you so itself. `pctl notify --test`
+shows what the address answers and, when it answers, sends what waits at once; `pctl notify --set` with another
+address sends it there; `--off` drops it.
+
+## When the whole server is down
+
+A server that is off, hangs or has no way out cannot tell you. A service elsewhere can, when a call it expects stays away:
+
+```bash
+sudo pctl notify --alive https://hc-ping.com/<the id of your check>
+sudo pctl notify --alive off
+```
+
+The watchdog calls that address (a plain GET) every five minutes, at the end of a pass that went through: Docker answered and
+every app was looked at. healthchecks.io, Better Stack and Uptime Kuma's "push" monitor on another machine hand out such
+addresses. Give the check a period of 5 minutes and 10 minutes of grace: a reboot or an upgrade of the platform is over by then.
+A [release command](jobs.md#release-command) that takes longer holds the pass up too, and no app is healed until it is done: with one
+of those, give it that much more.
+Let that service write to an address of its own (mail, for example), not to one this server serves.

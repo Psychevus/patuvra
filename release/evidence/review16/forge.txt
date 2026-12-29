@@ -1,0 +1,48 @@
+tests/realistic/forge_e2e.py in the lab (a server installed in a container), 2026-12-23: a real Gitea server beside the platform
+
+== before R14-112 was fixed (the same code as in 0.25 and 0.26): the key was added, and ssh left it aside
+{"check": "unknown_host", "ok": true}
+{"check": "wrong_host", "ok": true}
+{"check": "key_to_add", "ok": true}
+{"check": "readable", "ok": false, "rc": 1, "said": "git.forge.test/acme/shop (Gitea or Forgejo, ssh)\ndeploy key of forgeapp: SHA256:Vw+KN1+AVm0vnJcnEURPq8dsUfs1yDTDhADgU45AvdE\n  ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIMnQOvqEgojYJ93fZq/3ItX+UTO0KW0SBVN1ytawWL1b patuvra deploy forgeapp@poc.test\nnot readable yet: the repository does not accept this server's deploy key yet: add it as a read-only deploy key (https://git.forge.test/acme/shop/settings/keys)\nIn Gitea or Forgejo: Settings > Deploy Keys > Add Deploy Key, leave \"Enable Write Access\" off.\n  https://git.forge.test/acme/shop/settings/keys\nthen: pctl repo connect forgeapp ssh://git@git.forge.test:32768/acme/shop.git\n{\"ts\": \"2026-12-23T07:53:33Z\", \"level\": \"info\", \"msg\": \"repo.connect\", \"app\": \"forgeapp\", \"repo\": \"git.forge.test/acme/shop\", \"state\": \"key\"}\n"}
+
+ssh -v with that key, as pctl calls it:
+  debug1: Server accepts key: /etc/paas/keys/deploy/forgeapp ED25519 explicit
+  Permissions 0440 for '/etc/paas/keys/deploy/forgeapp' are too open.
+  This private key will be ignored.
+  Load key "/etc/paas/keys/deploy/forgeapp": bad permissions
+
+== with the fix
+{"check": "unknown_host", "ok": true}
+{"check": "wrong_host", "ok": true}
+{"check": "key_to_add", "ok": true}
+{"check": "readable", "ok": true}
+{"check": "in_bridge", "ok": true}
+{"check": "first_push", "ok": true}
+{"check": "next_push", "ok": true}
+{"check": "broken_build", "ok": true}
+{"check": "unhealthy", "ok": true}
+{"check": "mended", "ok": true}
+{"check": "rewritten", "ok": true}
+{"check": "key_gone", "ok": true}
+{"check": "new_key", "ok": true}
+{"check": "other_host_key", "ok": true}
+{"check": "away", "ok": true}
+{"check": "forgotten", "ok": true}
+an app on a Git server of one's own: 16 of 16 passed
+
+== deliberate errors in it (tools/mutation/run.py --area gitrepo; GR06 after a case was added for it)
+slowest modules: test_gitrepo 3s
+GR01  gitrepo      noticed by test_a_key_that_bridges_user_may_read_too (test_gitrepo.EndToEnd.test_a_key_that_bridges_user_may_read_too)
+GR02  gitrepo      noticed by test_the_key_bridge_makes_is_its_own_alone (test_gitrepo.WhoseKey.test_the_key_bridge_makes_is_its_own_alone)
+GR03  gitrepo      noticed by test_a_key_that_bridges_user_may_read_too (test_gitrepo.EndToEnd.test_a_key_that_bridges_user_may_read_too)
+GR04  gitrepo      noticed by test_nothing_else_is_given_away (test_gitrepo.WhoseKey.test_nothing_else_is_given_away)
+GR05  gitrepo      noticed by test_nothing_else_is_given_away (test_gitrepo.WhoseKey.test_nothing_else_is_given_away)
+GR06  gitrepo      MISSED: a key that is not an app's is changed
+GR07  gitrepo      noticed by test_any_other_host_needs_the_fingerprint_an_admin_compared (test_gitrepo.HostKeys.test_any_other_host_needs_the_fingerprint_an_admin_compared)
+GR08  gitrepo      noticed by test_connect_read_and_fetch (test_gitrepo.EndToEnd.test_connect_read_and_fetch)
+GR09  gitrepo      noticed by test_connect_read_and_fetch (test_gitrepo.EndToEnd.test_connect_read_and_fetch)
+GR10  gitrepo      noticed by test_ssh_that_ignores_the_key_is_not_called_the_repositorys_no (test_gitrepo.WhoseKey.test_ssh_that_ignores_the_key_is_not_called_the_repositorys_no)
+  gitrepo        9 of  10  90%
+noticed 9 of 10
+GR06  gitrepo      noticed (second run)

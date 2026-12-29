@@ -5,7 +5,7 @@ the state tree's last_commit?
     sudo python3 tests/realistic/applied_floor_probe.py REPO_ROOT
 
 One line of JSON; ok when the unsigned head is refused."""
-import sys, subprocess, tempfile, os
+import sys, subprocess, tempfile
 from pathlib import Path
 sys.path.insert(0, sys.argv[1] + "/pctl")
 import pctl

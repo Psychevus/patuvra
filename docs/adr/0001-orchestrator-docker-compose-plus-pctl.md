@@ -22,5 +22,5 @@ control plane (stdlib only) run from systemd timers.
 * Compose files stay portable (`docker compose up` locally), pctl adds policy at deploy time.
 
 ## Consequences
-* We own ~1.9k lines of Python. Mitigated by unit + acceptance tests and no external deps.
-* No GUI; replaced by `pctl status`, a static dashboard and an MCP interface.
+As written on the date above, and no longer true: about 1.9k lines of Python, and no GUI. What the control plane costs
+today and what bounds it is in [ADR-0009](0009-size-budget-and-module-boundaries.md).

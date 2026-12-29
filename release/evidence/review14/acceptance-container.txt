@@ -1,0 +1,159 @@
+# The acceptance suite, three faults of the fault matrix, and Bridge in a real browser, on a fresh installation of 0.26.0
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-22, tree d067cfde874b of 0.26.0.
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+#
+# What failed here, and why:
+#   T01       The suite's script, not the installer: since 0.26 bootstrap starts a timer that is enabled and does not run,
+#             and the suite had paused the timers. It says so to bootstrap now (PAAS_TIMERS_HELD=1); run again below.
+#             (The first repeat corrected 14 access entries, all on the sample hooks Git puts into a clone made after
+#             the installation; the next one, below, changed nothing.)
+#   T10, T19  They read a limit from cgroup v2 (memory.max); this container's Docker runs on cgroup v1, so there is nothing
+#             to read. What else they check is in their lines. The VM gate judges them.
+#   browser, "what-if rows"  It wants four scenarios. Without outside IPv4 the page rightly leaves out "IPv4 is lost".
+# Not run in the browser: launching the Next.js app and a ready-made app (both need images from outside).
+
+== tests/acceptance/run.sh
+FAIL T01 - bootstrap re-run is idempotent: [bootstrap] done: mode=poc docker=29.10.2 changed=1
+PASS T02 - reconcile from signed Git commit deployed hello/production, hello/staging, other/production in 11649 ms
+PASS T03 - secrets delivered as files to production only (prod={"API_TOKEN":"318c1576da13","DATABASE_URL":"5a1b36a68586"} staging={})
+PASS T04 - blue/green v1->v2 under load: {"requests":8034,"errors":0,"rps":321.4,"p95_ms":48.59,"max_ms":402.14}, 2 releases served, deploy 16859 ms
+PASS T05 - unhealthy v3 rejected in 66188 ms (rc=1), v2 kept serving: {"requests":6616,"errors":0}; retry suppressed=2
+PASS T06 - rollback to previous immutable release (v1) in 7076 ms with 0 errors; it holds over two reconciles (v1); after pctl resume: v2
+PASS T07 - unsigned commit refused (still v2, signature events=1); signed commit accepted again
+PASS T08 - policy blocked privileged+ports change (rc=1, violations reported=3, release unchanged=yes), app still serving 200
+PASS T09 - isolation: other by name=BLOCKED gaierror, other by IP=BLOCKED TimeoutError, same-app staging=BLOCKED TimeoutError, host sshd via gateway=BLOCKED TimeoutError (expected BLOCKED on poc), internet egress=REACHABLE, proxy from an app container=<urlopen error [Errno 111] Connection refused>
+FAIL T10 - limits mem= cpu='' pids=, threads capped at 125; 200MB alloc OOM-killed (kernel oom=1, restarts 0->1), recovered in 1016 ms; neighbour 'other' {"requests":4639,"errors":0,"p95_ms":76.6}
+PASS T11 - process crash -> restarted by runtime policy, serving again in 1595 ms (restarts 1->2)
+PASS T12 - unhealthy container detected and restarted by watchdog ["hello-production-cbaa08237ab2-web-1: restarted (unhealthy)"], healthy again in 2907 ms
+PASS T13 - crash-loop (["hello/production: auto-rollback to 24dccf0ae57b"]) -> automatic rollback to v1; reconcile did not re-apply bad release (still v1, marked failed=yes); restored v2
+PASS T14 - audit clean={"ok":true,"findings":[]}; injected rogue container flagged ["public_port:implicit 8080/tcp -> 0.0.0.0:9998","unmanaged_container:implicit","public_port:rogue 8080/tcp -> 0.0.0.0:9999","unmanaged_container:rogue"]; implicit -p bound to 127.0.0.1:9998 (daemon default 127.0.0.1)
+PASS T15 - canary secrets found in git/state/etc/journal/inspect/proc/pctl output: 0; positive control on tmpfs: 2 file(s), mode/owner '400 110001'
+PASS T16 - backup {"snapshot":"8a234cdbab8c701f0aebbbf507b67824d040b724a181d77411a4ad3e030846bb","files":119,"bytes":877324,"seconds":3.5} in 4029 ms; restore-test {"snapshot":"8a234cdb","checked":3,"mismatched":0,"manifest_restored":true,"manifest_verified":true,"ok":true}; verify=true; data loss {} -> restored identical=yes; delete with backup credential: '403 Forbidden', snapshots 1 -> 1, locks
+PASS T17 - registry down: rollback ok (v1), new image failed at 'pull' (rc=1) while v2 kept serving; git remote down: reconcile reported sync failure (1, rc=1) and kept serving v2
+PASS T18 - drift detected ["hello/production: 0/1 containers running"] -> healed by watchdog, drift ok=true; unmanaged container flagged ["stray"]
+FAIL T19 - preview pr-7 up in 5838 ms serving v1 with its pass, 401 without (mem.max=, secrets={}); on close: net-gone vol-gone route=404
+PASS T20 - MCP: 17 tools (context tools present: true), status isError=false, mutation without operator flag refused ('mutations disabled for this MCP session '), canary leaks=0
+PASS T21 - ops dashboard served through the front door (2 match); app containers cannot reach the proxy (T09)
+PASS T22 - dockerd restart (6761 ms) with live-restore: {"requests":5965,"errors":0,"max_ms":1031.27}; secrets intact {"API_TOKEN":"318c1576da13","DATABASE_URL":"5a1b36a68586"}
+PASS T23 - proxy {"rps":256.4,"p50_ms":78.69,"p99_ms":101.4,"errors":0} vs direct {"rps":219.8,"p50_ms":86.18,"p99_ms":183.01,"errors":0}; no-op reconcile 575 ms; RSS dockerd=101MB caddy=55MB containerd=48MB python=60MB containerd-shim=66MB python3=19MB ; idle CPU 96.6%
+PASS T24 - security-review regressions blocked: 22/22
+PASS T25 - 20 real proxy reloads under keep-alive load: {"requests":6313,"errors":1,"resets":1,"statuses":{"200":6312,"RemoteDisconnected":1},"p99_ms":90.19,"max_ms":104.86} (informational; Go clients such as cloudflared retry idempotent requests on such resets)
+PASS T26 - agent account: status=0 rollback=77 secrets-restore=77 read-age-key=1 read-state=2 docker=1 sudo-E=1 sudo-bash=1 mcp-rollback='rollback needs the deploy role'
+PASS T27 - after-start:journal=1->0,changed=no,consistent=yes,containers=1 after-switching:journal=1->0,changed=no,consistent=yes,containers=1 after-switch:journal=1->0,changed=yes,consistent=yes,containers=1 after-commit:journal=1->0,changed=yes,consistent=yes,containers=1
+PASS T28 - torn history/events lines: status=0 reconcile=0 rollback-dry-run=0 doctor=0 timer-jobs=0 tracebacks=0
+PASS T29 - rollback+reconcile+watchdog in parallel under load: {"requests":7559,"errors":0,"resets":0}, status during=0, containers after=1, drift=true
+PASS T30 - sparse 1G + symlink to /etc/shadow + fifo in a volume: backup {"snapshot":"cef1eaca7e3d","files":165}, manifest: sparse.bin=size:1073741824 , restore-test {"ok":true,"checked":4,"mismatched":0}
+PASS T31 - static=200 csp=1 noauth=401 read=200 rebind=421 tunnelport=200 readpost=403 csrf=403 formpost=415 badtarget=400 leaks=0 rollback=deployed
+PASS T32 - MCP rollback -> awaiting-human-confirmation (unchanged until confirmed: yes), pending listed=1, human confirm -> changed=yes, replay rc=1
+PASS T33 - help=0 unknown=2 json=ok doctor=ok explain=registry_unreachable dryrun-unchanged=yes diff-changes=1 signals-releases=2 init=nextjs:5 generated-manifest-valid=0
+PASS T34 - live routing=1; 2 release switches under load -> proxy reloads=0; keep-alive {"requests":3881,"errors":0,"resets":0}; new connections {"requests":1879,"errors":0,"resets":0}
+PASS T35 - console via front: api=200; front runs as paas-console with CapEff=0000000000000000; token store blocked, docker.sock blocked; broker from another user: PermissionError; tunnel socket with a loopback Host: 421, from another user: PermissionError; rollback through the broker: deployed, its root unit logged 12 lines; backup check through the broker: true, its root unit logged 5 lines; set
+PASS T36 - created=2 bound=yes superuser=refused otherdb=refused other-app=BLOCKED published=0 flushall=refused index-hint=1 drill-pg=true_20000/20000_rows_4.9s drill-vk=true_200/200_keys_2.0s proved-pg=restored,bytes,content,schema,sequences,roles,app-login,app-checks proved-vk=restored,bytes,counts tamper=rc3_public.orders second-writer=refused delete-bound=refused cleaned=0
+PASS T37 - as the front's user, claiming an admin device over WireGuard: nofd=403_unverifiable ownsocket=403_unverifiable
+PASS T38 - recorded=DATABASE_URL released=yes dryrun=warns plain=held event=9 decided=back cleaned=0
+PASS T39 - missing=0 events=read append=yes active=read lock=opened toml=read routes=read routewrite=no agekey=no secret=no proxyadmin=no git=no
+PASS T40 - api=200 user=paas-broker capeff=0000000000000000 capbnd=0000000000000000 hostctl=root:paas-broker:660 guard=root:paas-broker:660 other=0 logline=1 leak=0 edgelog=read
+PASS T41 - planted=paas-broker ran= home=root:700 HOME=/var/lib/paas-home doctor=1
+PASS T42 - linked=paas-broker made=no dir=root:750 db=root:640 read=ok write=refused
+PASS T43 - timer=installed api_delete=405 plan=t43 rc=0 removed=404 kept=2/2 record=0
+=== 3 FAILED ===
+
+== tests/acceptance/run.sh T01 T01, with the corrected script
+PASS T01 - bootstrap re-run is idempotent: [bootstrap] done: mode=poc docker=29.10.2 changed=0
+=== ALL PASSED ===
+
+== tests/reliability/matrix.py --only switch,switch-during-restart,dockerd-restart --secs 20
+ok    switch                   lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    switch-during-restart    lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    dockerd-restart          lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+fault matrix: 3 of 3 as promised
+
+== tests/browser/console_e2e.py (CATALOG_OFFLINE=1, no NEXTJS_IMAGE)
+PASS connect screen shown without token
+PASS token removed from the address bar - http://127.0.0.1:7070/#/
+PASS overview renders real data - 3 environments
+PASS live traffic draws a stream for every public app environment - hello/production, hello/staging, other/production
+PASS the stream of the app that just had visitors shows them - 1.0/s (60 of 60 requests answered)
+PASS overview interactive < 1500 ms - 984 ms (DOMContentLoaded 97 ms)
+PASS static assets < 120 KB - 114.4 KB transferred (app.js 58.3, app.css 29.9, bridge-sans.woff2 23.1, flows.js 2.6, / 0.5)
+PASS a11y overview: no serious/critical axe violations - 0 minor
+PASS layout overview desktop: no horizontal overflow - scrollWidth=1425 viewport=1440
+PASS request path lens shows the hops - 5 hops
+PASS every route has a lane with the address it is dialled by - 3 lanes
+PASS opening a hop explains why it survives Docker - systemd holds 127.0.0.1:8080 itself and relays bytes to the proxy's unix socket.
+PASS what happened is told as stories with evidence - 10 stories; first: hello/production switched releases 6 times
+PASS a11y overview with lens and stories: no serious/critical axe violations - 0 minor
+PASS data page shows each stateful service as a card - 1 services
+PASS every service tells its recovery as a proof chain: running, backed up, restore proven - Running | Backed up | Restore proven | Any second recoverable
+PASS a proven restore shows rows matched and time taken - 3 proven steps
+PASS a drill shows which recovery levels it proved - Restored, Bytes, Content, Schema, Sequences, Roles
+PASS a11y data: no serious/critical axe violations - 0 minor
+PASS layout data desktop: no horizontal overflow - scrollWidth=1425 viewport=1440
+PASS palette opens app environment - http://127.0.0.1:7070/#/apps/hello/production
+PASS a11y app: no serious/critical axe violations - 0 minor
+PASS layout app desktop: no horizontal overflow - scrollWidth=1425 viewport=1440
+PASS [ opens Releases with the selection off the live release - 4 releases on the rail
+PASS c compares selected release with live
+PASS layout compare desktop: no horizontal overflow - scrollWidth=1425 viewport=1440
+PASS read-only session offers no rollback
+PASS logs tab shows lines
+PASS signals table shows per-release traffic - 2 release rows after 60 requests
+PASS a11y doctor: no serious/critical axe violations - 0 minor
+PASS a11y activity: no serious/critical axe violations - 0 minor
+PASS a11y platform: no serious/critical axe violations - 0 minor
+PASS platform reports zero-reload switching - Atomic route swap: the proxy is never reloaded and open connections are untouche
+PASS platform lists the background jobs by name, each with its state - Reconcile, Watchdog, Metrics, Backup, Security audit, Maintenance window, Vault copy, Automatic deploys, Scheduled jobs, Image collection
+PASS the machine is shown as measured facts: a latency ruler with three p50/p99 rows - 4 vCPU · 15.7 GB · 256 GB virtio_blk
+PASS memory shows the safe budget and the configured budget
+PASS the platform says what it does with the profile
+PASS network shows one lane per address family - IPv4 | IPv6
+PASS the IPv4 lane walks address, gateway, firewall, exposure and outbound
+PASS an IPv4-only machine is reported as supported, not as a fault - IPv6
+PASS a private address behind NAT is explained, not reported as missing
+PASS a11y platform with machine and network: no serious/critical axe violations - 0 minor
+PASS layout platform desktop: no horizontal overflow - scrollWidth=1425 viewport=1440
+PASS API failure shows a recoverable banner
+PASS an empty platform says so, without an error
+PASS getting started shows on an unfinished install
+PASS the next step has its command, without the comment
+PASS the next step offers the page for its alternative
+PASS only the next step is expanded
+PASS a11y getting started: no serious/critical axe violations - 0 minor
+PASS layout getting started: no horizontal overflow - scrollWidth=1425 viewport=1440
+PASS getting started is gone once everything is in place
+PASS a11y overview-dark: no serious/critical axe violations - 0 minor
+PASS the live card names the live release and offers the way back
+PASS confirm stays disabled until the environment is typed
+PASS rollback through the console changes the live release - cbaa0823 -> 24dccf0a
+PASS integration center lists the capability map and nine providers - 13 features, 9 providers
+PASS a11y integrations: no serious/critical axe violations - 0 minor
+PASS connect validates before contacting the provider
+PASS recovery page answers the host-loss question from facts - Not yet
+PASS recovery page shows the experimental vault copy and what it still needs - Status
+PASS a11y recovery: no serious/critical axe violations - 0 minor
+PASS situation answers the six questions - What is affected, and why | What could fail next | What to do | Can I recover? | What changed | What if a part stops
+PASS every recovery question shows its proof line (proof age, changes since) - Will the next reboot come back?
+PASS each tripwire names its trigger - If we lose this server | If we lose this server | If the root password stops working | On the next reboot
+FAIL what-if rows say what stops, what waits and what keeps serving - 3 scenarios
+PASS a11y situation: no serious/critical axe violations - 0 minor
+PASS overview leads with the situation headline - IPv4 is down, taking down SSH access. Most likely cause: 123 packages installed and upgraded: libsys
+PASS platform domain panel offers plan/apply/verify and needs Cloudflare first - Not set up
+PASS console refuses Cloudflare-path requests without a verified Access token - cf-ray=403 forged-jwt=403 loopback=200
+PASS launch journey (needs NEXTJS_IMAGE) - skipped: no image built
+PASS launch offers the ready-made apps - Uptime Kuma | Gitea
+PASS a11y launch-ready-made: no serious/critical axe violations - 0 minor
+PASS ready-made app journey (needs ghcr.io) - skipped: CATALOG_OFFLINE
+PASS the ready-made app is taken off again (room for the next launch)
+PASS the import lists each service and what changes - Some parts cannot run on this platform as written. They are listed first; most can be fixed in the next step or in the file. | Services · 2 | cache | redis:7.4-alpine
+PASS a11y launch-compose: no serious/critical axe violations - 0 minor
+PASS a token in the file becomes a secret
+PASS the reviewed files keep it private and the token out of Git - ChecksPasses the platform policy (the same validator reconcile uses)Capacityin use 576 MBthis app 256 MB (one copy: stopped, then started)budget 1.5 GBSecrets ·
+PASS Compose import journey (needs Docker Hub) - skipped: CATALOG_OFFLINE
+PASS the imported app is taken off again (room for the release switch)
+PASS layout overview mobile: no horizontal overflow - scrollWidth=390 viewport=390
+PASS layout situation mobile: no horizontal overflow - scrollWidth=390 viewport=390
+PASS layout app mobile: no horizontal overflow - scrollWidth=390 viewport=390
+PASS layout integrations mobile: no horizontal overflow - scrollWidth=390 viewport=390
+PASS layout launch mobile: no horizontal overflow - scrollWidth=390 viewport=390
+PASS no JavaScript errors or CSP violations
+=== 86/87 UI checks passed ===

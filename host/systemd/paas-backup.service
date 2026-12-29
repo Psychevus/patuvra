@@ -7,10 +7,14 @@ OnSuccess=paas-vault.service
 
 [Service]
 Type=oneshot
-# until the owner sets a backup target both do nothing and succeed: a new install's first night was a failed job
-ExecStart=/usr/local/sbin/pctl backup run --if-configured
-ExecStartPost=/usr/local/sbin/pctl backup verify --if-configured
-TimeoutStartSec=30min
+# until the owner sets a backup target it does nothing and succeeds: a new install's first night was a failed job.
+# One command for the run and the check of the repository: the check follows an incomplete run too, and the unit still
+# fails when a database or a file was not stored (an ExecStartPost= is skipped after a failed ExecStart=)
+ExecStart=/usr/local/sbin/pctl backup run --verify --if-configured
+# a first upload into a new month's repository is everything again: it used to be cut off before it was done, every night
+TimeoutStartSec=5h
+# what takes longer by a limit of its own asks for more (pctl/unittime.py)
+NotifyAccess=main
 Nice=5
 UMask=0077
 NoNewPrivileges=yes
@@ -23,7 +27,7 @@ RestrictSUIDSGID=yes
 Environment=DOCKER_CONFIG=/etc/paas/docker
 # root's own home, which the console broker cannot write: tools root runs read their settings from
 # $HOME (curl's .curlrc, rsync's .popt, git's config, a Python program's user site-packages), and up to
-# 0.22.0 it was the state tree (R11-14)
+# 0.22.0 it was the state tree
 Environment=HOME=/var/lib/paas-home PYTHONNOUSERSITE=1
 StateDirectory=paas-home
 StateDirectoryMode=0700

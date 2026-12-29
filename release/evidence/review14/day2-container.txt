@@ -1,0 +1,75 @@
+# After the first day (poc/day2-guest.py all), on a server upgraded from 0.25.0 to 0.26.0
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-22, tree befeeac1a864 of 0.26.0.
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+
+rollback:
+      reconcile: {}
+      reconcile: {"deployed": ["hello/production"]}
+ok    a new release serves
+ok    the rollback goes back to the release before
+      reconcile: {"waiting": ["hello/production@c76fc2a96fec (held: rolled back from the command line on 2026-12-22T05:41:52Z, to 2a1917a5a872; a new change in Git deploys as usual)"]}
+      reconcile: {"waiting": ["hello/production@c76fc2a96fec (held: rolled back from the command line on 2026-12-22T05:41:52Z, to 2a1917a5a872; a new change in Git deploys as usual)"]}
+ok    two reconciles later it still serves the release the person chose
+ok    reconcile says what waits and why
+ok    status names the hold and the way out  ({'kind': 'held', 'release': 'c76fc2a96fec04574ca7b5a3dc2e27cf8b66ae49cb6fe1a98d23f94e47b31338', 'why': 'rolled back from the command line on 2026-12-22T05:41:52Z, to 2a1917a5a872', 'next': 'pctl resume hello production'})
+ok    a second rollback does not go forward to the release that was left
+      reconcile: {"deployed": ["hello/production"]}
+ok    resume: Git decides again
+      reconcile: {"deployed": ["hello/production"]}
+order:
+      reconcile: {"deployed": ["gate/staging", "gate/production"]}
+ok    both environments serve  (('6b38c89e2fab357292e9016d31bd01bd85ca1b3d10a1a79376929b7283e92b1b', 'de595815407e7091607f74b11f8dca9376a057ee05710c757198ba0eacb031f6'))
+      reconcile: {"failed": ["gate/staging: gate/staging: release 56dcba81eae6 failed at health; previous release keeps serving"], "waiting": ["gate/production@26b0fc1a0107 (waits for staging: staging rejected this image (release 56dcba81eae6 failed there))"]}
+      reconcile: {"failed": ["gate/staging@56dcba81eae6 (skipped: failed before)"], "waiting": ["gate/production@26b0fc1a0107 (waits for staging: staging rejected this image (release 56dcba81eae6 failed there))"]}
+ok    staging rejected it and production never saw it  ({'staging'})
+ok    reconcile says what production waits for  (['gate/production@26b0fc1a0107 (waits for staging: staging rejected this image (release 56dcba81eae6 failed there))'])
+      destroy gate/staging: exit 0
+      destroy gate/production: exit 0
+data:
+      reconcile: {"deployed": ["shop/production"]}
+ok    version 1 serves  (v1 balance 25.00)
+      reconcile: {"deployed": ["shop/production"]}
+ok    version 2 rewrote the file and went live  (v2 balance 25.00)
+ok    the watchdog held: it does not put version 1 on that file  (['rollback.held'])
+ok    the doctor says that it waits for a person
+ok    a person can go back
+      reconcile: {"deployed": ["shop/production"]}
+ok    a release that declares no change of data goes back by itself  (['rollback.auto'])
+      destroy shop/production: exit 0
+previews:
+      reconcile: {"deployed": ["shop/production", "shop/pr-1", "shop/pr-2"]}
+ok    two previews, each with a volume  ((['shop-pr-1-fdbf96b74723-web-1', 'shop-pr-2-893ed998d3ad-web-1'], ['paas.shop.pr-1.data', 'paas.shop.pr-2.data']))
+      reconcile: {"failed": ["shop: Invalid value (at line 15, column 10)"]}
+      reconcile: {"failed": ["shop: Invalid value (at line 15, column 10)"]}
+ok    they and their data are still there  ((['shop-pr-1-fdbf96b74723-web-1', 'shop-pr-2-893ed998d3ad-web-1'], ['paas.shop.pr-1.data', 'paas.shop.pr-2.data']))
+ok    reconcile says that the manifest cannot be read
+      reconcile: {"removed": ["shop/pr-2"]}
+ok    a closed preview still goes, with its volume  ((['shop-pr-1-fdbf96b74723-web-1'], ['paas.shop.pr-1.data']))
+      destroy shop/pr-1: exit 0
+      destroy shop/pr-2: exit 0
+      destroy shop/production: exit 0
+backup:
+      reconcile: {"deployed": ["shop/production"]}
+ok    a run with everything in it is ok
+ok    a volume outside [backup] is not in it, and the doctor says so
+      reconcile: {"deployed": ["shop/production"]}
+ok    the volume added to [backup] later is in the next run
+ok    a database that cannot be dumped: the run ends with an error that names the cause  (cker rc=1: pg_dump: error: Dumping the contents of table \"t\" failed: PQgetResult() failed. | pg_dump: detail: Error message from server: ERROR:  could not open file \"base/16436/16437\": No such file or directory", "hint": "pctl service backup upg   (the same dump, by hand), then pctl backup run"})
+ok    recorded as partial, everything else stored
+ok    one alert, for the part
+ok    the doctor says it
+ok    the nightly unit fails with it
+ok    repaired: the next run is whole, and the doctor quiet about it
+ok    a Valkey service
+ok    Valkey at 90 % of its memory (20800 keys): the backup is made and the engine keeps running
+ok    and it restores, every key
+      destroy shop/production: exit 0
+pitr:
+ok    point-in-time recovery is on
+ok    the recovered database took the live one's name; the live one is kept  (dbapp_production_before_20261222t0547)
+ok    it is the database of that moment
+ok    the next backup is whole
+ok    and names the copy it left out
+      drop dbapp_production_before_20261222t0547: exit 0
+all checks passed
+exit 0

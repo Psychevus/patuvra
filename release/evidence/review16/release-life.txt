@@ -1,0 +1,24 @@
+The commands around a release on an installed server (Docker 29, userns-remap; 2026-12-23), tests/realistic/release_life_e2e.py
+
+On 0.27, 70 s:
+{"check": "reads_git", "ok": true}
+{"check": "canary", "ok": true}
+{"check": "promoted", "ok": true}
+{"check": "approval", "ok": true}
+{"check": "cut_off", "ok": true}
+{"check": "rerun", "ok": true}
+{"check": "done", "ok": true}
+{"check": "job", "ok": true}
+{"check": "agent", "ok": true}
+{"check": "switched_off", "ok": true}
+{"check": "unreadable", "ok": true}
+the commands around a release: 11 of 11 passed
+
+On 0.26 (c8a5de1) the same test: right after a push `pctl deploy` answers
+  {"level": "error", "msg": "unknown app 'lifeapp' (no /var/lib/paas-git/repo/apps/lifeapp/paas.toml)"}
+because only the reconcile job reads Git; nothing after that can run (0 of 9).
+
+By hand on 0.27 before R14-119, on the same server:
+  pctl explain hello staging        cause: Unclassified failure [unknown, low confidence]   (a canary taken back by a person)
+  pctl approve hello staging 624fca40ad9d     release prefix '624fca40ad9d' matches 0 releases   (the id that pctl status had printed)
+  pctl plan hello                    items: []        (its paas.toml could not be read)

@@ -23,6 +23,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 import pctl  # noqa: E402
+import brokeraccess  # noqa: E402
+import routing  # noqa: E402
 import samples  # noqa: E402
 import jobs  # noqa: E402
 import services  # noqa: E402
@@ -149,14 +151,17 @@ class Bounds(unittest.TestCase):
         return b
 
     def test_release_history(self):
-        ctx = pctl.Ctx()
+        with tempfile.TemporaryDirectory() as t:                 # the defaults make /run/paas on the machine that runs this
+            conf = Path(t, "platform.toml")
+            conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\n')
+            ctx = pctl.Ctx(conf)
         path = str(Path("/var/lib/paas") / ctx.env_dir("web", "production").relative_to(ctx.state) / "history.jsonl")
         self.assertEqual(self.bound(path), inspect.signature(pctl.rotate_history).parameters["max_bytes"].default)
 
     def test_events(self):
-        self.assertIn("5 * 1024 * 1024", inspect.getsource(pctl.Ctx.event))
         self.assertIn('"events.jsonl"', inspect.getsource(pctl.Ctx.event))
-        self.assertEqual(self.bound("/var/lib/paas/events.jsonl"), 5 * MiB)
+        self.assertIn('"brokeraccess").turn(ev', inspect.getsource(pctl.Ctx.event))
+        self.assertEqual(self.bound("/var/lib/paas/events.jsonl"), brokeraccess.EVENTS_MAX)
 
     def test_release_command_ledger_and_its_mirror(self):
         self.assertEqual(jobs.LEDGER, "release-steps.jsonl")
@@ -176,11 +181,11 @@ class Bounds(unittest.TestCase):
         self.assertEqual(self.bound("/var/lib/paas/services/db/imports.jsonl"), 4 * MiB)
 
     def test_proxy_access_log(self):
-        self.assertIn('"roll_size_mb": 16', inspect.getsource(pctl))
+        self.assertIn('"roll_size_mb": 16', inspect.getsource(routing))
         self.assertEqual(self.bound(str(pctl.EDGE_ACCESS_LOG)), 16 * MiB)
 
     def test_metrics_retention(self):
-        self.assertIn("ts - 35 * 86400", inspect.getsource(samples.collect))
+        self.assertIn("ts - 35 * 86400", inspect.getsource(samples._store))
         (g, days, _), = soak.RETAINED
         self.assertEqual((g.rsplit("/", 1)[1], days), (samples.DB, 35))
 

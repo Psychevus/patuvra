@@ -1,0 +1,355 @@
+# Uninstall beside another Compose project, install again on the kept data, then --purge-data
+# (the steps of poc/install-test-guest.sh)
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-22, tree 0989f76c4225 of 0.26.0.
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+
+orders=20000 keys-file=f55635e55de0 shop=no route hello=200 dbapp=200
+uninstall rc=0
+reinstall rc=0
+orders=20000 keys-file=f55635e55de0 shop=no route hello=200 dbapp=200
+hello-production-0248ef416224-web-1 Up 10 seconds (healthy)
+dbapp-production-365a6afc5479-web-1 Up 14 seconds (healthy)
+paas-svc-upg Up 25 seconds (healthy)
+paas-registry Up 28 seconds
+paas-edge-caddy-1 Up 36 seconds (healthy)
+other-stack-web-1 Up 52 seconds
+purge rc=0
+other-stack-web-1
+[uninstall] stays:
+[uninstall]   - /srv/git/state.git: delete it by hand if it should go too (backups cannot be opened without the deleted keys)
+[uninstall]   - Docker, with 1 container(s) and 0 volume(s) that are not the platform's:
+[uninstall]     other-stack-web-1 (project other-stack)
+[uninstall]   - this server's SSH, firewall, audit and update settings, the paas-* users and groups, age and restic in /usr/local/bin
+[uninstall] --purge-data needs this host's name: type it when asked, or add --confirm gate-host
+[uninstall] nothing was changed
+[uninstall] remove patuvra from gate-host:
+[uninstall]   - its units (paas-*), its commands, /usr/local/lib/patuvra, /usr/local/share/patuvra and its sudo rules
+[uninstall]   - 5 container(s) and 6 network(s) of its own:
+[uninstall]     hello-production-0248ef416224-web-1 dbapp-production-365a6afc5479-web-1 paas-svc-upg paas-registry
+[uninstall]     paas-edge-caddy-1
+[uninstall]   - ALL ITS DATA AND KEYS: /etc/paas, /var/lib/paas, /var/lib/paas-*, /var/log/paas-*, 3 volume(s)
+[uninstall]     paas-svc-upg-data paas-registry paas-svc-upg-wal
+[uninstall] stays:
+[uninstall]   - /srv/git/state.git: delete it by hand if it should go too (backups cannot be opened without the deleted keys)
+[uninstall]   - Docker, with 1 container(s) and 0 volume(s) that are not the platform's:
+[uninstall]     other-stack-web-1 (project other-stack)
+[uninstall]   - this server's SSH, firewall, audit and update settings, the paas-* users and groups, age and restic in /usr/local/bin
+[uninstall] stopping its timers, sockets and units
+[uninstall] stopping 5 container(s): apps first, then the data services (each gets its own time to finish)
+[uninstall] kept Docker and /var/lib/docker: other containers or volumes use it
+[uninstall] deleting /etc/paas, /var/lib/paas, /var/lib/paas-* and /var/log/paas-* (keys included)
+[uninstall] done. Host configuration snapshots, if any: /root/backups/
+
+done
+
+== uninstall
+[uninstall] remove patuvra from gate-host:
+[uninstall]   - its units (paas-*), its commands, /usr/local/lib/patuvra, /usr/local/share/patuvra and its sudo rules
+[uninstall]   - 5 container(s) and 6 network(s) of its own:
+[uninstall]     paas-svc-upg hello-production-0248ef416224-web-1 dbapp-production-365a6afc5479-web-1 paas-registry
+[uninstall]     paas-edge-caddy-1
+[uninstall] stays:
+[uninstall]   - the data: 3 volume(s), /etc/paas (keys and settings), /var/lib/paas, /var/lib/paas-*
+[uninstall]   - Docker, with 1 container(s) and 0 volume(s) that are not the platform's:
+[uninstall]     other-stack-web-1 (project other-stack)
+[uninstall]   - this server's SSH, firewall, audit and update settings, the paas-* users and groups, age and restic in /usr/local/bin
+[uninstall] there is no terminal to ask on: add --yes
+[uninstall] nothing was changed
+[uninstall] remove patuvra from gate-host:
+[uninstall]   - its units (paas-*), its commands, /usr/local/lib/patuvra, /usr/local/share/patuvra and its sudo rules
+[uninstall]   - 5 container(s) and 6 network(s) of its own:
+[uninstall]     paas-svc-upg hello-production-0248ef416224-web-1 dbapp-production-365a6afc5479-web-1 paas-registry
+[uninstall]     paas-edge-caddy-1
+[uninstall] stays:
+[uninstall]   - the data: 3 volume(s), /etc/paas (keys and settings), /var/lib/paas, /var/lib/paas-*
+[uninstall]   - Docker, with 1 container(s) and 0 volume(s) that are not the platform's:
+[uninstall]     other-stack-web-1 (project other-stack)
+[uninstall]   - this server's SSH, firewall, audit and update settings, the paas-* users and groups, age and restic in /usr/local/bin
+[uninstall] stopping its timers, sockets and units
+[uninstall] stopping 5 container(s): apps first, then the data services (each gets its own time to finish)
+[uninstall] done. Host configuration snapshots, if any: /root/backups/
+[uninstall] to use the kept data again: install as before, then systemctl start paas-boot (docs/install.md, "Remove")
+LISTEN 0      4096      0.0.0.0:22    0.0.0.0:*
+LISTEN 0      4096   127.0.0.11:36429 0.0.0.0:*
+Status: active
+
+To                         Action      From
+--                         ------      ----
+Anywhere                   DENY        172.30.0.0/16              # containers -> host
+22/tcp                     ALLOW       Anywhere
+== reinstall
+
+==> Checking this host
+platform preflight (gate-host, 2026-12-22T05:38:29Z)
+  ok    running as root
+  ok    Ubuntu 24.04
+  ok    cgroup v2
+  ok    systemd >= 252
+  ok    disk free 54G
+  ok    memory available 15180M
+  ok    dpkg consistent
+  ok    package manager idle (dpkg lock free)
+  ok    clock synchronised
+  ok    ufw active
+  ok    ufw allows SSH (22/tcp)
+  ok    fail2ban active
+  ok    sshd config valid
+  ok    ssh listening on :22
+  warn  docker already installed (29.10.2); bootstrap will reuse it
+  ok    no podman
+  ok    port 8080 free
+  ok    container address pools free
+  ok    reachable https://download.docker.com/linux/ubuntu/gpg (200)
+  ok    reachable https://github.com (200)
+  ok    reachable https://registry-1.docker.io/v2/ (401)
+  ok    no reboot pending
+  warn  unprivileged userns not restricted
+result: 0 failed, 2 warnings
+
+==> Configuration
+  kept  /etc/paas/platform.toml (already exists; never rewritten)
+
+==> Installing Patuvra
+[bootstrap] changed: /etc/apt/apt.conf.d/52paas-unattended-upgrades
+[bootstrap] changed: /etc/systemd/system/docker.service.d/paas-secrets.conf
+[bootstrap] changed: /etc/systemd/journald.conf.d/paas.conf
+[bootstrap] changed: /usr/local/lib/patuvra/access.py
+[bootstrap] changed: /usr/local/lib/patuvra/appscope.py
+[bootstrap] changed: /usr/local/lib/patuvra/appsettings.py
+[bootstrap] changed: /usr/local/lib/patuvra/ask.py
+[bootstrap] changed: /usr/local/lib/patuvra/attention.py
+[bootstrap] changed: /usr/local/lib/patuvra/auditlog.py
+[bootstrap] changed: /usr/local/lib/patuvra/autodeploy.py
+[bootstrap] changed: /usr/local/lib/patuvra/backuplevels.py
+[bootstrap] changed: /usr/local/lib/patuvra/backuprun.py
+[bootstrap] changed: /usr/local/lib/patuvra/bootpath.py
+[bootstrap] changed: /usr/local/lib/patuvra/brokeraccess.py
+[bootstrap] changed: /usr/local/lib/patuvra/builder.py
+[bootstrap] changed: /usr/local/lib/patuvra/canary.py
+[bootstrap] changed: /usr/local/lib/patuvra/catalog.py
+[bootstrap] changed: /usr/local/lib/patuvra/cli.py
+[bootstrap] changed: /usr/local/lib/patuvra/composeimport.py
+[bootstrap] changed: /usr/local/lib/patuvra/console.py
+[bootstrap] changed: /usr/local/lib/patuvra/cryptoposture.py
+[bootstrap] changed: /usr/local/lib/patuvra/datastate.py
+[bootstrap] changed: /usr/local/lib/patuvra/dockerguard.py
+[bootstrap] changed: /usr/local/lib/patuvra/domains.py
+[bootstrap] changed: /usr/local/lib/patuvra/entry.py
+[bootstrap] changed: /usr/local/lib/patuvra/envclone.py
+[bootstrap] changed: /usr/local/lib/patuvra/export.py
+[bootstrap] changed: /usr/local/lib/patuvra/fencing.py
+[bootstrap] changed: /usr/local/lib/patuvra/gitrepo.py
+[bootstrap] changed: /usr/local/lib/patuvra/gittrust.py
+[bootstrap] changed: /usr/local/lib/patuvra/guide.py
+[bootstrap] changed: /usr/local/lib/patuvra/holds.py
+[bootstrap] changed: /usr/local/lib/patuvra/hostctl.py
+[bootstrap] changed: /usr/local/lib/patuvra/hostprofile.py
+[bootstrap] changed: /usr/local/lib/patuvra/imagegc.py
+[bootstrap] changed: /usr/local/lib/patuvra/images.py
+[bootstrap] changed: /usr/local/lib/patuvra/ingress.py
+[bootstrap] changed: /usr/local/lib/patuvra/intake.py
+[bootstrap] changed: /usr/local/lib/patuvra/integrations.py
+[bootstrap] changed: /usr/local/lib/patuvra/intel.py
+[bootstrap] changed: /usr/local/lib/patuvra/jobs.py
+[bootstrap] changed: /usr/local/lib/patuvra/mcpremote.py
+[bootstrap] changed: /usr/local/lib/patuvra/metrics.py
+[bootstrap] changed: /usr/local/lib/patuvra/migrate.py
+[bootstrap] changed: /usr/local/lib/patuvra/netintel.py
+[bootstrap] changed: /usr/local/lib/patuvra/nextonly.py
+[bootstrap] changed: /usr/local/lib/patuvra/notify.py
+[bootstrap] changed: /usr/local/lib/patuvra/oidc.py
+[bootstrap] changed: /usr/local/lib/patuvra/onboarding.py
+[bootstrap] changed: /usr/local/lib/patuvra/openmetrics.py
+[bootstrap] changed: /usr/local/lib/patuvra/pctl.py
+[bootstrap] changed: /usr/local/lib/patuvra/pitr.py
+[bootstrap] changed: /usr/local/lib/patuvra/product.py
+[bootstrap] changed: /usr/local/lib/patuvra/qr.py
+[bootstrap] changed: /usr/local/lib/patuvra/recipes.py
+[bootstrap] changed: /usr/local/lib/patuvra/regfence.py
+[bootstrap] changed: /usr/local/lib/patuvra/roles.py
+[bootstrap] changed: /usr/local/lib/patuvra/rootcall.py
+[bootstrap] changed: /usr/local/lib/patuvra/routewatch.py
+[bootstrap] changed: /usr/local/lib/patuvra/safefs.py
+[bootstrap] changed: /usr/local/lib/patuvra/samples.py
+[bootstrap] changed: /usr/local/lib/patuvra/serversettings.py
+[bootstrap] changed: /usr/local/lib/patuvra/services.py
+[bootstrap] changed: /usr/local/lib/patuvra/signatures.py
+[bootstrap] changed: /usr/local/lib/patuvra/situation.py
+[bootstrap] changed: /usr/local/lib/patuvra/standalone.py
+[bootstrap] changed: /usr/local/lib/patuvra/standby.py
+[bootstrap] changed: /usr/local/lib/patuvra/supabase.py
+[bootstrap] changed: /usr/local/lib/patuvra/supabase_catchup.py
+[bootstrap] changed: /usr/local/lib/patuvra/supabase_functions.py
+[bootstrap] changed: /usr/local/lib/patuvra/supabase_gateway.py
+[bootstrap] changed: /usr/local/lib/patuvra/teamapi.py
+[bootstrap] changed: /usr/local/lib/patuvra/tlsprobe.py
+[bootstrap] changed: /usr/local/lib/patuvra/users.py
+[bootstrap] changed: /usr/local/lib/patuvra/vault.py
+[bootstrap] changed: /usr/local/lib/patuvra/vault_restore.py
+[bootstrap] changed: /usr/local/lib/patuvra/watch.py
+[bootstrap] changed: /usr/local/lib/patuvra/webauthn.py
+[bootstrap] changed: /usr/local/lib/patuvra/weblogin.py
+[bootstrap] changed: /usr/local/lib/patuvra/wgaccess.py
+[bootstrap] changed: /usr/local/lib/patuvra/words.py
+[bootstrap] changed: /usr/local/lib/patuvra/yamlsub.py
+[bootstrap] changed: /usr/local/lib/patuvra/Restore-Vault.ps1
+[bootstrap] changed: /usr/local/share/patuvra/console/app.css
+[bootstrap] changed: /usr/local/share/patuvra/console/app.js
+[bootstrap] changed: /usr/local/share/patuvra/console/ask.js
+[bootstrap] changed: /usr/local/share/patuvra/console/bridge-sans.OFL.txt
+[bootstrap] changed: /usr/local/share/patuvra/console/bridge-sans.woff2
+[bootstrap] changed: /usr/local/share/patuvra/console/flows.js
+[bootstrap] changed: /usr/local/share/patuvra/console/icon.svg
+[bootstrap] changed: /usr/local/share/patuvra/console/index.html
+[bootstrap] changed: /usr/local/share/patuvra/console/machine.js
+[bootstrap] changed: /usr/local/share/patuvra/console/pages.js
+[bootstrap] changed: /usr/local/share/patuvra/console/people.js
+[bootstrap] changed: /usr/local/share/patuvra/templates/catalog/apps.toml
+[bootstrap] changed: /usr/local/share/patuvra/templates/LICENSE
+[bootstrap] changed: /usr/local/share/patuvra/templates/github/deploy.yml
+[bootstrap] changed: /usr/local/share/patuvra/templates/github/ship.py
+[bootstrap] changed: pctl -> /usr/local/lib/patuvra/entry.py
+[bootstrap] changed: paas-console-front -> /usr/local/lib/patuvra/entry.py
+[bootstrap] changed: paas-routewatch -> /usr/local/lib/patuvra/entry.py
+[bootstrap] changed: paas-intake -> /usr/local/lib/patuvra/entry.py
+[bootstrap] changed: paas-metrics-export -> /usr/local/lib/patuvra/entry.py
+[bootstrap] changed: /etc/sudoers.d/patuvra
+[bootstrap] changed: /usr/local/lib/patuvra/maintenance.sh
+[bootstrap] changed: /usr/local/share/patuvra/docs/operating-model.md
+[bootstrap] changed: /usr/local/share/patuvra/docs/architecture.md
+[bootstrap] changed: /usr/local/share/patuvra/docs/product.md
+[bootstrap] changed: /usr/local/share/patuvra/docs/interfaces.md
+[bootstrap] changed: /usr/local/share/patuvra/docs/runbooks/backup-restore.md
+[bootstrap] changed: /usr/local/share/patuvra/docs/runbooks/bootstrap.md
+[bootstrap] changed: /usr/local/share/patuvra/docs/runbooks/console.md
+[bootstrap] changed: /usr/local/share/patuvra/docs/runbooks/deploy-and-rollback.md
+[bootstrap] changed: /usr/local/share/patuvra/docs/runbooks/disaster-recovery.md
+[bootstrap] changed: /usr/local/share/patuvra/docs/runbooks/grub-boot.md
+[bootstrap] changed: /usr/local/share/patuvra/docs/runbooks/incident.md
+[bootstrap] changed: /usr/local/share/patuvra/docs/runbooks/patching.md
+[bootstrap] changed: /usr/local/share/patuvra/docs/runbooks/ssh-access.md
+[bootstrap] changed: /usr/local/share/patuvra/docs/runbooks/troubleshooting.md
+[bootstrap] changed: /etc/tmpfiles.d/paas-edge.conf
+[bootstrap] changed: /etc/systemd/system/paas-audit.service
+[bootstrap] changed: /etc/systemd/system/paas-audit.timer
+[bootstrap] changed: /etc/systemd/system/paas-autodeploy.path
+[bootstrap] changed: /etc/systemd/system/paas-autodeploy.service
+[bootstrap] changed: /etc/systemd/system/paas-autodeploy.timer
+[bootstrap] changed: /etc/systemd/system/paas-backup.service
+[bootstrap] changed: /etc/systemd/system/paas-backup.timer
+[bootstrap] changed: /etc/systemd/system/paas-boot.service
+[bootstrap] changed: /etc/systemd/system/paas-build.service
+[bootstrap] changed: /etc/systemd/system/paas-console-broker.service
+[bootstrap] changed: /etc/systemd/system/paas-console-broker.socket
+[bootstrap] changed: /etc/systemd/system/paas-console-public.socket
+[bootstrap] changed: /etc/systemd/system/paas-console.service
+[bootstrap] changed: /etc/systemd/system/paas-console.socket
+[bootstrap] changed: /etc/systemd/system/paas-docker-guard.service
+[bootstrap] changed: /etc/systemd/system/paas-docker-guard.socket
+[bootstrap] changed: /etc/systemd/system/paas-edge-relay.service
+[bootstrap] changed: /etc/systemd/system/paas-edge.socket
+[bootstrap] changed: /etc/systemd/system/paas-hostctl.service
+[bootstrap] changed: /etc/systemd/system/paas-hostctl.socket
+[bootstrap] changed: /etc/systemd/system/paas-image-gc.service
+[bootstrap] changed: /etc/systemd/system/paas-image-gc.timer
+[bootstrap] changed: /etc/systemd/system/paas-ingress.service
+[bootstrap] changed: /etc/systemd/system/paas-intake.service
+[bootstrap] changed: /etc/systemd/system/paas-intake.socket
+[bootstrap] changed: /etc/systemd/system/paas-jobs.service
+[bootstrap] changed: /etc/systemd/system/paas-jobs.timer
+[bootstrap] changed: /etc/systemd/system/paas-maintenance.service
+[bootstrap] changed: /etc/systemd/system/paas-maintenance.timer
+[bootstrap] changed: /etc/systemd/system/paas-metrics-export.service
+[bootstrap] changed: /etc/systemd/system/paas-metrics-export.socket
+[bootstrap] changed: /etc/systemd/system/paas-metrics.service
+[bootstrap] changed: /etc/systemd/system/paas-metrics.timer
+[bootstrap] changed: /etc/systemd/system/paas-reconcile.service
+[bootstrap] changed: /etc/systemd/system/paas-reconcile.timer
+[bootstrap] changed: /etc/systemd/system/paas-registry-fence.service
+[bootstrap] changed: /etc/systemd/system/paas-routes.service
+[bootstrap] changed: /etc/systemd/system/paas-standby-ship.service
+[bootstrap] changed: /etc/systemd/system/paas-standby-ship.timer
+[bootstrap] changed: /etc/systemd/system/paas-standby-warm.service
+[bootstrap] changed: /etc/systemd/system/paas-standby-warm.timer
+[bootstrap] changed: /etc/systemd/system/paas-tunnel.service
+[bootstrap] changed: /etc/systemd/system/paas-vault.service
+[bootstrap] changed: /etc/systemd/system/paas-vault.timer
+[bootstrap] changed: /etc/systemd/system/paas-watchdog.service
+[bootstrap] changed: /etc/systemd/system/paas-watchdog.timer
+[bootstrap] changed: enable paas-boot
+[bootstrap] changed: enable paas-registry-fence
+[bootstrap] changed: enable paas-docker-guard.socket
+[bootstrap] changed: enable paas-hostctl.socket
+[bootstrap] changed: enable paas-routes
+[bootstrap] changed: enable paas-intake.socket
+[bootstrap] changed: enable paas-autodeploy.timer
+[bootstrap] changed: enable paas-autodeploy.path
+[bootstrap] changed: enable paas-console-broker.socket
+[bootstrap] changed: enable paas-console.socket
+[bootstrap] changed: enable paas-console-public.socket (tunnel-only)
+[bootstrap] changed: edge up (front door: paas-edge.socket -> proxy socket)
+[bootstrap] changed: broker-access: 2 entries set
+[bootstrap] done: mode=production docker=29.10.2 changed=179
+
+==> Installed
+pctl 0.26.1 (Patuvra) - instance Ubuntu
+installed from v0.26.1 in /root/rel (2026-12-22T05:38:46Z)
+
+Patuvra is installed. Nothing is deployed yet and automation is still off.
+
+1. Open Bridge (the console). It listens on this server's loopback only, so forward it from your computer:
+     ssh -L 7070:127.0.0.1:7070 root@<this server>
+   then, in that session:   pctl console        (prints a one-time link)
+2. Ask what comes next, at any time:   pctl guide
+   It lists what is set up and the one next step: where desired state lives, how visitors reach your apps
+   (a Cloudflare Tunnel, or direct HTTPS with `sudo pctl ingress`), automation, a first app, backups.
+     pctl readiness           the stricter list: what production still lacks
+     pctl doctor              anything that needs attention, with the reason and the next step
+3. When the state repository is set, switch automation on:
+     cd /root/rel && sudo ./install.sh --finish
+
+Upgrade later:                sudo ./install.sh --upgrade   (newest signed release; goes back by itself if it fails)
+Remove it again:              sudo host/uninstall.sh        (shows what goes, asks, keeps your data unless --purge-data)
+{"ts": "2026-12-22T05:38:48Z", "level": "info", "msg": "setup.standalone", "steps": ["registry"], "remaining": 0}
+standalone setup: 4/4 in place
+  ok  A signing key for desired state on this server: platform-host (SHA256:xRUE7mqdsskGZwOqKoLAVN6P8gI0wFRMSSvRd5m+Iz4)
+  ok  A state repository on this server: /srv/git/state.git at c7a74382d2f4
+  ok  A registry on the loopback address for images built here: paas-registry on 127.0.0.1:5000
+  ok  platform.toml points at them: repo_url = /srv/git/state.git
+applied: registry
+
+next: switch automation on (sudo ./install.sh --finish), then launch an app from the console
+2 app environment(s), not running: []
+== purge
+[uninstall] remove patuvra from gate-host:
+[uninstall]   - its units (paas-*), its commands, /usr/local/lib/patuvra, /usr/local/share/patuvra and its sudo rules
+[uninstall]   - 5 container(s) and 6 network(s) of its own:
+[uninstall]     hello-production-0248ef416224-web-1 dbapp-production-365a6afc5479-web-1 paas-svc-upg paas-registry
+[uninstall]     paas-edge-caddy-1
+[uninstall]   - ALL ITS DATA AND KEYS: /etc/paas, /var/lib/paas, /var/lib/paas-*, /var/log/paas-*, 3 volume(s)
+[uninstall]     paas-svc-upg-data paas-registry paas-svc-upg-wal
+[uninstall] stays:
+[uninstall]   - /srv/git/state.git: delete it by hand if it should go too (backups cannot be opened without the deleted keys)
+[uninstall]   - Docker, with 1 container(s) and 0 volume(s) that are not the platform's:
+[uninstall]     other-stack-web-1 (project other-stack)
+[uninstall]   - this server's SSH, firewall, audit and update settings, the paas-* users and groups, age and restic in /usr/local/bin
+[uninstall] --purge-data needs this host's name: type it when asked, or add --confirm gate-host
+[uninstall] nothing was changed
+[uninstall] remove patuvra from gate-host:
+[uninstall]   - its units (paas-*), its commands, /usr/local/lib/patuvra, /usr/local/share/patuvra and its sudo rules
+[uninstall]   - 5 container(s) and 6 network(s) of its own:
+[uninstall]     hello-production-0248ef416224-web-1 dbapp-production-365a6afc5479-web-1 paas-svc-upg paas-registry
+[uninstall]     paas-edge-caddy-1
+[uninstall]   - ALL ITS DATA AND KEYS: /etc/paas, /var/lib/paas, /var/lib/paas-*, /var/log/paas-*, 3 volume(s)
+[uninstall]     paas-svc-upg-data paas-registry paas-svc-upg-wal
+[uninstall] stays:
+[uninstall]   - /srv/git/state.git: delete it by hand if it should go too (backups cannot be opened without the deleted keys)
+[uninstall]   - Docker, with 1 container(s) and 0 volume(s) that are not the platform's:
+[uninstall]     other-stack-web-1 (project other-stack)
+[uninstall]   - this server's SSH, firewall, audit and update settings, the paas-* users and groups, age and restic in /usr/local/bin
+[uninstall] stopping its timers, sockets and units
+[uninstall] stopping 5 container(s): apps first, then the data services (each gets its own time to finish)
+[uninstall] kept Docker and /var/lib/docker: other containers or volumes use it
+[uninstall] deleting /etc/paas, /var/lib/paas, /var/lib/paas-* and /var/log/paas-* (keys included)
+[uninstall] done. Host configuration snapshots, if any: /root/backups/
+

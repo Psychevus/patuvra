@@ -16,7 +16,7 @@ halt() { $S 'sudo systemctl poweroff' 2>/dev/null || true; for _ in $(seq 1 60);
          systemctl stop paas-poc-vm 2>/dev/null || true; }
 probe() { $S 'printf "bus=%s model=%s " "$(lsblk -dno NAME $(findmnt -no SOURCE / | sed "s/[0-9]*$//"))" "$(lsblk -dno MODEL $(findmnt -no SOURCE / | sed "s/[0-9]*$//") | xargs)";
               sudo pctl status | sed -n 2p | tr -s " "; c=0; for i in $(seq 1 50); do curl -s -o /dev/null -w "%{http_code}\n" -H "Host: hello.poc.test" http://127.0.0.1:8080/ ; done | grep -c 200 | xargs printf "  requests_200=%s/50\n";
-              sudo pctl --json status | jq -c "[.apps[] | {(.app+\"/\"+.env): (.containers[0].health)}] | add"; sudo pctl drift | jq -c "{drift_ok: .ok}"'; }
+              sudo pctl status | grep -c healthy | xargs printf "  lines with a healthy app: %s\n"; sudo pctl drift >/dev/null && echo "  drift: none" || echo "  DRIFT"'; }
 T0=$(date +%s)
 echo "== 1. fresh VM on emulated IDE"
 systemctl stop paas-poc-vm 2>/dev/null || true; rm -f "$D/vm/disk.qcow2" "$D/ssh/known_hosts"

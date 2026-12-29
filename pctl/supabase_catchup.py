@@ -22,7 +22,7 @@ import subprocess
 from pathlib import Path
 
 import supabase as _sb
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 # run history is each plane's own: the source's runs after the switch are not the plane's
 CATCHUP_SKIP = ("cron.job_run_details",)
@@ -118,7 +118,7 @@ def baseline(p, ctx, svc: dict, gap: int = DEFAULT_SEQUENCE_GAP) -> dict:
     finally:
         sess.close()
     # the services tree is the broker's to write: through <name>.tmp, opened with O_TRUNC by name, root overwrote
-    # whatever a planted link named, up to 0.21.0 (R9-5). write_atomic reaches it without links
+    # whatever a planted link named, up to 0.21.0. write_atomic reaches it without links
     p.write_atomic(baseline_path(ctx, svc["name"]),
                    json.dumps({"ts": p.iso(), "service": svc["name"], "storage": storage, "tables": tables, "rows": rows,
                                "sequence_gap": gap, "sequences_advanced": advanced}))
@@ -226,7 +226,7 @@ def apply_table(p, svc: dict, source_url: str, network: str, t: dict, r: dict, d
               f"    RAISE EXCEPTION 'catch-up: plane rows changed since the diff'; END IF;\n"
               + (f"  IF EXISTS (SELECT 1 FROM {t['t']} AS r WHERE md5({_row('r', t['pk'])}) IN ({_in_list(absent)})) THEN\n"
                  f"    RAISE EXCEPTION 'catch-up: the plane created a row with a key the source inserted'; END IF;\n" if absent else "")
-              + f"END $catchup$;\n").encode()
+              + "END $catchup$;\n").encode()
     if data:
         script += f"COPY {t['t']} ({', '.join(t['cols'])}) FROM STDIN;\n".encode() + data + b"\\.\n"
     script += b"COMMIT;\n"

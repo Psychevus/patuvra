@@ -15,10 +15,12 @@ These are the ones whose suppressed result mattered:
 tools/excepts.py keeps the count of silent broad handlers per module from growing (the warnings policy's twin).
 """
 import json
+import re
 import subprocess
 import sys
 import unittest
 from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -44,7 +46,7 @@ class EdgeNotPutBack(unittest.TestCase):
     def deploy(self):
         d = self.d
 
-        def step(p, ctx, spec, rdir, runner=None, on_start=None, on_end=None):
+        def step(p, ctx, spec, rdir, runner=None, on_start=None, on_told=None, on_end=None):
             res = {"outcome": "done", "ok": True, "exit": 0, "seconds": 0.1, "output": ""}
             if on_end:
                 on_end(res)
@@ -78,7 +80,7 @@ class EdgeNotPutBack(unittest.TestCase):
         self.assertEqual(self.d.events, [])
 
     def test_FIX_no_caller_suppresses_putting_the_edge_back(self):
-        for name in ("pctl.py", "canary.py"):
+        for name in sorted(f.name for f in (ROOT / "pctl").glob("*.py")):
             lines = (ROOT / "pctl" / name).read_text().splitlines()
             for i, line in enumerate(lines):
                 if "apply_routes(ctx, " in line and "routes_from_state(ctx))" in line and "suppress" in lines[i - 1]:
@@ -92,9 +94,21 @@ class RestoreCounts(unittest.TestCase):
         self.assertIn('res["databases"][db] = {"error":', src[i:i + 600])
 
     def test_FIX_a_promotion_says_when_its_first_base_backup_failed(self):
-        src = (ROOT / "pctl" / "standby.py").read_text()
-        i = src.index('pitr.base_backup(svcmod, p, ctx, rec["name"])')
-        self.assertIn("FAILED", src[i:i + 500])
+        import standby
+        import pitr
+        import succession
+        t = standby._Promotion.__new__(standby._Promotion)
+        t.ctx, t.log, t.there = None, [], {}
+        t.p = SimpleNamespace(boot=lambda ctx: {"started": ["shop/production"], "failed": []}, all_active=lambda ctx: [])
+        t.svcmod = SimpleNamespace(all_services=lambda ctx: [{"name": n, "pitr": {"on": True}} for n in ("main", "side")])
+
+        def base(svcmod, p, ctx, name):
+            if name == "main":
+                raise RuntimeError("no space left")
+        with mock.patch.multiple(pitr, on=lambda rec: True, base_backup=base), mock.patch.object(succession, "switch_on", lambda p, there: []):
+            self.assertEqual(t.boot()["failed"], [])
+        self.assertEqual(t.log[1:3], ["first base backup of main FAILED (no space left): no recovery window here until "
+                                     "`pctl service backup main` succeeds", "first base backup of side here"])
 
 
 class Ratchet(unittest.TestCase):
@@ -102,6 +116,26 @@ class Ratchet(unittest.TestCase):
         r = subprocess.run([sys.executable, "-I", str(ROOT / "tools" / "excepts.py"), "check"], capture_output=True,
                            text=True, timeout=60)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+    # what deploys, switches, fences, restores or removes: a silent handler there needs its reason in the documentation
+    CRITICAL = {"backuprun", "canary", "desired", "epochs", "failures", "fencing", "healing", "holds", "hostboot", "hostrestore",
+                "imagegc", "jobs", "pitr", "recovery", "releasespec", "removal", "rollout", "rootcall", "routing", "safefs", "seeding",
+                "services", "serving", "standby", "standbycare", "standbyrole", "succession", "svcrestore", "svcrevive", "svcupdate",
+                "transitions", "unpair"}
+
+    def test_the_documentation_names_every_silent_one_that_matters_and_no_other(self):
+        sys.path.insert(0, str(ROOT / "tools"))
+        self.addCleanup(sys.path.remove, str(ROOT / "tools"))
+        import excepts
+        self.assertEqual([m for m in sorted(self.CRITICAL) if not (ROOT / "pctl" / f"{m}.py").is_file()], [])
+        found = excepts.inventory()
+        text = (ROOT / "docs" / "error-handling.md").read_text()
+        table = text.split("\n## Broad handlers kept", 1)[1]
+        named = {(m, f.strip()) for m, fs in re.findall(r"^\| ([a-z_]+): ([a-z_, ]+) \|", table, re.M) for f in fs.split(",")}
+        silent = {(r["module"].removesuffix(".py"), r["function"].rsplit(".", 1)[-1]) for r in found if r["silent"]}
+        self.assertEqual(named, {(m, f) for m, f in silent if m in self.CRITICAL})
+        self.assertEqual([int(n) for n in re.search(r"inventory: (\d+) broad handlers,\s+(\d+) of them silent", text).groups()],
+                         [len(found), sum(r["silent"] for r in found)])
 
 
 if __name__ == "__main__":

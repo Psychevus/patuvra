@@ -35,7 +35,8 @@ import time
 import tomllib
 from pathlib import Path
 from urllib.parse import urlsplit
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
+import ufwrules
 
 FRONT = "127.0.0.1:8080"                      # paas-edge.socket
 ASK_PATH = "/__paas/tls-ask"
@@ -59,11 +60,26 @@ DROPIN = Path("/etc/systemd/system/paas-ingress.service.d/console.conf")
 DROPIN_TEXT = ("# written by `pctl ingress --apply --console/--intake`: lets the ingress open the internet-facing sockets\n"
                "# of the console and the image intake (it dials only what its configuration names)\n"
                "[Service]\nSupplementaryGroups=paas-tunnel\n")
+NOTSENT = Path("/proc/sys/net/ipv4/tcp_notsent_lowat")
 IP_RE = re.compile(r"^(\d{1,3}(\.\d{1,3}){3}|[0-9A-Fa-f:]{2,39})\Z")
 
 
 class IngressError(Exception):
     pass
+
+
+def bound_queues() -> bool:
+    """The unit's root pre-step. Linux lets up to 4 MB wait for each client that reads slowly, and counts them as the ingress's
+    memory: a few hundred such clients were enough to have it killed, and every site with it. With this no more than
+    64 KB wait that the network has not taken yet; how fast a client that reads is served does not change (Linux's own words:
+    Documentation/networking/ip-sysctl). It is the server's setting, so one that the owner has chosen stays."""
+    try:
+        if safefs.read_text(NOTSENT).strip() not in (str(2**32 - 1), "-1"):        # not Linux's own "no limit"
+            return False
+        NOTSENT.write_text("65536")
+        return True
+    except OSError:                                                      # a container's /proc/sys is not to be written
+        return False
 
 
 # ------------------------------------------------------------------------------------------- pure parts
@@ -263,8 +279,8 @@ def in_the_way(found: list[dict], bind, service: str) -> list[dict]:
 
 
 def ufw_facts(status: str) -> dict:
-    active = "Status: active" in status
-    return {"active": active, "open": sorted(p for p in PORTS if re.search(rf"^{p}(/tcp)?\s+ALLOW", status, re.M))}
+    said = ufwrules.read(status)
+    return {"active": said["active"], "open": sorted(p for p in PORTS if ufwrules.lets_in(said, "tcp", p, "4"))}
 
 
 UFW_CACHE = "cache/ufw-facts.json"
@@ -275,7 +291,7 @@ def firewall(pctl, ctx) -> dict:
     """ufw's view of ports 80 and 443. `ufw status` needs CAP_NET_ADMIN and prints nothing without it (the sandboxed
     console broker): then the facts a root run recorded (this function as root, the hourly audit) stand in, and with
     no recent record the answer is unknown (active None), never "no firewall"."""
-    out = pctl.run(["ufw", "status"], check=False).stdout
+    out = pctl.run(ufwrules.ASK, check=False).stdout
     cache = ctx.state / UFW_CACHE
     if out.strip():
         f = ufw_facts(out)
@@ -404,6 +420,21 @@ def plan(pctl, ctx, conf_path: Path = CONF) -> dict:
             "ready": all(s["done"] is True for s in steps), "blocked": any(s.get("blocked") for s in steps)}
 
 
+def answers(bind, seconds: float = 20, port: int = 443) -> bool:
+    """Whether the ingress takes connections. systemd calls a plain service active as soon as its process exists: up to 0.25
+    a proxy that ended a moment later (a configuration it could not read) was reported as switched on and running."""
+    at = str((bind or ["127.0.0.1"])[0])
+    until = time.monotonic() + seconds
+    while True:
+        try:
+            with socket.create_connection((at, port), timeout=2):
+                return True
+        except OSError:
+            if time.monotonic() >= until:
+                return False
+            time.sleep(0.25)
+
+
 def apply(pctl, ctx, platform_toml: Path, who: str, email: str | None = None, ca: str | None = None,
           console: bool | None = None, conf_path: Path = CONF, dropin: Path = DROPIN,
           intake: bool | None = None, intake_name: str | None = None) -> dict:
@@ -464,6 +495,10 @@ def apply(pctl, ctx, platform_toml: Path, who: str, email: str | None = None, ca
     if restart or before["facts"]["service"] != "active":
         pctl.run(["systemctl", "restart", UNIT])
         done.append("service")
+        if not answers(ctx.p.get("direct_https_bind")):
+            log = pctl.run(["journalctl", "-u", UNIT, "-n", "3", "--no-pager", "-o", "cat"], check=False).stdout
+            raise IngressError(f"{UNIT} was started and does not take connections on port 443: {pctl.tail_text(log, 300)} "
+                               f"(journalctl -u {UNIT})")
     after = plan(pctl, ctx, conf_path)
     ctx.event("ingress.direct", state="on", steps=done, by=who, ready=after["ready"])
     return {**after, "applied": done}
@@ -477,10 +512,11 @@ def off(pctl, ctx, platform_toml: Path, who: str) -> dict:
             pctl.run(["systemctl", "is-active", UNIT], check=False).stdout.strip() == "active":
         pctl.run(["systemctl", "disable", "--now", UNIT], check=False)
         done.append("service")
-    fw = ufw_facts(pctl.run(["ufw", "status"], check=False).stdout)
-    for port in fw["open"] if fw["active"] else []:
-        pctl.run(["ufw", "delete", "allow", f"{port}/tcp"], check=False)
-        done.append(f"ufw {port}/tcp")
+    fw = ufwrules.read(pctl.run(ufwrules.ASK, check=False).stdout)
+    for port in PORTS if fw["active"] else ():
+        if any((r["to"], r["action"]) == (f"{port}/tcp", "ALLOW") for r in fw["rules"]):       # a list or a profile that a person let in stays
+            pctl.run(["ufw", "delete", "allow", f"{port}/tcp"], check=False)
+            done.append(f"ufw {port}/tcp")
     text, changed = edit_conf(safefs.read_text(platform_toml), False)
     if changed:
         pctl.write_atomic(platform_toml, text, mode=platform_toml.stat().st_mode & 0o777)
@@ -512,7 +548,10 @@ def check_host(name: str, mine: set[str], *, port: int = 443, connect: str = "12
         out["points_here"] = bool(set(out["dns"]) & mine) if mine else None
     except OSError as e:
         out["detail"] = f"does not resolve ({e.strerror or e})"
-    ctx = context or ssl.create_default_context()
+    if context is None:
+        context = ssl.create_default_context()
+        context.minimum_version = ssl.TLSVersion.TLSv1_2     # Python's default too; stated, not assumed
+    ctx = context
     deadline = time.monotonic() + timeout
     while True:
         try:
@@ -535,7 +574,13 @@ def check(pctl, ctx, timeout: float = 90) -> dict:
     if f["service"] != "active":
         raise IngressError(f"{UNIT} is {f['service']}: switch direct HTTPS on first (pctl ingress --apply)")
     mine = local_addresses(pctl.run(["ip", "-j", "addr"], check=False).stdout)
-    rows = [check_host(h, mine, timeout=timeout) for h in f["hosts"]]
+    trust, own = None, Path(STORE) / "pki" / "authorities" / "local" / "root.crt"
+    if f["ca"] == "internal" and own.is_file():       # it signs them itself: that is what must verify here
+        trust = ssl.create_default_context(cafile=str(own))
+        trust.minimum_version = ssl.TLSVersion.TLSv1_2
+    from concurrent.futures import ThreadPoolExecutor
+    with ThreadPoolExecutor(max_workers=8) as pool:    # a name that gets no certificate takes the whole timeout: side by side
+        rows = list(pool.map(lambda h: check_host(h, mine, timeout=timeout, context=trust), f["hosts"]))
     return {"schema": "paas.ingress.check/v1", "ok": bool(rows) and all(r["tls"] for r in rows), "hosts": rows,
             "skipped": f["skipped"], "addresses": sorted(mine)}
 

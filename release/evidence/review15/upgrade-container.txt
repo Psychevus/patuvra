@@ -1,0 +1,39 @@
+# The upgrade suite (poc/upgrade-here.sh) from 0.25.0
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-22, tree 1d1b4bda8df3 of 0.26.0
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+#
+# What failed here, and why:
+#   8   This container has no IPv4 resolver and no way out but a proxy, which the doctor rightly says.
+#   21  A fault of the platform: a canary's retreat that was killed at its first step sent one request to a container that was
+#       going (R14-69). Fixed in tree c71f8135492a; the VM gate's second round passed the whole group, 32 of 32.
+
+== the steps
+ok     1  repository with the previous release (0.25.0) and this one (0.26.0), signed (2s)
+ok     2  the previous release, installed and set up (30s)
+ok     3  apps in use: a web app and one with a database of 20,000 rows (46s)
+ok     4  a failed upgrade goes back to the previous release: files, /etc/paas, apps, data (26s)
+ok     5  upgrade to this tree while visitors keep arriving: no failed request (22s)
+ok     6  nothing lost: data, apps, releases, services (1s)
+ok     7  timers run again; no platform unit failed during the upgrade (0s)
+FAIL   8  doctor after the upgrade: nothing high or critical, nothing new (1s)
+ok     9  a deploy after the upgrade records the database (11s)
+ok    10  a person's rollback holds until they end it (41s)
+ok    11  an image staging rejected never reaches production (82s)
+ok    12  a crash loop waits for a person when the data cannot be compared (115s)
+ok    13  a release that declares its data's version goes back only where it can (111s)
+ok    14  the way back tried on a copy says beforehand that it does not work (160s)
+ok    15  a manifest that cannot be read keeps its previews (17s)
+ok    16  a backup that lost a part says so (133s)
+ok    17  SQLite files an app is writing are whole in the backup; old snapshots go (137s)
+ok    18  after a point-in-time replace the next backup is whole (55s)
+ok    19  a data service on an older engine moves to this release's (141s)
+ok    20  pctl killed at eight points of a release switch: no lost request (106s)
+FAIL  21  pctl killed while a canary starts, is promoted, retreats (145s)
+ok    22  pctl killed while a preview is taken away: nothing of it stays (46s)
+ok    23  pctl killed while a lost database is put back: the same command ends it (145s)
+ok    24  pctl killed while a database service is made, proved, recovered: no half of it stays (293s)
+ok    25  pctl killed while a new environment is copied: it starts on a whole copy (180s)
+ok    26  a full disk: the old release serves on, the new one comes with room (24s)
+ok    27  an upgrade that was killed half way goes back by itself (21s)
+ok    28  an upgrade that was killed with the release in place ends by itself (11s)
+ok    29  back to the release before: one command, no network, Bridge in use (15s)

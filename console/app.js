@@ -1,4 +1,4 @@
-/* Web console of the platform. Product and instance names come from the API (docs/brand-architecture.md).
+/* Web console of the platform. Product and instance names come from the API (pctl/product.py).
  * No framework, no build step. All data is inserted as text nodes (never innerHTML).
  * Talks only to the local pctl API with a short-lived bearer token. */
 "use strict";
@@ -127,8 +127,7 @@ const STAGE = { "desired-state": "the desired state", history: "the history chec
   bind: "the address binding", manifest: "the manifest", verify: "verification", repo: "the repository", boot: "boot" };
 const stageText = (s) => STAGE[s] || String(s).replace(/-/g, " ");
 const actorText = (a) => /^console:/.test(a) ? "a Bridge session" : /^mcp:/.test(a) ? a.slice(4) + " over MCP" : a;
-// reason: "deploy", "rollback:console", "rollback:confirmed:mcp:admin"... known ones in words, the rest as written;
-// quiet: the line already says it was a rollback
+// reason: "deploy", "rollback:console"… in words, the rest as written; quiet: the line already says it was a rollback
 function viaText(reason, quiet) {
   if (!reason || reason === "deploy") return null;
   const m = /^rollback(?::(.*))?$/.exec(reason);
@@ -138,6 +137,7 @@ function viaText(reason, quiet) {
   return quiet ? how || null : ("rollback " + how).trim();
 }
 const envState = (e) => {
+  if (e.unknown) return "unknown";
   const cs = e.containers || []; if (!cs.length) return e.pending ? "warn" : "bad";
   if (cs.some((c) => c.health === "unhealthy" || (c.state && c.state !== "running"))) return "bad";
   if (cs.some((c) => c.health === "starting") || e.pending) return "warn"; return "ok";
@@ -184,22 +184,15 @@ async function api(path, opts = {}) {
   }
   if (!res.ok) {
     const e = new Error((body && body.error) || `HTTP ${res.status}`); e.hint = body && body.hint; e.status = res.status; e.body = body;
-    if (body && body.sign_in_again && S.web) { e.hint = "Sign in again, then do it within 10 minutes."; offerSignInAgain(); }
+    if (S.web && (body?.again || body?.sign_in_again)) {      // it asks for the person, not only the session (people.js)
+      if (!lazy("people.js", () => typeof askAgain === "function", () => {})) await LAZY["people.js"];
+      if (typeof askAgain !== "function") throw e;            // the file did not load: said by lazy()
+      if (body.again) return api(path, { ...opts, body: JSON.stringify({ ...JSON.parse(opts.body || "{}"), again: await askAgain(body.again) }) });
+      e.hint = "Sign in again, then do it within 10 minutes."; offerSignInAgain();
+    }
     throw e;
   }
   return body;
-}
-// what makes a way in that outlives this session (a passkey, an invitation, single sign-on, an MCP key or client)
-// needs a sign-in less than 10 minutes old; the page stays where it is, so it can be done again right after (R11-40)
-function offerSignInAgain() {
-  if (document.querySelector(".modal.sign-in-again")) return;
-  const ok = h("button", { class: "btn primary" }, "Sign in again");
-  const close = overlay(h("div", { class: "modal sign-in-again", role: "dialog", "aria-label": "Sign in again" },
-    h("h3", null, "Sign in again to do this"),
-    h("p", null, "It makes a way in that lasts after this session, so it needs a sign-in from the last 10 minutes. You come back to this page."),
-    h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => close() }, "Not now"), ok)));
-  ok.focus();
-  ok.addEventListener("click", () => { close(); signOut().then(() => { S.notice = "Sign in again, then repeat what you were doing."; render(); }); });
 }
 
 // ------------------------------------------------------------------ toasts, modals, palette
@@ -215,6 +208,11 @@ function dismissDialogs() {
   for (const close of [...dialogClosers].reverse()) close();
 }
 function overlay(node, onClose) {
+  if (node.localName === "form") {                // a form cannot be a dialog too, for who hears the page: it goes inside one
+    const box = h("div", { class: node.className, role: "dialog", "aria-label": node.getAttribute("aria-label") });
+    for (const a of ["class", "role", "aria-label"]) node.removeAttribute(a);
+    box.append(node); node = box;
+  }
   const previous = document.activeElement;
   const root = $("#app");
   const scrim = h("div", { class: "scrim", onclick: (e) => { if (e.target === scrim) close(); } }, node);
@@ -269,7 +267,6 @@ function paletteItems() {
     for (const host of e.hosts || []) items.push({ label: host, grp: `Domain · ${name}`, run: () => go(appHref(a.name, e.env)) });
   }
   for (const f of (S.data && S.data.findings) || []) items.push({ label: f.title, grp: "Finding", run: () => go("#/doctor") });
-  // actions that change what visitors get say what will happen before they run (and still ask for the environment's name)
   if (canDeploy()) for (const c of OV.canaries) {
     const key = `${c.app}/${c.env}`;
     items.unshift({ label: `Promote ${short(c.release)} on ${key}`, grp: "Action", run: () => canaryDo(c, "promote"), plan: { go: "Promote",
@@ -365,7 +362,7 @@ function clearSession() {
   S.updated = S.deploysAt = S.activityAt = 0;
   S.warned = false;
   S.error = S.pageError = null;
-  S.sel = [];
+  S.sel = []; S.railAt = null;
   S.logq = S.fleetQuery = S.deployQuery = S.activityQuery = "";
   S.follow = true;
   S.fleetState = S.fleetEnvironment = S.deployFilter = "all";
@@ -428,7 +425,6 @@ async function refresh(silent = false) {
     : page === "access" ? read.sessions || read.mcp : null;
   if (detail) S.pageError = detail.status === "rejected" ? (controller.signal.aborted ? new Error("The request timed out.") : detail.reason) : null;
 
-  // A poll updates the status strip without interrupting an open dialog, a log reader or an unfinished form.
   if (silent && ($(".scrim") || (S.app && S.tab === "logs") || $(".stage input:focus, .stage select:focus, .stage textarea:focus, .field input:focus, .field textarea:focus"))) {
     const currentStatus = $(".live");
     const updatedStatus = connectionStatus();
@@ -453,12 +449,11 @@ function route() {
   const current = parse();
   if (appTarget(previous) !== appTarget(current)) {
     S.app = null;
-    S.sel = [];
+    S.sel = []; S.railAt = null;
     S.logq = "";
     S.follow = true;
   }
   S.route = current;
-  // back on Launch after a launch finished: a new one, not the old result
   if (current[0] === "launch" && previous[0] !== "launch" && typeof W !== "undefined" && W.progress?.done) resetLaunch();
   S.tab = APP_TABS.includes(current[3]) ? current[3] : "overview";
   S.filter = Object.hasOwn(ACTIVITY_GROUPS, current[1]) && current[0] === "activity" ? current[1] : "all";
@@ -480,7 +475,6 @@ function navLink(hash, ic, label, count, alert, word) {
   return h("a", { href: hash, "aria-current": cur, title: label }, icon(ic), h("span", { class: word ? "nl" : null }, label),
     word ? h("span", { class: "nw", "aria-hidden": "true" }, word) : null, count != null ? h("span", { class: `count ${alert ? "alert" : ""}` }, count) : null);
 }
-// every app with its state and the last 30 minutes of its visitors, one click from any page
 function navApps() {
   const apps = S.data?.apps || [], by = new Map((TR.data?.apps || []).map((a) => [a.key, a]));
   if (!apps.length) return h("div", { "data-navapps": "" });
@@ -506,8 +500,7 @@ function viewHeading(title, description, ...actions) {
 }
 
 // ------------------------------------------------------------------ session clock
-// Every session ends on its own (web sign-in: an hour for admin). The console says when, warns five minutes ahead and,
-// at the end, returns to sign-in with the reason instead of failing the next click.
+// The console says when a session ends, warns five minutes ahead, and returns to sign-in with the reason.
 const sessionLeft = () => S.session?.expires ? S.session.expires - Date.now() / 1000 : Infinity;
 const hhmm = (sec) => new Date(sec * 1000).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" });
 function endedNotice() {
@@ -573,7 +566,7 @@ function shell(crumbs, content) {
   const top = h("header", { class: "topbar" }, menu, h("div", { class: "crumbs" }, crumbs),
     h("button", { class: "search", onclick: palette, "aria-label": "Open command palette" }, icon("search"), h("span", null, "Jump to an app, page or command"), h("span", { class: "kbd" }, MOD + " K")),
     h("button", { class: "ask-btn", onclick: openAsk, "aria-label": "Ask Bridge", title: "Ask Bridge (a)" }, icon("spark"), h("span", null, "Ask")),
-    connectionStatus(), S.role === "admin" && !d?.limited ? h("a", { class: "btn primary top-new", href: "#/launch" }, icon("plus"), "New app") : null,
+    connectionStatus(), S.role === "admin" && !d?.limited && !d?.standby ? h("a", { class: "btn primary top-new", href: "#/launch" }, icon("plus"), "New app") : null,
     h("button", { class: "btn ghost icon-btn refresh-btn", onclick: () => refresh(), "aria-label": "Refresh data", title: "Refresh data" }, icon("refresh")),
     S.web ? h("button", { class: "btn ghost signout", onclick: signOut, "aria-label": "Sign out" }, "Sign out") : null);
   const banner = S.error ? h("div", { class: "banner bad", role: "alert" }, icon("alert"),
@@ -615,8 +608,7 @@ function waitingForYou() {
 const crumb = (...parts) => parts.flatMap((p, i) => [i ? h("span", { class: "sep" }, "/") : null, p]);
 
 // ------------------------------------------------------------------ resource history (metrics.db through /api/metrics)
-// Small multiples, one measure per chart and one axis each: a 2 px line of the bucket average over a light wash,
-// a hairline limit where one exists, a crosshair shared by every chart of the panel, and the same data as a table.
+// One measure per chart: the bucket average over a light wash, its limit, a crosshair shared by all, the same data as a table.
 const RANGES = [["1h", "1 hour"], ["6h", "6 hours"], ["24h", "24 hours"], ["7d", "7 days"], ["30d", "30 days"]];
 const RES = { range: RANGES.some(([r]) => r === localStorage.getItem("paas.range")) ? localStorage.getItem("paas.range") : "24h",
   table: false, cache: new Map(), loading: new Set(), hover: new Map(), fallback: new Map() };
@@ -697,7 +689,6 @@ function timeTicks(start, end, rng) {
   }
   return out;
 }
-// time labels that would touch their left neighbour at this width are hidden, after layout and on every resize
 const tickRoom = new ResizeObserver((entries) => {
   for (const { target } of entries) {
     let right = -Infinity;
@@ -880,7 +871,7 @@ function findingRow(f, grouped) {
 function evIcon(e) {
   const k = e.event || "";
   if (k === "service.drill") return e.ok === false ? ["x", "bad"] : ["shield", "ok"];
-  if (k === "external.down" || k === "network.degraded" || k === "host.degraded" || k === "autodeploy.error" || k === "console.signin_failed") return ["alert", "warn"];
+  if (k === "external.down" || k === "network.degraded" || k === "host.degraded" || k === "autodeploy.error" || k === "console.signin_failed" || k === "console.confirm_failed") return ["alert", "warn"];
   if (k === "external.up" || k === "network.recovered" || k === "host.booted" || k === "service.started" || k === "autodeploy.deployed" || k === "deploy.approved") return ["check", "ok"];
   if (k.endsWith("failed") || k.includes("violation") || k.includes("giveup")) return ["x", "bad"];
   if (k.startsWith("service.") || k.startsWith("vault.") || k.startsWith("recovery.")) return ["data", "info"];
@@ -895,27 +886,37 @@ function evText(e) {
   const map = { "deploy.succeeded": `Deployed ${short(e.release)} to ${subj}`, "deploy.failed": e.app === "platform" ? `Desired state rejected${e.stage ? ` at ${stageText(e.stage)}` : ""}` : `Deploy to ${subj} failed${e.stage ? ` at ${stageText(e.stage)}` : ""}`,
     "rollback.auto": `Automatic rollback of ${subj}`, "deploy.awaiting_approval": `${subj} awaits approval`, "deploy.approved": `Approved ${short(e.release)} for ${subj}`,
     "build.started": `Build started for ${e.app || "app"}`, "build.finished": `Build finished for ${e.app || "app"}`,
+    "build.cache_removed": `Build cache of ${e.app || "app"} removed`, "build.cache_not_removed": `Build cache of ${e.app || "app"} could not be removed`,
     "build.failed": `Build failed for ${e.app || "app"}`, "autodeploy.build_failed": `Build failed for ${e.app || "app"}`,
     "autodeploy.ci_failed": `GitHub checks failed for ${e.app || "app"}`, "autodeploy.failed": `Delivery failed for ${subj}`,
     "autodeploy.deployed": `Published ${short(e.commit)} to ${subj}`,
-    "backup.succeeded": "Backup completed", "backup.failed": "Backup failed", "backup.restore_test": `Restore test ${e.ok ? "passed" : "failed"}`,
+    "backup.succeeded": "Backup completed", "backup.failed": `Backup failed${e.stage ? `: ${e.stage}` : ""}`, "backup.incomplete": `Backup ${e.status === "partial" ? "incomplete" : "failed"}: ${(e.parts || []).join(", ") || "see the events"} not stored`, "backup.restore_test": `Restore test ${e.ok ? "passed" : "failed"}`,
     "audit.violation": `Security finding: ${String(e.kind || "").replace(/_/g, " ")}`, "destroyed": `Removed ${subj}`, "boot.completed": "Platform started after boot",
-    "watchdog.giveup": `Watchdog gave up on ${e.container || subj}`, "watchdog.revived": `Revived missing containers of ${subj}`,
-    "console.session": `Signed in${e.role ? ` as ${({ read: "read-only", deploy: "deploy", admin: "admin" })[e.role] || e.role}` : ""} ${SIGNIN_VIA[e.via || "ssh"] || "to the console"}${e.device ? ` (${e.device})` : ""}`, "deploy.recovered": `Recovered interrupted deploy of ${subj}`,
+    "boot.app_failed": `${subj} did not start with the server`, "watchdog.giveup": `Watchdog gave up on ${e.container || subj}`, "watchdog.revive_failed": `${subj} is down and cannot be started`, "watchdog.revive_refused": `${subj} is down: this server refuses its release`, "edge.down": "The edge proxy does not come back", "edge.up": "The edge proxy answers again", "registry.down": "This server's image registry does not come back", "registry.up": "This server's image registry runs again", "registry.started": `Started this server's image registry again: ${e.why || "it did not run"}`, "door.closed": `The public addresses are down: ${e.service || "the way in"}`, "door.open": "The public addresses are back", "edge.started": `Started the edge proxy again: ${e.why || "it did not run"}`, "edge.joined": `Connected the edge proxy to ${plural((e.networks || []).length, "network")} again`, "watchdog.revived": `Revived missing containers of ${subj}`,
+    "console.session": `Signed in${e.role ? ` as ${({ read: "read-only", deploy: "deploy", admin: "admin" })[e.role] || e.role}` : ""} ${SIGNIN_VIA[e.via || "ssh"] || "to the console"}${e.device ? ` (${e.device})` : ""}`, "deploy.recovered": `${e.outcome === "undone" ? "Undid" : "Finished"} an interrupted deploy of ${subj}`,
     "action.requested": `${cap(e.kind || "action")} of ${subj} requested by ${e.by ? actorText(e.by) : "an agent"}, waiting for a person`,
     "action.confirmed": `${cap(e.kind || "action")} of ${subj} confirmed (requested by ${e.requested_by ? actorText(e.requested_by) : "an agent"})`,
     "gc.removed": e.count ? `Cleaned up ${plural(e.count, "orphaned item")}` : "Cleaned up orphaned items", "backup.verify": "Backup verified",
     "service.backup": `Backed up ${e.service}`, "service.drill": `Restore of ${e.service} ${e.ok === false ? "failed" : "proven"}`,
     "service.stopped": `Stopped ${e.service} on purpose`, "service.started": `Started ${e.service}`, "service.created": `Created ${e.kind || "service"} ${e.service}`,
     "service.deleted": `Deleted ${e.service}`, "service.resized": `Resized ${e.service} to ${e.memory}`, "service.configured": `Changed the settings of ${e.service}`, "app.settings_changed": `Changed ${(e.settings || []).join(", ") || "the settings"} of ${e.app} · ${e.env}`,
+    "app.secrets_changed": `${e.removed ? "Removed" : "Set"} ${plural(e.removed || e.set || 1, "secret")} of ${e.app} · ${e.env}`,
+    "env.cloned": `Cloned ${e.app} · ${e.source} as ${e.env}${e.data ? ", with its data" : ""}`,
+    "env.private": `${subj} is private, as Git says`, "env.public": `${subj} is open to everybody, as Git says`,
     "service.jobs": `${cap(e.action || "changed")} scheduled jobs of ${e.service}`, "service.import": `Imported data into ${e.service}`,
     "service.migrate": `Applied migrations to ${e.service}`, "service.reset": `Reset ${e.service} from its backup`, "service.catch_up": `Caught up ${e.service}`,
     "routes.refreshed": "Re-addressed routes", "autodeploy.error": `Delivery of ${e.app || "an app"} could not start`,
     "autodeploy.awaiting_approval": `${subj} awaits approval`, "external.down": `${e.host} stopped answering`, "external.up": `${e.host} answers again`,
-    "vault.package": "Made a recovery package", "recovery.kit_created": "Made a recovery kit", "host.booted": "Server started and serves every app",
-    "boot.rerun": "Re-ran the boot checks", "network.degraded": `Network: ${e.title || "degraded"}`, "network.recovered": "Network recovered",
-    "network.changed": "Network addresses changed", "host.degraded": `Server: ${String(e.kind || "degraded").replace(/_/g, " ")}`,
-    "console.signin_failed": `Sign-in refused${e.closed ? "; web sign-in closed for an hour" : ""}`,
+    "vault.package": "Made a recovery package", "recovery.kit_created": "Made a recovery kit",
+    "host.docker_data_away": "Docker's data is not on this server", "host.docker_data_back": "Docker's data is on this server again",
+    "volume.lost": `${subj} began on an empty volume: ${e.volume || "its own"} was gone`, "recovery.files": "Took files out of a backup",
+    "recovery.volume_back": `Put volume ${e.volume || ""} of ${subj} back from a backup`, "recovery.volume_new": `Made a new, empty volume ${e.volume || ""} for ${subj}`,
+    "recovery.images_back": `Put ${plural(e.images || 1, "image")} back from the backups`, "host.booted": "Server started and serves every app",
+    "boot.rerun": "Re-ran the boot checks", "network.degraded": `Network: ${e.title || "degraded"}`, "network.recovered": e.title ? `Network: no longer "${e.title}"` : "Network recovered",
+    "host.overloaded": `This server is short of ${e.of || "time"}`, "host.overload_over": "This server has its time again", "network.changed": "Network addresses changed", "host.degraded": `Server: ${String(e.kind || "degraded").replace(/_/g, " ")}`,
+    "console.confirmed": `It was you: ${e.what || "a change"}`,
+    "console.confirm_failed": `Not confirmed: ${e.what || "a change"}`,
+    "console.signin_failed": `Sign-in refused${e.closed ? "; passwords are closed for an hour" : ""}`,
     "console.revoked": e.sessions != null ? `Ended ${plural(e.sessions, "console session")}${e.which === "others" ? " (all others)" : ""}` : "Console sessions ended",
     "access.disabled": "WireGuard access turned off", "access.enabled": "WireGuard access turned on",
     "access.dns": "WireGuard access: name published", "access.tls": "WireGuard access: certificate issued",
@@ -939,9 +940,10 @@ function evText(e) {
     "setup.standalone": "Ran the standalone setup", "domain.verified": `Checked the domain ${e.domain || ""}${e.ok === false ? ": not ready" : ""}`,
     "domain.applied": `Applied the domain ${e.domain || ""}`, "doctor.finding": `New finding: ${e.title || "see Doctor"}`, "doctor.resolved": `Resolved: ${e.title || "a finding"}`,
     "build.setup_failed": "Build setup failed", "build.base_refresh_failed": "Refreshing the build VM's base failed", "host.changed": "The server's hardware or system changed",
-    "service.functions": `Deployed the functions of ${e.service}`, "service.failed": `${e.service} did not start`, "service.import_login": `Imported a login for ${e.service}`,
+    "service.restored": `Restored ${e.service}`, "service.restore_failed": `Restore of ${e.service} failed`, "service.restore_undone": `Undid the cut-off restore of ${e.service}`, "service.moved": `${e.service} has a new address (${e.now || "?"})`, "network.rejoined": `Put ${e.service || subj} back into its network`, "host.docker_networks_lost": e.ok === false ? "Docker has lost its networks" : "Started Docker again: it had lost its networks", "service.revived": `${e.ok === false ? "Could not start" : "Started"} ${e.service} again`,
+    "service.functions": `Deployed the functions of ${e.service}`, "service.failed": `${e.service} did not start with the server`, "service.import_login": `Imported a login for ${e.service}`,
     "access.device.psk": `Rotated the WireGuard key of ${e.device || "a device"}`, "vault.pushed": "Sent an encrypted copy to the vault", "vault.failed": "Vault copy failed" };
-  return map[e.event] || `${String(e.event || "event").replace(/[._]/g, " ")}${e.app ? " · " + subj : e.service ? " · " + e.service : ""}`;
+  return map[e.event] || `${e.said || cap(String(e.event || "event").replace(/[._]/g, " "))}${e.app ? " · " + subj : e.service ? " · " + e.service : ""}`;
 }
 const cap = (t) => t.charAt(0).toUpperCase() + t.slice(1);
 const SIGNIN_VIA = { web: "with password and code", ssh: "with a link made over SSH", wireguard: "from a WireGuard device", access: "through Cloudflare Access" };
@@ -957,7 +959,6 @@ function timeline(events, limit, withAccess = false) {
       day = d; prev = null;
       out.push(h("li", { class: "day" }, d === today ? "Today" : d === yesterday ? "Yesterday" : new Date(e.ts).toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" })));
     }
-    // the same thing again and again (a backup per database, a retried delivery) reads as one line with a count
     if (prev && prev.text === text && !e.reason && !prev.reason) {
       prev.count += 1;
       prev.badge.textContent = `×${prev.count} · ${hm(e.ts)}–${prev.last}`; prev.badge.hidden = false;
@@ -978,9 +979,13 @@ function timeline(events, limit, withAccess = false) {
 const HEALTH = {
   ok: ["Healthy", "ok"], warn: ["In progress", "warn"], bad: ["Needs attention", "bad"], empty: ["Not deployed", ""],
 };
-const appState = (a) => !a.envs.length ? "empty"
-  : a.envs.some((e) => envState(e) === "bad") ? "bad"
-    : a.envs.some((e) => envState(e) === "warn") ? "warn" : "ok";
+// environments Git asks for that nothing serves (a first deploy that failed or has not run yet)
+const notLive = (name) => (S.data?.not_serving || []).filter((r) => r.app === name);
+const absentTone = (r) => ["deploying", "order", "first-image", "approval"].includes(r.state) ? "warn" : "bad";
+const appState = (a) => {
+  const t = [...a.envs.map(envState), ...notLive(a.name).map(absentTone)];
+  return !t.length ? "empty" : t.includes("bad") ? "bad" : t.includes("warn") ? "warn" : "ok";
+};
 const HEALTH_ORDER = { bad: 0, warn: 1, ok: 2, empty: 3 };
 const plural = (number, noun) => number + "\u00a0" + noun + (number === 1 ? "" : "s");
 
@@ -1000,8 +1005,9 @@ function fleetBoard(apps) {
         h("div", { class: "berth-head" },
           primary ? h("a", { class: "berth-name", href: appHref(a.name, primary.env) }, a.name) : h("span", { class: "berth-name" }, a.name),
           h("span", { class: `pill ${tone}` }, label)),
-        a.envs.length ? h("ul", { class: "berth-envs", "aria-label": a.name + " environments" }, a.envs.map((e) => berthEnv(a, e)))
-          : h("p", { class: "berth-none" }, "No active environments"));
+        a.envs.length ? h("ul", { class: "berth-envs", "aria-label": a.name + " environments" }, a.envs.map((e) => berthEnv(a, e))) : null,
+        notLive(a.name).map((r) => h("p", { class: "berth-none" }, `${r.env} is not live: ${r.said}`)),
+        a.envs.length || notLive(a.name).length ? null : h("p", { class: "berth-none" }, "No active environments"));
     })));
 }
 function berthEnv(a, e) {
@@ -1016,7 +1022,7 @@ function berthEnv(a, e) {
     h("span", { class: "be-live" }, h("span", { class: "be-k" }, "Live "), h("time", { datetime: e.since || "", title: e.since ? fullTime(e.since) : "" },
       age === "just now" || age === "–" ? age : "for " + age.replace(/ ago$/, ""))),
     envTraffic(a.name + "/" + e.env, hosts.length > 0),
-    h("span", { class: "be-run" }, cs.length ? (up === cs.length ? plural(up, "container") + " up" : `${up} of ${cs.length} up`) : "none running",
+    h("span", { class: "be-run" }, cs.length ? (up === cs.length ? plural(up, "container") + " up" : `${up} of ${cs.length} up`) : e.unknown ? "not known" : "none running",
       restarts ? h("small", { class: "be-warn" }, plural(restarts, "restart")) : null),
     h("span", { class: "be-mem" }, mem ? fmtBytes(mem) : "–"),
     h("span", { class: "be-host", title: hosts.join(", ") }, site ? h("a", { href: site, target: "_blank", rel: "noopener" }, hosts[0])
@@ -1065,10 +1071,7 @@ function deliverySummary() {
 }
 
 // ------------------------------------------------------------------ overview
-// What needs you first, then the server and every app on one shared clock: the last 30 minutes of the front door's
-// log (/api/traffic) and of the server's readings (/api/metrics). Point at any chart and every number, app and
-// event on the page shows that minute; move off the charts and they return to now. On wide screens what just
-// happened sits beside it, with where your last visit ended.
+// What needs you first, then the server and every app on one shared clock: point at a chart, and every number shows that minute.
 const OV = { at: null, canaries: [], canAt: 0, busy: false, filter: "all", snooze: {}, seen: 0 };
 try {
   OV.snooze = JSON.parse(localStorage.getItem("paas.snooze") || "{}");
@@ -1076,12 +1079,14 @@ try {
   addEventListener("pagehide", () => localStorage.setItem("paas.seen", String(Date.now())));
 } catch { /* private mode: no snoozing, no last visit */ }
 function serverState(d) {
-  const envs = d.apps.flatMap((a) => a.envs);
-  const bad = envs.filter((e) => envState(e) === "bad").length, settling = envs.filter((e) => envState(e) === "warn").length;
-  const tone = bad ? "bad" : settling ? "warn" : envs.length ? "ok" : "idle";
-  const headline = !envs.length ? "No apps on this server yet."
+  const envs = d.apps.flatMap((a) => a.envs), off = d.not_serving || [];
+  const dark = envs.filter((e) => e.unknown).length, bad = envs.filter((e) => envState(e) === "bad").length + off.filter((r) => absentTone(r) === "bad").length, settling = envs.filter((e) => envState(e) === "warn").length;
+  const tone = bad || dark ? "bad" : settling || off.length ? "warn" : envs.length ? "ok" : "idle";
+  const headline = !envs.length && !off.length ? "No apps on this server yet."
+    : dark ? "Docker does not answer: what runs is not known."
     : bad ? `${plural(bad, "environment")} ${bad === 1 ? "needs" : "need"} attention.`
     : settling ? `${plural(settling, "environment")} settling, the rest serving.`
+    : off.length ? `${plural(off.length, "environment")} not live yet, the rest serving.`
     : envs.length === 1 ? "Your app is serving." : `All ${plural(envs.length, "environment")} are serving.`;
   return { envs, tone, headline };
 }
@@ -1095,7 +1100,6 @@ function loadCanaries() {
   }, () => {}).finally(() => { OV.busy = false; OV.canAt = Date.now(); });
 }
 const canaryOf = (key) => OV.canaries.find((c) => c.app + "/" + c.env === key);
-// Promote or retreat asks for the environment's name first (pages.js, as on the app page)
 function canaryDo(c, action) {
   OV.canAt = 0;
   if (pagesReady()) canaryAct(c, action); else LAZY["pages.js"].then(() => canaryAct(c, action));
@@ -1130,6 +1134,8 @@ function needItems(d) {
         acts: [{ label: "Open", href: appHref(app, env) }, { label: "Logs", primary: true, href: appHref(app, env, "logs") }] });
     }
   }
+  for (const r of d.not_serving || []) out.push({ key: `${r.app}/${r.env}`, tone: absentTone(r), ic: "alert", text: `${r.app}/${r.env} is not live.`,
+    note: cap(r.said) + ".", acts: [{ label: "Why", primary: true, href: appHref(r.app, r.env) }] });
   const findings = d.findings.filter(serious);
   if (findings.length) {
     const worst = findings.find((f) => f.severity !== "medium") || findings[0], key = "doctor:" + findings.length + ":" + worst.title;
@@ -1241,12 +1247,15 @@ function healthTiles(d) {
 }
 
 // ---- every environment in one table: what it is doing, what it serves, and the one thing to do next
-const ROW_STATE = { canary: ["Trying a release", "run"], pending: ["Release waiting", "warn"], bad: ["Needs attention", "bad"],
-  warn: ["Starting", "warn"], ok: ["Serving", "ok"], empty: ["Not deployed", ""] };
+const ROW_STATE = { canary: ["Trying a release", "run"], pending: ["Release waiting", "warn"], bad: ["Needs attention", "bad"], unknown: ["Not known", "warn"],
+  warn: ["Starting", "warn"], ok: ["Serving", "ok"], empty: ["Not deployed", ""], absent: ["Not live", "bad"], coming: ["Not live yet", "warn"] };
 function appsTable(d, apps) {
   const by = new Map((TR.data?.apps || []).map((a) => [a.key, a])), budget = d.host?.memory_budget;
   const needs = new Set(needItems(d).map((n) => n.key));
-  const rows = apps.flatMap((a) => a.envs.length ? a.envs.map((e) => ({ a, e, key: a.name + "/" + e.env })) : [{ a, e: null, key: a.name }]);
+  const rows = apps.flatMap((a) => {
+    const all = [...a.envs, ...notLive(a.name).map((r) => ({ env: r.env, absent: r }))];
+    return all.length ? all.map((e) => ({ a, e, key: a.name + "/" + e.env })) : [{ a, e: null, key: a.name }];
+  });
   const envNames = [...new Set(rows.map((r) => r.e?.env).filter(Boolean))].slice(0, 3);
   const chips = [["all", "All", rows.length], ["needs", "Needs you", rows.filter((r) => needs.has(r.key)).length],
     ...envNames.map((n) => [n, cap(n), rows.filter((r) => r.e?.env === n).length])];
@@ -1258,11 +1267,11 @@ function appsTable(d, apps) {
     box?.replaceWith(next); next.querySelector(`[data-chip="${CSS.escape(k)}"]`)?.focus();
   };
   const row = ({ a, e, key }) => {
-    const c = canaryOf(key), t = by.get(key), state = !e ? "empty" : c ? "canary" : e.pending ? "pending" : envState(e);
+    const c = canaryOf(key), t = by.get(key), state = !e ? "empty" : e.absent ? (absentTone(e.absent) === "bad" ? "absent" : "coming") : c ? "canary" : e.pending ? "pending" : envState(e);
     const [label, tone] = ROW_STATE[state], hosts = e?.hosts || [];
     const mem = (e?.containers || []).reduce((n, x) => n + (x.memory || 0), 0), [app, env] = key.split("/");
     const vals = t?.requests || [];
-    const quick = !e ? null : c && canDeploy() ? h("button", { class: "btn sm primary", onclick: () => canaryDo(c, "promote") }, "Promote")
+    const quick = !e ? null : e.absent ? h("a", { class: "btn sm", href: appHref(app, env) }, "Why") : c && canDeploy() ? h("button", { class: "btn sm primary", onclick: () => canaryDo(c, "promote") }, "Promote")
       : e.pending ? h("a", { class: "btn sm", href: appHref(app, env, "history") }, "Review")
       : state === "bad" ? h("a", { class: "btn sm", href: appHref(app, env, "logs") }, "Logs")
       : hosts[0] && !hosts[0].startsWith("*.") ? h("a", { class: "btn sm", href: safeWebHref("https://" + hosts[0]), target: "_blank", rel: "noopener" }, "Visit")
@@ -1276,13 +1285,13 @@ function appsTable(d, apps) {
           h("small", null, `${c.weight}% on `, h("code", null, short(c.release)))] : null,
         e?.since ? h("small", null, "Deployed ", timeTag(e.since)) : null),
       h("td", { class: "ar-tr" }, vals.length ? tl(vals, `${key}: requests per minute, last 30 minutes`, { marks: storyAt(key)(d) })
-        : h("span", { class: "tl-none" }), live((i) => !t ? (!hosts.length ? "Private" : TR.data ? "No requests" : "Reading…")
+        : h("span", { class: "tl-none" }), live((i) => !t ? (e?.absent ? "Nothing serves" : !hosts.length ? "Private" : TR.data ? "No requests" : "Reading…")
           : i == null ? rateText(t.per_second) : rateText((vals[i] || 0) / 60), { class: "ar-rate" })),
       h("td", { class: "ar-mem" }, budget && mem ? h("span", { class: "mbar", title: `${fmtBytes(mem)} of the ${fmtBytes(budget)} app memory budget` },
         h("i", { style: `width:${Math.min(100, 100 * mem / budget).toFixed(1)}%` })) : null, mem ? fmtBytes(mem) : "–"),
-      h("td", { class: "ar-act" }, quick, e ? h("button", { class: "btn sm ghost icon-btn", "aria-label": `Quick look at ${key}`, title: "Quick look",
+      h("td", { class: "ar-act" }, quick, e && !e.absent ? h("button", { class: "btn sm ghost icon-btn", "aria-label": `Quick look at ${key}`, title: "Quick look",
         onclick: () => look(key) }, icon("chev")) : null));
-    if (e) {
+    if (e && !e.absent) {
       tr.addEventListener("click", (ev) => { if (!ev.target.closest("a, button") && !getSelection().toString()) look(key); });
       tr.addEventListener("mouseenter", () => focusFlow(key)); tr.addEventListener("mouseleave", () => focusFlow(null));
     }
@@ -1298,7 +1307,6 @@ function appsTable(d, apps) {
       h("tbody", null, shown.length ? shown.map(row) : h("tr", null, h("td", { colspan: "6", class: "muted" }, "Nothing here right now."))))),
     h("p", { class: "apps-hint" }, "Point at any chart to see every app, reading and event at that minute."));
 }
-// the side sheet with one environment at a glance (pages.js)
 function look(key) { if (pagesReady()) quickLook(key); else LAZY["pages.js"].then(() => quickLook(key)); }
 
 // ---- what happened, newest first, with where your last visit ended
@@ -1522,20 +1530,23 @@ function releaseList(a) {
   a.history.forEach((r, i) => seen.set(r.release, { ...r, at: i }));
   const order = [...seen.keys()].sort((x, y) => seen.get(x).at - seen.get(y).at);
   if (a.active && seen.has(a.active.release)) { order.splice(order.indexOf(a.active.release), 1); order.push(a.active.release); }
+  const served = new Set(a.history.filter((r) => r.result === "active").map((r) => r.release));   // a canary that retreated never did
   return order.map((rid) => {
     const last = seen.get(rid), active = a.active && a.active.release === rid;
-    const status = active ? "active" : last.result === "failed" ? "failed" : last.result === "blocked" ? "blocked" : "retired";
+    const status = active ? "active" : last.result === "failed" ? "failed" : last.result === "blocked" ? "blocked" : served.has(rid) ? "retired" : "canary";
     return { rid, status, rec: last, spec: a.releases[rid] };
   });
 }
 function rail(rels) {
-  return h("div", { class: "rail-wrap" }, h("div", { class: "rail", role: "listbox", "aria-label": "Releases, oldest to newest" }, rels.map((r) => {
+  const wrap = h("div", { class: "rail-wrap", onscroll: () => { S.railAt = wrap.scrollLeft + wrap.clientWidth >= wrap.scrollWidth - 4 ? null : wrap.scrollLeft; } }, h("div", { class: "rail", role: "listbox", "aria-label": "Releases, oldest to newest" }, rels.map((r) => {
     const sel = S.sel.includes(r.rid);
     return h("button", { class: `notch ${r.status} ${sel ? "sel" : ""}`, role: "option", "aria-selected": String(sel),
       title: `${r.rid} · ${r.status} · ${fullTime(r.rec.ts)}`,
       onclick: (e) => { if (e.shiftKey && S.sel.length) S.sel = [S.sel[0], r.rid]; else S.sel = [r.rid]; render(); } },
       r.status === "active" ? h("b", null, "live") : null, h("i"), h("span", null, short(r.rid)));
   })), h("div", { class: "rail-legend" }, h("span", null, "● live"), h("span", null, "○ previous"), h("span", null, "◆ failed / blocked"), h("span", null, "Shift-click two releases to compare")));
+  requestAnimationFrame(() => { wrap.scrollLeft = S.railAt ?? wrap.scrollWidth; });
+  return wrap;
 }
 function releaseDetails(r, a) {
   if (!r) return h("div", { class: "panel empty" }, "Select a release on the rail.");
@@ -1543,7 +1554,7 @@ function releaseDetails(r, a) {
   const imgs = sp ? Object.entries(sp.compose.services).map(([n, s]) => h("div", null, h("span", { class: "muted" }, `${n} `), h("code", { title: s.image }, s.image.replace(/^(?:[\w.-]+(?::\d+)?\/)+(?=[\w.-]+@)/, "").replace(/@sha256:(\w{12})\w+/, "@$1…")))) : "spec pruned";
   const canRoll = canDeploy() && r.status === "retired" && a.active;
   return h("div", { class: "panel" }, h("dl", { class: "kv" },
-    h("dt", null, "Release"), h("dd", null, h("code", { class: "rid" }, r.rid), "  ", h("span", { class: `pill ${r.status === "active" ? "ok" : r.status === "retired" ? "" : "bad"}` }, r.status === "active" ? "Live" : cap(r.status))),
+    h("dt", null, "Release"), h("dd", null, h("code", { class: "rid" }, r.rid), "  ", h("span", { class: `pill ${r.status === "active" ? "ok" : r.status === "retired" || r.status === "canary" ? "" : "bad"}` }, r.status === "active" ? "Live" : r.status === "canary" ? "Canary only" : cap(r.status))),
     h("dt", null, "When"), h("dd", null, fullTime(r.rec.ts), h("span", { class: "muted" }, `  ${ago(r.rec.ts)}`)),
     h("dt", null, "Source"), h("dd", null, r.rec.source ? h("code", null, r.rec.source) : "–", viaText(r.rec.reason) ? h("span", { class: "muted" }, `  ${viaText(r.rec.reason)}`) : null),
     r.rec.seconds ? [h("dt", null, "Took"), h("dd", null, `${secs(r.rec.seconds)} · risk ${r.rec.risk || "–"}`)] : null,
@@ -1555,7 +1566,6 @@ function releaseDetails(r, a) {
       canRoll ? h("button", { class: "btn primary", onclick: () => rollbackFlow(a, r) }, icon("undo"), "Roll back to this release")
         : (r.status === "retired" && !canDeploy() ? h("span", { class: "muted" }, "Read-only session: rollback disabled") : null)));
 }
-// Every deploy and rollback of this environment, newest first, by day.
 function attempts(history) {
   const out = []; let day = "";
   const today = new Date().toDateString(), yesterday = new Date(Date.now() - 86400000).toDateString();
@@ -1564,8 +1574,9 @@ function attempts(history) {
     if (d !== day) { day = d; out.push(h("li", { class: "day" }, d === today ? "Today" : d === yesterday ? "Yesterday" : new Date(r.ts).toLocaleDateString([], { weekday: "long", day: "numeric", month: "long" }))); }
     const back = (r.reason || "").startsWith("rollback") || (r.source || "").startsWith("rollback:");
     const bad = r.result === "failed" || r.result === "blocked";
-    const title = r.result === "active" ? (back ? "Rolled back to " : "Deployed ") : bad ? (back ? "Rollback to " : "Deploy of ") : "";
-    const tail = r.result === "active" ? "" : bad ? ` ${r.result}${r.stage ? " at " + stageText(r.stage) : ""}` : ` ${r.result}`;
+    const ended = r.result === "destroyed";
+    const title = r.result === "active" ? (back ? "Rolled back to " : "Deployed ") : bad ? (back ? "Rollback to " : "Deploy of ") : ended ? "The environment was removed, its last release was " : "";
+    const tail = r.result === "active" || ended ? "" : bad ? ` ${r.result}${r.stage ? " at " + stageText(r.stage) : ""}` : ` ${r.result}`;
     const via = viaText(r.reason, true);   // "by the watchdog" already says who: the account it ran under adds nothing
     const meta = [via, r.seconds ? secs(r.seconds) : null, r.actor && !/\bby\b/.test(via || "") && !(via === "from Bridge" && actorText(r.actor) === "a Bridge session") ? "by " + actorText(r.actor) : null, r.risk ? `risk ${r.risk}` : null].filter(Boolean).join(" · ");
     out.push(h("li", null, h("time", { datetime: r.ts, title: fullTime(r.ts) }, new Date(r.ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit", hourCycle: "h23" })),
@@ -1581,7 +1592,7 @@ const appCommit = (source) => /^autodeploy:([0-9a-f]{7,40})$/.exec(source || "")
 
 function liveOrigin(src, d) {
   const branch = d?.branch || "its branch";
-  if (src.startsWith("rollback:")) return `Rolled back from ${short(src.slice(9))}. The next change merged to ${branch} deploys as usual.`;
+  if (src.startsWith("rollback:")) return `Rolled back from ${short(src.slice(9))}. It stays on this release until the next change merged to ${branch}, or until you pick that release again under Releases.`;
   if (src.startsWith("autodeploy:")) return `Merged to ${branch}, then ${d?.source === "server" ? "built, tested and deployed on this server" : "deployed from the registry image"}.`;
   if (src.startsWith("git:")) return `Deployed from the state repository at ${short(src.slice(4))}.`;
   if (src === "cli") return "Deployed by hand from the command line.";
@@ -1590,7 +1601,6 @@ function liveOrigin(src, d) {
 
 // What serves this environment now, where it came from, and the one-step way back.
 // The environment at a glance: its traffic over the last 30 minutes as one wide chart, errors marked on it, and the
-// four readings that say whether it is well (requests now, server errors, p95, memory against its limit).
 function appPulse(a) {
   loadTraffic();
   const key = a.app + "/" + a.env, t = (TR.data?.apps || []).find((x) => x.key === key);
@@ -1632,6 +1642,15 @@ function pulseChart(vals, errs, label) {
   const axis = h("div", { class: "pulse-axis", "aria-hidden": "true" }, h("span", null, `${n} min ago`), h("span", null, "now"));
   return h("div", null, svg, axis);
 }
+// an environment nothing serves: why, in the app's own words when it said any, and what comes next
+function absentCard(a) {
+  const r = a.absent, f = r?.failure;
+  if (!r) return h("div", { class: "panel empty" }, "Nothing is deployed to this environment yet.");
+  return h("section", { class: "panel pad absent" }, h("p", null, h("span", { class: `pill ${absentTone(r)}` }, absentTone(r) === "bad" ? "Not live" : "Not live yet"), " ", cap(f ? f.title : r.said)),
+    f?.own ? h("pre", { class: "code blog" }, f.own) : null, f ? h("p", { class: "muted" }, cap(r.said)) : null,
+    r.next ? h("p", null, "Next: ", h("code", null, r.next)) : null,
+    f ? h("a", { class: "btn", href: appHref(a.app, a.env, "history") }, "The attempt that failed") : null);
+}
 function liveCard(a) {
   if (!a.active) return null;
   const d = S.deploys?.apps.find((x) => x.app === a.app);
@@ -1640,7 +1659,10 @@ function liveCard(a) {
   // a configuration-only release runs the delivered commit: name that commit, not the state repository's
   const sha = appCommit(src) || (configOnly ? d.commit : null);
   const full = sha && d?.commit?.startsWith(sha) ? d.commit : null;
-  const prev = releaseList(a).reverse().find((r) => r.status === "retired");
+  // the server says where a rollback goes (never to a release that failed, or that a person rolled back from)
+  const way = a.rollback, back = releaseList(a).reverse();
+  const prev = way ? back.find((r) => r.rid === way.release) : back.find((r) => r.status === "retired");
+  const waits = a.status?.waiting;
   const built = d?.envs?.[a.env]?.release;
   const drift = d?.commit && built && built !== a.active.release && !src.startsWith("rollback:") && !configOnly;
   return h("section", { class: "panel live-card", "aria-labelledby": "live-card-title" },
@@ -1651,17 +1673,18 @@ function liveCard(a) {
       h("span", { class: "muted" }, "deployed ", timeTag(a.active.since))),
     h("p", { class: "muted live-origin" }, liveOrigin(src, d)),
     drift ? h("p", { class: "muted live-origin" }, `The last build of ${d.branch} (${short(d.commit)}) is not what serves now. The next change merged to ${d.branch} replaces this release.`) : null,
+    waits && !src.startsWith("rollback:") ? h("p", { class: "muted live-origin" }, `Not on release ${short(waits.release)}, which Git asks for: ${waits.why}.`) : null,
     configOnly ? h("p", { class: "muted live-origin" }, `Same code as the last build of ${d.branch} (${short(d.commit)}); only its configuration changed since that delivery.`) : null,
     h("div", { class: "live-actions" },
       prev && canDeploy() ? h("button", { class: "btn", onclick: () => rollbackFlow(a, prev) }, icon("undo"), "Roll back to ", h("code", null, short(prev.rid)),
         h("span", { class: "muted" }, ago(prev.rec.ts))) : null,
       prev && !canDeploy() ? h("span", { class: "muted" }, "Read-only session: rollback disabled") : null,
-      !prev ? h("span", { class: "muted" }, "No earlier healthy release to roll back to.") : null,
+      !prev ? h("span", { class: "muted" }, cap((way?.why || "no earlier healthy release to roll back to").replace(`${a.app}/${a.env}: `, "")) + ".") : null,
       d ? h("a", { class: "text-link", href: deployHref(a.app) }, "Delivery and build log", icon("chev")) : null));
 }
-async function diffPanel(a, from, to) {
+async function diffPanel(a, from, to, back) {
   const box = h("div", { class: "panel" }, h("div", { style: "padding:16px" }, h("div", { class: "skeleton", style: "width:50%" })));
-  api(`/api/diff?app=${a.app}&env=${a.env}&from=${from}&to=${to}`).then((d) => {
+  api(`/api/diff?app=${a.app}&env=${a.env}&from=${from}&to=${to}${back ? "&back=1" : ""}`).then((d) => {
     const val = (v, cls) => { const full = typeof v === "string" ? v : JSON.stringify(v);
       const img = /^(?:[\w.-]+(?::\d+)?\/)*([\w.-]+)@sha256:([0-9a-f]{12})[0-9a-f]{52}$/.exec(full);   // an image: its name and digest, the registry path in the tooltip
       if (img) return h("code", { class: cls, title: full }, img[1], h("span", { class: "nowrap" }, "@" + img[2] + "…"));
@@ -1669,10 +1692,16 @@ async function diffPanel(a, from, to) {
     const rows = d.changes.map((c) => h("tr", null, h("td", null, h("span", { class: "pill" }, c.area)), h("td", null, h("code", null, c.field)),
       h("td", null, c.before == null ? h("span", { class: "muted" }, "–") : val(c.before, "diff-before")),
       h("td", null, c.after == null ? h("span", { class: "muted" }, "–") : val(c.after, "diff-after"), c.note ? h("div", { class: "muted" }, c.note) : null)));
-    box.replaceChildren(h("div", { class: "row", style: "padding:12px 14px;border-bottom:1px solid var(--line)" }, icon("compare"),
-      h("b", null, `${short(from)} → ${short(to)}`), h("span", { class: "muted" }, d.changes.length ? `${d.changes.length} change${d.changes.length === 1 ? "" : "s"}` : "identical configuration")),
-      d.changes.length ? h("table", { class: "table" }, h("thead", null, h("tr", null, ["Area", "Field", "Before", "After"].map((t) => h("th", null, t)))), h("tbody", null, rows))
-        : h("div", { class: "empty" }, "No differences in images, environment, resources, routing or secrets."));
+    const notes = back ? [d.stays?.length ? `Not part of a rollback: ${d.stays.join("; ")}.` : null,
+      d.unseen?.length ? `Not compared: ${d.unseen.join("; ")}. Only the code goes back, the data stays as it is now.` : null].filter(Boolean) : [];
+    box.replaceChildren(...[h("div", { class: "row", style: "padding:12px 14px;border-bottom:1px solid var(--line)" }, icon("compare"),
+      h("b", null, `${short(from)} → ${short(to)}`), h("span", { class: "muted" }, d.changes.length ? plural(d.changes.length, "change") : back ? "nothing changes" : "identical")),
+      d.changes.length ? h("div", { class: "table-scroll", role: "region", tabindex: "0", "aria-label": "What changes" },
+        h("table", { class: "table" }, h("thead", null, h("tr", null, ["Area", "Field", "Before", "After"].map((t) => h("th", null, t)))), h("tbody", null, rows)))
+        : back ? null : h("div", { class: "empty" }, "The two releases are made of the same things."),
+      notes.length ? h("div", { class: "muted", style: "padding:12px 14px;display:grid;gap:8px" }, notes.map((t) => h("div", null, t))) : null,
+      back && d.refused?.length ? h("div", { class: "callout warn", role: "alert", style: "margin:0 14px 14px" }, h("b", null, "It would be refused now"),
+        h("ul", null, d.refused.map((why) => h("li", null, why)))) : null].filter(Boolean));
   }).catch((e) => box.replaceChildren(h("div", { class: "empty" }, `Diff unavailable: ${e.message}`)));
   return box;
 }
@@ -1683,8 +1712,8 @@ function rollbackFlow(a, r) {
   let schemaOk = false, needAck = false;
   input.addEventListener("input", () => { go_.disabled = input.value !== want || (needAck && !schemaOk); });
   const diffBox = h("div", { style: "margin:10px 0" });
-  diffPanel(a, a.active.release, r.rid).then((p) => diffBox.append(p));
-  const close = overlay(h("div", { class: "modal", role: "dialog", "aria-label": "Confirm rollback" },
+  diffPanel(a, a.active.release, r.rid, true).then((p) => diffBox.append(p));
+  const close = overlay(h("div", { class: "modal wide", role: "dialog", "aria-label": "Confirm rollback" },
     h("h3", null, `Roll back ${want}?`),
     h("p", null, "The previous release is started next to the live one, health-checked, then traffic switches atomically. If it fails its health check, nothing changes."),
     diffBox, h("label", { class: "muted" }, "Type ", h("code", null, want), " to confirm"), input,
@@ -1697,14 +1726,13 @@ function rollbackFlow(a, r) {
     } catch (e) {
       const sch = e.status === 409 && e.body && e.body.schema;
       if (!sch) { close(); toast("bad", "Rollback failed", e.hint || e.message); refresh(); return; }
-      // the database changed since that release ran: the person decides, with the changes in front of them
       needAck = true;
       const ack = h("input", { type: "checkbox", id: "schema-ok" });
       ack.addEventListener("change", () => { schemaOk = ack.checked; go_.disabled = !ack.checked || input.value !== want; });
       diffBox.before(h("div", { class: "callout warn", role: "alert" },
-        h("b", null, "The database changed since this release ran"),
+        h("b", null, cap(sch.why || (sch.state === "unknown" ? "a database this release ran on cannot be read now" : "the database changed since this release ran"))),
         h("ul", null, sch.changes.map((c) => h("li", null, c))),
-        h("p", { class: "muted" }, "The older code will run on the database as it is now. If the change only added things, that usually works; if it renamed, removed or retyped something, fix forward instead or restore a backup first."),
+        h("p", { class: "muted" }, sch.state === "unknown" ? "Bring it back first if you can: then this page can say whether it changed." : "The older code will run on the database as it is now. If the change only added things, that usually works; if it renamed, removed or retyped something, fix forward instead or restore a backup first."),
         h("label", { for: "schema-ok", class: "row" }, ack, "The older release works with the database as it is now")));
       go_.replaceChildren(icon("undo"), "Roll back anyway"); go_.disabled = true;
     }
@@ -1713,6 +1741,7 @@ function rollbackFlow(a, r) {
 // a canary in progress: the card lives in pages.js, loaded with the first app page (keeps the overview small)
 const canarySlot = (a) => pagesReady() ? canaryCard(a) : h("div");
 function containersTable(st) {
+  if (st?.unknown) return h("div", { class: "panel empty" }, st.unknown + ": what runs is not known.");
   if (!st || !st.containers.length) return h("div", { class: "panel empty" }, "No running containers for the active release.");
   const lim = st.limit;
   return h("div", { class: "panel" }, h("table", { class: "table stack" }, h("thead", null, h("tr", null, ["Container", "Health", "Restarts", "Memory"].map((t) => h("th", null, t)))),
@@ -1771,26 +1800,14 @@ function logsPanel(a) {
     if (S.follow) box.scrollTop = box.scrollHeight;
   };
   filter.addEventListener("input", () => { S.logq = filter.value; draw(); });
-  const load = () => api(`/api/logs?app=${a.app}&env=${a.env}&n=400`).then((d) => { lines = d.lines; draw(); }).catch((e) => box.replaceChildren(h("div", { class: "e" }, `Logs unavailable: ${e.message}`)));
+  const spec = a.active && a.releases[a.active.release], first = spec?.meta.route_service;
+  const all = Object.keys(spec?.compose.services || {}).sort((x, y) => (y === first) - (x === first));
+  let from = first;
+  const which = all.length > 1 ? filterField("Service", from, all.map((s) => [s, s]), (v) => { from = v; lines = []; draw(); load(); }) : null;
+  const load = (of = from) => api(`/api/logs?app=${a.app}&env=${a.env}&n=400${of ? `&service=${of}` : ""}`).then((d) => { if (of === from) { lines = d.lines; draw(); } }).catch((e) => box.replaceChildren(h("div", { class: "e" }, `Logs unavailable: ${e.message}`)));
   load(); const t = setInterval(() => { if (!document.body.contains(box)) return clearInterval(t); if (S.follow && document.visibilityState === "visible") load(); }, 3000);
-  return [h("div", { class: "row log-tools", style: "margin-bottom:10px" }, filter, level, follow, copy, save, count), box,
+  return [h("div", { class: "row log-tools", style: "margin-bottom:10px" }, which, filter, level, follow, copy, save, count), box,
     h("p", { class: "muted" }, "Known secret values and token patterns are redacted before logs leave the host.")];
-}
-function diffView(text) {
-  const lines = text.split("\n").filter((l) => l && !l.startsWith("---") && !l.startsWith("+++"));
-  return h("pre", { class: "diffview", tabindex: "0", "aria-label": "Changes to paas.toml" }, lines.map((l) =>
-    h("span", { class: l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : l.startsWith("@@") ? "hunk" : "" }, l + "\n")));
-}
-async function followSettings(r) {
-  const until = Date.now() + 10 * 60 * 1000;
-  while (Date.now() < until) {
-    await new Promise((ok) => setTimeout(ok, 2000));
-    let pr;
-    try { pr = await api(`/api/onboarding/progress?${new URLSearchParams({ app: r.app, env: r.env, commit: r.commit, unit: r.unit, since: r.since })}`); }
-    catch { continue; }
-    if (pr.pending) { toast("info", `${r.app} · ${r.env} waits for approval`, "Open the app page to approve the new release"); refresh(); return; }
-    if (pr.done) { toast(pr.diagnosis ? "bad" : "ok", pr.diagnosis ? "The change did not go live" : "Settings are live", pr.diagnosis ? pr.diagnosis.title : `${r.app} · ${r.env} serves the new release`); refresh(); return; }
-  }
 }
 
 function viewApp() {
@@ -1808,7 +1825,9 @@ function viewApp() {
   const environments = S.data?.apps.find((x) => x.name === app)?.envs || [];
   const envTabs = h("div", { class: "row environment-switch" }, environments.map((e) =>
     h("a", { class: "env-chip", href: appHref(app, e.env, S.tab), "aria-current": e.env === env ? "page" : null },
-      h("i", { class: `dot ${envState(e)}`, "aria-hidden": "true" }), e.env)));
+      h("i", { class: `dot ${envState(e)}`, "aria-hidden": "true" }), e.env)), notLive(app).map((r) =>
+    h("a", { class: "env-chip", href: appHref(app, r.env, S.tab), "aria-current": r.env === env ? "page" : null },
+      h("i", { class: `dot ${absentTone(r)}`, "aria-hidden": "true" }), r.env)));
   const hosts = st?.hosts || [];
 
   const tabBar = h("div", { class: "tabs", role: "tablist", "aria-label": "Environment views" },
@@ -1823,19 +1842,23 @@ function viewApp() {
       } }, TAB_LABEL[tab] || cap(tab))));
 
   let tabBody;
+  // the release that waits for a person: here for every app, not only for one that Deployments lists (0.26)
+  const waits = a.pending?.release ? pagesReady() ? approvalBox(a, env, a) : h("div") : null;
   const compare = S.tab === "history" && S.sel.length === 2 ? [h("h2", null, "Comparison"), h("div", null)] : null;
   if (S.tab === "signals") tabBody = signalsPanel(a);
   else if (S.tab === "logs") tabBody = logsPanel(a);
-  else if (S.tab === "history") tabBody = h("div", null, h("div", { class: "panel" }, rail(rels)),
+  else if (S.tab === "history") tabBody = h("div", null, waits, h("div", { class: "panel" }, rail(rels)),
     h("div", { class: "release-details" }, releaseDetails(selected, a)), compare,
     h("h2", null, "Every deploy and rollback"), h("div", { class: "panel" }, attempts(a.history)));
   else if (S.tab === "jobs" || S.tab === "settings") tabBody = pagesReady() ? (S.tab === "jobs" ? jobsPanel : settingsPanel)(a) : h("div", { class: "panel pad" }, h("div", { class: "skeleton", style: "width:60%" }));
-  else tabBody = h("div", null, canarySlot(a), appPulse(a), liveCard(a) || h("div", { class: "panel empty" }, "Nothing is deployed to this environment yet."),
+  else if (!a.active) tabBody = h("div", null, waits, absentCard(a));
+  else tabBody = h("div", null, waits, canarySlot(a), appPulse(a), liveCard(a),
     resourcePanel(`${app}/${env}`, "Resources"), h("h2", null, "Containers"), containersTable(st));
 
   const website = hosts.length ? safeWebHref("https://" + hosts[0]) : null;
-  // a private environment (private = true) is served only to a browser holding its pass: Open asks for the link
-  const privateEnv = !!(a.active && a.releases[a.active.release]?.env_config?.private);
+  // a private environment is served only to a browser holding its pass: Open asks for the link. How it is now, not what the
+  // live release says: a rollback leaves it as it was (docs/rollback.md)
+  const privateEnv = !!a.status?.private;
   const action = website && privateEnv
     ? h("button", { class: "btn", title: "Private: only browsers opened from here can reach it",
       onclick: (ev) => openPreview({ app }, { env }, ev.currentTarget) }, icon("lock"), "Open private app", icon("chev"))
@@ -1844,7 +1867,7 @@ function viewApp() {
   const meta = h("p", { class: "environment-meta" },
     a.active ? h("span", { class: "live-now" }, h("i", { class: `dot ${here ? envState(here) : "ok"}`, "aria-hidden": "true" }),
       "Live ", h("code", null, short(a.active.release)), h("span", { class: "muted" }, "deployed ", timeTag(a.active.since))) : h("span", { class: "live-now" }, "Not deployed"),
-    hosts.length ? hosts.map((x) => h("span", null, x)) : h("span", null, "Private environment"));
+    hosts.length ? hosts.map((x) => h("span", null, x)) : a.active ? h("span", null, "Private environment") : null);
   const body = [viewHeading(app, null, action), h("div", { class: "app-mast" }, envTabs, meta),
     S.pageError ? h("p", { class: "banner bad", role: "alert" }, "Environment refresh failed. " + errText(S.pageError)) : null,
     tabBar,
@@ -1874,7 +1897,7 @@ const DSTATE = {
   "build-failed": ["Build failed", "bad", "The build did not finish: read its log, then push a fix or retry"],
   "ci-failed": ["CI failed", "bad", "CI did not pass on this commit: re-run it or push a fix"],
   deploying: ["Deploying", "run", "Rolling out, environment by environment"], "awaiting-approval": ["Needs approval", "warn", "Production waits for your approval"],
-  live: ["Delivered", "ok", "Delivery completed"], failed: ["Failed", "bad", "Stopped at a failing step"],
+  live: ["Delivered", "ok", "Delivery completed"], held: ["Rolled back", "warn", "A person rolled back from this release: the next push deploys as usual"], failed: ["Failed", "bad", "Stopped at a failing step"],
   queued: ["Queued", "idle", ""], error: ["Error", "bad", ""], "config-error": ["Config error", "bad", ""],
 };
 const dstate = (s, a) => s === "waiting-for-build" && a && a.source === "server"
@@ -1904,7 +1927,7 @@ const deployHref = (app) => `#/deployments${app ? "/" + encodeURIComponent(app) 
 function deployCategory(app) {
   if (app.error || app.warning || liveChanged(app) || ["build-failed", "ci-failed", "failed", "error", "config-error", "awaiting-approval"].includes(app.state) ||
       Object.values(app.envs || {}).some((env) => env.pending || ["failed", "awaiting-approval"].includes(env.state))) return "attention";
-  if (app.state === "live") return "live";
+  if (app.state === "live" || app.state === "held") return "live";
   return firstBuild(app) ? "queued" : ["building", "deploying", "waiting-for-build", "waiting-for-ci"].includes(app.state) ? "progress" : "queued";
 }
 function deployPriority(a) {
@@ -2024,7 +2047,8 @@ const JOBS = { reconcile: ["Reconcile", "Applies signed Git changes", "every 60 
   vault: ["Vault copy", "Encrypted copy to your Telegram channel (experimental)", "after each backup, 05:40/17:40"],
   autodeploy: ["Automatic deploys", "Builds and ships new commits of connected repositories", "every 60 s"],
   jobs: ["Scheduled jobs", "Starts the jobs each live release declares, when they are due", "every minute"],
-  "image-gc": ["Image collection", "Removes images no release needs from the registry and Docker", "daily 03:20"] };
+  "image-gc": ["Image collection", "Removes images no release needs from the registry and Docker", "daily 03:20"],
+  proof: ["Restore proof", "Restores the newest backup and every database into a throw-away copy and compares", "weekly, Wednesday 04:40"] };
 function automationPanel(au) {
   if (!au || !au.jobs || !au.jobs.length) return h("div", { class: "panel empty" }, "Background job state is unavailable on this host.");
   const state = (j) => j.failed ? ["bad", "failed"] : j.running ? ["accent", "running"] : j.paused ? ["warn", "paused"] : j.active ? ["ok", "on"] : ["warn", "off"];
@@ -2042,13 +2066,13 @@ function automationPanel(au) {
 // and network, Data's proof levels) and pages.js (Integrations, Launch, Situation, Recovery, Data). versioned()
 // names each by content in its meta tag, like every other asset.
 const LAZY = {};
-function lazy(file, ready) {
+function lazy(file, ready, then = render) {
   if (ready()) return true;
   LAZY[file] ||= new Promise((resolve) => {
     const s = document.createElement("script");
     s.src = [...document.querySelectorAll('meta[name="paas-lazy"]')].map((m) => m.content).find((c) => c.split("?")[0] === "/" + file) || "/" + file;
     s.dataset.lazy = file;
-    s.onload = () => { resolve(); render(); };
+    s.onload = () => { resolve(); then(); };
     s.onerror = () => { delete LAZY[file]; s.remove(); resolve(); toast("bad", "Part of the console did not load", "Check the connection, then open the page again."); };
     document.head.append(s);
   });
@@ -2089,7 +2113,7 @@ function viewPlatform() {
 // ------------------------------------------------------------------ server settings (platform.toml, allow-listed)
 const PSET = { data: null, at: 0, error: null };
 const PSET_GROUPS = [["Capacity", ["memory_budget", "max_memory", "max_cpus"]], ["Releases", ["keep_releases", "auto_rollback_window", "auto_apply_max_risk"]],
-  ["Builds on this server", ["build_isolation", "build_timeout_min", "build_cache_keep_gb", "build_memory_reserve_mb"]], ["Identity", ["instance_name", "organization"]]];
+  ["Builds on this server", ["build_isolation", "build_timeout_min", "build_cache_keep_gb", "build_cache_total_gb", "build_memory_reserve_mb"]], ["Identity", ["instance_name", "organization"]]];
 function loadServerSettings(force) {
   if (!force && Date.now() - PSET.at < 30000) return;
   PSET.at = Date.now();
@@ -2098,7 +2122,7 @@ function loadServerSettings(force) {
 }
 // the list shows values in their own units, so its labels drop the unit the editor asks for ("(seconds)", "(MB)")
 const SET_UNIT = { memory_budget: (v) => fmtBytes(parseSize(v)), max_memory: (v) => fmtBytes(parseSize(v)), auto_rollback_window: (v) => (!v ? "off" : v % 60 ? `${v} s` : `${v / 60} min`), build_timeout_min: (v) => `${v} min`,
-  build_cache_keep_gb: (v) => `${v} GB`, build_memory_reserve_mb: (v) => fmtBytes(v * 1048576),
+  build_cache_keep_gb: (v) => `${v} GB`, build_cache_total_gb: (v) => (v ? `${v} GB` : "a fifth of the disk, at most 40 GB"), build_memory_reserve_mb: (v) => fmtBytes(v * 1048576),
   build_isolation: (v) => (v === "vm" ? "Build VM" : "Hardened container") };
 const showSetting = (x) => x.value === "" || x.value == null ? h("span", { class: "muted" }, "not set") : (SET_UNIT[x.key] || String)(x.value);
 const setLabel = (x) => x.label.replace(/\s*\((?:seconds|minutes|GB|MB)\)$/, "");
@@ -2221,13 +2245,6 @@ async function passkeyGet(o) {
   return { id: c.id, type: c.type, response: { clientDataJSON: bytesB64u(r.clientDataJSON), authenticatorData: bytesB64u(r.authenticatorData),
     signature: bytesB64u(r.signature), userHandle: r.userHandle ? bytesB64u(r.userHandle) : null } };
 }
-async function passkeyCreate(o) {
-  const c = await navigator.credentials.create({ publicKey: { ...o, challenge: b64uBytes(o.challenge), user: { ...o.user, id: b64uBytes(o.user.id) },
-    excludeCredentials: (o.excludeCredentials || []).map((x) => ({ ...x, id: b64uBytes(x.id) })) } });
-  const r = c.response;
-  return { id: c.id, type: c.type, response: { clientDataJSON: bytesB64u(r.clientDataJSON), attestationObject: bytesB64u(r.attestationObject),
-    transports: r.getTransports ? r.getTransports() : [] } };
-}
 // what a browser says when a person closes the passkey sheet, in words a person uses
 const passkeyError = (x) => x?.name === "NotAllowedError" ? "The passkey request was cancelled or timed out." : x?.name === "InvalidStateError"
   ? "This device already has a passkey for this account." : x?.message || String(x);
@@ -2286,10 +2303,14 @@ function viewLogin() {
     setTimeout(() => (keyBtn || email).focus(), 0);
   } else setTimeout(() => (keyBtn || ssoBtn)?.focus(), 0);
   const quick = [keyBtn, ssoBtn].filter(Boolean);
+  const lede = quick.length || form ? "Use the way you set up when you were invited."       // never a page without a way in or a reason
+    : m.unreadable ? "Nobody can sign in here now: the list of accounts on the server cannot be read. Over SSH, sudo pctl doctor says what to do."
+    : m.passkey ? "People sign in here with a passkey, and this browser cannot use one."
+    : "Nobody can sign in here yet: no account has a passkey or a password. Over SSH: sudo pctl access web setup";
   return gate([["key", "Passkeys stay on your device; this server keeps only their public half."],
     ["undo", "Sessions end after an hour or when you sign out."],
     ["shield", "Repeated failures close sign-in for a while; SSH always works."]],
-  h("h1", null, "Sign in"), h("p", { class: "lede" }, "Use the way you set up when you were invited."),
+  h("h1", null, "Sign in"), h("p", { class: "lede" }, lede),
     S.notice ? h("p", { class: "notice", role: "status" }, icon("info"), S.notice) : null,
     quick.length ? h("div", { class: "login-quick" }, quick) : null,
     quick.length && form ? h("div", { class: "login-or", role: "separator" }, h("span", null, "or with a password")) : null,
@@ -2328,8 +2349,10 @@ function render() {
   const selection = Number.isInteger(focused?.selectionStart) ? [focused.selectionStart, focused.selectionEnd, focused.selectionDirection] : null;
   const disclosures = sameView ? new Set([...root.querySelectorAll("[data-disclosure][open]")].map((node) => node.dataset.disclosure)) : new Set();
   const key = S.route[0] || "";
-  const [title, view] = Object.hasOwn(PAGES, key) ? PAGES[key] : ["Not found", () =>
+  let [title, view] = Object.hasOwn(PAGES, key) ? PAGES[key] : ["Not found", () =>
     [viewHeading("Not found"), h("a", { class: "btn", href: "#/" }, "Back to overview")]];
+  // a server that waits to take over from another one has nothing of its own to show there (docs/standby.md)
+  if (S.data?.standby && /^(apps|deployments|data|recovery|launch)?$/.test(key)) view = later(title, () => viewStandby(title));
   const page = appTarget(S.route) ? viewApp() : { crumbs: crumb(h("b", null, title)), body: view() };
   const layout = shell(page.crumbs, page.body);
   root.replaceChildren(layout);

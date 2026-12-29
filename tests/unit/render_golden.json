@@ -1,0 +1,229 @@
+{
+ "everything": {
+  "networks": {
+   "back": {
+    "internal": true,
+    "name": "0.shop-production-0123456789ab_back"
+   },
+   "default": {
+    "internal": true,
+    "name": "0.shop-production-0123456789ab_default"
+   },
+   "paas_app": {
+    "external": true,
+    "name": "paas.shop.production.sealed"
+   },
+   "paas_svc_maindb": {
+    "external": true,
+    "name": "paas-svc-maindb"
+   }
+  },
+  "secrets": {
+   "API_TOKEN": {
+    "file": "/run/paas/secrets/shop-production-0123456789ab/API_TOKEN"
+   }
+  },
+  "services": {
+   "web": {
+    "cap_drop": [
+     "ALL"
+    ],
+    "cpus": 0.5,
+    "environment": {
+     "APP_ENV": "x",
+     "PAAS_APP": "shop",
+     "PAAS_ENV": "production",
+     "PAAS_RELEASE": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+     "VERCEL_ENV": "production",
+     "VERCEL_GIT_COMMIT_SHA": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+     "VERCEL_REGION": "self-hosted",
+     "VERCEL_URL": "app.example.com"
+    },
+    "init": false,
+    "labels": {
+     "paas.app": "shop",
+     "paas.env": "production",
+     "paas.managed": "true",
+     "paas.release": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+     "paas.service": "web"
+    },
+    "logging": {
+     "driver": "journald",
+     "options": {
+      "labels": "paas.app,paas.env,paas.release",
+      "tag": "paas/shop/production/web"
+     }
+    },
+    "mem_limit": "256m",
+    "memswap_limit": "256m",
+    "networks": {
+     "back": {
+      "aliases": [
+       "w"
+      ]
+     },
+     "default": {},
+     "paas_app": {},
+     "paas_svc_maindb": {}
+    },
+    "pids_limit": 200,
+    "read_only": true,
+    "restart": "unless-stopped",
+    "scale": 2,
+    "secrets": [
+     {
+      "source": "API_TOKEN",
+      "target": "API_TOKEN"
+     }
+    ],
+    "security_opt": [
+     "no-new-privileges:true"
+    ],
+    "stop_grace_period": "30s",
+    "sysctls": {
+     "net.ipv4.tcp_notsent_lowat": "131072"
+    },
+    "tmpfs": [
+     "/tmp:size=64m"
+    ],
+    "volumes": [
+     {
+      "source": "data",
+      "target": "/data",
+      "type": "volume",
+      "volume": {
+       "nocopy": true
+      }
+     },
+     {
+      "read_only": true,
+      "source": "/srv/files",
+      "target": "/files",
+      "type": "bind"
+     }
+    ]
+   },
+   "worker": {
+    "cap_drop": [
+     "ALL"
+    ],
+    "cpus": 0.5,
+    "environment": {
+     "PAAS_APP": "shop",
+     "PAAS_ENV": "production",
+     "PAAS_RELEASE": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+     "VERCEL_ENV": "production",
+     "VERCEL_GIT_COMMIT_SHA": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+     "VERCEL_REGION": "self-hosted",
+     "VERCEL_URL": "app.example.com"
+    },
+    "init": true,
+    "labels": {
+     "paas.app": "shop",
+     "paas.env": "production",
+     "paas.managed": "true",
+     "paas.release": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+     "paas.service": "worker"
+    },
+    "logging": {
+     "driver": "journald",
+     "options": {
+      "labels": "paas.app,paas.env,paas.release",
+      "tag": "paas/shop/production/worker"
+     }
+    },
+    "mem_limit": "256m",
+    "memswap_limit": "256m",
+    "networks": {
+     "default": {},
+     "paas_svc_maindb": {}
+    },
+    "pids_limit": 200,
+    "read_only": true,
+    "restart": "unless-stopped",
+    "security_opt": [
+     "no-new-privileges:true"
+    ],
+    "stop_grace_period": "10s",
+    "sysctls": {
+     "net.ipv4.tcp_notsent_lowat": "131072"
+    },
+    "tmpfs": [
+     "/tmp:size=64m"
+    ]
+   }
+  },
+  "volumes": {
+   "cache": {
+    "external": true,
+    "name": "paas.shop.production.cache"
+   },
+   "data": {
+    "external": true,
+    "name": "paas.shop.production.data"
+   }
+  }
+ },
+ "plain": {
+  "networks": {
+   "paas_app": {
+    "external": true,
+    "name": "paas.shop.production"
+   }
+  },
+  "services": {
+   "web": {
+    "cap_drop": [
+     "ALL"
+    ],
+    "cpus": 0.5,
+    "environment": {
+     "PAAS_APP": "shop",
+     "PAAS_ENV": "production",
+     "PAAS_RELEASE": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    },
+    "init": true,
+    "labels": {
+     "paas.app": "shop",
+     "paas.env": "production",
+     "paas.managed": "true",
+     "paas.release": "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+     "paas.service": "web"
+    },
+    "logging": {
+     "driver": "journald",
+     "options": {
+      "labels": "paas.app,paas.env,paas.release",
+      "tag": "paas/shop/production/web"
+     }
+    },
+    "mem_limit": "256m",
+    "memswap_limit": "256m",
+    "networks": {
+     "default": {},
+     "paas_app": {}
+    },
+    "pids_limit": 200,
+    "read_only": true,
+    "restart": "unless-stopped",
+    "security_opt": [
+     "no-new-privileges:true"
+    ],
+    "stop_grace_period": "10s",
+    "sysctls": {
+     "net.ipv4.tcp_notsent_lowat": "131072"
+    },
+    "tmpfs": [
+     "/tmp:size=64m"
+    ]
+   }
+  },
+  "volumes": {
+   "data": {
+    "external": true,
+    "name": "paas.shop.production.data"
+   }
+  }
+ },
+ "render": 2
+}

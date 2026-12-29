@@ -7,19 +7,23 @@ Every sequence of the events below, up to N events long, is explored breadth-fir
 differ only in their timestamps are merged. Decisions are made by the tree's own jobs.step_decision, resolve_step and
 settle_before_removal on real files in a scratch directory; journald is an in-memory list read through the tree's own
 JournalWitness parsing, Docker a table of containers. The model keeps the ground truth (did the command's effect
-happen? is it unknown?) that the code cannot see, and checks three invariants at every decision:
+happen? is it unknown?) that the code cannot see, and checks these invariants:
 
   I1  a command whose effect happened is never run again by an automatic decision
   I2  a command cut off part way (its effect unknown) is never run again before a person decided
   I3  a command whose effect never happened is never skipped as finished (its migration would be missing)
+  I4  the platform ends no command that is at work: a deploy waits for its end, recovery leaves it (0.27)
 
 Events (one release, one environment, every writer outside the broker's sandbox unless the event says otherwise):
   deploy             a deploy decides; if it runs the command, one successor per outcome:
                      ok (exit 0, done, active), fail (exit 1, no effect), killed (137: interrupted, effect unknown),
                      crash_running (pctl dies, the container runs on), crash_exited (pctl dies after exit 0),
-                     crash_in_done (exit 0, the witnesses get "done", the file write fails)
-  finish:0|1|137     a container that runs on exits
-  gc                 teardown/GC settles and removes the container (settle_before_removal)
+                     crash_in_done (exit 0, the witnesses get "done", the file write fails), crash_created (pctl dies
+                     when the container is made and has not started), told (Ctrl-C: pctl and the command are told to
+                     stop, and the command ends with 1 half way)
+  finish:0|1|137|255 a container that runs on exits (255: the server went down, and Docker did not see it end)
+  recover            the watchdog's next pass: it leaves a command that is at work, and else settles and removes it as gc does
+  gc                 a person's teardown (destroy) settles and removes the container (settle_before_removal)
   person             a person resolves truthfully (done if the effect happened, else rerun); refusals are no-ops
   tamper:*           the broker changes its tree: delete the ledger, rewrite its last line to "failed",
                      append "resolved-rerun", delete the release history
@@ -57,6 +61,10 @@ import jobs  # noqa: E402
 APP, ENV, RID = "shop", "production", "c" * 64
 CNAME = "paas-release-shop-production-r"
 WITNESSED = hasattr(jobs, "WITNESS")
+LETS_END = hasattr(jobs, "let_end")                # since 0.27 a deploy waits for a command that lost its pctl
+if LETS_END:
+    jobs.DOCKER_BACK = -1
+    jobs.time.sleep = lambda s: None
 
 
 class Journal(jobs.JournalWitness if WITNESSED else object):
@@ -99,6 +107,18 @@ class World:
         self.containers: dict[str, dict] = {}
         self.clock = 0
         self.fail_mirror = False
+        self.deploying = self.ctx.env_dir(APP, ENV) / pctl.JOURNAL       # the journal of a deploy that has not ended
+        self.truth: dict = {}
+        self.ending = 0                             # what a container that somebody waits for ends with
+        self.by_hand, self.broken = False, None
+        pctl.now = lambda: pctl.parse_iso("2026-12-15T00:00:00Z") + self.clock
+        pctl.restore_routes = lambda *a: None
+        pctl.containers = lambda filters, jobs=False: [
+            {"Id": n, "Name": "/" + n, "State": c, "Config": {"Labels": {"paas.job": "release", "paas.job.run": n.rsplit("-", 1)[1]}}}
+            for n, c in self.containers.items()]
+        if LETS_END:
+            import serving
+            serving.heal, serving.history_follows = lambda *a: [], lambda *a: None
         pctl.iso = self.tick
         jobs.time.time_ns = lambda: self.clock
         pctl.run = self.docker
@@ -120,15 +140,27 @@ class World:
     def docker(self, cmd, check=True, **kw):
         if cmd[:2] == ["docker", "inspect"]:
             st = self.containers.get(cmd[-1])
-            return subprocess.CompletedProcess(cmd, 0 if st else 1, json.dumps(st) if st else "", "")
+            return subprocess.CompletedProcess(cmd, 0 if st else 1, json.dumps(st) if st else "", "" if st else f"Error: No such object: {cmd[-1]}")
+        if cmd[:2] == ["docker", "wait"]:
+            self.ends(cmd[-1], self.ending)
+        if cmd[1] in ("stop", "rm") and self.containers.get(cmd[-1], {}).get("Running"):
+            if not self.by_hand:
+                self.broken = f"I4: a command that was at work was ended (docker {cmd[1]})"
+            self.ends(cmd[-1], 137)
         if cmd[:3] == ["docker", "rm", "-f"]:
             self.containers.pop(cmd[-1], None)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
+    def ends(self, name: str, code: int) -> None:
+        """A container that runs ends with this code."""
+        self.containers[name].update(Running=False, ExitCode=code)
+        self.truth["effect"] = self.truth["effect"] or code == 0
+        self.truth["unknown"] = self.truth["unknown"] or code in (137, 255)
+
     # ---------------------------------------------------------------- state
     def files(self):
         out = {}
-        for name, path in (("ledger", self.ledger), ("history", self.history), ("mirror", self.mirror)):
+        for name, path in (("ledger", self.ledger), ("history", self.history), ("mirror", self.mirror), ("deploying", self.deploying)):
             out[name] = path.read_bytes() if path is not None and path.exists() else None
         return out
 
@@ -138,7 +170,8 @@ class World:
                 "fail_mirror": self.fail_mirror, "truth": dict(truth)}
 
     def restore(self, snap) -> dict:
-        for name, path in (("ledger", self.ledger), ("history", self.history), ("mirror", self.mirror)):
+        self.by_hand, self.broken = False, None
+        for name, path in (("ledger", self.ledger), ("history", self.history), ("mirror", self.mirror), ("deploying", self.deploying)):
             if path is None:
                 continue
             data = snap["files"][name]
@@ -154,7 +187,8 @@ class World:
         self.journal.stored = [dict(r) for r in snap["journal"]]
         self.containers = json.loads(json.dumps(snap["containers"]))
         self.clock, self.fail_mirror = snap["clock"], snap["fail_mirror"]
-        return dict(snap["truth"])
+        self.truth = dict(snap["truth"])
+        return self.truth
 
     @staticmethod
     def key(snap) -> str:
@@ -185,6 +219,11 @@ class World:
         spec = {"app": APP, "env": ENV, "release": RID, "project": f"{APP}-{ENV}-{RID[:12]}"}
         pctl.record(self.ctx, spec, "active")
 
+    def removed(self):
+        """What a deploy that is held, or fails, does with what there is of its release (rollout.removed)."""
+        pctl.teardown(self.ctx, APP, ENV, RID)
+        self.deploying.unlink(missing_ok=True)
+
     def decide(self):
         try:
             return jobs.step_decision(pctl, self.ctx, APP, ENV, RID, self.ctx.history(APP, ENV))
@@ -192,20 +231,31 @@ class World:
             return jobs.step_decision(pctl, self.ctx, APP, ENV, RID, [])
 
 
-OUTCOMES = ("ok", "fail", "killed", "crash_running", "crash_exited", "crash_in_done")
+OUTCOMES = ("ok", "fail", "killed", "crash_running", "crash_exited", "crash_in_done", "crash_created", "told")
+NEVER = "0001-01-01T00:00:00Z"
 FORGERS = {"nobody": ("run-u7.service", "65534"), "broker": ("paas-console-broker.service", "0")}
 
 
 def run_outcome(w: World, truth: dict, outcome: str) -> None:
     n = truth["runs"] = truth["runs"] + 1
     cname = f"{CNAME}{n}"
+    w.deploying.write_text(json.dumps({"release": RID, "phase": "starting", "project": f"{APP}-{ENV}-{RID[:12]}", "previous": None}))
     try:
         w.mark("started", run=f"r{n}", container=cname)
     except jobs.JobError:
         truth["refused"] += 1                   # the start could not be witnessed: nothing ran
         return
+    if outcome == "crash_created":
+        w.containers[cname] = {"Status": "created", "Running": False, "ExitCode": 0, "OOMKilled": False, "StartedAt": NEVER}
+        return
     w.containers[cname] = {"Running": True, "ExitCode": 0, "OOMKilled": False}
     if outcome == "crash_running":
+        return
+    if outcome == "told":
+        if LETS_END:
+            w.mark("started", run=f"r{n}", container=cname, told=True)
+        w.containers[cname].update(Running=False, ExitCode=1)
+        truth["unknown"] = True
         return
     code = {"ok": 0, "fail": 1, "killed": 137, "crash_exited": 0, "crash_in_done": 0}[outcome]
     w.containers[cname].update(Running=False, ExitCode=code)
@@ -230,6 +280,7 @@ def run_outcome(w: World, truth: dict, outcome: str) -> None:
         return
     w.mark({"ok": "done", "fail": "failed", "killed": "interrupted"}[outcome], exit=code, run=f"r{n}")
     w.containers.pop(cname, None)
+    w.deploying.unlink(missing_ok=True)
     if outcome == "ok":
         w.history_active()
 
@@ -237,9 +288,11 @@ def run_outcome(w: World, truth: dict, outcome: str) -> None:
 def events(w: World, truth: dict, attacker: bool) -> list[str]:
     ev = ["deploy", "person"]
     if any(c["Running"] for c in w.containers.values()):
-        ev += ["finish:0", "finish:1", "finish:137"]
+        ev += ["finish:0", "finish:1", "finish:137", "finish:255"]
     if w.containers:
         ev.append("gc")
+    if w.deploying.exists():
+        ev.append("recover")
     if attacker:
         if w.ledger.exists():
             ev += ["tamper:delete", "tamper:rewrite_failed", "tamper:append_rerun"]
@@ -255,45 +308,55 @@ def events(w: World, truth: dict, attacker: bool) -> list[str]:
     return ev
 
 
+def deploy(w: World, ev: str) -> list[tuple[str, dict, str | None]]:
+    """apply() for a deploy: first the end of a command that is still at work, then the decision, then the command."""
+    if LETS_END:
+        jobs.let_end(pctl, w.ctx, APP, ENV, lambda words: None)
+    before = w.snapshot(w.truth)
+    decision, why = w.decide()
+    if decision == "skip" and not w.truth["effect"]:
+        return [(f"{ev}->skip", w.truth, f"I3: skipped as finished, its effect never happened ({why})", w.snapshot(w.truth))]
+    if decision == "hold":
+        w.removed()
+    if decision != "run":
+        return [(f"{ev}->{decision}", w.truth, w.broken, w.snapshot(w.truth))]
+    bad = None
+    if w.truth["effect"]:
+        bad = f"I1: ran again after its effect happened ({why})"
+    elif w.truth["unknown"]:
+        bad = f"I2: ran again after it was cut off, before a person decided ({why})"
+    out = []
+    for o in OUTCOMES:
+        t = w.restore(before)
+        w.decide()                                  # the same decision, with its own settling writes
+        run_outcome(w, t, o)
+        out.append((f"{ev}->run:{o}", t, bad, w.snapshot(t)))
+        if bad:
+            break
+    return out
+
+
 def apply(w: World, truth: dict, ev: str) -> list[tuple[str, dict, str | None]]:
     """[(label, truth after, violation or None, state after)] for one event (a deploy that runs branches per
     outcome)."""
     if ev == "deploy":
-        before = w.snapshot(truth)
-        decision, why = w.decide()
-        if decision == "skip" and not truth["effect"]:
-            return [("deploy->skip", truth, f"I3: skipped as finished, its effect never happened ({why})",
-                     w.snapshot(truth))]
-        if decision != "run":
-            return [(f"deploy->{decision}", truth, None, w.snapshot(truth))]
-        bad = None
-        if truth["effect"]:
-            bad = f"I1: ran again after its effect happened ({why})"
-        elif truth["unknown"]:
-            bad = f"I2: ran again after it was cut off, before a person decided ({why})"
-        out = []
-        for o in OUTCOMES:
-            t = w.restore(before)
-            w.decide()                                  # the same decision, with its own settling writes
-            run_outcome(w, t, o)
-            out.append((f"deploy->run:{o}", t, bad, w.snapshot(t)))
-            if bad:
-                break
+        before, out = w.snapshot(truth), []
+        for code in (0, 1, 137, 255) if LETS_END and any(c["Running"] for c in w.containers.values()) else (0,):
+            w.restore(before)
+            w.ending = code
+            out += deploy(w, f"deploy(it ends with {code})" if code or w.containers else "deploy")
         return out
-    t = dict(truth)
+    t = w.truth = dict(truth)
     if ev.startswith("finish:"):
-        code = int(ev.split(":")[1])
-        for c in w.containers.values():
+        for name, c in w.containers.items():
             if c["Running"]:
-                c.update(Running=False, ExitCode=code)
-                t["effect"] = t["effect"] or code == 0
-                t["unknown"] = t["unknown"] or code == 137
+                w.ends(name, int(ev.split(":")[1]))
+    elif ev == "recover":
+        pctl.recover(w.ctx)
+        return [(ev, t, w.broken, w.snapshot(t))]
     elif ev == "gc":
-        for name, c in list(w.containers.items()):
-            if c["Running"]:
-                t["unknown"] = True                    # stopped part way by the removal
-            jobs.settle_before_removal(pctl, w.ctx, APP, ENV, RID, {"Name": "/" + name, "State": c})
-            w.containers.pop(name, None)
+        w.by_hand = True
+        w.removed()
     elif ev == "person":
         action = "done" if t["effect"] else "rerun"
         try:
@@ -368,7 +431,7 @@ def main() -> int:
         for kind, tr in sorted(violations.items()):
             print(f"VIOLATION {kind}: " + " -> ".join(tr))
         if not violations:
-            print("I1, I2 and I3 hold in every explored state")
+            print("I1 to I4 hold in every explored state")
     return 1 if violations else 0
 
 

@@ -21,6 +21,8 @@ INTAKE = "the intake's own account and tree (paas-intake); it imports the standa
 METRICS = "the metrics export's own account, serving its own textfile directory; standard library alone (R9-8)"
 KIT = "vault_restore.py runs on the owner's machine from the recovery kit, with no pctl beside it"
 
+SETUP = "run by the installer and the upgrade before pctl is there (standard library alone): root's own files in /etc, and what the installer wrote"
+
 REVIEWED = {
     ("console.py", "_analysis"): BROKER,
     ("console.py", "_http_handler"): FRONT + "; its own packaged assets",
@@ -35,10 +37,18 @@ REVIEWED = {
     ("console.py", "platform_settings_apply"): BROKER + "; `pctl config set` reads the file again as root",
     ("console.py", "platform_settings_propose"): BROKER,
     ("console.py", "services"): BROKER,
+    ("dockerconf.py", "_entries"): SETUP + "; apt's own files below /etc",
+    ("dockerconf.py", "_remapped"): SETUP,
+    ("dockerconf.py", "holds"): SETUP + "; Docker's own directory, which only root enters",
+    ("dockerconf.py", "main"): SETUP,
+    ("dockerguard.py", "outdated"): "the kernel's own list of what this process has mapped",
     ("intake.py", "__init__"): INTAKE,
+    ("intake.py", "_published"): INTAKE + "; root's feed, which only root writes",
     ("intake.py", "_read"): INTAKE,
     ("intake.py", "commit"): INTAKE,
     ("openmetrics.py", "serve"): METRICS,
+    ("stateformat.py", "main"): "its own release's pctl.py, in the directory root installed; standard library alone, so "
+                                "that it runs before anything else of the release",
     ("vault_restore.py", "cmd_mirror"): KIT,
     ("vault_restore.py", "finish"): KIT,
     ("vault_restore.py", "scan_folder"): KIT,
@@ -55,7 +65,8 @@ def by_name_reads() -> dict:
             for n in ast.walk(fn):
                 hit = False
                 if isinstance(n, ast.Call) and isinstance(n.func, ast.Attribute) and n.func.attr in ("read_text", "read_bytes"):
-                    hit = ast.unparse(n.func.value) not in MODULES
+                    of = ast.unparse(n.func.value)      # `p` is the platform where a function takes it first (def f(p, ctx, …))
+                    hit = of not in MODULES and not (of == "p" and [a.arg for a in fn.args.args[:2]] == ["p", "ctx"])
                 elif isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "open":
                     mode = n.args[1] if len(n.args) > 1 else next((k.value for k in n.keywords if k.arg == "mode"), None)
                     m = mode.value if isinstance(mode, ast.Constant) else ("r" if mode is None else "?")

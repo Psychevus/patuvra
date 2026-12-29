@@ -38,7 +38,7 @@ elif [[ ! -f $IMG ]]; then
   mv "$IMG.part" "$IMG"; echo "$want  $IMG" > "$IMG.sha512"
 fi
 [[ -f $D/ssh/poc_ed25519 ]] || ssh-keygen -q -t ed25519 -N '' -C paas-poc-ephemeral -f "$D/ssh/poc_ed25519"
-[[ -f $D/vm/disk.qcow2 ]] || qemu-img create -q -f qcow2 -F qcow2 -b "$IMAGES/$IMG" "$D/vm/disk.qcow2" 25G
+[[ -f $D/vm/disk.qcow2 ]] || qemu-img create -q -f qcow2 -F qcow2 -b "$IMAGES/$IMG" "$D/vm/disk.qcow2" 40G      # sparse: a server for a second installation beside what the first one left
 cat > "$D/vm/user-data" <<EOF
 #cloud-config
 hostname: ${PAAS_POC_HOSTNAME:-paas-poc}
@@ -60,10 +60,13 @@ systemctl is-active -q "$UNIT" && { echo "already running"; exit 0; }
 # "QEMU HARDDISK" on /dev/sda); the default is virtio-blk (/dev/vda). Used by poc/virtio-rehearsal.sh.
 read -ra EXTRA_ARGS <<< "${PAAS_POC_QEMU_EXTRA:-}"
 BUS=${PAAS_POC_DISK_BUS:-virtio}; MACHINE=${PAAS_POC_MACHINE:-$([[ $BUS == ide ]] && echo pc || echo q35)}
+# QEMU offers the guest IPv6 whether this host has any or not. A guest with an address that leads nowhere is a broken server,
+# which is what its doctor then says.
+V6=on; ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1 || V6=off
 systemd-run --unit="$UNIT" --description="PaaS PoC test VM (transient)" -p MemoryMax=$((MEM + 1024))M -p CPUWeight=50 \
   /usr/bin/qemu-system-x86_64 -name "$UNIT" -machine "$MACHINE,accel=kvm" -cpu host -smp "$CPUS" -m "$MEM" \
   -drive "file=$D/vm/disk.qcow2,if=$BUS,cache=none,aio=native" \
   -drive "file=$D/vm/seed.iso,if=virtio,format=raw,readonly=on" \
-  -netdev user,id=n0,hostfwd=tcp:127.0.0.1:$PORT-:22 -device virtio-net-pci,netdev=n0 \
+  -netdev user,id=n0,ipv6=$V6,hostfwd=tcp:127.0.0.1:$PORT-:22 -device virtio-net-pci,netdev=n0 \
   -display none -serial "file:$D/vm/console.log" -monitor "unix:$D/vm/monitor.sock,server,nowait" "${EXTRA_ARGS[@]}"
 PAAS_POC_UNIT=$UNIT "$(dirname "$0")/isolate.sh"

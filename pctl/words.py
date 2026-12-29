@@ -4,9 +4,32 @@ from __future__ import annotations
 import re
 
 
+SIZE_RE = re.compile(r"([1-9]\d{0,2}g|[1-9]\d{1,5}m)\Z")             # memory as a person writes it: 512m, 1g
+
+
 def plural(n: int, noun: str, many: str | None = None) -> str:
     """plural(1, "service") -> "1 service"; plural(2, "service") -> "2 services"; many for irregular plurals."""
     return f"{n} {noun if n == 1 else many or noun + 's'}"
+
+
+def a(word: str) -> str:
+    """a("destructive") -> "a destructive"; a("irreversible") -> "an irreversible"."""
+    return f"{'an' if word[:1] in 'aeiou' else 'a'} {word}"
+
+
+def in_days(d: float) -> str:
+    """in_days(0.4) -> "in less than a day"; in_days(3.6) -> "in about 4 days"."""
+    return "in less than a day" if d < 0.75 else f"in about {plural(round(d), 'day')}"
+
+
+def tail_text(text: str, limit: int) -> str:
+    """The end of a long message, where a tool says what went wrong: cut at a word, never mid-token, and marked."""
+    text = (text or "").strip()
+    if len(text) <= limit:
+        return text
+    cut = text[-(limit - 2):]
+    m = re.search(r"\s", cut[:60])
+    return "… " + (cut[m.end():] if m else cut).lstrip()
 
 
 def size_text(v) -> str:
@@ -57,3 +80,10 @@ def rollback_how(reason) -> str:
     if rest.startswith("confirmed:"):
         return "confirmed by " + actor_text(rest[len("confirmed:"):])
     return rest
+
+
+def recovered(e: dict) -> str:
+    """How the recovery after an interruption ended a deploy (event deploy.recovered)."""
+    if e.get("outcome") in ("finished", "undone"):
+        return e["outcome"]
+    return "undone" if "rolled back" in str(e.get("action") or "") else "finished"      # events written before 0.26

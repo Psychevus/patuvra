@@ -11,8 +11,10 @@ through Cloudflare, and the origin keeps no open port.
     A code is accepted once: a step at or before the last accepted one is refused.
 * Both live in one root-only file under /etc/paas/keys, which host checkpoints seal like other keys.
 * Failures are counted on tmpfs, per client address (Cloudflare's, the only one that can reach the
-  listener) and in total. 5 failures from one address in 15 minutes block it for an hour; 20 in an hour
-  from anywhere close web sign-in for an hour. SSH and WireGuard are not affected, and
+  listener; an IPv6 /64 is one) and in total. 5 failures from one address in 15 minutes block it for an
+  hour; 20 wrong passwords in an hour from anywhere close the sign-in with a password for an hour, except
+  from an address somebody signed in from in the last 30 days. A passkey, single sign-on and an invitation
+  cannot be guessed: they neither close it nor are closed by it. SSH and WireGuard are not affected, and
   `pctl access web unlock` reopens it.
 * A session is an ordinary console token marked `web`: refused on every other listener, capped live at
   the configured role, and ended at once by `pctl access web off`.
@@ -23,6 +25,7 @@ import base64
 import contextlib
 import hashlib
 import hmac
+import ipaddress
 import json
 import os
 import re
@@ -31,6 +34,8 @@ import struct
 import time
 from pathlib import Path
 from urllib.parse import quote
+import clock
+import redaction
 import safefs
 
 STATE = Path(os.environ.get("PAAS_WEBLOGIN_STATE", "/etc/paas/keys/weblogin.json"))
@@ -42,7 +47,8 @@ MIN_PASSWORD = 12
 MAX_PASSWORD = 1024
 PERIOD, DIGITS, SKEW = 30, 6, 1
 PER_CLIENT = (5, 900, 3600)              # failures, within seconds, blocked for seconds
-OVERALL = (20, 3600, 3600)
+OVERALL = (20, 3600, 3600)               # of what can be guessed (a password with its code), from everywhere together
+KNOWN_S, KEPT = 30 * 86400, 500          # an address that signed in is known this long; no list grows past this
 TTL = {"admin": 3600, "deploy": 4 * 3600, "read": 12 * 3600}
 
 
@@ -70,12 +76,8 @@ def load(path: Path | None = None) -> dict:
 def save(st: dict, path: Path | None = None) -> None:
     p = path or STATE
     p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.{secrets.token_hex(4)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(st, f, indent=1)
-    os.replace(tmp, p)
-    if os.geteuid() == 0:             # the broker reads it as its own user: the new file gets its entry (R11-31)
+    safefs.replace_in_dir(p, json.dumps(st, indent=1))
+    if os.geteuid() == 0:             # the broker reads it as its own user: the new file gets its entry
         import brokeraccess
         with contextlib.suppress(OSError):
             brokeraccess.share(p)
@@ -153,7 +155,7 @@ def verify_password(rec: dict, pw: str) -> bool:
 
 # ------------------------------------------------------------------ TOTP (RFC 6238)
 def new_secret() -> str:
-    return base64.b32encode(secrets.token_bytes(20)).decode().rstrip("=")
+    return redaction.clean(lambda: base64.b32encode(secrets.token_bytes(20)).decode().rstrip("="))
 
 
 def _key(secret: str) -> bytes:
@@ -194,59 +196,98 @@ def _rt_path(run_dir: Path) -> Path:
 def _locked(run_dir: Path):
     import fcntl
     p = _rt_path(run_dir)
-    safefs.ensure_dir(p.parent, 0o700)     # a descriptor, not the name: the run tree is the broker's too (R11-11)
+    safefs.ensure_dir(p.parent, 0o700)     # a descriptor, not the name: the run tree is the broker's too
     lk = os.fdopen(safefs.open_file(p.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600, {p.parent}), "r+b")
-    fcntl.flock(lk, fcntl.LOCK_EX)                 # no link, no FIFO (R9-5)
+    fcntl.flock(lk, fcntl.LOCK_EX)                 # no link, no FIFO
     return lk
 
 
+# What was written while the clock was ahead ends with the correction: nobody is kept out until real time has caught
+# up, by a lock or by a code step that lies in the future.
 def _rt_load(run_dir: Path, now: float) -> dict:
     rt = {}
     with contextlib.suppress(OSError, ValueError):
         rt = safefs.load_json(_rt_path(run_dir))
     keep = max(PER_CLIENT[1], OVERALL[1])
-    return {"fails": [f for f in rt.get("fails", []) if now - f[0] < keep],
-            "blocked": {c: t for c, t in (rt.get("blocked") or {}).items() if t > now},
-            "closed_until": rt.get("closed_until", 0) if rt.get("closed_until", 0) > now else 0,
+    return {"fails": [f for f in rt.get("fails", []) if clock.within(f[0], keep, now)],
+            "known": dict(sorted(((str(c), t) for c, t in (rt.get("known") or {}).items() if clock.within(t, KNOWN_S, now)),
+                                 key=lambda x: x[1])[-KEPT:]),
+            "blocked": {c: t for c, t in (rt.get("blocked") or {}).items() if now < t <= now + PER_CLIENT[2] + clock.SKEW},
+            "closed_until": rt.get("closed_until", 0) if now < rt.get("closed_until", 0) <= now + OVERALL[2] + clock.SKEW else 0,
             # the last accepted code step per account: a code works once (the owner's was "last_step")
-            "steps": {str(k): int(v) for k, v in (rt.get("steps") or {"owner": int(rt.get("last_step", 0))}).items()}}
+            "steps": {str(k): int(v) for k, v in (rt.get("steps") or {"owner": int(rt.get("last_step", 0))}).items()
+                      if int(v) * 30 <= now + clock.SKEW}}
+
+
+def _guessed(f: list) -> bool:
+    return len(f) < 3 or bool(f[2])
 
 
 def _rt_save(run_dir: Path, rt: dict) -> None:
     p = _rt_path(run_dir)
-    tmp = p.with_name(f".{p.name}.{secrets.token_hex(4)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(rt, f)
-    os.replace(tmp, p)
+    # each kind by itself: a flood of worthless passkeys must not push the wrong passwords out of the count
+    rt["fails"] = sorted([*[f for f in rt["fails"] if _guessed(f)][-KEPT:], *[f for f in rt["fails"] if not _guessed(f)][-KEPT:]])
+    rt["blocked"] = dict(sorted(rt["blocked"].items(), key=lambda x: x[1])[-KEPT:])
+    safefs.write_atomic(p, json.dumps(rt), {p.parent})        # root's too (unlock): Bridge's user has to read it after
 
 
-def guarded(run_dir: Path, client: str, check, now: float | None = None) -> dict:
-    """One sign-in attempt of any kind under the failure limits. check(rt) returns {"ok": True, ...} or
-    {"ok": False, "error"}; it may record the code step it accepted in rt["steps"]."""
-    now = time.time() if now is None else now
+def address(client: str) -> str:
+    """Who an attempt is counted for. One line of the internet has at least 2^64 IPv6 addresses: they are one."""
     client = (client or "unknown")[:64]
+    with contextlib.suppress(ValueError):
+        ip = ipaddress.ip_address(client)
+        if ip.version == 6:
+            return str(ip.ipv4_mapped or ipaddress.ip_network((ip, 64), strict=False))
+    return client
+
+
+def _limited(rt: dict, client: str, now: float, guess: bool = True) -> dict | None:
+    """Closed to a password from an address nobody has signed in from. Anybody can close it, with twenty wrong passwords an
+    hour from a few addresses: up to 0.26 that kept everybody out, with the passkeys nobody can guess, for as long as
+    somebody went on."""
+    if guess and rt["closed_until"] and client not in rt["known"]:
+        return {"ok": False, "closed": True, "retry_after": int(rt["closed_until"] - now),
+                "error": "signing in with a password is closed for an hour after too many failures. A passkey, single sign-on, "
+                         "SSH and WireGuard still work"}
+    if client in rt["blocked"]:
+        return {"ok": False, "retry_after": int(rt["blocked"][client] - now),
+                "error": "too many failures from this address; try again later"}
+    return None
+
+
+def limited(run_dir: Path, client: str, now: float | None = None, guess: bool = True) -> dict | None:
+    """The refusal this address would get now, without an attempt: for one that takes a while before it is judged."""
+    now = time.time() if now is None else now
+    with _locked(run_dir):
+        return _limited(_rt_load(run_dir, now), address(client), now, guess)
+
+
+def guarded(run_dir: Path, client: str, check, now: float | None = None, guess: bool = True) -> dict:
+    """One sign-in attempt of any kind under the failure limits. check(rt) returns {"ok": True, ...} or
+    {"ok": False, "error"}; it may record the code step it accepted in rt["steps"]. All sign-ins wait for each other
+    here: check() asks nobody outside this server. guess=False: what is presented is 128 random bits or a signature. Its
+    failures count for their address, and neither close the sign-in nor are closed out by it."""
+    now = time.time() if now is None else now
+    client = address(client)
     with _locked(run_dir):
         rt = _rt_load(run_dir, now)
-        if rt["closed_until"]:
-            return {"ok": False, "closed": True, "retry_after": int(rt["closed_until"] - now),
-                    "error": "web sign-in is closed for an hour after too many failures; SSH and WireGuard still work"}
-        if client in rt["blocked"]:
-            return {"ok": False, "retry_after": int(rt["blocked"][client] - now),
-                    "error": "too many failures from this address; try again later"}
+        if no := _limited(rt, client, now, guess):
+            return no
         res = check(rt)
         if res.get("ok"):
+            if client != "unknown":
+                rt["known"][client] = now
             _rt_save(run_dir, rt)
             return res
-        rt["fails"].append([now, client])
-        mine = sum(1 for t, c in rt["fails"] if c == client and now - t < PER_CLIENT[1])
-        total = sum(1 for t, _ in rt["fails"] if now - t < OVERALL[1])
+        rt["fails"].append([now, client, int(guess)])
+        mine = sum(1 for f in rt["fails"] if f[1] == client and now - f[0] < PER_CLIENT[1])
+        total = sum(1 for f in rt["fails"] if now - f[0] < OVERALL[1] and _guessed(f))
         if mine >= PER_CLIENT[0]:
             rt["blocked"][client] = now + PER_CLIENT[2]
-        if total >= OVERALL[0]:
+        if closes := total >= OVERALL[0] and not rt["closed_until"]:
             rt["closed_until"] = now + OVERALL[2]
         _rt_save(run_dir, rt)
-        return {**res, "ok": False, "failures": {"address": mine, "total": total}}
+        return {**res, "ok": False, "failures": {"address": mine, "total": total}, **({"closes": True} if closes else {})}
 
 
 def attempt(run_dir: Path, st: dict, client: str, password: str, code: str, now: float | None = None) -> dict:
@@ -276,4 +317,4 @@ def limits(run_dir: Path, now: float | None = None) -> dict:
 def unlock(run_dir: Path) -> None:
     with _locked(run_dir):
         rt = _rt_load(run_dir, time.time())
-        _rt_save(run_dir, {"fails": [], "blocked": {}, "closed_until": 0, "steps": rt["steps"]})
+        _rt_save(run_dir, {"fails": [], "blocked": {}, "closed_until": 0, "steps": rt["steps"], "known": rt["known"]})

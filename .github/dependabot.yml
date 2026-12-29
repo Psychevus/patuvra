@@ -7,3 +7,6 @@ updates:
       interval: weekly
     commit-message:
       prefix: "ci"
+    groups:
+      codeql-action:                        # init and analyze must move together: CodeQL fails on a mismatch
+        patterns: ["github/codeql-action*"]

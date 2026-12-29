@@ -8,7 +8,7 @@ import shutil
 import sqlite3
 import time
 from pathlib import Path
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 RANGES = {"1h": (3600, 60), "6h": (6 * 3600, 300), "24h": (86400, 900), "7d": (7 * 86400, 3600),
           "30d": (30 * 86400, 4 * 3600)}

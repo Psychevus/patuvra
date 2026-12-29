@@ -1,0 +1,11 @@
+[Unit]
+Description=PaaS: prove that the backups can be restored (timer, weekly)
+
+[Timer]
+# not Sunday: that is the maintenance window (Docker upgrades), and a drill needs Docker
+OnCalendar=Wed *-*-* 04:40:00
+RandomizedDelaySec=40min
+Persistent=true
+
+[Install]
+WantedBy=timers.target

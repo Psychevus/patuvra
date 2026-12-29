@@ -19,6 +19,8 @@
 # Every change: backup first (host/backup-config.sh), `sshd -t` before reload, reload (never restart),
 # existing sessions untouched. Runbook: docs/runbooks/ssh-access.md
 set -euo pipefail
+export LC_ALL=C.UTF-8 PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"; unset LANGUAGE CDPATH; umask 022      # the same for whoever calls (host/os.sh)
+for v in ${!DOCKER_@} ${!COMPOSE_@}; do [[ $v == DOCKER_CONFIG ]] || unset "$v"; done; export DOCKER_CONTEXT=default
 REPO_DIR=$(cd "$(dirname "$0")/.." && pwd)
 D=${SSHD_DROPIN_DIR:-/etc/ssh/sshd_config.d}
 AGENT=patuvra-agent
@@ -28,7 +30,7 @@ ROOT_KEYS=/root/.ssh/authorized_keys
 AUTH_DROPIN=$D/01-patuvra-auth.conf
 AGENT_DROPIN=$D/10-patuvra-agent.conf
 REVERT=patuvra-ssh-revert
-MARK=/run/patuvra-ssh-stageb.since
+MARK=${SSH_STAGEB_MARK:-/run/patuvra-ssh-stageb.since}
 AGENT_OPTS='no-agent-forwarding,no-X11-forwarding,no-user-rc'
 KEYRE='^(ssh-ed25519|sk-ssh-ed25519@openssh\.com|ecdsa-sha2-nistp(256|384|521)|sk-ecdsa-sha2-nistp256@openssh\.com|ssh-rsa) [A-Za-z0-9+/]+={0,3}( .*)?$'
 
@@ -195,7 +197,7 @@ cmd_confirm() {
   need_root
   systemctl is-active -q "$REVERT.timer" || die "no automatic revert pending"
   local since; since=$(cat "$MARK" 2>/dev/null || echo 0)
-  if ! journalctl -u ssh.service --since "@$since" --no-pager -o cat 2>/dev/null | grep -q 'Accepted publickey for root '; then
+  if ! grep -q 'Accepted publickey for root ' <<<"$(journalctl -u ssh.service --since "@$since" --no-pager -o cat 2>/dev/null)"; then
     [[ ${1:-} == --force ]] || die "no key login as root since key-only mode started; log in with your key first (or --force)"
   fi
   systemctl stop "$REVERT.timer"; rm -f "$MARK"

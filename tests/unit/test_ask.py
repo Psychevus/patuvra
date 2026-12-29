@@ -8,6 +8,7 @@ import threading
 import time
 import types
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -17,7 +18,8 @@ import integrations   # noqa: E402
 
 
 class Fake(http.server.BaseHTTPRequestHandler):
-    """Answers /chat/completions from a script: each item is a list of stream deltas, or an int (an HTTP error)."""
+    """Answers /chat/completions from a script: each item is a list of stream deltas (bytes are sent as they are, a number is a
+    pause), an int (an HTTP error) or an error with its body."""
     script, seen = [], []
 
     def log_message(self, *a):
@@ -38,9 +40,12 @@ class Fake(http.server.BaseHTTPRequestHandler):
         body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
         Fake.seen.append({"body": body, "auth": self.headers.get("Authorization")})
         step = Fake.script.pop(0)
-        if isinstance(step, int):
-            self.send_response(step)
+        if isinstance(step, (int, tuple)):
+            code, out = step if isinstance(step, tuple) else (step, b"")
+            self.send_response(code)
+            self.send_header("Content-Length", str(len(out)))
             self.end_headers()
+            self.wfile.write(out)
             return
         if not body.get("stream"):               # the integration probe
             out = json.dumps({"choices": [{"message": {"content": "p"}}]}).encode()
@@ -53,6 +58,15 @@ class Fake(http.server.BaseHTTPRequestHandler):
         self.send_header("Content-Type", "text/event-stream")
         self.end_headers()
         for d in step:
+            if isinstance(d, float):
+                time.sleep(d)
+                continue
+            if isinstance(d, bytes):
+                try:
+                    self.wfile.write(d)
+                except OSError:
+                    return                       # the asker went away
+                continue
             self.wfile.write(b"data: " + json.dumps({"choices": [{"delta": d}]}).encode() + b"\n\n")
         self.wfile.write(b"data: [DONE]\n\n")
 
@@ -98,6 +112,20 @@ def fake_pctl(tmp: Path):
     p.validate_target = lambda a, e: None if (a, e) == ("shop", "production") else (_ for _ in ()).throw(p.PctlError(f"unknown {a}/{e}"))
     p.request_action = lambda ctx, kind, a, e, to, by: requests.append((kind, a, e, by)) or {"id": "abcdef0123", "expires_in_s": 900}
     return p, events, requests
+
+
+class Connecting(unittest.TestCase):
+    """Who connects a provider wants answers from it, also after "off"; no other integration, and no failed try, changes that."""
+
+    def test_an_ai_provider_that_was_connected_answers(self):
+        with tempfile.TemporaryDirectory() as d:
+            ctx = fake_pctl(Path(d))[0].Ctx()
+            ask.save_settings(ctx, {"engine": "off", "x": 1})
+            for pid, res in (("ai", {"saved": False}), ("github", {"saved": True})):
+                self.assertIs(ask.connected(ctx, pid, res), res)
+                self.assertEqual(ask.settings(ctx)["engine"], "off")
+            ask.connected(ctx, "ai", {"saved": True})
+            self.assertEqual(ask.settings(ctx), {"engine": "cloud", "x": 1})
 
 
 class Base(unittest.TestCase):
@@ -205,6 +233,38 @@ class TestLoop(Base):
         self.assertEqual(r["status"], "error")
         self.assertIn("AI provider did not answer (HTTP 500)", r["error"])
 
+    def test_the_providers_own_words_are_said(self):
+        Fake.script = [(402, json.dumps({"error": {"message": "Your credit balance is\n too low SECRETVALUE"}}).encode()), (500, b"<html>")]
+        self.assertEqual(self.run_q("How is it?")["error"], "the AI provider did not answer (HTTP 402): Your credit balance is too low [redacted]")
+        self.assertEqual(self.run_q("How is it?")["error"], "the AI provider did not answer (HTTP 500)")
+
+    def test_an_error_that_comes_after_200_is_no_empty_answer(self):
+        """OpenRouter and others begin the stream before the model does: "No answer was written. Please ask again.", each time."""
+        for err, said in (({"message": "Insufficient credits", "code": 402}, "gave up: Insufficient credits"), ("overloaded", "gave up: overloaded"),
+                          ({"type": "x"}, "gave up: without a reason")):
+            Fake.script = [[{"content": "The"}, b"data: " + json.dumps({"error": err}).encode() + b"\n\n"]]
+            r = self.run_q("How is it?")
+            self.assertEqual((r["status"], said in r["error"]), ("error", True), r)
+
+    def test_an_answer_that_was_cut_off_says_so(self):
+        cut = b'data: {"choices": [{"delta": {}, "finish_reason": "length"}]}\n\n'
+        Fake.script = [[{"content": "First, the"}, cut], [cut], [{"content": "سرور"}, cut]]
+        self.assertEqual(self.run_q("How is it?")["text"], "First, the\n\n(The answer was cut off here. Ask about a part of it.)")
+        self.assertEqual(self.run_q("How is it?")["text"], "(The answer was cut off here. Ask about a part of it.)")
+        self.assertIn("بریده شد", self.run_q("وضعیت سرور چطوره؟")["text"])
+        self.assertGreaterEqual(Fake.seen[0]["body"]["max_tokens"], 2000, "a model that thinks first gives an empty answer")
+
+    def test_signs_of_life_without_an_answer_end(self):
+        """": OPENROUTER PROCESSING" every few seconds: the assistant answered nobody else until Bridge was started again."""
+        Fake.script = [[x for _ in range(400) for x in (b": PROCESSING\n\n", 0.02)]]
+        with mock.patch.object(ask, "QUESTION_S", 0.3):
+            t = time.time()
+            r = self.run_q("How is it?")
+        self.assertIn("did not finish within", r["error"])
+        self.assertLess(time.time() - t, 5)
+        Fake.script = [[b"x" * 70000 for _ in range(40)]]
+        self.assertIn("no answer", self.run_q("How is it?")["error"])
+
     def test_one_answer_at_a_time_and_limits(self):
         conv = ask.Conversations(self.p)
         conv.busy = True
@@ -235,6 +295,15 @@ class TestProbe(Base):
         Fake.script = [429]
         res = integrations.run_probe("ai", {"base_url": self.url, "model": "m", "api_key": "k"})
         self.assertEqual(res["caps"]["chat"]["state"], "untested")
+        # a model that thinks first finds no room for a word: the key and the model are good all the same
+        Fake.script = [(400, json.dumps({"error": {"message": "Could not finish the message because max_tokens or model output limit was "
+                                                              "reached. Please try again with higher max_tokens."}}).encode())]
+        self.assertEqual(integrations.run_probe("ai", {"base_url": self.url, "model": "m", "api_key": "k"})["status"], "connected")
+        for said in ("Unsupported parameter: 'max_tokens' is not supported with this model.", "The model is not a chat model."):
+            Fake.script = [(400, json.dumps({"error": {"message": said}}).encode())]
+            res = integrations.run_probe("ai", {"base_url": self.url, "model": "m", "api_key": "k"})
+            self.assertNotEqual(res["status"], "connected")
+            self.assertIn(said, json.dumps(res))
         res = integrations.run_probe("ai", {"base_url": "http://example.com/v1", "model": "m", "api_key": "k"})
         self.assertEqual(res["status"], "invalid")
 
@@ -272,6 +341,11 @@ class TestPresets(unittest.TestCase):
         self.assertEqual(pick(["claude-haiku-4-5-20251001", "claude-haiku-5-5", "claude-sonnet-5-5"], "haiku"), "claude-haiku-5-5")
         self.assertEqual(pick(["gpt-5.4-mini", "gpt-5-mini", "gpt-5.4-nano", "gpt-4o-mini-tts"], "mini"), "gpt-5.4-mini")
         self.assertIsNone(pick(["llama3"], ""))
+        # the day a model was made is not its version: "2025" was more than the 4 of 5.4, and an older model was picked
+        self.assertEqual(pick(["gpt-5-mini-2025-08-07", "gpt-5-mini", "gpt-5.4-mini", "gpt-5.4-mini-2026-03-05"], "mini"), "gpt-5.4-mini")
+        self.assertEqual(pick(["claude-haiku-5-20270101", "claude-haiku-5-5", "claude-3-haiku-20240307"], "haiku"), "claude-haiku-5-5")
+        self.assertEqual(pick(["gemini-3.8-flash-001", "gemini-3.10-flash"], "flash"), "gemini-3.10-flash")
+        self.assertEqual(pick(["gpt-5.4-codex-mini", "o9-mini-deep-research", "gpt-5-mini"], "mini"), "gpt-5-mini", "these answer no chat")
 
 
 class TestWiring(unittest.TestCase):

@@ -22,6 +22,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import hostboot  # noqa: E402
 import pctl  # noqa: E402
 import safefs  # noqa: E402
 
@@ -135,7 +136,7 @@ class Planted(unittest.TestCase):
         (self.state / "caddy").mkdir(exist_ok=True)
         (self.state / "caddy" / "caddy.json").write_text("{}")   # rendering routes is not under test
         edge = self.tmp / "edge"
-        with mock.patch.object(pctl, "EDGE_SOCKET", edge / "sock" / "http.sock"), \
+        with mock.patch.object(hostboot, "EDGE_SOCKET", edge / "sock" / "http.sock"), \
                 mock.patch.object(pctl, "EDGE_ACCESS_LOG", edge / "log" / "access.log"), \
                 mock.patch.object(pctl, "run", return_value=SimpleNamespace(returncode=0, stdout="")), \
                 mock.patch.object(pctl, "ensure_network", return_value=None), \

@@ -284,6 +284,28 @@ class Kept(Base):
         self.assertEqual(self.run_gc(days=30)["removed"], [])
         self.assertIn(("web", only), self.reg.manifests)
 
+    def test_an_import_that_nobody_committed_goes_after_a_month(self):
+        """R14-283: each import that failed, and each that was only tried, left its images in the registry for ever."""
+        self.ctx.p["image_gc_grace_days"] = 7
+        gone, runs, was = self.reg.push("import/tried/web", "a"), self.reg.push("import/shop/web", "a"), self.reg.push("import/shop/worker", "a")
+        self.reg.push("imports/tried/web", "a")
+        self.release("shop", "production", "b" * 64, [f"127.0.0.1:5000/import/shop/web@{runs}"])
+        self.run_gc()
+        self.assertEqual(self.run_gc(days=29)["removed"], [], "somebody may still commit the files of `pctl import compose --out`")
+        self.assertEqual(sorted(self.run_gc(days=1)["removed"]), [f"import/shop/worker@{was}", f"import/tried/web@{gone}"])
+        self.assertEqual(self.run_gc(days=300)["removed"], [], "one that a release names stays, and so does another repository's newest")
+
+    def test_or_at_once_when_a_person_names_it(self):
+        gone, other = self.reg.push("import/tried/web", "a"), self.reg.push("import/tried/db", "a")
+        self.reg.push("web", "a")
+
+        def ask(*names, grace=0.0):
+            self.now[0] += 60
+            return imagegc.collect(pctl, self.ctx, apply=True, reg=self.reg, clock=self.clock, only=set(names), grace_days=grace)["removed"]
+        self.assertEqual(ask("import/tried/web", grace=7), [], "the days that every image has")
+        self.assertEqual(ask("import/tried/web", "web"), [f"import/tried/web@{gone}"])
+        self.assertIn(("import/tried/db", other), self.reg.manifests)
+
     @unittest.skipUnless(os.geteuid() == 0, "root's record is root's alone")
     def test_root_s_record_keeps_what_ran_when_the_releases_are_deleted(self):
         refs = [self.reg.push("web", str(i)) for i in range(6)]
@@ -467,6 +489,82 @@ class Collect(Base):
         self.assertEqual(set(self.docker.images), {k, other, tagged, used})
         self.assertNotIn(x, self.docker.images)
 
+    def test_an_image_docker_holds_waits_for_the_grace_period_too(self):
+        """Pulled a minute ago for a release whose files are not written yet."""
+        self.release("web", "production", "1" * 64, [f"127.0.0.1:5000/web@{self.reg.push('web', 'keep')}"])
+        self.ctx.p["image_gc_grace_days"] = 3
+        self.run_gc()
+        new = self.docker.pull("127.0.0.1:5000/web@" + dg("just pulled"))
+        self.run_gc(days=2)
+        self.assertIn(new, self.docker.images)
+        self.run_gc(days=2)
+        self.assertIn(new, self.docker.images)
+        self.run_gc(days=2)
+        self.assertNotIn(new, self.docker.images)
+
+    def test_an_image_a_stopped_container_was_made_from_is_not_even_offered(self):
+        used = self.docker.pull("127.0.0.1:5000/web@" + dg("u"))
+        self.docker.containers["c"] = used
+        self.run_gc()
+        inner = self.docker.run                        # what the image is called cannot be read: that a container has it can
+        self.enterContext(mock.patch.object(pctl, "run", lambda cmd, *a, **k: subprocess.CompletedProcess(cmd, 1, "", "error")
+                                            if "{{json .RepoDigests}}" in cmd else inner(cmd, *a, **k)))
+        pl = imagegc.plan(pctl, self.ctx, reg=self.reg, clock=lambda: self.clock() + 9 * 86400)
+        self.assertEqual(pl["local"]["images"], 1)
+        self.assertNotIn(used, [v["id"] for v in pl["local_remove"]])
+
+    # what is wanted cannot be read: nothing goes, and the run says why
+    def refuses(self, why: str) -> None:
+        for d in ("one", "two"):
+            self.reg.push("web", d)
+        self.docker.pull("127.0.0.1:5000/web@" + dg("local"))
+        before = set(self.reg.manifests), set(self.docker.images)
+        for _ in range(3):
+            with self.assertRaisesRegex(imagegc.GcError, why):
+                self.run_gc()
+        self.assertIn(why, imagegc.load_record(pctl, self.ctx)["last"]["error"])
+        self.assertEqual((set(self.reg.manifests), set(self.docker.images)), before)
+
+    def test_a_state_repository_that_cannot_be_searched_stops_it(self):
+        (self.ctx.repo / ".git").mkdir(parents=True)
+        with mock.patch.object(pctl, "git", lambda *a, **k: subprocess.CompletedProcess(a, 128, "", "fatal: bad object HEAD")):
+            self.refuses("the desired state cannot be searched")
+
+    def test_a_release_that_cannot_be_read_stops_it(self):
+        self.release("web", "production", "1" * 64, ["127.0.0.1:5000/web@" + dg("x")])
+        f = self.ctx.release_dir("web", "production", "1" * 64) / "compose.json"
+        f.unlink()
+        f.symlink_to(self.t / "elsewhere.json")                     # what root refuses to follow
+        (self.t / "elsewhere.json").write_text("{}")
+        self.refuses("cannot be read")
+
+    def test_a_record_of_what_ran_that_is_damaged_is_not_an_empty_one(self):
+        """What ran is kept for a way back. `[]`, or a list of the wrong things, counted as "nothing ran"."""
+        for d in ("one", "two"):
+            self.reg.push("web", d)
+        before = set(self.reg.manifests)
+        f = imagegc.record_path(pctl, self.ctx)
+        f.parent.mkdir(parents=True, exist_ok=True)
+        for torn in ("", "[]", "7", '{"ran": 7}', '{"ran": {"web/production": 7}}', '{"ran": {"web/production": ["x"]}}', '{"seen": []}'):
+            with self.subTest(torn=torn):
+                f.write_text(torn)
+                for _ in range(2):
+                    with self.assertRaisesRegex(imagegc.GcError, "root's image record cannot be read"):
+                        self.run_gc()
+                    self.now[0] += 30 * 86400
+                self.assertEqual((set(self.reg.manifests), f.read_text()), (before, torn))
+                self.assertIn("cannot be read", imagegc.status(pctl, self.ctx)["error"], "and the doctor says it")
+
+    def test_a_registry_whose_storage_cannot_be_listed_is_not_an_empty_one(self):
+        inner = self.docker.run
+
+        def run(cmd, *a, **k):
+            if cmd[:2] == ["docker", "exec"] and "find" in cmd:
+                return subprocess.CompletedProcess(cmd, 1, "", "find: Input/output error")
+            return inner(cmd, *a, **k)
+        with mock.patch.object(pctl, "run", run):
+            self.refuses("the registry's storage cannot be listed")
+
     def test_only_the_repositories_asked_for(self):
         a = self.reg.push("web", "a")
         t = self.reg.push("t43", "a")
@@ -498,6 +596,33 @@ class Collect(Base):
         pl = imagegc.collect(pctl, self.ctx, apply=False, reg=self.reg, clock=self.clock)
         self.assertEqual(len(pl["remove"]), 1)
         self.assertEqual(self.reg.manifests, before)
+
+    def test_the_plan_says_why_each_image_stays(self):
+        """docs/image-gc.md promises it of `pctl image-gc`; up to 0.26 its words were two counts."""
+        a = self.reg.push("web", "a")
+        self.release("web", "production", "1" * 64, [f"127.0.0.1:5000/web@{a}"])
+        b = self.reg.push("web", "b")
+        self.run_gc()
+        c = self.reg.push("web", "c")
+        self.now[0] += 86400
+        said = imagegc.said(imagegc.collect(pctl, self.ctx, apply=False, reg=self.reg, clock=self.clock), "plan").splitlines()
+        self.assertTrue(said[0].startswith("image-gc (plan; --apply removes): registry: 3 images, 1 would go"), said[0])
+        self.assertTrue([x for x in said if x.startswith(f"  remove web@{b[:19]} (first seen ")], said)
+        self.assertIn(f"  keep web@{a[:19]}: release web/production/{'1' * 12}", said)
+        self.assertTrue([x for x in said if x.startswith(f"  keep web@{c[:19]}: ")], said)
+        self.assertNotIn(b, "\n".join(said), "whole digests belong to --json")
+        many = {"registry": {"manifests": 60}, "local": {"images": 1, "remove": 0}, "remove": [], "local_remove": [],
+                "kept": {f"web@{dg(str(i))}": "a container uses it" for i in range(60)}}
+        self.assertEqual(imagegc.said(many, "plan").splitlines()[-1], "  and 10 more that stay (--json shows all)")
+
+    def test_what_a_collection_did_in_words(self):
+        r = {"registry": {"freed_bytes": 3 * 1048576}, "removed": ["web@x"], "local_removed": ["a", "b"], "local": {"freed_bytes": 0}}
+        self.assertEqual(imagegc.said(r, "apply", {"removed": ["one"], "freed_bytes": 1048576}),
+                         "image-gc: 1 image removed from the registry, 3.0 MiB freed; 2 images removed from Docker's store, 0.0 MiB; "
+                         "1 build cache, 1.0 MiB")
+        self.assertEqual(imagegc.said({"skipped": "off"}, "apply"), "off")
+        self.assertIn("refuses deletes", imagegc.said({"current": True}, "settle"))
+        self.assertIn("left as it is (a bind mount)", imagegc.said({"skipped": "a bind mount"}, "settle"))
 
     def test_off_in_platform_toml(self):
         self.ctx.p["image_gc"] = False
@@ -583,6 +708,30 @@ class Locks(Base):
         t.join(5)
         self.assertEqual(order, ["collector done", "push"])
 
+    def test_a_collection_has_the_deploys_and_the_pushes_out_of_the_way(self):
+        """All three locks are held while it looks and while it removes: a deploy that pulls, or a push, waits."""
+        held = []
+
+        def plan(*a, **k):
+            for lock in (lambda: pctl.locked(self.ctx, blocking=False), lambda: intake.registry_lock(root=True, wait=0),
+                         lambda: intake.registry_lock(root=False, state=self.istate, wait=0)):
+                got = []
+
+                def other(lock=lock, got=got):
+                    try:
+                        with lock():
+                            got.append("free")
+                    except (pctl.PctlError, OSError, TimeoutError):
+                        got.append("held")
+                t = threading.Thread(target=other)
+                t.start()
+                t.join(10)
+                held.append((got or ["held"])[0])
+            raise imagegc.GcError("enough")
+        with mock.patch.object(imagegc, "plan", plan), self.assertRaisesRegex(imagegc.GcError, "enough"):
+            self.run_gc()
+        self.assertEqual(held, ["held"] * 3)
+
     def test_the_collector_gives_up_when_a_push_holds_the_lock(self):
         with intake.registry_lock(root=False, state=self.istate):
             with self.assertRaises(TimeoutError):
@@ -607,34 +756,6 @@ class Locks(Base):
             body = src[src.index(f"def {name}("):]
             body = body[:body.index("\ndef ", 10)]
             self.assertIn("registry_lock(root=True)", body, f"{mod}.{name} pushes without the registry lock")
-
-
-class IntakeCommit(Base):
-    def test_commit_asks_again_for_a_layer_that_went(self):
-        shared, cfg = dg("gone-layer"), dg("cfg")
-        it = intake.Intake.__new__(intake.Intake)
-        it.state, it.lock = self.istate, threading.Lock()
-
-        class R:
-            def has(self, repo, d):
-                return False
-
-            def repositories(self):
-                return ["web"]
-
-            def mount(self, *a):
-                return False
-        it.registry = R()
-        d = self.istate / "sessions" / ("c" * 32)
-        d.mkdir()
-        m = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
-             "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": cfg, "size": 2},
-             "layers": [{"mediaType": "application/vnd.oci.image.layer.v1.tar+gzip", "digest": shared, "size": 5}]}
-        meta = {"manifest": json.dumps(m), "missing": {cfg: 2}}
-        with self.assertRaises(intake.Refused) as e:
-            it._still_there(d, meta, "web")
-        self.assertEqual((e.exception.code, e.exception.extra), (409, {"blob": shared, "offset": 0}))
-        self.assertIn(shared, json.loads((d / "session.json").read_text())["missing"])
 
 
 class Releases(Base):

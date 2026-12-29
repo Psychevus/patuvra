@@ -1,13 +1,19 @@
 """Release evidence (tools/release/evidence.py): the VM gate's outcome, bound to the exact tree it ran on.
 Run: python3 -m unittest discover -s tests/unit -v"""
+import contextlib
+import hashlib
 import importlib.util
+import io
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("evidence", ROOT / "tools" / "release" / "evidence.py")
@@ -71,9 +77,15 @@ class Binding(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def sealed(self):
-        recs = [ev.record(s, 0, "PASS step-a\nPASS step-b\n") for s in ev.REQUIRED]
-        return ev.seal("1.0.0", recs, self.root)
+    def sealed(self, logs=None):
+        """Sealed as the gate does it: each suite's log beside the evidence, what each machine ran on in it."""
+        logs = logs or {s: "PASS step-a\nPASS step-b\n" for s in ev.REQUIRED}
+        with tempfile.TemporaryDirectory() as d:
+            for s, text in logs.items():
+                (Path(d) / f"{s}.log").write_text(text)
+            recs = [ev.record(s, 0, text) for s, text in logs.items()]
+            ev.keep_logs("1.0.0", recs, Path(d), self.root)
+        return ev.seal("1.0.0", recs, self.root, guests={g: {k: "x" for k in ev.GUEST_KEYS} for g in ev.GUESTS})
 
     def test_the_digest_ignores_the_evidence_and_caches_but_nothing_else(self):
         d = ev.digest(self.root)
@@ -100,6 +112,30 @@ class Binding(unittest.TestCase):
         finally:
             shutil.rmtree(exported)
 
+    def test_the_executable_bit_is_part_of_the_tree(self):
+        """TST-07: `chmod -x host/bootstrap.sh` left the evidence valid."""
+        d = ev.digest(self.root)
+        (self.root / "README.md").chmod(0o755)
+        x = ev.digest(self.root)
+        self.assertNotEqual(x, d)
+        (self.root / "README.md").chmod(0o700)              # only that bit: a stricter umask is the same tree
+        self.assertEqual(ev.digest(self.root), x)
+
+    @unittest.skipUnless(shutil.which("git"), "needs git")
+    def test_a_checkout_that_cannot_show_modes_takes_the_indexs(self):
+        """Git for Windows, or a Windows drive in WSL: core.fileMode is off and the files' own bits say nothing."""
+        env = {**os.environ, "GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}
+        g = lambda *a: subprocess.run(["git", "-C", str(self.root), *a], check=True, capture_output=True, env=env)
+        (self.root / "README.md").chmod(0o755)
+        g("init", "-q"); g("add", "-A")
+        d = ev.digest(self.root)
+        g("config", "core.fileMode", "false")
+        (self.root / "README.md").chmod(0o644)
+        (self.root / "pctl" / "pctl.py").chmod(0o777)
+        self.assertEqual(ev.digest(self.root), d)
+        g("config", "core.fileMode", "true")
+        self.assertNotEqual(ev.digest(self.root), d)
+
     def test_evidence_proves_only_the_tree_and_version_it_was_made_on(self):
         good = self.sealed()
         self.assertEqual(ev.problems(good, "1.0.0", self.root), [])
@@ -115,6 +151,77 @@ class Binding(unittest.TestCase):
         self.assertIn("upgrade: did not run", bad)
         self.assertIn("faults-ubuntu: failed", bad)
         self.assertIn("no evidence", ev.problems(None, "1.0.0", self.root)[0])
+
+    def test_what_each_machine_ran_on_must_be_known(self):
+        """TST-07: Docker is installed unpinned, so the same tree may be proved on software nobody can name later."""
+        e = self.sealed()
+        del e["guests"]["upgrade"]
+        e["guests"]["install-debian"]["docker"] = ""
+        bad = ev.problems(e, "1.0.0", self.root)
+        self.assertEqual(bad, ["install-debian: not known of its machine: docker", "upgrade: what it ran on was not recorded"])
+        e["guests"] = None
+        self.assertIn("does not say what the suites ran on", " ".join(ev.problems(e, "1.0.0", self.root)))
+
+    def test_the_logs_are_published_and_counted_again(self):
+        """TST-07: a digest of a log nobody can see proves nothing, and the names of the steps are public."""
+        e = self.sealed()
+        log = self.root / ev.EVIDENCE_DIR / "1.0.0" / "upgrade.log"
+        whole = log.read_text()
+        log.write_text(whole + "FAIL step-c\n")
+        self.assertIn("upgrade: upgrade.log is not the log the record was made from", ev.problems(e, "1.0.0", self.root))
+        e["suites"]["upgrade"]["log_sha256"] = hashlib.sha256(log.read_bytes()).hexdigest()
+        self.assertIn("upgrade: the record does not say what its log says (failed, failures)", ev.problems(e, "1.0.0", self.root))
+        log.unlink()
+        self.assertIn("upgrade: its log is not beside the evidence", " ".join(ev.problems(e, "1.0.0", self.root)))
+
+    def test_evidence_of_an_older_format_is_not_enough(self):
+        e = self.sealed()
+        del e["format"]
+        self.assertIn("older than format 3", " ".join(ev.problems(e, "1.0.0", self.root)))
+
+    def test_seal_takes_the_logs_and_the_machines_from_the_gates_directory(self):
+        with tempfile.TemporaryDirectory() as d:
+            d = Path(d)
+            for s in ev.REQUIRED:
+                (d / f"{s}.log").write_bytes(b"PASS step-a\r\nnot utf-8: \xff\n")
+                (d / f"{s}.json").write_text(json.dumps(ev.record(s, 0, (d / f"{s}.log").read_text(errors="replace"))))
+            (d / "guests").mkdir()
+            for g in ev.GUESTS:
+                (d / "guests" / f"{g}.json").write_text(json.dumps({k: "x" for k in ev.GUEST_KEYS}))
+            out = self.root / ev.EVIDENCE_DIR / "1.0.0.json"
+            out.parent.mkdir(parents=True)
+            args = ["seal", "--root", str(self.root), "--out", str(out), "--logs", str(d)]
+            for g in ev.GUESTS:
+                args += ["--guest", str(d / "guests" / f"{g}.json")]
+            with contextlib.redirect_stdout(io.StringIO()) as said:
+                rc = ev.main([*args, *(str(d / f"{s}.json") for s in ev.REQUIRED)])
+                again = ev.main(["check", str(self.root)])
+            self.assertEqual((rc, again), (0, 0), said.getvalue())
+
+    def test_what_the_suite_ran_on_is_known_after_its_last_steps_took_docker_away(self):
+        """Round 7 of the 0.27.0 gate: all steps green, and nobody could say with which Docker."""
+        spec = importlib.util.spec_from_file_location("guest_versions", ROOT / "poc" / "guest-versions.py")
+        gv = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(gv)
+        here = {"docker version --format {{json .Server}}": json.dumps({"Version": "29.1", "Components": [
+                    {"Name": "containerd", "Version": "2.4"}, {"Name": "runc", "Version": "1.5"}]}),
+                "docker compose version --short": "5.8", "systemctl --version": "systemd 255 (255.4)\n+PAM"}
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(gv, "system", return_value="Ubuntu 24.04.3 LTS"):
+            noted = Path(d) / "ran-on.json"
+            with mock.patch.object(gv, "says", side_effect=lambda *c: here.get(" ".join(c), "")):
+                noted.write_text(json.dumps(gv.machine("", "")))
+            with mock.patch.object(gv, "says", return_value=""):
+                got = gv.machine("noble.img", "ab" * 32, str(noted))
+                bare = gv.machine("noble.img", "ab" * 32, str(noted) + ".gone")
+        self.assertEqual([got[k] for k in ("docker", "containerd", "runc", "compose", "systemd", "image", "image_sha256")],
+                         ["29.1", "2.4", "1.5", "5.8", "systemd 255 (255.4)", "noble.img", "ab" * 32])
+        self.assertEqual(ev.guest_problems({"guests": {g: got for g in ev.GUESTS}}), [])
+        self.assertIn(f"{ev.GUESTS[0]}: not known of its machine: docker, containerd, runc, compose",
+                      " ".join(ev.guest_problems({"guests": {g: bare for g in ev.GUESTS}})))
+        inside, outside = ((ROOT / "poc" / f).read_text() for f in ("install-test-guest.sh", "install-test.sh"))
+        out = re.search(r"^OUT=(\S+?);", inside, re.M)[1]
+        self.assertLess(inside.index('guest-versions.py" >"$OUT/ran-on.json"'), inside.index('step "uninstall"'))
+        self.assertIn(f"guest_versions install {out}/ran-on.json", outside)
 
     def test_the_evidence_names_no_host(self):
         self.assertEqual(set(self.sealed()["host"]), {"kernel", "machine", "cpus", "memory_mb", "kvm"})
@@ -153,9 +260,8 @@ class Semantic(Binding):
     def test_every_acceptance_test_of_the_tree_must_have_passed(self):
         (self.root / "tests" / "acceptance").mkdir(parents=True)
         (self.root / "tests" / "acceptance" / "run.sh").write_text('for t in T01 T02 T03; do run "$t"; done\n')
-        recs = [ev.record(s, 0, "PASS T01 - a\nPASS T02 - b\nPASS T03 - c\n" if s.startswith("acceptance") else "PASS x\n")
-                for s in ev.REQUIRED]
-        good = ev.seal("1.0.0", recs, self.root)
+        good = self.sealed({s: "PASS T01 - a\nPASS T02 - b\nPASS T03 - c\n" if s.startswith("acceptance") else "PASS x\n"
+                            for s in ev.REQUIRED})
         self.assertEqual(ev.problems(good, "1.0.0", self.root), [])
         good["suites"]["acceptance-debian"] = ev.record("acceptance-debian", 0, "PASS T01 - a\nPASS T03 - c\n")
         self.assertIn("acceptance-debian: 1 of 3 tests did not pass: T02", ev.problems(good, "1.0.0", self.root))

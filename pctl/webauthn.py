@@ -26,9 +26,11 @@ import time
 from pathlib import Path
 
 from signatures import SignatureError, b64u, es256_verify, ed25519_verify, rs256_verify, unb64u
+import redaction
 import safefs
 
 CHALLENGE_TTL = 300
+PER_CLIENT = 20                      # unfinished ceremonies of one address
 ALGS = {-7: "ES256", -8: "EdDSA", -257: "RS256"}
 UP, UV, BE, BS, AT, ED = 0x01, 0x04, 0x08, 0x10, 0x40, 0x80
 MAX_CREDENTIAL_ID = 1023
@@ -129,9 +131,9 @@ def _store(run_dir: Path) -> Path:
 def _locked(run_dir: Path):
     import fcntl
     p = _store(run_dir)
-    safefs.ensure_dir(p.parent, 0o700)     # a descriptor, not the name: the run tree is the broker's too (R11-11)
+    safefs.ensure_dir(p.parent, 0o700)     # a descriptor, not the name: the run tree is the broker's too
     lk = os.fdopen(safefs.open_file(p.with_suffix(".lock"), os.O_RDWR | os.O_CREAT, 0o600, {p.parent}), "r+b")
-    fcntl.flock(lk, fcntl.LOCK_EX)                 # no link, no FIFO (R9-5)
+    fcntl.flock(lk, fcntl.LOCK_EX)                 # no link, no FIFO
     return lk
 
 
@@ -151,16 +153,22 @@ def _save(run_dir: Path, d: dict) -> None:
     os.replace(tmp, p)
 
 
-def new_challenge(run_dir: Path, purpose: str, bound: dict | None = None, now: float | None = None) -> tuple[str, str]:
-    """A fresh challenge for one ceremony: (its id, the challenge). `bound` is what it may be used for."""
+def new_challenge(run_dir: Path, purpose: str, bound: dict | None = None, now: float | None = None, client: str = "") -> tuple[str, str]:
+    """A fresh challenge for one ceremony: (its id, the challenge). `bound` is what it may be used for. `client`: the address
+    that began it, when anybody can: it holds PER_CLIENT at most, or a few hundred requests would push out everybody
+    else's while they look for their finger."""
     now = time.time() if now is None else now
-    cid, ch = secrets.token_urlsafe(16), b64u(secrets.token_bytes(32))
+    cid, ch = redaction.token(16), redaction.token()
     with _locked(run_dir):
         d = _load(run_dir, now)
-        if len(d) > 500:                      # a flood of unfinished ceremonies: drop the oldest
-            for k in sorted(d, key=lambda k: d[k]["exp"])[:len(d) - 500]:
-                d.pop(k)
-        d[cid] = {"challenge": ch, "purpose": purpose, "exp": now + CHALLENGE_TTL, **({"bound": bound} if bound else {})}
+        oldest = sorted(d, key=lambda k: d[k]["exp"])
+        mine = [k for k in oldest if client and d[k].get("client") == client]
+        for k in mine[:max(0, len(mine) - PER_CLIENT + 1)]:
+            d.pop(k)
+        for k in [k for k in oldest if k in d][:max(0, len(d) - 500)]:        # from hundreds of addresses at once
+            d.pop(k)
+        d[cid] = {"challenge": ch, "purpose": purpose, "exp": now + CHALLENGE_TTL, **({"bound": bound} if bound else {}),
+                  **({"client": client} if client else {})}
         _save(run_dir, d)
     return cid, ch
 
@@ -173,7 +181,8 @@ def take_challenge(run_dir: Path, cid: str, purpose: str, now: float | None = No
         rec = d.pop(str(cid or ""), None)
         _save(run_dir, d)
     if not rec or rec.get("purpose") != purpose:
-        raise WebAuthnError("this passkey request has expired: try again")
+        raise WebAuthnError("this sign-in took longer than five minutes, or its answer was used before: start it again" if purpose == "sso"
+                            else "this passkey request has expired: try again")
     return rec
 
 
@@ -188,12 +197,12 @@ def creation_options(rp_id: str, rp_name: str, user_handle: bytes, user_name: st
             "authenticatorSelection": {"residentKey": "required", "requireResidentKey": True,
                                        "userVerification": "required"},
             "attestation": "none", "hints": ["client-device", "security-key", "hybrid"],
-            "excludeCredentials": [{"type": "public-key", "id": c} for c in exclude]}
+            "excludeCredentials": [{"type": "public-key", "id": redaction.ours(c)} for c in exclude]}
 
 
 def request_options(rp_id: str, challenge: str, allow: list[str] | None = None) -> dict:
     return {"rpId": rp_id, "challenge": challenge, "timeout": CHALLENGE_TTL * 1000, "userVerification": "required",
-            **({"allowCredentials": [{"type": "public-key", "id": c} for c in allow]} if allow else {})}
+            **({"allowCredentials": [{"type": "public-key", "id": redaction.ours(c)} for c in allow]} if allow else {})}
 
 
 # ------------------------------------------------------------------------------------------------ checks
@@ -203,7 +212,7 @@ def _client_data(raw_b64: str, kind: str, challenge: str, origin: str) -> bytes:
         raise WebAuthnError("client data too large")
     try:
         cd = json.loads(raw)
-    except ValueError as e:
+    except (ValueError, RecursionError) as e:
         raise WebAuthnError("unreadable client data") from e
     if not isinstance(cd, dict) or cd.get("type") != kind:
         raise WebAuthnError("wrong ceremony")

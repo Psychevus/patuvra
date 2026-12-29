@@ -42,7 +42,10 @@ SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 UMask=0077
-MemoryMax=128M
+# the front door behind it takes 2,000 requests at once, and each is a stream and a connection here.
+# What an answer waits with in those connections is this unit's memory too, and Go knows nothing of it: 160 KB each
+Environment=GOMEMLIMIT=440MiB
+MemoryMax=768M
 TasksMax=128
 Restart=always
 RestartSec=5

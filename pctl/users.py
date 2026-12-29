@@ -22,14 +22,14 @@ import hashlib
 import hmac
 import json
 import os
-import stat
 import re
 import secrets
 import time
 from pathlib import Path
 
+import redaction
 import weblogin as wl
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 STATE = Path(os.environ.get("PAAS_USERS_STATE", "/etc/paas/keys/users/users.json"))
 ROLES = ("read", "deploy", "admin")
@@ -91,12 +91,25 @@ def _legacy_owner(legacy: dict | None) -> dict | None:
 
 
 def load(path: Path | None = None, legacy: dict | None = None) -> dict:
-    p = path or STATE
-    db = None
-    with contextlib.suppress(OSError, ValueError):
-        d = safefs.load_json(p)
-        if isinstance(d, dict):
-            db = d
+    """Everybody who may sign in. A list that cannot be read lets nobody in: not the owner of before accounts either, whose
+    password may have been changed since."""
+    try:
+        db = safefs.record(path or STATE)
+    except (OSError, ValueError):
+        db = {}
+    return _filled(db, legacy)
+
+
+def unreadable(path: Path | None = None) -> str:
+    """Why the list of accounts cannot be read now; "" when it can be, or when there is none yet."""
+    try:
+        safefs.record(path or STATE)
+    except (OSError, ValueError) as e:
+        return str(e)
+    return ""
+
+
+def _filled(db: dict | None, legacy: dict | None) -> dict:
     if db is None:
         owner = _legacy_owner(legacy)
         db = {"users": {OWNER: owner} if owner else {}}
@@ -109,29 +122,17 @@ def load(path: Path | None = None, legacy: dict | None = None) -> dict:
 def save(db: dict, path: Path | None = None) -> None:
     p = path or STATE
     p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    tmp = p.with_name(f".{p.name}.{secrets.token_hex(4)}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-    with os.fdopen(fd, "w") as f:
-        json.dump(db, f, indent=1)
-    os.replace(tmp, p)
+    safefs.replace_in_dir(p, json.dumps(db, indent=1))
 
 
 @contextlib.contextmanager
 def edit(path: Path | None = None, legacy: dict | None = None):
     """Load, change and save under one lock (the console's threads and the CLI may write at once)."""
-    import fcntl
     p = path or STATE
     p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    # the broker writes this directory: the lock file is opened without following a link and without blocking on a
-    # FIFO (up to 0.23 open(..., "a") by name created any file a link pointed to, as root from the CLI: R11-4)
-    fd = os.open(p.with_name(f".{p.name}.lock"), os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_NONBLOCK
-                 | os.O_CLOEXEC, 0o600)
-    if not stat.S_ISREG(os.fstat(fd).st_mode):
-        os.close(fd)
-        raise OSError(f"{p.name}'s lock is not a regular file")
-    with os.fdopen(fd, "a") as lk:
-        fcntl.flock(lk, fcntl.LOCK_EX)
-        db = load(p, legacy)
+    # the broker writes this directory: no link, no FIFO (R11-4), and one that root made opens for the broker too
+    with safefs.dir_lock(p.with_name(f".{p.name}.lock")):
+        db = _filled(safefs.record(p), legacy)       # damaged: an error, not an empty list written over everybody
         _expire(db)
         yield db
         save(db, p)
@@ -169,7 +170,7 @@ def public(u: dict) -> dict:
     return {"id": u["id"], "email": u.get("email"), "name": u.get("name") or "", "role": u["role"],
             "status": u.get("status", "active"), "created": u.get("created"), "by": u.get("by"),
             "last_sign_in": u.get("last_sign_in"), "ways": ways(u),
-            "passkeys": [{"id": k["id"], "name": k.get("name") or "Passkey", "created": k.get("created"),
+            "passkeys": [{"id": redaction.ours(k["id"]), "name": k.get("name") or "Passkey", "created": k.get("created"),
                           "last_used": k.get("last_used"), "synced": bool(k.get("backed_up"))}
                          for k in u.get("passkeys") or []],
             "sso": bool(u.get("sso")), "reset_pending": bool(u.get("reset_pending")), "apps": dict(u.get("apps") or {})}
@@ -224,7 +225,7 @@ def invite(db: dict, email: str, role: str, by: str, days: int = INVITE_DAYS, na
     for h, inv in list(db["invites"].items()):          # a new invitation replaces an older one to the same address
         if _same_email(inv["email"], email) and not inv.get("user"):
             db["invites"].pop(h)
-    token = secrets.token_urlsafe(32)
+    token = redaction.token()
     rec = {"id": secrets.token_hex(4), "email": email, "role": role, "name": name, "by": by,
            "created": int(_now()), "exp": int(_now() + int(days) * 86400)}
     db["invites"][_hash(token)] = rec
@@ -242,7 +243,7 @@ def reset(db: dict, ident: str, by: str, days: int = INVITE_DAYS) -> tuple[str, 
         if inv.get("user") == u["id"]:
             db["invites"].pop(h)
     u.update(password=None, totp=None, passkeys=[], sso=None, reset_pending=True)
-    token = secrets.token_urlsafe(32)
+    token = redaction.token()
     rec = {"id": secrets.token_hex(4), "email": u["email"], "role": u["role"], "name": u.get("name") or "", "by": by,
            "user": u["id"], "created": int(_now()), "exp": int(_now() + int(days) * 86400)}
     db["invites"][_hash(token)] = rec
@@ -290,15 +291,20 @@ def enrol_totp(db: dict, token: str) -> str:
     return inv["totp"]
 
 
-def accept_password(db: dict, token: str, name: str, password: str, code: str, now: float | None = None) -> dict:
+def accept_password(db: dict, token: str, name: str, password: str, code: str, now: float | None = None,
+                    steps: dict | None = None) -> dict:
+    """`steps`: where the sign-in keeps each account's last used code: the one that joins is used."""
     h, inv = invitation(db, token)
     why = wl.check_password_strength(password or "")
     if why:
         raise UserError(f"password: {why}")
-    if not inv.get("totp") or wl.match_step(inv["totp"], code or "", now or _now()) is None:
+    step = wl.match_step(inv["totp"], code or "", now or _now()) if inv.get("totp") else None
+    if step is None:
         raise UserError("that code does not match: check the phone's clock and type the newest code")
     u = _new_user(db, inv, norm_name(name))
     u.update(password=wl.hash_password(password), totp={"secret": inv["totp"]})
+    if steps is not None:
+        steps[u["id"]] = step
     db["invites"].pop(h)
     return u
 

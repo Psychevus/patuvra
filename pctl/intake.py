@@ -5,12 +5,13 @@ deploy key with write access and no long-lived token. A GitHub Actions job asks 
 token (`permissions: id-token: write`). GitHub signs it, it lives a few minutes, and it says which repository,
 branch, commit, workflow and event the job runs for. This service checks the signature against GitHub's
 published keys. It accepts the image only for a repository connected to an app (`[autodeploy]` in its
-paas.toml), and only from that app's branch. The image goes into the local registry. `pctl autodeploy` (root)
-deploys it when it is the image of the branch head.
+paas.toml), and only from that app's branch. The image waits in this service's own directory; `pctl autodeploy` (root)
+brings it into the local registry (outbox.py) and deploys it when it is the image of the branch head.
 
 Security model:
-* runs as its own user (paas-intake) with no capabilities, no Docker socket, no state repository and no keys; it
-  can reach only the local registry and GitHub's key endpoint; a bug here cannot touch the host
+* runs as its own user (paas-intake) with no capabilities, no Docker socket, no state repository, no keys and no way
+  into the image registry (regfence.py; up to 0.26 it could read every app's images there): of what the server has it
+  knows the digests of the layers root lists for an app; a bug here cannot touch the host
 * reachable only through the tunnel or, when the owner asks for it, the direct HTTPS ingress (`pctl ingress --intake`):
   socket group paas-tunnel, on one path prefix (/_paas/) of one public name
 * every request carries a GitHub OIDC token: RS256 only, issuer, audience (this installation), expiry, then
@@ -22,11 +23,11 @@ Security model:
   again with its own read-only clone, and checks the stored token again, before it deploys anything
 * the token is checked before the body is read; parts are at most 95 MB (Cloudflare's free plan accepts 100 MB),
   images at most 8 GiB, four sessions at a time, 10 GiB of disk must stay free; sessions expire after 3 hours
-* only blobs the registry does not already have are sent (layers shared with earlier deploys are skipped)
+* only blobs the app does not already have are sent (layers shared with its earlier deploys are skipped)
 
-Files: /var/lib/paas-intake (this service: sessions, records, the JWKS cache, the repository ids, the wake-up
-file) and /var/lib/paas-intake-feed (written by root: which repositories deploy which app, and each app's
-deploy status, shown back to CI).
+Files: /var/lib/paas-intake (this service: sessions, delivered images that root has not taken yet, records, the JWKS
+cache, the repository ids, the wake-up file) and /var/lib/paas-intake-feed (written by root: which repositories
+deploy which app, the layers the registry has for each app, and each app's deploy status, shown back to CI).
 
 HTTP (prefix /_paas/v1, JSON):
   GET  /health                                  no token
@@ -56,9 +57,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from http.server import BaseHTTPRequestHandler
 from pathlib import Path
-from urllib.parse import parse_qs, quote, urlsplit
+from urllib.parse import parse_qs, urlsplit
+
+import arrivals
+import signatures
 
 ISSUER = "https://token.actions.githubusercontent.com"
 JWKS_URL = f"{ISSUER}/.well-known/jwks"
@@ -72,8 +76,10 @@ JSON_MAX = 4 * 1024 * 1024
 IMAGE_MAX = 8 * 1024 ** 3
 BLOBS_MAX = 256
 SESSION_TTL = 3 * 3600
+DELIVERED_TTL = 7 * 86400     # an image root never took: overtaken by a newer push, or its CI run never passed
 SESSIONS_MAX = 4
-DISK_RESERVE = 10 * 1024 ** 3
+DISK_RESERVE = 10 * 1024 ** 3  # stays free, and an eighth of a disk that is smaller than 80 GB: a server may have 20 GB to begin with
+UPLOAD_QUIET = 900             # seconds without a byte: that job was stopped, and what it would have sent takes no room from the others
 INFLIGHT_MAX = 16
 RECORDS_KEPT = 40
 EVENTS = ("push", "workflow_dispatch", "workflow_run")
@@ -108,8 +114,8 @@ def _fetch_jwks(timeout: int = 15) -> dict:
 class Jwks:
     """GitHub's signing keys, cached on disk for an hour. An unknown key id triggers one refetch per 5 minutes."""
 
-    def __init__(self, path: Path | None, fetch=_fetch_jwks, ttl: int = 3600):
-        self.path, self.fetch, self.ttl = path, fetch, ttl
+    def __init__(self, path: Path | None, fetch=None, ttl: int = 3600):
+        self.path, self.fetch, self.ttl = path, fetch or _fetch_jwks, ttl
         self.keys: dict = {}
         self.at = 0.0
         self.tried = 0.0
@@ -143,32 +149,22 @@ def verify_token(token: str, keys, audience: str, *, now: float | None = None, c
                  leeway: int = 60) -> dict:
     """The claims of a GitHub Actions OIDC token, after checking its RS256 signature and the standard claims.
     `keys` has .get(kid) -> JWK. check_time=False re-checks a stored token whose short life is over."""
-    from cryptography.exceptions import InvalidSignature
-    from cryptography.hazmat.primitives import hashes
-    from cryptography.hazmat.primitives.asymmetric import padding, rsa
     if not isinstance(token, str) or len(token) > 16384 or token.count(".") != 2:
         raise Refused(401, "a GitHub Actions identity token is required (permissions: id-token: write)")
     h64, c64, s64 = token.split(".")
     try:
         header, claims, sig = json.loads(_b64url(h64)), json.loads(_b64url(c64)), _b64url(s64)
-    except (ValueError, TypeError) as e:
+    except (ValueError, TypeError, RecursionError) as e:      # nested as deep as its length allows
         raise Refused(401, "malformed token") from e
     if not isinstance(header, dict) or not isinstance(claims, dict):
         raise Refused(401, "malformed token")
     if header.get("alg") != "RS256" or not isinstance(header.get("kid"), str):
         raise Refused(401, "token must be RS256 with a key id")
     jwk = keys.get(header["kid"])
-    if not jwk or jwk.get("kty") != "RSA":
+    if not jwk:
         raise Refused(401, "token signed by a key GitHub does not publish")
-    try:
-        n, e = int.from_bytes(_b64url(jwk["n"]), "big"), int.from_bytes(_b64url(jwk["e"]), "big")
-        if n.bit_length() < 2048:
-            raise Refused(401, "signing key too short")
-        rsa.RSAPublicNumbers(e, n).public_key().verify(sig, f"{h64}.{c64}".encode(), padding.PKCS1v15(), hashes.SHA256())
-    except InvalidSignature as ex:
-        raise Refused(401, "token signature does not verify") from ex
-    except (KeyError, ValueError, TypeError) as ex:
-        raise Refused(401, "unusable signing key") from ex
+    if not signatures.jwk_verify(jwk, "RS256", f"{h64}.{c64}".encode(), sig):
+        raise Refused(401, "token signature does not verify")
     if claims.get("iss") != ISSUER:
         raise Refused(401, "token is not from GitHub Actions")
     aud = claims.get("aud")
@@ -185,6 +181,12 @@ def verify_token(token: str, keys, audience: str, *, now: float | None = None, c
         if nbf > t + leeway or iat > t + leeway:
             raise Refused(401, "token not valid yet")
     return claims
+
+
+def statement(audience: str, what: str) -> str:
+    """The audience of a token that says something: a job asks GitHub for one, and GitHub signs it with the repository, the
+    branch and the commit. `what`: the digest of the image it delivers, or "ci-" and how the CI run ended."""
+    return f"{audience}/says/{what}"
 
 
 def authorize(claims: dict, cfg: dict, pins: dict | None = None) -> tuple[str, dict]:
@@ -217,10 +219,11 @@ def authorize(claims: dict, cfg: dict, pins: dict | None = None) -> tuple[str, d
 
 
 # ------------------------------------------------------------------------------------- the registry
-# A push holds a registry lock shared, from its first blob to its manifest; `pctl image-gc` takes both exclusive while
-# it deletes manifests and removes the layers none names (imagegc.py, B-GC). Between those two steps a push that found
-# a layer in the registry (has(), mount()) would store a manifest whose layer is gone. Root's pushers (builds,
-# imports, ready-made apps) share a lock only root can make; this service's uploads share one in its own directory.
+# Only root talks to it. A push holds root's lock shared, from its first blob to its manifest; `pctl image-gc` takes it
+# exclusive while it deletes manifests and removes the layers none names (imagegc.py). Between those two steps a push
+# that found a layer in the registry (has()) would store a manifest whose layer is gone. This service's lock, in its own
+# directory, is taken the same way: shared while it tells a client which layers it need not send, and while a session
+# becomes a delivery, so that image-gc sees every upload that counts on a layer.
 ROOT_LOCK = Path(os.environ.get("PAAS_REGISTRY_ROOT_LOCK", "/run/paas-registry.lock"))
 LOCK_NAME = "registry.lock"
 
@@ -298,30 +301,17 @@ class Registry:
     def has(self, repo: str, digest: str) -> bool:
         return self._req("HEAD", f"/v2/{repo}/blobs/{digest}")[0] == 200
 
-    def repositories(self) -> list[str]:
-        code, _, body = self._req("GET", "/v2/_catalog?n=200")
-        with contextlib.suppress(ValueError):
-            return [r for r in json.loads(body).get("repositories", []) if isinstance(r, str)] if code == 200 else []
-        return []
-
-    def mount(self, repo: str, digest: str, src: str) -> bool:
-        code, h, _ = self._req("POST", f"/v2/{repo}/blobs/uploads/?mount={digest}&from={quote(src, safe='/')}", b"", length=0)
-        if code == 201:
-            return True
-        if code == 202 and h.get("location"):           # the registry started an upload instead: cancel it
-            with contextlib.suppress(OSError, http.client.HTTPException):
-                self._req("DELETE", self._path(h["location"]))
-        return False
-
     def push_blob(self, repo: str, digest: str, path: Path) -> None:
+        with path.open("rb") as f:
+            self.push_file(repo, digest, f, path.stat().st_size)
+
+    def push_file(self, repo: str, digest: str, f, size: int) -> None:
         code, h, body = self._req("POST", f"/v2/{repo}/blobs/uploads/", b"", length=0)
         if code != 202 or not h.get("location"):
             raise Refused(502, f"registry refused an upload (HTTP {code})")
         loc = self._path(h["location"])
-        size = path.stat().st_size
-        with path.open("rb") as f:
-            code, _, body = self._req("PUT", f"{loc}{'&' if '?' in loc else '?'}digest={digest}", f,
-                                      {"Content-Type": "application/octet-stream"}, length=size)
+        code, _, body = self._req("PUT", f"{loc}{'&' if '?' in loc else '?'}digest={digest}", f,
+                                  {"Content-Type": "application/octet-stream"}, length=size)
         if code != 201:
             raise Refused(502, f"registry refused blob {digest[:19]} (HTTP {code}): {body[:200]!r}")
 
@@ -330,6 +320,19 @@ class Registry:
         if code != 200:
             raise Refused(502, f"registry has no blob {digest[:19]} (HTTP {code})")
         return body
+
+    def save_blob(self, repo: str, digest: str, path: Path) -> None:
+        """A blob of any size into a file, a piece at a time."""
+        c = http.client.HTTPConnection(self.host, self.port, timeout=900, blocksize=1024 * 1024)
+        try:
+            c.request("GET", f"/v2/{repo}/blobs/{digest}")
+            r = c.getresponse()
+            if r.status != 200:
+                raise Refused(502, f"registry has no blob {digest[:19]} (HTTP {r.status})")
+            with path.open("wb") as f:
+                shutil.copyfileobj(r, f, 1 << 20)
+        finally:
+            c.close()
 
     def put_manifest(self, repo: str, tag: str, body: bytes, media_type: str) -> str:
         code, h, resp = self._req("PUT", f"/v2/{repo}/manifests/{tag}", body, {"Content-Type": media_type}, length=len(body))
@@ -340,7 +343,7 @@ class Registry:
     def get_manifest(self, repo: str, ref: str) -> tuple[bytes, str]:
         code, h, body = self._req("GET", f"/v2/{repo}/manifests/{ref}", headers={"Accept": ", ".join(MANIFEST_TYPES)})
         if code != 200:
-            raise Refused(404, f"registry has no manifest {repo}@{ref[:19]} (HTTP {code})")
+            raise Refused(404 if code == 404 else 502, f"registry has no manifest {repo}@{ref[:19]} (HTTP {code})")
         return body, h.get("content-type", "")
 
 
@@ -419,10 +422,25 @@ def _now() -> str:
     return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
 
 
-def _write(path: Path, data) -> None:
+def _write(path: Path, data, group: int | None = None) -> None:
+    """group: a file of root's that this group may read, from the moment it is there."""
     tmp = path.with_name(f".{path.name}.{secrets.token_hex(4)}")
     tmp.write_text(json.dumps(data, indent=1))
+    if group is not None:
+        _share(tmp, group)
     os.replace(tmp, path)
+
+
+def _share(p: Path, group: int) -> None:
+    """The feed's group may read it. Said outright, not left to a setgid directory: paas-autodeploy.service runs with
+    umask 077 and may not set that bit (RestrictSUIDSGID), so the directories it was the first to make were closed to the
+    intake, which told every CI job "queued" and gave the build no variables."""
+    st = p.lstat()
+    if st.st_gid != group:
+        os.chown(p, -1, group, follow_symlinks=False)
+    want = 0o750 if stat.S_ISDIR(st.st_mode) else 0o640
+    if stat.S_IMODE(st.st_mode) & 0o777 != want:
+        os.chmod(p, want)
 
 
 def _read(path: Path, default):
@@ -431,12 +449,26 @@ def _read(path: Path, default):
     return default
 
 
+def _published(path: Path) -> dict:
+    """A file of the feed: {} when root wrote none, and an error, not {}, when this service cannot read the one there is."""
+    try:
+        got = json.loads(path.read_text())
+    except FileNotFoundError:
+        return {}
+    except (OSError, ValueError) as e:
+        raise Refused(503, f"the server cannot read what it keeps of this app ({path.parent.name}: {type(e).__name__})") from e
+    return got if isinstance(got, dict) else {}
+
+
+DELIVERED = "delivered"           # in this service's directory: <app>/<digest>/ with the session's files
+DELIVERED_KEPT = 3                # of each app
+KNOWN = "known"                   # in the feed: the layers the registry has for each app
+
+
 class Intake:
-    def __init__(self, state: Path = STATE, feed: Path = FEED, registry: Registry | None = None, jwks: Jwks | None = None,
-                 clock=time.time):
+    def __init__(self, state: Path = STATE, feed: Path = FEED, jwks: Jwks | None = None, clock=time.time):
         self.state, self.feed = state, feed
-        self.registry = registry or Registry()
-        for d in ("sessions", "records"):
+        for d in ("sessions", "records", DELIVERED):
             (state / d).mkdir(parents=True, exist_ok=True)
         self.jwks = jwks or Jwks(state / "jwks.json")
         self.clock = clock
@@ -478,15 +510,51 @@ class Intake:
             raise Refused(403, "this session belongs to another app or commit")
         return d, meta
 
-    def _sweep(self) -> int:
-        live = 0
+    def _sweep(self) -> tuple[int, int]:
+        """What nobody ended goes. The uploads that have begun: how many, and the bytes they have still to send."""
+        live = coming = 0
         for d in (self.state / "sessions").iterdir():
             meta = _read(d / "session.json", {})
             if self.clock() - float(meta.get("t", 0)) > SESSION_TTL:
                 shutil.rmtree(d, ignore_errors=True)
             else:
-                live += 1
-        return live
+                live, coming = live + 1, coming + self._coming(d, meta)
+        for d in (self.state / DELIVERED).glob("*/*"):
+            with contextlib.suppress(OSError):
+                if self.clock() - d.stat().st_mtime > DELIVERED_TTL:
+                    shutil.rmtree(d, ignore_errors=True)
+        return live, coming
+
+    def _coming(self, d: Path, meta: dict) -> int:
+        left, last = 0, float(meta.get("t", 0))
+        for digest, size in (meta.get("missing") or {}).items():
+            left += int(size)
+            with contextlib.suppress(OSError):
+                got = (d / "blobs" / digest.split(":", 1)[1]).stat()
+                left, last = left - got.st_size, max(last, got.st_mtime)
+        return left if self.clock() - last < UPLOAD_QUIET else 0
+
+    def _room(self, new: int, coming: int) -> None:
+        """Before an upload begins. One by one, four that begin together would each find the room that they fill together."""
+        disk = shutil.disk_usage(self.state)
+        keep = min(DISK_RESERVE, disk.total // 8)
+        if disk.free - coming - new < keep:
+            raise Refused(507, f"not enough free disk on the server for this image: {new >> 20} MB of it are new, and {keep >> 30} GB have to stay "
+                               "free (on the server: pctl capacity)")
+
+    def _held(self, app: str) -> dict[str, Path]:
+        """The layers in the app's deliveries that root has not taken yet, each checked when it was delivered."""
+        return {f"sha256:{f.name}": f for f in (self.state / DELIVERED / app).glob("*/blobs/*")}
+
+    @staticmethod
+    def _linked(d: Path, blob: dict, held: dict[str, Path]) -> bool:
+        """A layer an earlier delivery of the app holds is this one's too, as a second name of the same file."""
+        f = held.get(blob["digest"])
+        with contextlib.suppress(OSError):
+            if f is not None and f.stat().st_size == blob["size"]:
+                os.link(f, d / "blobs" / f.name)
+                return True
+        return False
 
     def begin(self, claims: dict, app: str, body: dict) -> dict:
         text = body.get("manifest")
@@ -497,25 +565,21 @@ class Intake:
             raise Refused(400, f"manifest digest is {digest}, not {body.get('digest')}")
         manifest, blobs = parse_manifest(text)
         with registry_lock(root=False, state=self.state), self.lock:   # what the registry has stays (image-gc)
-            if self._sweep() >= SESSIONS_MAX:
+            live, coming = self._sweep()
+            if live >= SESSIONS_MAX:
                 raise Refused(429, "too many uploads in progress; try again in a few minutes")
-            need = sum(b["size"] for b in blobs)
-            if shutil.disk_usage(self.state).free - need < DISK_RESERVE:
-                raise Refused(507, "not enough free disk on the server for this image")
-            others = [r for r in self.registry.repositories() if r != app][:12]
-            missing = []
-            for b in blobs:
-                if self.registry.has(app, b["digest"]):
-                    continue
-                if any(self.registry.mount(app, b["digest"], o) for o in others if self.registry.has(o, b["digest"])):
-                    continue
-                missing.append(b)
+            # the config is always sent: it names the commit, and this service cannot read it back from the registry
+            config = manifest["config"]["digest"]
+            have = known(app, self.feed) - {config}
+            missing, held = [b for b in blobs if b["digest"] not in have], self._held(app)
+            self._room(sum(b["size"] for b in missing if b["digest"] not in held), coming)
             sid = secrets.token_hex(16)
             d = self.state / "sessions" / sid
             (d / "blobs").mkdir(parents=True)
+            missing = [b for b in missing if b["digest"] == config or not self._linked(d, b, held)]
             _write(d / "session.json", {"sid": sid, "app": app, "sha": claims["sha"], "repository": claims["repository"],
                                         "t": self.clock(), "manifest": text, "digest": digest,
-                                        "media_type": manifest["mediaType"], "config": manifest["config"]["digest"],
+                                        "media_type": manifest["mediaType"], "config": config,
                                         "missing": {b["digest"]: b["size"] for b in missing},
                                         "total": sum(b["size"] for b in blobs)})
         return {"session": sid, "digest": digest, "missing": [b["digest"] for b in missing], "part_max": PART_MAX,
@@ -546,24 +610,37 @@ class Intake:
                 left -= len(chunk)
             return {"offset": cur + length, "size": size}
 
-    def _still_there(self, d: Path, meta: dict, app: str) -> None:
-        """The layers begin() found in the registry are still there: image-gc keeps the ones a session reuses, and
-        this asks for any that went anyway (the client sends a blob a 409 names, from its offset)."""
-        _, blobs = parse_manifest(meta["manifest"])
-        others = None
-        for b in blobs:
-            if b["digest"] in meta["missing"] or self.registry.has(app, b["digest"]):
-                continue
-            others = [r for r in self.registry.repositories() if r != app][:12] if others is None else others
-            if any(self.registry.mount(app, b["digest"], o) for o in others if self.registry.has(o, b["digest"])):
-                continue
-            with self.lock:
-                meta["missing"][b["digest"]] = b["size"]
-                _write(d / "session.json", meta)
-            raise Refused(409, f"blob {b['digest'][:19]} is no longer on the server: send it", blob=b["digest"], offset=0)
+    def _deliver(self, d: Path, meta: dict, app: str) -> None:
+        """The upload, complete and checked, where root finds it (outbox.py). The newest few of an app are kept: a push
+        that was overtaken is never deployed, and what root took it removes itself."""
+        box = self.state / DELIVERED / app
+        with registry_lock(root=False, state=self.state), self.lock:
+            if not d.is_dir():
+                raise Refused(404, "no such upload session (committed already)")
+            box.mkdir(exist_ok=True)
+            to, before = box / meta["digest"].split(":", 1)[1], d.with_name(f"{d.name}.before")
+            with contextlib.suppress(FileNotFoundError):    # the same image, delivered again: root may be reading it now
+                os.rename(to, before)
+            os.utime(d)
+            os.rename(d, to)
+            shutil.rmtree(before, ignore_errors=True)
+            for old in sorted(box.iterdir(), key=lambda x: x.stat().st_mtime, reverse=True)[DELIVERED_KEPT:]:
+                shutil.rmtree(old, ignore_errors=True)
 
-    def commit(self, claims: dict, app: str, sid: str, token: str) -> dict:
+    def _said(self, claims: dict, proof, what: str) -> dict:
+        """What the record keeps of the job's own statement (uploads.py: root judges by it): nothing from an older ship.py."""
+        if proof is None:
+            return {}
+        said = verify_token(proof, self.jwks, statement(self.config()["audience"], what), check_time=False)
+        if (said.get("repository"), said.get("sha")) != (claims.get("repository"), claims.get("sha")):
+            raise Refused(403, "the statement is another repository's or another commit's")
+        return {"proof": proof}
+
+    def commit(self, claims: dict, app: str, sid: str, token: str, proof: str | None = None) -> dict:
         d, meta = self._load_session(sid, claims, app)
+        said = self._said(claims, proof, meta["digest"])
+        if meta["config"] not in meta["missing"]:
+            raise Refused(404, "no such upload session (begun before this server was upgraded): run the job again")
         for digest, size in meta["missing"].items():
             p = d / "blobs" / digest.split(":", 1)[1]
             got = p.stat().st_size if p.exists() else 0
@@ -576,28 +653,18 @@ class Intake:
             if f"sha256:{h.hexdigest()}" != digest:
                 p.unlink()
                 raise Refused(422, f"blob {digest[:19]} does not match its digest: send it again", blob=digest, offset=0)
-        with registry_lock(root=False, state=self.state):
-            self._still_there(d, meta, app)
-            cfgd = meta["config"]
-            cfgp = d / "blobs" / cfgd.split(":", 1)[1]
-            raw = cfgp.read_bytes() if cfgd in meta["missing"] else self.registry.get_blob(app, cfgd)
-            tree = check_config(raw, claims)              # before anything reaches the registry
-            for digest in meta["missing"]:
-                self.registry.push_blob(app, digest, d / "blobs" / digest.split(":", 1)[1])
-            got = self.registry.put_manifest(app, f"ci-{claims['sha'][:12]}", meta["manifest"].encode(), meta["media_type"])
-        if got and got != meta["digest"]:
-            raise Refused(502, f"registry stored digest {got}, expected {meta['digest']}")
+        tree = check_config((d / "blobs" / meta["config"].split(":", 1)[1]).read_bytes(), claims)
+        self._deliver(d, meta, app)
         rec = {"sha": claims["sha"], "tree": tree, "digest": meta["digest"], "image": f"{REGISTRY}/{app}@{meta['digest']}",
                "at": _now(), "t": self.clock(), "size": meta["total"], "uploaded": sum(meta["missing"].values()),
                "repository": claims["repository"], "event": claims.get("event_name"), "actor": claims.get("actor"),
                "workflow_ref": claims.get("workflow_ref"), "run_id": str(claims.get("run_id") or ""),
-               "run_attempt": str(claims.get("run_attempt") or ""), "token": token,
+               "run_attempt": str(claims.get("run_attempt") or ""), "token": token, **said,
                "run_url": f"https://github.com/{claims['repository']}/actions/runs/{claims.get('run_id')}"}
         with self.lock:
             f = self.state / "records" / f"{app}.json"
             recs = [r for r in _read(f, []) if r.get("sha") != rec["sha"]]
             _write(f, [rec, *recs][:RECORDS_KEPT])
-        shutil.rmtree(d, ignore_errors=True)
         self.wake()
         return {"image": rec["image"], "digest": rec["digest"], "tree": tree, "uploaded": rec["uploaded"], "size": rec["size"]}
 
@@ -607,18 +674,19 @@ class Intake:
         conclusion = body.get("conclusion")
         if conclusion not in CI_CONCLUSIONS:
             raise Refused(400, f"conclusion must be one of {', '.join(sorted(CI_CONCLUSIONS))}")
+        said = self._said(claims, body.get("proof"), f"ci-{conclusion}")
         with self.lock:
             f = self.state / "records" / f"{app}.ci.json"
             marks = {k: v for k, v in _read(f, {}).items() if self.clock() - float(v.get("t", 0)) < 30 * 86400}
             marks.pop(claims["sha"], None)                  # the latest report for a commit wins (a re-run that passed)
             marks[claims["sha"]] = {"t": self.clock(), "at": _now(), "run_url": str(body.get("run_url") or "")[:300],
-                                    "token": token, **({} if conclusion == "success" else {"conclusion": conclusion})}
+                                    "token": token, **said, **({} if conclusion == "success" else {"conclusion": conclusion})}
             _write(f, dict(list(marks.items())[-200:]))
         self.wake()
         return {"ok": True}
 
     def status(self, claims: dict, app: str, sha: str | None) -> dict:
-        st = _read(self.feed / "status" / f"{app}.json", {})
+        st = _published(self.feed / "status" / f"{app}.json")
         sha = sha or claims["sha"]
         uploaded = next((r for r in _read(self.state / "records" / f"{app}.json", []) if r.get("sha") == sha), None)
         mark = _read(self.state / "records" / f"{app}.ci.json", {}).get(sha)
@@ -633,7 +701,7 @@ class Intake:
 
     def build_env(self, claims: dict, app: str) -> dict:
         """The app's browser-visible variables for the build, as the server runs them today (see autodeploy)."""
-        got = _read(self.feed / "build-env" / f"{app}.json", {})
+        got = _published(self.feed / "build-env" / f"{app}.json")
         return {"env": public_env(got.get("env") or {}), "from": got.get("from")}
 
     def wake(self) -> None:
@@ -655,6 +723,7 @@ class _Body:
 
 def _handler(intake: Intake, touch, log):
     gate = threading.BoundedSemaphore(INFLIGHT_MAX)
+    strangers = arrivals.Arrivals(INFLIGHT_MAX // 2)          # a refused body that never ends keeps no place in the gate
 
     class H(BaseHTTPRequestHandler):
         server_version = "paas-intake"
@@ -686,7 +755,7 @@ def _handler(intake: Intake, touch, log):
             self.body_read = True
             try:
                 obj = json.loads(self.rfile.read(length) or b"{}")
-            except ValueError as e:
+            except (ValueError, RecursionError) as e:
                 raise Refused(400, "body must be JSON") from e
             if not isinstance(obj, dict):
                 raise Refused(400, "body must be a JSON object")
@@ -735,7 +804,7 @@ def _handler(intake: Intake, touch, log):
                     out = intake.upload(claims, app, m.group(1), m.group(2), offset, _Body(self), length)
                     sent = length
                 elif method == "POST" and (m2 := re.fullmatch(r"/sessions/([0-9a-f]{32})/commit", path)):
-                    out = intake.commit(claims, app, m2.group(1), entry["token"])
+                    out = intake.commit(claims, app, m2.group(1), entry["token"], self._json(length).get("proof"))
                 elif method == "POST" and path == "/ci":
                     out = intake.ci(claims, app, self._json(length), entry["token"])
                 elif method == "GET" and path == "/build-env":
@@ -757,7 +826,8 @@ def _handler(intake: Intake, touch, log):
                 if not self.body_read and 0 < length <= drain:
                     # read an unread body before answering: closing with it unread makes the client's send fail
                     # (EPIPE/RST) before it sees why it was refused
-                    with contextlib.suppress(OSError, ValueError):
+                    with contextlib.suppress(OSError, ValueError), \
+                            (strangers.one(self.connection) if drain == DRAIN_MAX else contextlib.nullcontext()):
                         self.connection.settimeout(5 if drain == DRAIN_MAX else 60)   # unauthenticated: seconds
                         left = length
                         while left and (chunk := self.rfile.read(min(1024 * 1024, left))):
@@ -788,9 +858,8 @@ def _handler(intake: Intake, touch, log):
     return H
 
 
-class _InheritedUnixServer(ThreadingHTTPServer):
+class _InheritedUnixServer(arrivals.Server):
     """An HTTP server on a listening unix socket passed in by systemd (or made by `serve --unix`)."""
-    daemon_threads = True
 
     def __init__(self, sock: socket.socket, handler):
         socketserver.BaseServer.__init__(self, ("intake", 0), handler)
@@ -842,26 +911,23 @@ def serve(*, idle: int = 900, unix: str | None = None) -> int:
 
 
 # ------------------------------------------------------------------------- used by pctl autodeploy (root)
-def records(app: str, state: Path = STATE) -> list[dict]:
-    return _read(state / "records" / f"{app}.json", [])
-
-
-def ci_marks(app: str, state: Path = STATE) -> dict:
-    """CI reports by commit. A mark without "conclusion" is a pass; a failed one keeps the conclusion and its run."""
-    return _read(state / "records" / f"{app}.ci.json", {})
+def known(app: str, feed: Path = FEED) -> set[str]:
+    """The layers the registry has for this app, as root lists them (outbox.py)."""
+    got = _read(feed / KNOWN / f"{app}.json", {})
+    return {d for d in got.get("blobs") or [] if isinstance(d, str) and DIGEST_RE.match(d)} if isinstance(got, dict) else set()
 
 
 def ci_passed(mark: dict) -> bool:
+    """A mark without "conclusion" is a pass; a failed one keeps the conclusion and its run."""
     return mark.get("conclusion", "success") == "success"
 
 
-def recheck(rec: dict, audience: str, repo: str, branch: str, state: Path = STATE, keys=None,
+def recheck(rec: dict, audience: str, repo: str, branch: str, keys, says: str | None = None,
             workflow: str | None = None, events: list | None = None) -> dict:
-    """Autodeploy checks the stored token of an upload itself: GitHub's signature and the same claims (the workflow
-    and events pins included), so a record the intake (an unprivileged, internet-facing process) did not get from
-    GitHub is never deployed."""
-    keys = keys or Jwks(state / "jwks.json" if (state / "jwks.json").exists() else None)
-    claims = verify_token(rec.get("token") or "", keys, audience, check_time=False)
+    """Root checks the stored token of an upload itself (uploads.py): GitHub's signature, with keys the intake has no hand
+    in, and the same claims, the workflow and events pins included. says: what the job must have stated (statement())."""
+    claims = verify_token(rec.get("proof" if says else "token") or "", keys, statement(audience, says) if says else audience,
+                          check_time=False)
     pin = {k: v for k, v in (("workflow", workflow), ("events", events)) if v}
     authorize(claims, {"repos": {repo.lower(): {"app": "x", "branch": branch, **pin}}})
     if claims["sha"] != rec.get("sha") or str(claims["repository"]).lower() != repo.lower():
@@ -874,26 +940,37 @@ def write_feed(feed: Path, apps: dict, audience: str, statuses: dict[str, dict] 
     """Root writes what the intake may read: which repository deploys which app, each app's deploy status and, for
     apps that ask for it, the browser-visible variables their build needs (`build_envs`: the complete set; files of
     apps not in it are removed)."""
-    feed.mkdir(parents=True, exist_ok=True)
-    (feed / "status").mkdir(exist_ok=True)
-    (feed / "build-env").mkdir(exist_ok=True)
+    group = feed_dirs(feed)
     cfg = {"audience": audience, "repos": apps}
     if _read(feed / "apps.json", None) != cfg:
-        _write(feed / "apps.json", cfg)
+        _write(feed / "apps.json", cfg, group)
     for app, st in (statuses or {}).items():
-        _write(feed / "status" / f"{app}.json", st)
+        _write(feed / "status" / f"{app}.json", st, group)
     if build_envs is not None:
         for app, be in build_envs.items():
             doc = {"env": public_env(be.get("env") or {}), "from": be.get("from")}
             if _read(feed / "build-env" / f"{app}.json", None) != doc:
-                _write(feed / "build-env" / f"{app}.json", doc)
+                _write(feed / "build-env" / f"{app}.json", doc, group)
         for f in (feed / "build-env").glob("*.json"):
             if f.stem not in build_envs:
                 f.unlink(missing_ok=True)
-    for p in (feed, feed / "status", feed / "build-env", feed / "apps.json", *(feed / "status").iterdir(),
-              *(feed / "build-env").iterdir()):
-        with contextlib.suppress(OSError):
-            os.chmod(p, 0o2750 if p.is_dir() else 0o640)    # setgid: new files keep the intake's group
+
+
+def feed_dirs(feed: Path) -> int:
+    """The feed and its directories, open to the feed's group, with what an earlier version left closed in them.
+    Returns that group (bootstrap.sh makes the feed root:paas-intake)."""
+    feed.mkdir(parents=True, exist_ok=True)
+    group = feed.stat().st_gid
+    _share(feed, group)
+    for name in ("status", "build-env", KNOWN):
+        d = feed / name
+        d.mkdir(exist_ok=True)
+        _share(d, group)
+        for f in d.glob("*.json"):
+            _share(f, group)
+    if (feed / "apps.json").exists():
+        _share(feed / "apps.json", group)
+    return group
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -907,5 +984,5 @@ def main(argv: list[str] | None = None) -> int:
     return serve(idle=a.idle, unix=a.unix)
 
 
-if __name__ == "__main__":            # a checkout: python3 -I pctl/intake.py serve ... (installed: pctl/entry.py)
+if __name__ == "__main__":            # a checkout: python3 pctl/intake.py serve ... (installed: pctl/entry.py)
     sys.exit(main())

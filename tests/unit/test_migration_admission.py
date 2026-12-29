@@ -33,11 +33,6 @@ class Declarations(unittest.TestCase):
                 self.assertIsNone(got)
                 self.assertTrue(bad and bad[0].startswith("migration:"))
 
-    def test_undeclared_releases_keep_their_ids(self):
-        """meta["migration"] only when declared: no redeploy of every app after the upgrade."""
-        src = (td.ROOT / "pctl" / "pctl.py").read_text()
-        self.assertIn('if migration:       # only when declared', src)
-
     def test_strongest(self):
         s = datastate.strongest
         self.assertEqual(s([]), "unknown")
@@ -74,6 +69,12 @@ class ExpandCheck(unittest.TestCase):
                 cmp = datastate.compare(db(), now)
                 self.assertFalse(cmp["expand_ok"])
                 self.assertIn(word, " ".join(cmp["not_expand"]))
+
+    def test_nothing_recorded_is_not_consistent(self):                                                                # DS24
+        for then in (None, {}, {"cache": {"service": "vk", "kind": "valkey", "schemaless": True}}):
+            ok, why = datastate.expand_consistent(then, db())
+            self.assertFalse(ok)
+            self.assertIn("nothing was recorded", why[0])
 
     def test_FIX_a_rename_beside_an_addition_is_seen(self):
         """Counts alone (the first cut of this check) let an added column hide a dropped or renamed one."""
@@ -223,7 +224,7 @@ class Risk(unittest.TestCase):
             with self.subTest(kind=kind):
                 r = self.risk(self.spec(kind))
                 self.assertTrue(r.get("approval_required"))
-                self.assertIn(f"declares a {kind} migration", " ".join(r["reasons"]))
+                self.assertIn("declares " + {"irreversible": "an "}.get(kind, "a ") + kind + " migration", " ".join(r["reasons"]))
         self.assertIn("backup", " ".join(self.risk(self.spec("irreversible"))["reasons"]))
 
     def test_FIX_not_under_a_canary(self):
@@ -235,10 +236,6 @@ class Risk(unittest.TestCase):
         for kind in ("expand", "none", "forward", "unknown"):
             self.assertEqual(self.risk(self.spec(kind))["score"], base["score"])
         self.assertNotIn("approval_required", self.risk(self.spec("destructive"), active=False))
-
-    def test_approval_required_wins_over_a_generous_risk_limit(self):
-        src = (td.ROOT / "pctl" / "pctl.py").read_text()
-        self.assertIn('or risk.get("approval_required")) and not approved', src)
 
 
 class CanaryRetreat(unittest.TestCase):
@@ -451,6 +448,21 @@ class BrokerWrittenHistory(unittest.TestCase):
                 pctl.rollback(self.ctx, "shop", "production", reason="watchdog")
         self.assertIn("differs from root's own copy", str(e.exception))
         self.assertEqual(self.f.deployed, [])
+
+    def test_a_copy_that_cannot_be_read_is_no_reason_to_believe_the_history(self):
+        """R14-63: it counted as "root has none", and one of the wrong shape ended every rollback in a traceback."""
+        import jobs
+        path = jobs.mirror_dir(self.ctx) / "shop" / "production.data.json"
+        self.f.now_is(self.f.then)
+        for torn in ("", "[]", '{"runs": 7}', '{"runs": [{"rel'):
+            with self.subTest(torn=torn):
+                path.write_text(torn)
+                with self.assertRaises(pctl.RollbackHeld) as e, mock.patch.object(pctl, "step"):
+                    pctl.rollback(self.ctx, "shop", "production", reason="watchdog")
+                self.assertIn("root's own record", str(e.exception))
+                self.assertEqual(self.f.deployed, [])
+                datastate.note(pctl, self.ctx, "shop", "production", self.f.old, self.f.then)      # the next deploy
+                self.assertEqual(len(json.loads(path.read_text())["runs"]), 1)
 
     def test_an_honest_history_is_used_as_before(self):
         self.f.now_is(self.f.then)

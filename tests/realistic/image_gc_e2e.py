@@ -9,7 +9,7 @@ of its own. A registry already on that name or port (an installed server's, the 
 test, then put back and started (manifest.json fences it again). Every collection is limited to the test's own
 repository (`--repository`), so an installed server's images are never candidates. Each deploy pushes an image (a
 shared base layer and its own 256 KiB layer)
-the way the intake does, stores a release that names it, makes it active through pctl.record and pctl.prune_releases
+the way root does (outbox.py), stores a release that names it, makes it active through pctl.record and pctl.prune_releases
 (keep_releases = 5), and pulls it into Docker's store as a deploy does; every 10 deploys `image-gc --apply` runs.
 
 One line of JSON per check, exit 1 on any failure:
@@ -19,10 +19,11 @@ One line of JSON per check, exit 1 on any failure:
   unreferenced    the first release's manifest and its own layer are gone from the registry and from Docker's store
   kept_reasons    an image the desired state names, one a stopped container uses, and a ready-made app's stay
   broker_deleted  with every stored release deleted (a broker taken over), the images root's record says ran stay
-  upload          an upload that began before a collection, reusing a layer only an unwanted image had, still
-                  commits and pulls (the collector keeps that manifest)
-  upload_recheck  the same with that protection switched off: commit asks for the layer again (409), the client
-                  sends it, the image commits and pulls
+  upload          an upload that began before a collection, reusing a layer only an unwanted image had, is still
+                  brought in and pulls: the collector keeps that manifest while the upload is on its way, and while it
+                  is delivered and root has not taken it yet
+  upload_recheck  the same with that protection switched off: the upload waits and says which layer went, the job's next
+                  run is asked for it, and that image is brought in and pulls
   restart         after a collection, a push reusing a removed layer sends it again; switched off (no restart), the
                   registry still claims the layer and stores a manifest no pull can complete (the hazard the restart
                   closes)
@@ -56,6 +57,7 @@ pctl = importlib.util.module_from_spec(spec_)
 sys.modules["pctl"] = pctl
 spec_.loader.exec_module(pctl)
 import intake  # noqa: E402
+import outbox  # noqa: E402
 import standalone  # noqa: E402
 
 RESULTS: list[dict] = []
@@ -145,8 +147,10 @@ def make_ctx(grace: float) -> pctl.Ctx:
     conf = TMP / "platform.toml"
     conf.write_text(f'[platform]\nstate_dir = "{TMP}/state"\nrun_dir = "{TMP}/run"\ngit_dir = "{TMP}/git"\n'
                     f'repo_dir = "{TMP}/git/repo"\nledger_dir = "{TMP}/ledger"\nkeep_releases = 5\n'
+                    f'intake_feed_dir = "{TMP}/feed"\n'
                     f'image_gc_grace_days = {grace}\ndomain = "example.test"\n'
                     '[policy]\nallowed_registries = ["127.0.0.1:5000/"]\n')
+    intake.write_feed(TMP / "feed", {}, "")
     ctx = pctl.Ctx(conf)
     ctx.event = lambda kind, **kv: None
     return ctx
@@ -273,7 +277,7 @@ def run(a, ctx, reg, work: Path, imagegc) -> int:
                 collect(imagegc, ctx)
             size = int(sh("docker", "exec", standalone.REGISTRY_NAME, "du", "-sk", "/var/lib/registry").stdout.split()[0])
             local = sum(1 for x in sh("docker", "image", "ls", "-a", "--digests", "--format", "{{.Repository}}").stdout.split()
-                        if x.startswith(standalone.REGISTRY + "/"))
+                        if x == f"{standalone.REGISTRY}/{APP}")             # the server's own apps have theirs in it too
             series.append({"deploys": n, "registry_kib": size, "local_images": local})
     # bounded: after the last collection the registry holds the kept releases, the named ones and one interval
     keep_n = 5 + 1 + 3 + 10                     # rollback window (+1 in root's record), named, an interval's pushes
@@ -330,14 +334,18 @@ def run(a, ctx, reg, work: Path, imagegc) -> int:
     def begin_upload(tag: str, shared: bytes):
         sha, tree = hashlib.sha1(tag.encode()).hexdigest(), hashlib.sha1(b"tree" + tag.encode()).hexdigest()
         old = aged(tag, shared)
+        outbox.stored(TMP / "feed", APP, old, json.loads(reg.get_manifest(APP, old)[0]))
         labels = {"org.opencontainers.image.revision": sha, "org.opencontainers.image.source": "https://github.com/o/web",
                   "paas.tree": tree}
         body, media, blobs, own = image(work, f"new-{tag}", unique=shared, labels=labels)
         claims = {"sha": sha, "repository": "o/web"}
-        it = intake.Intake(TMP / "intake", TMP / "feed", reg)
+        it = intake.Intake(TMP / "intake", TMP / "feed")
         intake.DISK_RESERVE = 0
         s = it.begin(claims, APP, {"manifest": body.decode()})
         return it, claims, s, body, blobs, own, old
+
+    def lost(digest: str) -> str | None:
+        return outbox.lost(TMP / "intake", TMP / "feed", reg, APP, digest)
 
     def send(it, claims, sid, d, path):
         data = path.read_bytes()
@@ -347,23 +355,21 @@ def run(a, ctx, reg, work: Path, imagegc) -> int:
     def finish(it, claims, s, blobs):
         for d in s["missing"]:
             send(it, claims, s["session"], d, blobs[d])
-        asked = []
-        for _ in range(3):
-            try:
-                return it.commit(claims, APP, s["session"], "tok"), asked
-            except intake.Refused as e:
-                if e.code != 409 or not e.extra.get("blob"):
-                    raise
-                asked.append(e.extra["blob"])
-                send(it, claims, s["session"], e.extra["blob"], blobs[e.extra["blob"]])
-        raise AssertionError("not committed")
+        return it.commit(claims, APP, s["session"], "tok")
+
+    def bring_in(out: dict, tag: str) -> bool:
+        outbox.Delivery(TMP / "intake", APP, out["digest"]).store(reg, tag)
+        outbox.drop(TMP / "intake", APP, out["digest"])
+        return pulls(out["image"])
 
     it, claims, s, body, blobs, own, old = begin_upload("u1", os.urandom(128 * 1024))
     res = collect(imagegc, ctx, clock=later)
-    out, asked = finish(it, claims, s, blobs)
-    check("upload", own not in s["missing"] and not asked and pulls(out["image"])
-          and res["kept"].get(f"{APP}@{old}") == "an upload in progress reuses its layers",
-          reused=own not in s["missing"], asked=asked, old_image=res["kept"].get(f"{APP}@{old}"))
+    out = finish(it, claims, s, blobs)
+    res1 = collect(imagegc, ctx, clock=later)
+    kept = [r["kept"].get(f"{APP}@{old}") for r in (res, res1)]
+    gone = lost(out["digest"])
+    check("upload", own not in s["missing"] and not gone and bring_in(out, "u1")
+          and kept == ["an upload in progress reuses its layers"] * 2, reused=own not in s["missing"], lost=gone, old_image=kept)
     it, claims, s, body, blobs, own, old = begin_upload("u2", os.urandom(128 * 1024))
     real = imagegc.session_blobs
     imagegc.session_blobs = lambda p, ctx, state=None: set()
@@ -371,9 +377,13 @@ def run(a, ctx, reg, work: Path, imagegc) -> int:
         res2 = collect(imagegc, ctx, clock=later)
     finally:
         imagegc.session_blobs = real
-    out2, asked2 = finish(it, claims, s, blobs)
-    check("upload_recheck", f"{APP}@{old}" in res2["removed"] and asked2 == [own] and pulls(out2["image"]),
-          old_removed=f"{APP}@{old}" in res2["removed"], asked=asked2)
+    out2 = finish(it, claims, s, blobs)
+    gone = lost(out2["digest"]) or ""
+    s2 = it.begin(claims, APP, {"manifest": body.decode()})
+    finish(it, claims, s2, blobs)
+    check("upload_recheck", f"{APP}@{old}" in res2["removed"] and own[:19] in gone and own in s2["missing"]
+          and lost(out2["digest"]) is None and bring_in(out2, "u2"),
+          old_removed=f"{APP}@{old}" in res2["removed"], waits=gone, asked=own in s2["missing"])
 
     # the restart: a push reusing a layer the collection removed
     shared = os.urandom(96 * 1024)
@@ -397,7 +407,7 @@ def run(a, ctx, reg, work: Path, imagegc) -> int:
         reg._req("DELETE", f"/v2/{APP}/manifests/{d2}")
     sh("docker", "restart", standalone.REGISTRY_NAME)
     imagegc.wait_ready(reg)
-    d1b = aged("r1b", shared)
+    aged("r1b", shared)
     collect(imagegc, ctx, clock=later)                             # with its restart
     b3, m3, bl3, own3 = image(work, "r3", unique=shared)
     resent = not reg.has(APP, own3)

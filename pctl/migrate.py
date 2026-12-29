@@ -22,8 +22,9 @@ import re
 import shlex
 from pathlib import Path
 
+import startcmd
 import yamlsub
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 LIMIT = 256 * 1024
 SOURCES = (("fly.toml", "fly", "Fly.io"), ("render.yaml", "render", "Render"), ("render.yml", "render", "Render"),
@@ -73,8 +74,8 @@ def argv(cmd) -> list[str] | None:
     cmd = str(cmd).strip()
     if not cmd:
         return None
-    if SHELL_CHARS.search(cmd):
-        return ["sh", "-c", cmd]
+    if SHELL_CHARS.search(cmd) or startcmd.ASSIGNMENT.match(cmd):             # NAME=value in front is the shell's as well: up to 0.26 it was "not found"
+        return ["sh", "-c", startcmd.with_exec(cmd)]                         # the program gets the stop signal then: up to 0.26 only the shell did
     try:
         return shlex.split(cmd) or None
     except ValueError:
@@ -121,6 +122,59 @@ def _plan(kind: str, label: str, source: str) -> dict:
             "cpus": None, "start": None, "build_command": None, "output": None, "context": None, "dockerfile": None,
             "env": {}, "secrets": [], "workers": {}, "release": None, "jobs": {}, "hosts": [], "volumes": [],
             "databases": [], "replicas": None, "strategy": None, "mapped": [], "changed": [], "unsupported": []}
+
+
+class _Read(dict):
+    """A table of the file that remembers what was asked of it: what nobody asked for is named at the end (_rest)."""
+    def __init__(self, d: dict):
+        super().__init__({k: _noted(v) for k, v in d.items()})
+        self.asked: set = set()
+
+    def get(self, k, default=None):
+        self.asked.add(k)
+        return super().get(k, default)
+
+    def __getitem__(self, k):
+        self.asked.add(k)
+        return super().__getitem__(k)
+
+    def items(self):
+        self.asked.update(self)
+        return super().items()
+
+    def values(self):
+        self.asked.update(self)
+        return super().values()
+
+
+def _noted(v):
+    return _Read(v) if isinstance(v, dict) else [_noted(x) for x in v] if isinstance(v, list) else v
+
+
+# says nothing about how the app runs, or is said in other words above
+SAYS_NOTHING = re.compile(r"^(service|image|registry)$|(^|\.)(\$schema|app|name|version|description|keywords|website|repository|logo|owner|type|ssl|"
+                          r"force_https|ports|protocol)$")
+
+
+def _unread(v, said: str, at: str = "") -> list[str]:
+    if isinstance(v, list):
+        return [x for i, e in enumerate(v, 1) for x in _unread(e, said, f"{at}[{i}]")]
+    if not isinstance(v, _Read):
+        return []
+    if not v.asked:                                          # looked at, and either named above or passed over
+        return [] if not at or re.split(r"[.\[]", at.split("[")[0])[-1] in said else [at]
+    out = []
+    for k in v:
+        here = f"{at}.{k}" if at else str(k)
+        out += _unread(dict.__getitem__(v, k), said, here) if k in v.asked else [] if SAYS_NOTHING.search(here) else [here]
+    return out
+
+
+def _rest(pl: dict, d) -> dict:
+    """Whatever else the file says is named: a disk that was read as nothing was left out without a word."""
+    if left := _unread(d, " ".join(pl["unsupported"] + pl["changed"])):
+        pl["unsupported"].append("not read here: " + ", ".join(left[:15]) + (f" and {len(left) - 15} more" if len(left) > 15 else ""))
+    return pl
 
 
 def _env(pl: dict, name: str, value, where: str) -> None:
@@ -178,7 +232,7 @@ def _db(pl: dict, kind: str, var: str, name: str, where: str) -> None:
 def from_fly(text: str) -> dict:
     import tomllib
     try:
-        d = tomllib.loads(text)
+        d = _noted(tomllib.loads(text))
     except tomllib.TOMLDecodeError as e:
         raise MigrateError(f"fly.toml: {e}") from None
     pl = _plan("fly", "Fly.io", "fly.toml")
@@ -252,7 +306,8 @@ def from_fly(text: str) -> dict:
         pl["mapped"].append(f"memory {mem}")
     if vm.get("cpus"):
         pl["cpus"] = float(vm["cpus"])
-    for m in d.get("mounts") or ([d["mounts"]] if isinstance(d.get("mounts"), dict) else []):
+    mounts = d.get("mounts") or []                     # [[mounts]], or [mounts], which flyctl takes as well
+    for m in [mounts] if isinstance(mounts, dict) else mounts:
         if isinstance(m, dict) and m.get("source") and m.get("destination"):
             pl["volumes"].append({"name": re.sub(r"[^a-z0-9_-]", "_", str(m["source"]).lower())[:31], "path": str(m["destination"])})
             pl["mapped"].append(f"volume {m['source']} at {m['destination']}")
@@ -261,13 +316,13 @@ def from_fly(text: str) -> dict:
     if d.get("statics"):
         pl["unsupported"].append("[[statics]]: files served by Fly's proxy; serve them from the app")
     pl["secrets_note"] = "Fly secrets are not in fly.toml: `fly secrets list` shows their names; set each here"
-    return pl
+    return _rest(pl, d)
 
 
 # ------------------------------------------------------------------------------------------------- Render
 def from_render(text: str, name: str = "render.yaml") -> dict:
     try:
-        d = yamlsub.loads(text)
+        d = _noted(yamlsub.loads(text))
     except yamlsub.YamlError as e:
         raise MigrateError(f"{name}: {e}") from None
     if not isinstance(d, dict):
@@ -348,8 +403,8 @@ def from_render(text: str, name: str = "render.yaml") -> dict:
     if d.get("envVarGroups"):
         pl["unsupported"].append("envVarGroups: shared variable groups; set the variables on the app here")
     if d.get("previews") or w.get("previews"):
-        pl["changed"].append("preview environments: pull-request previews here (GitHub, built on this server)")
-    return pl
+        pl["changed"].append("previews: pull-request previews here (GitHub, built on this server)")
+    return _rest(pl, d)
 
 
 # ---------------------------------------------------------------------------------------- Heroku / Dokku
@@ -367,7 +422,7 @@ def from_heroku(app_json: str | None, proc: str | None) -> dict:
     d = {}
     if app_json:
         try:
-            d = json.loads(app_json)
+            d = _noted(json.loads(app_json))
         except ValueError as e:
             raise MigrateError(f"app.json: {e}") from None
         if not isinstance(d, dict):
@@ -432,18 +487,18 @@ def from_heroku(app_json: str | None, proc: str | None) -> dict:
         pl["unsupported"].append(f"stack {d['stack']}: images come from the recipe or your Dockerfile")
     if not pl["start"] and not pl["workers"] and not d:
         raise MigrateError("Procfile: no process types")
-    return pl
+    return _rest(pl, d)
 
 
 # -------------------------------------------------------------------------------------------------- Kamal
 def from_kamal(text: str) -> dict:
     if "<%" in text:
         erb = True
-        text = re.sub(r"<%=?.*?%>", "ERB", text)
+        text = re.sub(r"<%=?.*?(?:%>|$)", lambda m: "ERB" if m[0].endswith("%>") else m[0], text, flags=re.M)
     else:
         erb = False
     try:
-        d = yamlsub.loads(text)
+        d = _noted(yamlsub.loads(text))
     except yamlsub.YamlError as e:
         raise MigrateError(f"config/deploy.yml: {e}") from None
     if not isinstance(d, dict):
@@ -518,7 +573,7 @@ def from_kamal(text: str) -> dict:
         else:
             pl["unsupported"].append(f"accessory {name_} ({img or 'unknown image'}): import it with Launch > Compose file")
     pl["release_note"] = "Kamal hooks (.kamal/hooks/pre-deploy): if one migrates, put the command in [release]"
-    return pl
+    return _rest(pl, d)
 
 
 # ------------------------------------------------------------------------------------------------ Railway
@@ -526,12 +581,12 @@ def from_railway(text: str, name: str) -> dict:
     if name.endswith(".toml"):
         import tomllib
         try:
-            d = tomllib.loads(text)
+            d = _noted(tomllib.loads(text))
         except tomllib.TOMLDecodeError as e:
             raise MigrateError(f"{name}: {e}") from None
     else:
         try:
-            d = json.loads(text)
+            d = _noted(json.loads(text))
         except ValueError as e:
             raise MigrateError(f"{name}: {e}") from None
     pl = _plan("railway", "Railway", name)
@@ -557,18 +612,18 @@ def from_railway(text: str, name: str) -> dict:
         pl["jobs"]["main"] = {"schedule": str(dep["cronSchedule"]), "command": pl["start"] or ""}
         pl["changed"].append("cronSchedule: the whole service is a cron run; here it is a scheduled job of the app")
     if dep.get("multiRegionConfig") or dep.get("region"):
-        pl["unsupported"].append("regions: the app runs on this server")
+        pl["unsupported"].append("region, multiRegionConfig: the app runs on this server")
     if dep.get("sleepApplication"):
         pl["unsupported"].append("sleepApplication: the app keeps running")
     pl["secrets_note"] = "Railway variables are not in this file: copy their names and values from the dashboard"
-    return pl
+    return _rest(pl, d)
 
 
 # ------------------------------------------------------------------------------------------------ Netlify
 def from_netlify(text: str) -> dict:
     import tomllib
     try:
-        d = tomllib.loads(text)
+        d = _noted(tomllib.loads(text))
     except tomllib.TOMLDecodeError as e:
         raise MigrateError(f"netlify.toml: {e}") from None
     pl = _plan("netlify", "Netlify", "netlify.toml")
@@ -592,7 +647,7 @@ def from_netlify(text: str) -> dict:
         pl["unsupported"].append("functions / edge functions: run that code as a server (an app of its own)")
     if d.get("plugins"):
         pl["unsupported"].append("build plugins: not run here")
-    return pl
+    return _rest(pl, d)
 
 
 # ------------------------------------------------------------------------------------------------- detect
@@ -611,6 +666,15 @@ def read_dir(root: Path, prefer: str | None = None) -> dict | None:
     if not order:
         return None
     rel, kind, _ = order[0]
+    try:
+        pl = _plan_of(root, rel, kind)
+    except (AttributeError, TypeError, ValueError, KeyError, IndexError) as e:      # `build = "x"` where a table belongs
+        raise MigrateError(f"{rel}: not the form its platform documents ({type(e).__name__}: {str(e)[:120]})") from None
+    pl["also_found"] = [r for r in have if r != rel and not (kind == "heroku" and r in ("app.json", "Procfile"))]
+    return pl
+
+
+def _plan_of(root: Path, rel: str, kind: str) -> dict:
     if kind == "fly":
         pl = from_fly(_read(root, rel))
     elif kind == "render":
@@ -623,7 +687,6 @@ def read_dir(root: Path, prefer: str | None = None) -> dict | None:
         pl = from_netlify(_read(root, rel))
     else:
         pl = from_heroku(_read(root, "app.json"), _read(root, "Procfile"))
-    pl["also_found"] = [r for r in have if r != rel and not (kind == "heroku" and r in ("app.json", "Procfile"))]
     return pl
 
 
@@ -670,7 +733,7 @@ def decorate(files: dict, pl: dict, name: str, build_here: bool, services: dict 
             continue
         lines += [f"  {wname}:", *head, *env_block, f"    command: {json.dumps(a)}", "    healthcheck:",
                   "      disable: true", *(["    volumes:", *vol_lines] if vol_lines else []),
-                  f"    stop_grace_period: 15s"]
+                  "    stop_grace_period: 15s"]
     if pl["volumes"]:
         lines += ["volumes:", *[f"  {v['name']}: {{}}" for v in pl["volumes"]]]
     compose = "\n".join(lines) + "\n"
@@ -694,7 +757,8 @@ def decorate(files: dict, pl: dict, name: str, build_here: bool, services: dict 
     for db in pl["databases"]:
         svc = next((n for n, k in services.items() if k == db["kind"]), None)
         if svc:
-            extra += [f"[bindings.{db['var']}]", f'service = "{svc}"', f'kind = "{db["kind"]}"', 'inject = "env"', ""]
+            extra += [f"[bindings.{db['var']}]", f'service = "{svc}"', f'kind = "{db["kind"]}"', 'inject = "env"',
+                      *(['scheme = "postgresql"'] if db["kind"] == "postgres" else []), ""]
         else:
             risks.append({"level": "high", "text": f"{db['var']} needs a {db['kind']} service on this server: create it "
                           f"first (`pctl service create {db['kind']} {db['name']}`), then launch again; its data comes "
@@ -730,6 +794,8 @@ def human(pl: dict) -> str:
     out = [f"from {pl['label']} ({pl['source']})"]
     out += [f"  mapped:      {m}" for m in pl["mapped"]]
     out += [f"  changed:     {c}" for c in pl["changed"]]
+    if pl["env"]:
+        out.append(f"  variables:   {', '.join(pl['env'])}")
     out += [f"  left out:    {u}" for u in pl["unsupported"]]
     if pl["secrets"]:
         out.append(f"  secrets:     {', '.join(pl['secrets'])} (names only: set the values here)")

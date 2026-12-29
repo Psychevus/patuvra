@@ -1,0 +1,40 @@
+Two apps that share a database do not reach each other there (R14-256, R14-260)
+tests/realistic/services_apart_e2e.py on installed lab hosts, 2026-12-25; one line of JSON per check
+
+Before R14-256: 1 of 8. An app without a way out reached the other's web over the network of the database, and the other way round
+{"check": "addresses", "ok": false, "engine": "172.30.255.10", "at": {"sealedapart-production-8f6ed440da5f-web-1": "172.30.255.3", "sealedapart-production-8f6ed440da5f-worker-1": "172.30.255.2", "openapart-production-a29cb10ee2de-web-1": "172.30.255.5", "openapart-production-a29cb10ee2de-worker-1": 
+{"check": "apart", "ok": false, "got": {"from the open one": "sealedapart", "from the sealed one": "openapart"}}
+{"check": "no_ipv6", "ok": true}
+Error: Could not process rule: No such file or directory
+delete table bridge paas_services
+                    ^^^^^^^^^^^^^
+{"check": "measured", "ok": false, "open": ["sealedapart", "openapart"], "said": false, "before": false, "rc": 0}
+{"check": "together", "ok": false, "together": "sealedapart", "again": true, "now": "172.30.255.200"}
+{"check": "names", "ok": false, "named": {"sealedapart": ["openapart", "sealedapart"], "openapart": ["openapart"]}}
+{"check": "not_taken", "ok": false, "at": "172.30.255.10"}
+{"check": "given_back", "ok": false, "said": "{\n  \"actions\": [\n    \"service aparte2e: did not start: command failed (1): docker start paas-svc-aparte2e...: Error response from daemon: failed to set up container networking: Address already in use\\nfailed to start\"\n  ]\n}\n{\"ts\": \"2026-12-2
+two apps on one data service: 1 of 8 passed; failed: addresses, apart, measured, together, names, not_taken, given_back
+
+With R14-256, before R14-260 (e8eab3d): 8 of 9. `hostname: pay.apart-e2e.example` in one app took that name for the other
+{"check": "addresses", "ok": true}
+{"check": "apart", "ok": true}
+{"check": "no_ipv6", "ok": true}
+{"check": "measured", "ok": true}
+{"check": "together", "ok": true}
+{"check": "names", "ok": true}
+{"check": "own_names", "ok": false, "inside": {"pay.apart-e2e.example": "openapart", "old-apart-name": ""}, "outside": {"pay.apart-e2e.example": "172.30.253.131", "old-apart-name": ""}, "own": "pay.apart-e2e.example", "front": "172.30.15.3"}
+{"check": "not_taken", "ok": true}
+{"check": "given_back", "ok": true}
+two apps on one data service: 8 of 9 passed; failed: own_names
+
+0.27.0 (41fd11a has the same code): 9 of 9
+{"check": "addresses", "ok": true}
+{"check": "apart", "ok": true}
+{"check": "no_ipv6", "ok": true}
+{"check": "measured", "ok": true}
+{"check": "together", "ok": true}
+{"check": "names", "ok": true}
+{"check": "own_names", "ok": true}
+{"check": "not_taken", "ok": true}
+{"check": "given_back", "ok": true}
+two apps on one data service: 9 of 9 passed

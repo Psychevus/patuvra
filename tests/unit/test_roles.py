@@ -13,12 +13,12 @@ sys.path.insert(0, str(ROOT / "pctl"))
 import pctl  # noqa: E402
 
 READ = {"access devices", "access status", "actions", "ask", "audit", "autodeploy status", "automation status", "broker-access check", "release-integrity check", "image-gc",
-        "build log", "build recipe", "build status", "canary status", "capacity", "catalog list", "config show", "console", "context",
-        "crypto", "diff", "docker-guard status", "docker-guard check", "registry-fence status", "service check", "doctor", "domain status", "drift", "events list", "explain", "guide", "ingress",
-        "integrations list", "jobs history", "jobs list", "logs", "mcp", "metrics export", "net", "notify", "plan", "readiness", "releases", "release-step status", "repo check", "report", "setup",
+        "build cache", "build log", "build recipe", "build status", "canary status", "capacity", "catalog list", "config show", "console", "context",
+        "crypto", "data", "diff", "docker-guard status", "docker-guard check", "registry-fence status", "service check", "doctor", "domain status", "drift", "events list", "explain", "guide", "ingress",
+        "integrations list", "jobs history", "jobs list", "logs", "mcp", "metrics export", "net", "notify", "plan", "readiness", "recovery list", "recovery show", "releases", "release-step status", "repo check", "report", "setup",
         "signals", "situation", "standby status", "status", "users list", "users sso", "validate", "vault status", "watch"}
-DEPLOY = {"approve", "autodeploy run", "canary abort", "canary promote", "build reset-cache", "build run", "build stop", "build work", "confirm", "deploy", "jobs run",
-          "reconcile", "release-step done", "release-step rerun", "rollback", "routes refresh"}
+DEPLOY = {"approve", "autodeploy run", "canary abort", "canary promote", "build reset-cache", "build run", "build stop", "build work", "confirm", "deploy", "jobs run", "resume",
+          "reconcile", "rehearse", "release-step done", "release-step rerun", "restart", "rollback", "routes refresh"}
 NONE = {"init", "version", "convert"}
 
 
@@ -52,8 +52,9 @@ class Roles(unittest.TestCase):
                      ["notify", "--off"], ["notify", "--test"], ["setup", "--apply"], ["setup", "--move-signer"],
                      ["console", "--list"], ["console", "--revoke", "all"], ["console", "--role", "admin"],
                      ["ask", "engine", "off"], ["users", "sso", "set"], ["users", "sso", "off"],
-                     ["build", "recipe", "shop", "--eject", "/tmp/x"], ["mcp", "remote", "on"], ["mcp", "key", "ci"],
-                     ["mcp", "remote", "something-new"], ["image-gc", "--apply"]):
+                     ["build", "recipe", "shop", "--eject", "/tmp/x"], ["build", "cache", "--apply"], ["mcp", "remote", "on"], ["mcp", "key", "ci"],
+                     ["mcp", "remote", "something-new"], ["image-gc", "--apply"],
+                     ["data", "shop", "production", "--set", "1"]):
             self.assertEqual(pctl.required_role(self.ns(argv)), "admin", argv)
         for argv, role in ((["console", "--role", "deploy"], "deploy"), (["mcp", "revoke", "all"], "deploy"),
                            (["mcp", "remote"], "read"), (["mcp", "remote", "status"], "read"), (["users", "sso"], "read"),

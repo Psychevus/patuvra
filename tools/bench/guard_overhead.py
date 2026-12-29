@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """What the Docker guard costs: the same Docker API calls straight to dockerd and through the guard (P-BENCH).
 
-    sudo python3 tools/bench/guard_overhead.py [--rounds 400] [--runs 25] [--image REF] [--out FILE]
+    sudo python3 tools/bench/guard_overhead.py [--rounds 400] [--runs 25] [--image REF] [--budget FILE] [--out FILE]
 
 The guard runs as its own process (as paas-dockerguard.service runs it), with a policy that allows one scratch
 directory, on a socket in a temporary directory. Three measures, each taken direct and through the guard, in
@@ -15,7 +15,8 @@ alternation so that drift on the machine hits both alike:
 
 One JSON line per measure with the median, the 95th percentile and the overhead of the median; then one line about
 the machine. Numbers are from the machine it runs on: a sandbox is not the production server, and the evidence
-file says where it was taken.
+file says where it was taken. With --budget a median overhead of an API call over its guard_request_ms fails
+(release/routine-budget.json); the whole container start scatters too much to be judged.
 """
 from __future__ import annotations
 
@@ -78,11 +79,17 @@ def summary(name: str, direct: list[float], guarded: list[float], unit: str = "m
             "overhead_median": round(g - d, 3), "overhead_ratio": round(g / d, 3) if d else None}
 
 
+def judge(lines: list[dict], budget: dict) -> dict:
+    limit, got = budget["guard_request_ms"], {x["measure"]: x["overhead_median"] for x in lines if str(x.get("measure", "")).startswith("api_")}
+    return {"limit_ms": limit, "over": sorted(k for k, v in got.items() if v > limit), "ok": bool(got) and max(got.values()) <= limit}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--rounds", type=int, default=400)
     ap.add_argument("--runs", type=int, default=25)
     ap.add_argument("--image", default="mirror.gcr.io/library/busybox:1.37")
+    ap.add_argument("--budget")
     ap.add_argument("--out")
     a = ap.parse_args()
     tmp = Path(tempfile.mkdtemp(prefix="guard-bench-"))
@@ -137,11 +144,13 @@ def main() -> int:
     finally:
         proc.terminate()
         proc.wait(5)
+    if a.budget:
+        lines.append({"budget": judge(lines, json.loads(Path(a.budget).read_text()))})
     out = "".join(json.dumps(x) + "\n" for x in lines)
     sys.stdout.write(out)
     if a.out:
-        Path(a.out).write_text(out)
-    return 0
+        Path(a.out).write_text(json.dumps({"tool": "tools/bench/guard_overhead.py", "lines": lines}, indent=1) + "\n" if a.out.endswith(".json") else out)
+    return 0 if not a.budget or lines[-1]["budget"]["ok"] else 1
 
 
 if __name__ == "__main__":

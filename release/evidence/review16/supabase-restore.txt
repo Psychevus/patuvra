@@ -1,0 +1,18 @@
+A Supabase plane whose database was lost, put back from its backup while eight visitors ask all the time (R14-360)
+tests/realistic/supabase_plane_e2e.py (the part with restores that are cut off), installed lab host, 25 December 2026
+
+before R14-360: the part for the data API kept its connections to the database that was replaced, and ended itself some seconds later
+  ok   created
+  ok   used
+  ok   backup
+  RED  lost-data   parts that ended: rest
+  RED  cut-off   parts that ended: rest
+  ok   cut-off
+
+with R14-360: every part stops before its data is put back
+  ok   created
+  ok   used
+  ok   backup
+  ok   lost-data
+  ok   cut-off
+  ok   cut-off

@@ -3,7 +3,7 @@
 This page is for the people who review Patuvra's trusted core from outside the project (X-AUDIT in the
 [register](register.md)). It says what to look at, which adversaries to assume, what is already known, how to rebuild
 the disposable machines the project tests on and rerun every adversarial test, and what we ask back. Nothing here is
-a result: every review so far (Reviews #1 to #11 in the [threat model](threat-model.md)) was done by the people
+a result: every review so far (Reviews #1 to #14 in the [threat model](threat-model.md)) was done by the people
 building the platform. No independent review has been done yet.
 
 ## What we ask
@@ -30,9 +30,10 @@ Assume each of these, one at a time, in this order of interest:
 | Foothold | What it holds | Where it is enforced |
 |---|---|---|
 | The console broker taken over (Bridge's backend, `paas-console-broker`) | code execution as `paas-broker`, no capability, the files `pctl broker-access` gives it by ACL, the host control and Docker guard sockets | `pctl/brokeraccess.py` (the ACL plan), `pctl/hostctl.py`, `pctl/dockerguard.py`, `host/systemd/paas-console-broker.service` |
-| An app container | code execution inside one app's container (userns-remapped, no capability, read-only root, its own network) | the policy in `pctl/pctl.py` (`check_policy`), the Docker guard's floor, the proxy's routes |
+| An app container | code execution inside one app's container (userns-remapped, no capability, read-only root, its own network) | the policy in `pctl/manifest.py` (`check_policy`), the Docker guard's floor, the proxy's routes |
 | The build VM's guest | root inside the build VM that turns an app's repository into an image | `pctl/builder.py` (what root reads back: the image archive, QEMU's monitor) |
-| The repository intake | code execution as the transient user that parses an app's repository | `pctl/intake.py`, its transient unit |
+| The image intake | code execution as `paas-intake`, the service CI uploads to over the internet: its own directory with the images root has not taken yet, the tokens of past uploads | `pctl/uploads.py` and `pctl/outbox.py` (what root takes from it), `pctl/regfence.py` (no way into the image registry), `host/systemd/paas-intake.service` |
+| The parser of a repository | code execution as the transient user that reads an app's repository when it is added | `pctl/onboarding.py`, its transient unit |
 | Whoever controls a repository the server fetches | the platform's own repository or a mirror (tags can be moved or removed, not signed), or an app's state repository without the signing key | `host/upgrade.sh`, `get.sh`, signed-commit checks in reconcile |
 | An AI client | a read or deploy session through MCP or the CLI | `pctl/roles.py`, the remote MCP endpoint (OAuth in Bridge) |
 
@@ -43,7 +44,7 @@ configuration by the platform is in scope); the apps' own code.
 
 Everything that runs as root, and what it reads that others write:
 
-- `pctl` (Python 3.12, standard library only; `pctl/`, about 45,000 lines, `pctl.py` the largest at 6,800): the CLI
+- `pctl` (Python 3.11 or newer, standard library only; `pctl/`, about 65,000 lines in 170 modules, none over 2,500): the CLI
   and every root timer (reconcile, autodeploy, watchdog, boot, jobs, metrics, audit, backup, vault, standby,
   registry fence), and Bridge's changes, which run as root units (`pctl/rootcall.py`).
 - `paas-hostctl` (`pctl/hostctl.py`): the one way the broker reaches systemd, with a fixed list of shapes.
@@ -60,17 +61,18 @@ Where the project itself thinks the weak points are (each is in the register, wi
   Python's own reads and writes are checked by a test (R11-12's residual).
 - Root's units have a home of their own; four of the tools they run were run against a planted home, the other 37
   are covered by the home only (B-ENV).
-- The intake reads every app's repositories at the registry (B-REGISTRY); the broker can decrypt credentials that
-  delete the backup bucket's objects, where only the bucket lock protects them (B-BACKUP).
+- The backups' own key, in a file only root reads, can delete what no lock covers; what Bridge shows of the backups is a copy
+  the broker can write (B-BACKUP).
 - A mirror can hold back newer releases (freeze); `get.sh` is trusted as fetched over HTTPS (B-INSTALL).
-- The standby's promotion is not fenced against a primary that comes back (R8-10).
+- A standby takes over on a lease: a primary that was frozen (not stopped) and resumes can write for a moment, unless the
+  provider's own switch is used to turn it off. This has not been tried on two real servers yet (R8-10).
 
 ## Rebuilding the disposable machines
 
 Everything runs on machines made for the test and thrown away after it. Never on a server that runs anything else.
 
 **The whole gate, one command.** On a host with KVM (nested KVM in a rented server works; about 5.6 GB of free
-memory and 14 GB of disk), as root, from an exported copy of the release:
+memory and 25 GB of disk), as root, from an exported copy of the release:
 
 ```bash
 git clone https://github.com/Psychevus/patuvra && cd patuvra && git checkout vX.Y.Z
@@ -83,7 +85,7 @@ sudo poc/release-gate.sh --previous /root/previous.tgz
 It boots fresh Ubuntu 24.04 and Debian 12 VMs, installs the platform on each, runs every adversarial test that needs
 a real host on the installed machine (among them the broker taken over against root's Compose paths, git, the build tree,
 backups, the vault, the Docker guard, the registry fence, the broker's own user: `tests/realistic/manifest.json`
-places each), the acceptance suite (T01-T43), the fault matrix, a reboot and an upgrade, and destroys the VMs. Logs
+places each), the acceptance suite (T01-T47), the fault matrix, a reboot and an upgrade, and destroys the VMs. Logs
 stay in `/var/log/paas-release-gate/<version>-<digest>/`; the outcome is `release/evidence/<version>.json`, which
 `python3 -I tools/release/evidence.py check` verifies against the tree ([release-gate.md](release-gate.md)).
 
@@ -96,13 +98,13 @@ sudo python3 -I tests/realistic/run_gate.py --one broker_user_e2e.py --out /root
 sudo python3 -I tests/realistic/run_gate.py --all host --out /root/runs
 ```
 
-The acceptance suite (T01-T43, `tests/acceptance/run.sh`) needs the seeded proof-of-concept VM the gate builds
+The acceptance suite (T01-T47, `tests/acceptance/run.sh`) needs the seeded proof-of-concept VM the gate builds
 (`poc/seed.sh` and its images); run it through the gate.
 
 A test passes only when it exits 0 and every JSON line it prints says it looked and found nothing wrong; one that
 could not look counts as failed.
 
-**The unit suite**, which includes every regression test of Reviews #8 to #11 (each fails on the release before its
+**The unit suite**, which includes every regression test of Reviews #8 to #14 (each fails on the release before its
 fix): `sudo python3 -m unittest discover -s tests/unit` on a machine with git, ssh-keygen, curl, ufw, rsync and strace
 (about ten minutes). Some tests need root; they say so when skipped.
 

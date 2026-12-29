@@ -28,7 +28,8 @@ REPO = HERE.parents[1]
 MANIFEST = HERE / "manifest.json"
 PLACES = ("host", "poc", "none")
 NOT_TESTS = {"run_gate.py", "manifest.json", "__init__.py"}
-FIELDS = {"name", "where", "args", "timeout", "needs", "before", "after", "note", "via", "why_not", "instead", "kind"}   # kind: "measurement" (numbers, no verdict)
+FIELDS = {"name", "where", "args", "timeout", "needs", "before", "after", "note", "via", "why_not", "instead", "kind",       # kind: "measurement" (numbers, no verdict)
+          "checks"}                          # how many verdicts it must give at least (TST-07)
 CHECK_KEYS = ("check", "case", "scenario", "sample", "name", "test")
 DEFAULT_OUT = "/var/lib/paas-test/realistic"
 
@@ -81,6 +82,8 @@ def problems(entries: list[dict], here: Path = HERE, repo: Path = REPO) -> list[
                 out.append(f"{n}: a test left out of the gate has nothing to run")
         elif "why_not" in e:
             out.append(f"{n}: runs in the gate, so why_not says nothing")
+        if w in ("host", "poc") and e.get("kind") != "measurement" and not (type(e.get("checks")) is int and e["checks"] > 0):
+            out.append(f"{n}: checks must say how many verdicts it gives at least")
         if not isinstance(e.get("timeout", 900), int) or not 30 <= e.get("timeout", 900) <= 7200:
             out.append(f"{n}: timeout must be whole seconds, 30 to 7200")
         if not all(isinstance(a, str) for a in e.get("args", [])):
@@ -111,8 +114,9 @@ def listed(where: str, entries: list[dict] | None = None, *, with_via: bool = Fa
     return [e["name"] for e in entries or manifest() if e["where"] == where and (with_via or "via" not in e)]
 
 
-def judge(rc: int | str, out: str) -> dict:
-    """What a test's output says. Lines that are not JSON objects are ignored."""
+def judge(rc: int | str, out: str, least: int = 0) -> dict:
+    """What a test's output says. Lines that are not JSON objects are ignored. least: the checks the manifest asks for;
+    a test that ended early with one good line passed until 0.26."""
     lines = []
     for line in out.splitlines():
         line = line.strip()
@@ -121,7 +125,7 @@ def judge(rc: int | str, out: str) -> dict:
                 d = json.loads(line)
             except ValueError:
                 continue
-            if isinstance(d, dict):
+            if isinstance(d, dict) and not {"level", "msg"} <= set(d):   # the platform's own log lines are no verdicts
                 lines.append(d)
     failed, skipped, checks = [], [], 0
     for d in lines:
@@ -136,7 +140,7 @@ def judge(rc: int | str, out: str) -> dict:
             skipped.append(str(d["skipped"])[:200])
         if "summary" in d and "FAILED" in str(d["summary"]):
             failed.append(f"summary: {d['summary']}")
-    ok = rc == 0 and bool(lines) and not failed and not skipped
+    ok = rc == 0 and bool(lines) and not failed and not skipped and checks >= least
     why = []
     if rc == "timeout":
         why.append("timed out")
@@ -148,6 +152,8 @@ def judge(rc: int | str, out: str) -> dict:
         why.append("failed: " + ", ".join(failed[:10]))
     if skipped:
         why.append("skipped: " + "; ".join(skipped[:5]))
+    if checks < least:
+        why.append(f"{checks} of at least {least} checks")
     return {"ok": ok, "rc": rc, "lines": len(lines), "checks": checks, "failed": failed[:20], "skipped": skipped[:10],
             "why": "; ".join(why) or None}
 
@@ -193,7 +199,7 @@ def run(e: dict, extra: list[str] | None = None) -> tuple[dict, str]:
             arc, aout = _shell(e["after"])
             out += f"\n[after] {e['after']}: exit {arc}\n{aout}\n"
             after = arc
-    rec = {"test": name, "where": e["where"], **judge(rc, out), "seconds": round(time.monotonic() - t0, 1),
+    rec = {"test": name, "where": e["where"], **judge(rc, out, e.get("checks", 0)), "seconds": round(time.monotonic() - t0, 1),
            "ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
     if after not in (None, 0):              # the host was not put back as it was: what follows would not be judged fairly
         rec.update(ok=False, why=f"its after command failed (exit {after})")

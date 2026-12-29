@@ -45,17 +45,21 @@ class Note(unittest.TestCase):
         self.assertFalse(self.jd.exists() and any(self.jd.iterdir()))
 
 
+NOTHING = SimpleNamespace(returncode=0, stdout="", stderr="")       # what Docker answers here
+
+
 class GC(unittest.TestCase):
     def test_gc_notes_a_running_job_and_settles_a_release_command_before_removing_them(self):
         order = []
         cs = [container(), container(job="release", run="1111aaaa")]
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        (Path(tmp.name) / "apps/shop/production").mkdir(parents=True)       # an environment of this server
         ctx = SimpleNamespace(state=Path(tmp.name), run=Path(tmp.name) / "run", event=lambda *a, **k: None,
                               active=lambda a, e: None)
         with mock.patch.object(pctl, "all_active", return_value=[]), \
              mock.patch.object(pctl, "containers", return_value=cs), \
-             mock.patch.object(pctl, "run", side_effect=lambda cmd, **kw: order.append(("run", cmd[:3]))), \
+             mock.patch.object(pctl, "run", side_effect=lambda cmd, **kw: order.append(("run", cmd[:3])) or NOTHING), \
              mock.patch.object(jobs, "note_retiring", side_effect=lambda *a: order.append(("note", a[-1]["Name"]))), \
              mock.patch.object(jobs, "settle_before_removal", side_effect=lambda *a: order.append(("settle", a[-1]["Name"])) or True), \
              mock.patch.dict(sys.modules, {"canary": SimpleNamespace(all_running=lambda p, c: [])}):
@@ -73,11 +77,12 @@ class GCKeepsEvidence(unittest.TestCase):
         cs = [container(job="release", run="1111aaaa")]
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
+        (Path(tmp.name) / "apps/shop/production").mkdir(parents=True)       # an environment of this server
         ctx = SimpleNamespace(state=Path(tmp.name), run=Path(tmp.name) / "run", event=lambda *a, **k: None,
                               active=lambda a, e: None)
         with mock.patch.object(pctl, "all_active", return_value=[]), \
              mock.patch.object(pctl, "containers", return_value=cs), \
-             mock.patch.object(pctl, "run", side_effect=lambda cmd, **kw: order.append(cmd[:3])), \
+             mock.patch.object(pctl, "run", side_effect=lambda cmd, **kw: order.append(cmd[:3]) or NOTHING), \
              mock.patch.object(jobs, "settle_before_removal", return_value=False), \
              mock.patch.dict(sys.modules, {"canary": SimpleNamespace(all_running=lambda p, c: [])}):
             removed = pctl.gc(ctx)

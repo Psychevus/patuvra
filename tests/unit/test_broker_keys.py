@@ -33,7 +33,10 @@ sys.path.insert(0, str(ROOT / "pctl"))
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
+import appsecrets  # noqa: E402
+import backupstate  # noqa: E402
 import integrations as ig  # noqa: E402
+import recoverykit  # noqa: E402
 import services as S  # noqa: E402
 
 rspec = importlib.util.spec_from_file_location("reach", ROOT / "tools" / "arch" / "reach.py")
@@ -48,7 +51,7 @@ UNIT = ROOT / "host" / "systemd" / "paas-console-broker.service"
 def uses_host_key(key: str, src: str) -> bool:
     """A function that opens something with the host's identity, or reads the identity's bytes."""
     return ("age_identity" in src and ('"-d"' in src or "_decrypt(" in src or key.endswith(".identities"))) \
-        or ("RECOVERY_KEYS" in src and "read_bytes" in src) or key == "pctl.kit_bytes"
+        or ("RECOVERY_KEYS" in src and "read_bytes" in src) or key == "recoverykit.pack"
 
 
 class Static(unittest.TestCase):
@@ -61,7 +64,7 @@ class Static(unittest.TestCase):
 
     def test_the_host_key_readers_are_found_where_they_are_looked_for(self):
         readers = {k for k in self.full.funcs if uses_host_key(k, self.full.source(k))}
-        for k in ("pctl.decrypt_secrets", "services._open", "pctl.recovery_key_digests", "pctl.kit_bytes"):
+        for k in ("appsecrets.decrypt_secrets", "services._open", "recoverykit.key_digests", "recoverykit.pack"):
             self.assertIn(k, readers)                       # a rename would make the next test pass for nothing
         self.assertGreater(len(self.starts), 100)
 
@@ -191,17 +194,17 @@ class TheStore(Fixture):
     def test_the_cli_rekey_is_refused_in_the_broker(self):
         conf = self.ctx.conf_path
         env = {**{k: v for k, v in os.environ.items() if not k.startswith("SUDO_")},     # root itself, not through sudo
-               "PAAS_CONFIG": str(conf), "PAAS_SANDBOXED": "1", "PAAS_INTEGRATION_SECRET_DIR": str(ig.SECRET_DIR)}
+               "PAAS_CONF": str(conf), "PAAS_SANDBOXED": "1", "PAAS_INTEGRATION_SECRET_DIR": str(ig.SECRET_DIR)}
         p = subprocess.run([sys.executable, "-I", str(ROOT / "pctl" / "pctl.py"), "integrations", "rekey"],
                            capture_output=True, text=True, env=env, timeout=60)
         self.assertNotEqual(p.returncode, 0)
         self.assertIn("outside the broker", p.stderr + p.stdout)
 
     def test_the_recovery_kit_carries_the_stores_key_and_its_move(self):
-        files = pctl.kit_files(self.ctx)
+        files = backupstate.kit_files(pctl, self.ctx)
         for n in ("keys/integrations.agekey", "keys/integrations.recipient", "keys/integrations.moved"):
             self.assertIn(n, files)
-        self.assertIn("integrations.agekey", pctl.RECOVERY_KEYS)      # a new key: the kit is due again (doctor)
+        self.assertIn("integrations.agekey", recoverykit.RECOVERY_KEYS)      # a new key: the kit is due again (doctor)
 
 
 class Redactions(Fixture):
@@ -215,7 +218,7 @@ class Redactions(Fixture):
         self.d = self.ctx.run / "secrets" / f"shop-production-{self.RID[:12]}"
         self.d.mkdir(parents=True)
         (self.d / "STRIPE_KEY").write_text("sk_live_abcdefgh")
-        (self.d / pctl.BINDING_ENV_FILE).write_text("DATABASE_URL='postgres://shop:pw-9f8e7d6c@db/shop'\nX=bare\n")
+        (self.d / appsecrets.BINDING_ENV_FILE).write_text("DATABASE_URL='postgres://shop:pw-9f8e7d6c@db/shop'\nX=bare\n")
         (self.d / "SHORT").write_text("abc")
         (self.t / "outside").write_text("outside-value-123")
         os.symlink(self.t / "outside", self.d / "LINK")

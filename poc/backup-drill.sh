@@ -1,99 +1,53 @@
 #!/usr/bin/env bash
-# Independent restore drill: can the backups be restored on a machine that has never seen this host,
-# using ONLY (1) a copy of the backup repository and (2) a recovery kit?
+# Can this server be brought back on a machine that has never seen it, from two things only: the backup repository and a
+# recovery kit?
 #
-#   poc/backup-drill.sh            # root on the host; boots a FRESH PoC VM (its disk is recreated)
+#   sudo poc/backup-drill.sh [--no-backup]
 #
-# Steps: fresh backup -> drill kit (encrypted to a throwaway key; never counts as escrow) -> copy of the
-# repository (stands in for the off-server copy until R2 is approved) -> fresh VM with no bootstrap ->
-# full `restic check --read-data` -> restore -> verify the SHA-256 manifest of protected volumes ->
-# decrypt every age-encrypted secret in the restored state repository -> record the result.
-# Nothing leaves this machine: the VM runs on the host. The throwaway key is deleted at the end.
+# A fresh backup (--no-backup: the newest one there is); a drill kit, encrypted to a throwaway key (it never counts as
+# your escrow); a fresh VM with its own disk (poc/install-test.sh: needs /dev/kvm, 5.5 GB of free memory and 14 GB of free
+# disk, plus the repository's size when it is on this server); in it poc/backup-drill-guest.sh: the platform installed,
+# everything restored with `pctl recovery restore` (configuration, state, volumes, images, every database), every byte of
+# the repository read, the files compared with the manifest of the backup, every secret decrypted. The result goes into
+# root's record with `pctl backup note-drill`: `pctl backup status`, the doctor and Bridge's readiness show it.
+#
+# A repository on this server (a directory, or the rest-server on the loopback) is copied into the VM; one anywhere else
+# (R2, S3, SFTP) is read by the VM itself, with the kit's credentials, as a new server would. The restored apps are never
+# started and no timer runs in there. Apart from that access nothing leaves this machine.
 set -euo pipefail
 [[ $EUID -eq 0 ]] || { echo "run as root" >&2; exit 1; }
-REPO_DIR=$(cd "$(dirname "$0")/.." && pwd)
-D=/var/lib/paas-poc; S="ssh -F $D/ssh/config -o ConnectTimeout=5 poc"
+REPO=$(cd "$(dirname "$0")/.." && pwd)
+FRESH=1
+while (($#)); do case $1 in --no-backup) FRESH=0 ;; *) echo "unknown option: $1" >&2; exit 2 ;; esac; shift; done
 W=$(mktemp -d /root/.drill.XXXXXX); trap 'rm -rf "$W"' EXIT; chmod 700 "$W"
-t0=$(date +%s)
+json() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {"d": d}))' "$1"; }     # a fresh Debian has no jq
 
-echo "[drill] 1/6 fresh backup on the host"
-pctl backup run >/dev/null
-src=$(set -a; . /etc/paas/backup.env; echo "$RESTIC_REPOSITORY")
-[[ $src == rest:http://127.0.0.1:8000/* ]] || { echo "drill supports the loopback REST target for now; with R2 the VM reads the bucket" >&2; exit 2; }
-data=$(docker inspect poc-rest -f '{{range .Mounts}}{{.Source}}{{end}}')/${src##*/}
-
-echo "[drill] 2/6 drill kit (throwaway key) + repository copy"
+env=$(pctl --json backup status | json '(d.get("target") or {}).get("env_file") or "/etc/paas/backup.env"')
+src=$([[ ! -f $env ]] || { set -a; . "$env"; }; echo "${RESTIC_REPOSITORY:-}")
+carry=()
+case $src in
+  /*) carry=(--carry "$src:repository") ;;
+  local:/*) carry=(--carry "${src#local:}:repository") ;;
+  rest:http://127.0.0.1:*|rest:http://localhost:*)        # the rest-server of the proof-of-concept path, on this machine
+    data=$(docker inspect poc-rest -f '{{range .Mounts}}{{.Source}}{{end}}')/$(sed -E 's#^rest:http://[^/]+/##; s#/$##' <<<"$src")
+    [[ -f $data/config ]] || { echo "the repository of $src was not found on this disk ($data)" >&2; exit 2; }
+    carry=(--carry "$data:repository") ;;
+  "") echo "no backup target is configured (docs/runbooks/backup-restore.md)" >&2; exit 2 ;;
+  *) echo "[drill] the VM reads ${src%%:*} itself, with the credentials of the kit" ;;
+esac
+if [[ $FRESH == 1 ]]; then echo "[drill] a fresh backup"; pctl backup run >/dev/null; fi
+echo "[drill] a kit for a throwaway key"
 age-keygen -o "$W/drill.key" 2>/dev/null
-rec=$(sed -n 's/^# public key: //p' "$W/drill.key")
-pctl recovery-kit --drill --to "$rec" --out "$W/kit.age" >/dev/null
-tar -C "$(dirname "$data")" -czf "$W/repo.tgz" "$(basename "$data")"
-echo "  repository copy: $(du -h "$W/repo.tgz" | cut -f1), snapshots: $(set -a; . /etc/paas/backup.env; restic snapshots --tag paas --json | jq length)"
+pctl recovery-kit --drill --to "$(sed -n 's/^# public key: //p' "$W/drill.key")" --out "$W/kit.age" >/dev/null
+age -d -i "$W/drill.key" "$W/kit.age" > "$W/kit.tgz"
 
-echo "[drill] 3/6 fresh VM (no bootstrap, no platform, nothing from this host)"
-systemctl stop paas-poc-vm 2>/dev/null || true
-rm -f "$D/vm/disk.qcow2" "$D/ssh/known_hosts"
-"$REPO_DIR/poc/vm/create.sh" >/dev/null
-for _ in $(seq 1 60); do $S 'cloud-init status --wait >/dev/null 2>&1 && true' 2>/dev/null && break; sleep 5; done
-scp -q -F "$D/ssh/config" "$W/kit.age" "$W/drill.key" "$W/repo.tgz" /usr/local/bin/restic poc:/tmp/
-t1=$(date +%s)
-
-echo "[drill] 4/6 restore in the VM"
-$S 'sudo bash -s' > "$W/vm.json" <<'VM'
-set -euo pipefail
-export DEBIAN_FRONTEND=noninteractive
-apt-get -qq update >/dev/null && apt-get -qq install -y age git >/dev/null
-install -m 755 /tmp/restic /usr/local/bin/restic
-mkdir -p /drill && cd /drill
-age -d -i /tmp/drill.key /tmp/kit.age | tar -xz
-tar -xzf /tmp/repo.tgz
-export RESTIC_REPOSITORY=/drill/$(ls -d */ | grep -v -e keys -e etc | head -1 | tr -d /) RESTIC_PASSWORD_FILE=/drill/keys/restic.pass
-c0=$(date +%s); restic check --read-data -q >/dev/null 2>&1 && chk=ok || chk=FAILED; c1=$(date +%s)
-snap=$(restic snapshots --tag paas --json | python3 -c 'import json,sys; print(sorted(json.load(sys.stdin), key=lambda s: s["time"])[-1]["short_id"])')
-restic restore latest --tag paas --sparse --target /drill/restore -q
-m=$(find /drill/restore -path '*/backup/manifest.json' | head -1)
-read -r checked bad < <(python3 - "$m" <<'PY'
-import hashlib, json, os, sys
-man = json.load(open(sys.argv[1])); bad = 0
-for path, want in man.items():
-    p = "/drill/restore" + path
-    try:
-        if want.startswith("size:"):
-            ok = os.path.getsize(p) == int(want.split(":")[1])
-        else:
-            h = hashlib.sha256(open(p, "rb").read()).hexdigest(); ok = (h == want)
-    except OSError:
-        ok = False
-    bad += not ok
-print(len(man), bad)
-PY
-)
-sec=0; secbad=0
-if [[ -d /drill/restore/srv/git/state.git ]]; then
-  git clone -q /drill/restore/srv/git/state.git /drill/state 2>/dev/null
-  while IFS= read -r f; do sec=$((sec+1)); age -d -i /drill/keys/host.agekey "$f" >/dev/null 2>&1 || secbad=$((secbad+1)); done < <(find /drill/state -name '*.age')
-  commits=$(git -C /drill/state rev-list --count HEAD)
-else commits=0; fi
-files=$(find /drill/restore -type f | wc -l)
-printf '{"check_read_data":"%s","check_seconds":%s,"snapshot":"%s","restored_files":%s,"manifest_checked":%s,"manifest_mismatched":%s,"state_repo_commits":%s,"secrets_decrypted":%s,"secrets_failed":%s}\n' \
-  "$chk" $((c1-c0)) "$snap" "$files" "$checked" "$bad" "$commits" "$((sec-secbad))" "$secbad"
-VM
-t2=$(date +%s)
-systemctl stop paas-poc-vm
-
-echo "[drill] 5/6 result"
-res=$(tail -1 "$W/vm.json")
-ok=$(jq -r 'if .check_read_data=="ok" and .manifest_mismatched==0 and .manifest_checked>0 and .secrets_failed==0 and .secrets_decrypted>0 and .state_repo_commits>0 then "true" else "false" end' <<<"$res")
-echo "$res" | jq -c --argjson ok "$ok" --arg vm "$((t1-t0))" --arg rt "$((t2-t1))" '. + {ok: $ok, prepare_seconds: ($vm|tonumber), restore_seconds: ($rt|tonumber)}'
-
-echo "[drill] 6/6 record"
-python3 -I - "$res" "$ok" "$((t2-t0))" <<'PY'
-import json, os, sys, time
-path = "/var/lib/paas/backup/status.json"
-data = json.load(open(path)) if os.path.exists(path) else {}
-r = json.loads(sys.argv[1]); r.update(ok=sys.argv[2] == "true", seconds=int(sys.argv[3]),
-    source="copy of the local repository (stand-in for the off-server copy)",
-    ts=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
-data["drill"] = r
-tmp = path + ".tmp"; open(tmp, "w").write(json.dumps(data, indent=1)); os.chmod(tmp, 0o600); os.replace(tmp, path)
-PY
-[[ $ok == true ]]
+echo "[drill] a machine that has never seen this server"
+rc=0
+PAAS_POC_DIR=/var/lib/paas-drill PAAS_POC_UNIT=paas-drill-vm PAAS_POC_TABLE=paas_drill PAAS_POC_SSH_PORT=${PAAS_POC_SSH_PORT:-47223} \
+  PAAS_TEST_LOGS="$W/logs" "$REPO/poc/install-test.sh" --guest poc/backup-drill-guest.sh --carry "$W/kit.tgz:kit.tgz" ${carry[@]+"${carry[@]}"} || rc=$?
+tgz=$(find "$W/logs" -name guest-test.tgz | head -1)
+[[ -n $tgz ]] && tar -xzf "$tgz" -O drill-test/drill.json > "$W/result.json" 2>/dev/null \
+  || { echo "[drill] the VM left no result (exit $rc): nothing is recorded" >&2; exit 1; }
+echo "[drill] the result, into root's record"
+pctl backup note-drill --result "$W/result.json"
+[[ $rc == 0 && $(json 'd["ok"]' < "$W/result.json") == True ]]

@@ -2,6 +2,8 @@
 # Snapshot host configuration before a platform change (root-only, on this host).
 # Usage: sudo host/backup-config.sh [label]   -> prints the backup directory
 set -euo pipefail
+export LC_ALL=C.UTF-8 PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"; unset LANGUAGE CDPATH; umask 022      # the same for whoever calls (host/os.sh)
+for v in ${!DOCKER_@} ${!COMPOSE_@}; do [[ $v == DOCKER_CONFIG ]] || unset "$v"; done; export DOCKER_CONTEXT=default
 label=${1:-manual}
 B=/root/backups/$(date -u +%Y%m%dT%H%M%SZ)-$label
 umask 077; mkdir -p "$B"
@@ -27,6 +29,7 @@ for who in owner host; do
   fi
 done
 dpkg --get-selections > "$B/dpkg-selections.txt"
+dpkg-query -W -f '${Package}\t${Version}\n' > "$B/packages.txt"      # what to go back to: `apt-get install PACKAGE=VERSION`
 apt-mark showmanual > "$B/apt-manual.txt"
 iptables-save > "$B/iptables.rules" 2>/dev/null || true
 ip6tables-save > "$B/ip6tables.rules" 2>/dev/null || true

@@ -1,0 +1,76 @@
+# The power goes while releases are deployed (a disk of its own, frozen and mounted again)
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-22, tree 94467500a237 of 0.26.0
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+#
+# The FAIL in the first one is the check's: it looked for a checkout this installation does not have.
+
+== one
+power gone 13:52:34
+[16403.063883] EXT4-fs (loop1): recovery complete
+[16403.065759] EXT4-fs (loop1): mounted filesystem 972b83c0-e7b2-4a5d-9456-9395aedca9f4 r/w with ordered data mode. Quota mode: none.
+active
+4 jobs listed.
+power back 13:52:38
+after:
+ok    the app serves again by itself  (power-5)
+ok    a release that had ended is not lost  (5 serves, 4 had ended)
+ok    every record can be read  ([])
+FAIL  the state repositories are whole  (fatal: cannot change to '/var/lib/paas/repo': No such file or directory)
+ok    no committed row is missing  (t)
+      reconcile: {}
+ok    the next run ends what was cut off  (power-5)
+1 check(s) failed
+rc=1
+
+== three more
+== 2 45
+power gone 13:53:58
+[16487.059420] EXT4-fs (loop1): recovery complete
+[16487.061833] EXT4-fs (loop1): mounted filesystem 972b83c0-e7b2-4a5d-9456-9395aedca9f4 r/w with ordered data mode. Quota mode: none.
+active
+7 jobs listed.
+power back 13:54:02
+after:
+ok    the app serves again by itself  (power-8)
+ok    a release that had ended is not lost  (8 serves, 8 had ended)
+ok    every record can be read  ([])
+ok    the state repositories are whole
+ok    no committed row is missing  (t)
+      reconcile: {"deployed": ["hello/production"]}
+ok    the next run ends what was cut off  (power-9)
+all checks passed
+rc=0
+== 3 52
+power gone 13:55:14
+[16562.750700] EXT4-fs (loop1): recovery complete
+[16562.762335] EXT4-fs (loop1): mounted filesystem 972b83c0-e7b2-4a5d-9456-9395aedca9f4 r/w with ordered data mode. Quota mode: none.
+active
+4 jobs listed.
+power back 13:55:19
+after:
+ok    the app serves again by itself  (power-13)
+ok    a release that had ended is not lost  (13 serves, 13 had ended)
+ok    every record can be read  ([])
+ok    the state repositories are whole
+ok    no committed row is missing  (t)
+      reconcile: {"deployed": ["hello/production"]}
+ok    the next run ends what was cut off  (power-14)
+all checks passed
+rc=0
+== 4 31
+power gone 13:56:10
+[16619.321167] EXT4-fs (loop1): recovery complete
+[16619.324280] EXT4-fs (loop1): mounted filesystem 972b83c0-e7b2-4a5d-9456-9395aedca9f4 r/w with ordered data mode. Quota mode: none.
+active
+4 jobs listed.
+power back 13:56:14
+after:
+ok    the app serves again by itself  (power-16)
+ok    a release that had ended is not lost  (16 serves, 16 had ended)
+ok    every record can be read  ([])
+ok    the state repositories are whole
+ok    no committed row is missing  (t)
+      reconcile: {"deployed": ["hello/production"]}
+ok    the next run ends what was cut off  (power-17)
+all checks passed
+rc=0

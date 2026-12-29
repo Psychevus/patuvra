@@ -1,0 +1,167 @@
+Docker Compose files as they are out there (R14-261 to R14-267, R14-275, R14-276, R14-281, R14-284 to R14-291)
+
+The Compose files of 55 well-known projects, as their own repositories publish them, read by 0.25.0 and by 0.27.0. "ready": the review has
+nothing to ask; "questions": it names what the file does not say (a required value, a file next to it, a port), each by itself
+
+  project          0.25.0                                                  0.27.0
+  ac-elk           3 services, ready                                       3 services, 1 question
+  ac-gitea         2 services, ready                                       2 services, ready
+  ac-minecraft     1 service, ready                                        1 service, ready
+  ac-nextcloud     3 services, ready                                       3 services, ready
+  ac-pihole        2 services, 2 questions                                 2 services, 2 questions
+  ac-plex          not read: a variable in a port, a volume or a switch    1 service, 2 questions
+  ac-portainer     1 service, 1 question                                   1 service, 1 question
+  ac-wordpress     2 services, ready                                       2 services, ready
+  activepieces     4 services, ready                                       4 services, ready
+  affine           4 services, ready                                       4 services, ready
+  authentik        not read: a variable in a port, a volume or a switch    4 services, 1 question
+  bookstack        2 services, ready                                       2 services, ready
+  calcom           not read: a variable in a port, a volume or a switch    5 services, 2 questions
+  chatwoot         5 services, ready                                       5 services, 1 question
+  dify             not read: a variable in a port, a volume or a switch    13 services, 4 questions
+  dl-drupal        2 services, ready                                       2 services, ready
+  dl-ghost         2 services, ready                                       2 services, ready
+  dl-joomla        2 services, ready                                       2 services, ready
+  dl-mediawiki     2 services, 1 question                                  2 services, ready
+  dl-mongo         2 services, ready                                       2 services, ready
+  dl-postgres      2 services, ready                                       2 services, ready
+  dl-redmine       2 services, ready                                       2 services, ready
+  dl-wordpress     2 services, ready                                       2 services, ready
+  documenso        not read: a variable in a port, a volume or a switch    2 services, 8 questions
+  docuseal         3 services, ready                                       3 services, ready
+  firefly          3 services, ready                                       3 services, 1 question
+  formbricks       not read: a variable in a port, a volume or a switch    12 services, 2 questions
+  freshrss         1 service, 1 question                                   1 service, ready
+  healthchecks     2 services, 1 question                                  2 services, 1 question
+  hedgedoc         2 services, ready                                       2 services, ready
+  hoppscotch       not read: a variable in a port, a volume or a switch    not read: asks which of its profiles is meant
+  immich           not read: a variable in a port, a volume or a switch    4 services, ready
+  karakeep         3 services, ready                                       3 services, ready
+  langfuse         not read: a variable in a port, a volume or a switch    7 services, ready
+  linkwarden       3 services, ready                                       3 services, 1 question
+  listmonk         2 services, ready                                       2 services, ready
+  mastodon         5 services, ready                                       5 services, ready
+  mattermost       not read: a variable in a port, a volume or a switch    2 services, ready
+  miniflux         2 services, 1 question                                  2 services, ready
+  n8n-pg           3 services, 2 questions                                 3 services, 3 questions
+  n8n-worker       6 services, 1 question                                  6 services, 5 questions
+  nextcloud        4 services, ready                                       4 services, 1 question
+  nocobase         2 services, ready                                       2 services, ready
+  openproject      not read: a variable in a port, a volume or a switch    9 services, 1 question
+  outlinewiki      not read: a variable in a port, a volume or a switch    2 services, 1 question
+  paperless        3 services, ready                                       3 services, ready
+  penpot           8 services, ready                                       8 services, ready
+  plausible        3 services, 5 questions                                 3 services, 2 questions
+  rallly           1 service, 3 questions                                  1 service, 1 question
+  rocketchat       not read: a variable in a port, a volume or a switch    2 services, ready
+  snipeit          not read: a variable in a port, a volume or a switch    2 services, ready
+  twenty           4 services, ready                                       4 services, ready
+  umami            2 services, ready                                       2 services, ready
+  uptime-kuma      1 service, ready                                        1 service, ready
+  wger             not read: made of several files (include, extends)      not read: made of several files (include, extends)
+
+read by 0.25.0: 40 of 55; by 0.27.0: 53
+
+Imported to the end with their real images on an installed lab host, 2026-12-25 (from the command to live, and the front door's answer)
+
+  bookstack        78 s    302 to its own address
+  ac-wordpress     35 s    302
+  dl-wordpress     59 s    302
+  dl-drupal        48 s    200
+  dl-joomla        57 s    200
+  dl-mediawiki     57 s    200
+  dl-redmine       54 s    200
+  ghost4           93 s    301 (dl-ghost with `server__host: 0.0.0.0`: Ghost listens on [::], and the lab's machine has no IPv6)
+  listmonk         34 s    200
+  miniflux         29 s    200
+  dl-mongo         36 s    401: Mongo Express asks for a sign-in
+  docuseal         45 s    302
+  uptime-kuma      55 s    200, its first page sets it up
+  twenty           185 s   200; its first start alone took 111 s, and its own check gives up after 100
+
+Two more series, of the most used images (R14-284 to R14-291)
+
+  actual           34 s    200
+  caddy            10 s    200
+  changedetection  69 s    200
+  code-server      70 s    200
+  directus         65 s    200
+  dolibarr         96 s    200; its installer: what its image does by itself needs root
+  elasticsearch    183 s   200; with the heap that its file sets
+  etherpad         78 s    200
+  excalidraw       13 s    200
+  filebrowser      23 s    200
+  gotenberg        146 s   200
+  gotify           17 s    200
+  grafana          49 s    200
+  hasura           38 s    200
+  httpd            14 s    200
+  influxdb         16 s    200
+  it-tools         12 s    200
+  jellyfin         60 s    200
+  jenkins          33 s    403; 403 with a page that leads to its sign-in (R14-289)
+  keycloak         95 s    302
+  mailpit          9 s     200
+  matomo           47 s    200
+  mattermost       65 s    200
+  meilisearch      12 s    200
+  memos            13 s    200
+  metabase2        130 s   200; metabase with JAVA_TOOL_OPTIONS=-XX:MaxRAMPercentage=60, as its review advises; without it it ran out of its heap (R14-291)
+  minio            16 s    403; 403 is what an S3 server says to one without a key (R14-288)
+  n8n4             114 s   200; n8n with N8N_LISTEN_ADDRESS=0.0.0.0: it listens on [::], which the lab has not
+  neo4j            59 s    200
+  nginx-static     15 s    200
+  nocodb           88 s    200; with 1500 MB; 768 are too little for it
+  node-red         37 s    200
+  odoo             94 s    303
+  ollama1          29 s    200; ollama 0.1.48 with OLLAMA_TMPDIR in its volume
+  ollama3          32 s    200; ollama 0.1.48 with tmpfs: /tmp:size=1400m,exec (R14-287)
+  pgadmin5         73 s    200; pgadmin with --port 8080, as the explanation of the first try says (R14-285)
+  phpmyadmin       60 s    200
+  rabbitmq         25 s    200
+  registry         13 s    200
+  syncthing        71 s    200
+  vaultwarden      23 s    200
+  verdaccio        20 s    200
+  vikunja2         44 s    200; vikunja with its own program's health check, as the review asks for
+  wikijs           61 s    200
+
+Not live, and why
+  ac-gitea, snipeit, nocobase, ac-nextcloud: their images want to start as root; nothing does here, and the guide says what to do
+  dl-postgres (Adminer), firefly: listen on [::] only, and the lab's machine has no IPv6
+  penpot: the image of its web has no shell, curl or wget: the review says so and points to three ways
+  nextcloud, outlinewiki: were imported before the review asked for what they lack (a database password, two files): it asks now
+  stirling-pdf, freshrss, kanboard: their images want to start as root
+  n8n, searxng, privatebin: listen on [::] only as their files are, and the lab's machine has no IPv6 (privatebin's first file had /run in memory, which Docker mounts without exec)
+  superset: its tables are made by a command of its own (superset db upgrade): a [release] command here
+  sonarqube: wants a tenth of the disk free, which the lab's machine has not
+  flowise (latest): ends with 'this.db.exec is not a function' under plain Docker too
+
+tests/realistic/compose_import_e2e.py on an installed lab host. "alpine" failed there for what the test expected (it wanted the name replaced in a
+setting; the name stays now, and leads to the database): the test asks for that since, and the part ran again
+{"check": "alpine", "ok": false, "rc": 0, "said": "importtables: committed 3d7e0362fa91, live\n{\"ts\": \"2026-12-25T05:16:14Z\", \"level\": \"info\", \"msg\": \"import.started\", \"app\": \"importtables\", \"services\": 2, \"by\": \"root\"}\n{\"ts\": \"2026-12-25T05:16:26Z\", \"level\": \"info\", \
+Compose files on an installed server: 10 of 11 passed; failed: alpine
+{"test": "compose_import_e2e.py", "ok": false, "rc": 1, "checks": 11, "seconds": 125.6, "why": "exit 1; failed: alpine"}
+FAIL  realistic: compose_import_e2e.py (125s)
+
+{"check": "killed", "ok": true}
+{"check": "alpine", "ok": true}
+done
+
+The same in Bridge with a real browser, with an .env file, an import that fails, and its correction (tests/browser/console_e2e.py)
+PASS the ready-made app is taken off again (room for the next launch) - left out here
+---- import a Docker Compose file
+PASS the import lists each service and what changes - Services · 2 | web | serves the web · 8080 | nginxinc/nginx-unprivileged:1.27-alpine | runs as | its own account, read from the image when it is copied · never root | ports
+PASS the values of the .env file are filled in - Services · 2 | web | serves the web · 8080 | nginxinc/nginx-unprivileged:1.27-alpine | runs as | its own account, read from the image when it is copied · never root | ports
+PASS a11y launch-compose: no serious/critical axe violations - 0 minor
+PASS a token in the file becomes a secret
+PASS the reviewed files keep it private and the token out of Git - ChecksPasses the platform policy (the same validator reconcile uses)Capacityin use 2.5 GBthis app 256 MB (one copy: stopped, then started)budget 13 GBSecrets · 
+PASS an import whose image does not exist commits nothing and says which - Nothing was committed |  | cache: docker.io/library/redis: no such image or tag, 'no-such-tag' (HTTP 404)
+PASS what was typed is still there after a failed import (R14-270)
+PASS every image is pinned by digest and runs without root - web | nginxinc/nginx-unprivileged:1.27-alpine | pinned 28d91bdce70a | runs as 101:101 | cache | redis:7.4-alpine | pinned e4ee3e03ce8f | runs as 999:1000
+PASS the imported app goes live behind its pass
+PASS the imported app has its own page
+PASS the browser keeps nothing of the typed secret
+PASS the imported app is taken off again (room for the release switch) - left out here
+PASS no JavaScript errors or CSP violations
+=== 14/14 UI checks passed ===

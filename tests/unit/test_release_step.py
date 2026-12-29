@@ -1,6 +1,7 @@
 """The release command inside a deploy (pctl.deploy, docs/jobs.md "Release command"): it runs after the images are on
 the host and before anything starts; a failure tears the new release down, marks it failed (not retried by itself),
 records the output, and nothing is started or switched. Docker, Caddy and the host are stubbed."""
+import contextlib
 import json
 import subprocess
 import sys
@@ -13,6 +14,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 import jobs  # noqa: E402
 import pctl  # noqa: E402
+import rollout  # noqa: E402
 
 
 class Deploy(unittest.TestCase):
@@ -34,22 +36,37 @@ class Deploy(unittest.TestCase):
         self.rdir = Path(self.tmp.name) / "rdir"
         self.rdir.mkdir()
         self.containers = {}                          # docker inspect answers: name -> State
+        self.ends_with = {"ExitCode": 0}              # what a container that runs ends with, for whoever waits for it
+        self.silent = False                           # Docker does not answer
+        patch = mock.patch.multiple(jobs, DOCKER_BACK=-1, time=mock.Mock(wraps=jobs.time, sleep=lambda s: None))
+        patch.start()
+        self.addCleanup(patch.stop)
 
     def tearDown(self):
         self.tmp.cleanup()
 
+    def anew(self):
+        self.doCleanups()
+        self.tearDown()
+        self.setUp()
+
     def run_cmd(self, cmd, check=True, timeout=None, **kw):
         if "up" in cmd:
             self.order.append("up")
+        if self.silent and cmd[0] == "docker" and "up" not in cmd:
+            return subprocess.CompletedProcess(cmd, 1, "", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock")
         if cmd[:2] == ["docker", "inspect"]:
             st = self.containers.get(cmd[-1])
-            return subprocess.CompletedProcess(cmd, 0 if st else 1, json.dumps(st) if st else "", "")
+            return subprocess.CompletedProcess(cmd, 0 if st else 1, json.dumps(st) if st else "", "" if st else f"Error: No such object: {cmd[-1]}")
+        if cmd[:2] in (["docker", "wait"], ["docker", "stop"]):
+            self.order.append(cmd[1])
+            self.containers[cmd[-1]].update({"Running": False, **(self.ends_with if cmd[1] == "wait" else {"ExitCode": 143})})
         if cmd[:3] == ["docker", "rm", "-f"]:
             self.containers.pop(cmd[-1], None)
         return subprocess.CompletedProcess(cmd, 0, "", "")
 
     def deploy(self, step_result):
-        def step(p, ctx, spec, rdir, runner=None, on_start=None, on_end=None):
+        def step(p, ctx, spec, rdir, runner=None, on_start=None, on_told=None, on_end=None):
             if on_start:
                 on_start("r1", f"paas-release-shop-production-r1")
             self.order.append("release")
@@ -87,6 +104,11 @@ class Deploy(unittest.TestCase):
         self.assertEqual(self.ctx.active("shop", "production")["release"], self.spec["release"])
 
     # ---- the ledger (0.19): at most one finished run per release; a run that was cut off waits for a person
+    def test_each_deploy_of_a_pass_has_its_own_time(self):
+        with mock.patch.object(rollout.unittime, "allow", lambda s=0: self.order.append(("time", s))):
+            self.deploy({"ok": True, "exit": 0, "seconds": 1.0, "output": "", "outcome": "done"})
+        self.assertEqual((self.order[0], self.order.count(("time", 0))), (("time", 0), 1), self.order)
+
     def again(self):
         """Deploy the same release once more, as a rollback or a re-deploy would (active.json removed)."""
         (self.ctx.env_dir("shop", "production") / "active.json").unlink()
@@ -130,9 +152,9 @@ class Deploy(unittest.TestCase):
         self.assertEqual(self.order, ["release", "up"])
 
     # ---- 0.20 (Review #7, R7-5): an execution identity, the container's own exit code, decisions under the lock
-    def cut_off(self, container="paas-release-shop-production-r9"):
+    def cut_off(self, container="paas-release-shop-production-r9", **kv):
         jobs.step_mark(pctl, self.ctx, "shop", "production", self.spec["release"], "started", source="test",
-                       run="r9", container=container)
+                       run="r9", container=container, **kv)
 
     def test_the_ledger_names_the_run_and_its_container_before_it_starts(self):
         self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""})
@@ -141,14 +163,134 @@ class Deploy(unittest.TestCase):
         self.assertEqual((rows[0]["run"], rows[0]["container"], rows[1]["run"]),
                          ("r1", "paas-release-shop-production-r1", "r1"))
 
-    def test_a_command_still_running_holds_and_cannot_be_decided(self):
+    def test_a_command_still_running_cannot_be_decided(self):
         self.cut_off()
         self.containers["paas-release-shop-production-r9"] = {"Running": True, "ExitCode": 0}
-        with self.assertRaisesRegex(pctl.PctlError, "still running"):
-            self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""})
         for action in ("rerun", "done"):
             with self.assertRaisesRegex(jobs.JobError, "still running"), mock.patch.object(pctl, "run", self.run_cmd):
                 jobs.resolve_step(pctl, self.ctx, "shop", "production", None, action, "ops")
+            self.silent = True                                                  # nor while Docker does not say whether it runs
+            with self.assertRaisesRegex(jobs.JobError, "does not say whether"), mock.patch.object(pctl, "run", self.run_cmd):
+                jobs.resolve_step(pctl, self.ctx, "shop", "production", None, action, "ops")
+            self.silent = False
+
+    def test_FIX_the_next_deploy_waits_for_a_command_that_runs_on_without_its_pctl(self):
+        """R14-333: docs/jobs.md said so, and the next pass stopped the migration in the middle of its work."""
+        went = {"ok": True, "exit": 0, "seconds": 0.4, "output": ""}
+        for ends, order in (({"ExitCode": 0}, ["wait", "up"]), ({"ExitCode": 2}, ["wait", "release", "up"])):      # its own failure: like any
+            with self.subTest(ends):
+                self.anew()
+                self.cut_off()
+                self.containers["paas-release-shop-production-r9"] = {"Running": True, "ExitCode": 0}
+                self.ends_with = ends
+                self.assertEqual(self.deploy(went), "deployed")
+                self.assertEqual(self.order, order)
+                self.assertEqual(self.containers, {})
+
+    def test_a_ledger_that_somebody_took_away_hides_none(self):
+        self.cut_off()
+        self.containers["paas-release-shop-production-r9"] = {"Running": True, "ExitCode": 0}
+        ledger = jobs.ledger_path(self.ctx, "shop", "production")
+        with mock.patch.object(pctl, "stored_spec", return_value=self.spec), mock.patch.object(pctl, "run", self.run_cmd):
+            self.assertEqual(len(jobs.at_work(pctl, self.ctx, "shop", "production")), 1)          # of the two copies one is enough, and it is the same one
+            for of in (ledger, jobs.mirror_path(self.ctx, "shop", "production")):
+                kept = of.read_bytes()
+                of.unlink()
+                self.assertEqual([st["run"] for st in jobs.at_work(pctl, self.ctx, "shop", "production")], ["r9"], of)
+                of.write_bytes(kept)
+
+    def test_a_deploy_of_another_release_waits_for_it_too(self):
+        other = "e" * 64
+        jobs.step_mark(pctl, self.ctx, "shop", "production", other, "started", source="test", run="r8", container="paas-release-shop-production-r8")
+        self.containers["paas-release-shop-production-r8"] = {"Running": True, "ExitCode": 0}
+        self.ends_with = {"ExitCode": 3}
+        self.assertEqual(self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""}), "deployed")
+        self.assertEqual(self.order, ["wait", "release", "up"])                  # never two of them at once
+        self.assertEqual(jobs.step_state(pctl, self.ctx, "shop", "production", other)["phase"], "failed")
+
+    def test_it_has_the_rest_of_its_time_and_no_more(self):
+        self.cut_off()
+        self.containers["paas-release-shop-production-r9"] = {"Running": True, "ExitCode": 0}
+        with mock.patch.object(pctl, "stored_spec", return_value=self.spec), mock.patch.object(pctl, "run", self.run_cmd):
+            now = pctl.now()
+            with mock.patch.object(pctl, "now", return_value=now + 45):
+                self.assertAlmostEqual(jobs.at_work(pctl, self.ctx, "shop", "production")[0]["left"], 15, delta=2)              # of 60 s
+        with mock.patch.object(pctl, "stored_spec", return_value=self.spec), mock.patch.object(pctl, "now", return_value=now + 3000), \
+                self.assertRaisesRegex(pctl.PctlError, "held because of its release command.*exit 124"):
+            self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""})
+        self.assertEqual(self.order, ["stop", "teardown"])
+        st = jobs.step_state(pctl, self.ctx, "shop", "production", self.spec["release"])
+        self.assertEqual((st["phase"], st["timed_out"]), ("interrupted", True))
+
+    def test_nothing_is_deployed_while_docker_does_not_say(self):
+        self.cut_off()
+        self.silent = True
+        with self.assertRaisesRegex(pctl.PctlError, "Docker does not say whether the release command"):
+            self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""})
+        self.assertEqual(self.order, [])
+        self.assertEqual(jobs.step_state(pctl, self.ctx, "shop", "production", self.spec["release"])["phase"], "started")
+
+    def test_FIX_a_command_that_never_started_is_not_taken_for_done(self):
+        """R14-334: pctl was killed between the moment its container was made and the moment it started. Docker's record says "ExitCode": 0, the
+        ledger said done, and the release went live without its migration."""
+        self.cut_off()
+        never = {"Status": "created", "Running": False, "ExitCode": 0, "StartedAt": "0001-01-01T00:00:00Z"}
+        self.containers["paas-release-shop-production-r9"] = never
+        self.assertEqual(self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""}), "deployed")
+        self.assertEqual(self.order, ["release", "up"])
+        self.anew()
+        self.retire(never)
+        st = jobs.step_state(pctl, self.ctx, "shop", "production", self.spec["release"])
+        self.assertEqual((st["phase"], st["settled"]), ("failed", jobs.NEVER_RAN))
+
+    def test_FIX_a_command_that_was_stopped_part_way_is_never_run_again_by_itself(self):
+        """R14-336: after Ctrl-C (130), after a power cut (Docker gives a container it did not see end the code 255), and whatever the command
+        ended with once pctl was told to stop (a tool that ends its current migration well and leaves out the others)."""
+        for code, told in ((130, False), (255, False), (1, True), (0, True)):
+            for how in ("deploy", "teardown"):
+                with self.subTest(code=code, told=told, how=how):
+                    self.anew()
+                    state = {"Status": "exited", "Running": False, "ExitCode": code, "StartedAt": "2026-12-25T16:07:52Z"}
+                    self.cut_off(**({"told": True} if told else {}))
+                    self.containers["paas-release-shop-production-r9"] = state
+                    if how == "teardown":
+                        self.retire(state, mark=False)
+                        self.assertEqual(jobs.step_state(pctl, self.ctx, "shop", "production", self.spec["release"])["phase"], "interrupted")
+                    with self.assertRaisesRegex(pctl.PctlError, "stopped part way"):
+                        self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""})
+                    self.assertEqual(self.order, ["teardown"])
+
+    @contextlib.contextmanager
+    def pctl_is_gone(self):
+        """In the middle of the release command, whose container works on: (the deploy's journal, the container's state)."""
+        self.cut_off()
+        state = self.containers["paas-release-shop-production-r9"] = {"Running": True, "ExitCode": 0}
+        journal = self.ctx.env_dir("shop", "production") / pctl.JOURNAL
+        journal.write_text(json.dumps({"release": self.spec["release"], "phase": "starting", "project": self.spec["project"], "previous": None}))
+        with mock.patch.multiple(pctl, run=self.run_cmd, stored_spec=lambda *a: self.spec, restore_routes=lambda *a: None,
+                                 teardown=lambda *a, **k: self.order.append("teardown")):
+            yield journal, state
+
+    def test_recovery_ends_a_command_whose_time_is_over(self):
+        """One that hangs keeps its environment for as long as its time limit says (60 s here), not for ever."""
+        with self.pctl_is_gone() as (journal, _):
+            for later, said in ((59, 0), (61, 1)):
+                with mock.patch.object(pctl, "now", return_value=pctl.now() + later):
+                    self.assertEqual(len(pctl.recover(self.ctx)), said)
+        self.assertEqual((self.order, journal.exists()), (["teardown"], False))
+
+    def test_recovery_leaves_a_command_that_is_at_work(self):
+        with self.pctl_is_gone() as (journal, state):
+            self.assertEqual(pctl.recover(self.ctx), [])
+            self.assertTrue(journal.exists())                                    # gc goes by it: the container stays
+            self.silent = True
+            self.assertEqual(pctl.recover(self.ctx), [])
+            self.silent = False
+            self.assertEqual(self.order, [])
+            state.update(Running=False, ExitCode=0)
+            self.assertIn("rolled back interrupted deploy", pctl.recover(self.ctx)[0])
+        self.assertEqual(self.order, ["teardown"])
+        self.assertFalse(journal.exists())
 
     def test_a_command_that_finished_after_pctl_died_is_recorded_done_from_its_exit_code(self):
         self.cut_off()
@@ -160,17 +302,19 @@ class Deploy(unittest.TestCase):
         self.assertNotIn("paas-release-shop-production-r9", self.containers)    # removed once read
 
     def test_a_killed_command_still_waits_for_a_person(self):
-        for state in ({"Running": False, "ExitCode": 137}, {"Running": False, "ExitCode": 1, "OOMKilled": True}):
+        for state in ({"Running": False, "ExitCode": 137}, {"Running": False, "ExitCode": 1, "OOMKilled": True},
+                      {"Running": False, "ExitCode": 0, "OOMKilled": True}):      # a child of it died: J04
             with self.subTest(state):
                 self.cut_off()
                 self.containers["paas-release-shop-production-r9"] = state
                 with self.assertRaisesRegex(pctl.PctlError, "stopped part way"):
                     self.deploy({"ok": True, "exit": 0, "seconds": 0.4, "output": ""})
 
-    def retire(self, state, fail_mark=False):
+    def retire(self, state, fail_mark=False, mark=True):
         """pctl.teardown on a release whose command's container is `state`, with the ledger append failing when
         `fail_mark`; returns the docker calls made."""
-        self.cut_off()
+        if mark:
+            self.cut_off()
         name = "paas-release-shop-production-r9"
         c = {"Id": "cid-r9", "Name": "/" + name, "State": state,
              "Config": {"Labels": {"paas.job": "release", "paas.job.run": "r9"}}}
@@ -188,8 +332,8 @@ class Deploy(unittest.TestCase):
             return real(path, rec)
         with mock.patch.object(pctl, "containers", side_effect=lambda f, jobs=False: [c] if f[0].startswith("paas.app") else []), \
                 mock.patch.object(pctl, "run", run), mock.patch.object(pctl, "append_jsonl", append), \
-                mock.patch.object(jobs, "mirror_append", side_effect=OSError(28, "No space left on device")
-                                  if fail_mark else (lambda *a: None)):
+                mock.patch.object(jobs, "mirror_append", **({"side_effect": OSError(28, "No space left on device")}
+                                                            if fail_mark else {"wraps": jobs.mirror_append})):
             pctl.teardown(self.ctx, "shop", "production", self.spec["release"])
         return [x for x in calls if x[0] == "docker"]
 

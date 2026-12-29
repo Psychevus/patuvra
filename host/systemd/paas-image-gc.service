@@ -10,6 +10,8 @@ Type=oneshot
 # registry's push locks, and the registry restarted (docs/image-gc.md). Skipped while paused (pctl automation).
 ExecStart=/usr/local/sbin/pctl image-gc --apply
 TimeoutStartSec=2h
+# what takes longer by a limit of its own asks for more (pctl/unittime.py)
+NotifyAccess=main
 Nice=10
 IOSchedulingClass=idle
 UMask=0077
@@ -25,7 +27,7 @@ RestrictSUIDSGID=yes
 RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
 # root's own home, which the console broker cannot write: tools root runs read their settings from
 # $HOME (curl's .curlrc, rsync's .popt, git's config, a Python program's user site-packages), and up to
-# 0.22.0 it was the state tree (R11-14)
+# 0.22.0 it was the state tree
 Environment=HOME=/var/lib/paas-home PYTHONNOUSERSITE=1
 StateDirectory=paas-home
 StateDirectoryMode=0700

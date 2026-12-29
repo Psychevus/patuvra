@@ -1,0 +1,16 @@
+# What an app's visitors notice of each fault: the fault matrix, 2026-12-23, commit ed921f0 of 0.26.0
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd). This is not the VM release gate (docs/release-gate.md).
+ok    baseline                 lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    dockerd-restart          lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    containerd-restart       lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    net-reconnect            lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    switch                   lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    switch-during-restart    lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    dockerd-stop-20s         edge      errors {'edge': 0, 'app': 8, 'app_ka': 8} serving after 0.0 s
+ok    proxy-restart            recovers  errors {'edge': 324, 'app': 465, 'app_ka': 461} serving after 0.0 s
+ok    app-restart              recovers  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    app-crash                recovers  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    app-stop                 recovers  errors {'edge': 0, 'app': 16, 'app_ka': 16} serving after 0.0 s
+ok    app-renumber             recovers  errors {'edge': 0, 'app': 4, 'app_ka': 4} serving after 0.0 s
+fault matrix: 12 of 12 as promised
+matrix 0

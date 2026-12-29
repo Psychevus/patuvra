@@ -2,10 +2,12 @@
 import importlib.util
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
@@ -21,9 +23,9 @@ class Broker(unittest.TestCase):
         t = self.tmp.name
         conf = Path(t) / "platform.toml"
         conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\nrepo_dir = "{t}/repo"\nmemory_budget = "1g"\ndomain = "poc.test"\n')
-        os.environ["PAAS_CONFIG"] = str(conf)
+        os.environ["PAAS_CONF"] = str(conf)
         os.environ["PAAS_DOCKER_DAEMON_JSON"] = str(Path(t) / "nodaemon.json")
-        (Path(t) / "state").mkdir()
+        (Path(t) / "state" / pctl.EDGE_STATE).parent.mkdir(parents=True)
         (Path(t) / "state" / pctl.EDGE_STATE).write_text(json.dumps({"console": {
             "console_hosts": ["bridge.example.org"], "access_team": "team.cloudflareaccess.com", "access_aud": "a" * 64}}))
         self.real_ctx = pctl.Ctx
@@ -33,7 +35,7 @@ class Broker(unittest.TestCase):
 
     def tearDown(self):
         pctl.Ctx = self.real_ctx
-        os.environ.pop("PAAS_CONFIG", None)
+        os.environ.pop("PAAS_CONF", None)
         self.tmp.cleanup()
 
     def req(self, path, host="127.0.0.1:7070", via="loopback", method="GET", body="", **hdr):
@@ -48,6 +50,37 @@ class Broker(unittest.TestCase):
         self.assertRegex(out["id"], r"^[0-9a-f]{8}$")
         self.assertGreater(out["expires"], 0)
         self.assertNotIn(self.tok, json.dumps(out))
+
+    def test_an_account_limited_to_one_app_gets_no_other_apps_records_by_any_name(self):
+        """Up to 0.26 `/api/jobs?app=shop&env=../other/production&job=tidy` answered with what the job of another app had printed."""
+        import appscope
+        state = Path(self.tmp.name) / "state"
+        mark = json.dumps({"ts": "2026-12-23T00:00:00Z", "event": "x", "result": "ok", "release": "b" * 64, "output": "THE-OTHER-APPS"}) + "\n"
+        for rel in ("events.jsonl", "apps/other/production/history.jsonl", "apps/other/production/jobs/tidy.jsonl", "apps/shop/other.jsonl"):
+            (state / rel).parent.mkdir(parents=True, exist_ok=True)
+            (state / rel).write_text(mark)
+        (state / "apps/shop/production/jobs").mkdir(parents=True)
+        limited = {"role": "deploy", "id": "1" * 8, "exp": 4e9, "apps": {"shop": "deploy"}}
+        good = {"app": "shop", "env": "production", "job": "tidy", "from": "a" * 64, "to": "b" * 64, "service": "web", "sha": "a" * 12,
+                "commit": "a" * 40, "unit": "paas-launch-shop", "since": "2026", "scope": "shop/production"}
+        tricks = ("../other/production", "../../other/production/jobs/tidy", "../../other/production/history", "../../../../events", "../../other",
+                  "../other", "production/../../other/production", "..", ".", "/etc", "shop/../other/production", "*", "production\n")
+        asked = 0
+        with mock.patch.object(self.b, "_auth", return_value=limited), mock.patch.object(pctl, "log"), \
+             mock.patch.object(pctl, "run", return_value=subprocess.CompletedProcess([], 1, "", "")):
+            for path in sorted(appscope.SCOPED_GET):
+                for key in good:
+                    for word in tricks:
+                        code, out = self.b.handle({"method": "GET", "path": path, "query": {**good, key: word}, "body": "", "via": "loopback",
+                                                   "headers": {"Host": "127.0.0.1:7070"}})
+                        self.assertNotIn(b"THE-OTHER-APPS", out if isinstance(out, bytes) else out.encode(), (path, key, word))
+                        asked += code in (200, 400, 403)
+        self.assertGreater(asked, 500)
+
+    def test_a_name_is_one_directory_whoever_asks(self):
+        for app, env in (("shop", "../other/production"), ("..", "x"), ("shop", ""), ("a/b", "production")):
+            with self.assertRaises(pctl.PctlError):
+                pctl.Ctx().env_dir(app, env)
 
     def admin(self):
         self.tok = console.mint_token(self.b.run_dir, "admin", 600)
@@ -114,6 +147,13 @@ class Broker(unittest.TestCase):
         self.assertEqual((code, out["schema"]), (200, "paas.guide/v1"))
         self.assertEqual([s["id"] for s in out["steps"]], ["state", "visitors", "automation", "app", "signin", "backups", "notify"])
         self.assertIn(out["next"], {s["id"] for s in out["steps"]} | {None})
+
+    def test_what_somebody_is_told_of_has_the_same_words_in_the_activity(self):
+        log = Path(self.tmp.name) / "state" / "events.jsonl"
+        log.write_text("".join(json.dumps({"ts": "2026-12-23T00:00:00Z", **e}) + "\n" for e in (
+            {"event": "container.out_of_memory", "app": "shop"}, {"event": "standby.paired"}, {"event": ["x"]}, {"msg": "no event"})))
+        code, out = self.req("/api/events")
+        self.assertEqual((code, [e.get("said") for e in out["events"]]), (200, ["Out of memory", None, None, None]))
 
     def test_bodies_are_typed(self):
         code, out = self.req("/api/rollback", method="POST", body=json.dumps({"app": "a", "env": "production", "x": 1}))

@@ -187,7 +187,7 @@ def age_version(binary: str | None = None) -> tuple[int, int, int] | None:
         out = subprocess.run([binary or age_bin(), "--version"], capture_output=True, text=True, timeout=20).stdout
     except (OSError, subprocess.SubprocessError):
         return None
-    m = re.search(r"v?(\d+)\.(\d+)\.(\d+)", out)
+    m = re.search(r"\b(?:v|)(\d+)\.(\d+)\.(\d+)", out)
     return tuple(int(x) for x in m.groups()) if m else None
 
 
@@ -421,7 +421,7 @@ NO_SIGNER = ("say which key signs this vault's manifests: --signer SHA256:... (B
 
 
 def open_manifest(cipher: bytes, identity: str, signer: str | None, any_signer: bool = False) -> tuple[dict, str]:
-    """The manifest, once its signature holds and its signer is the one the owner named (R10-8). Unsigned is refused
+    """The manifest, once its signature holds and its signer is the one the owner named. Unsigned is refused
     whatever the flags: every manifest the server writes is signed, and age encryption to the owner's public key
     proves nothing about who wrote it."""
     man, body, sig = parse_manifest(age_decrypt(cipher, identity))

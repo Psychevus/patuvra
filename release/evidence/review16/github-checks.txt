@@ -1,0 +1,19 @@
+The eight checks that the public repository requires, run by GitHub itself on the code of 0.27.0 before its release (29 December 2026, UTC)
+
+Branch candidate/0.27.0, one commit on the public main (69b2768), with the tree 78d7e837133618e6b2a32defc5f05ecf4a15976d: the same tree as the commit the release gate ran on (9faed58).
+Runs: actions/runs/52475007260 (tests) and actions/runs/52475007289 (codeql).
+
+  analyze (python)                   success  07:42:13 to 07:43:39
+  analyze (actions)                  success  07:42:13 to 07:43:07
+  analyze (javascript-typescript)    success  07:42:13 to 07:43:17
+  shell scripts                      success  07:42:29 to 07:42:47
+  upgrade from the last release      success  07:42:29 to 08:15:13
+  unit tests                         success  07:42:29 to 07:53:41
+  Bridge without a server            success  07:42:29 to 07:45:07
+  publication hygiene                success  07:42:29 to 07:42:39
+
+What the runs before it found, all at GitHub only (its machine has Docker 28 with its bridge up, Compose 2.38, git 2.56 and an account that no group knows):
+  run 1 (52464130345)  0.25.0's own check refuses a server that has Docker's bridge: the test now takes it away first. The full-disk step is left out there and runs in the gate.
+  run 2 (52464500459)  three unit tests: another git says a damaged repository in other words (R14-369), Compose 2 reads env_file differently (R14-370, 371)
+  run 4 (52469589493)  no test failed; one of them had made /run/paas on the machine that ran it
+  run 5 (52472089630)  the same from a second test, which the first had hidden; then all 271 test files were looked through: 14 tests in nine files, mended

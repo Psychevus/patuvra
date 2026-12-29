@@ -2,9 +2,12 @@
 import importlib.util
 import json
 import os
+import re
 import shutil
 import tempfile
+import time
 import unittest
+import urllib.request
 from unittest import mock
 from pathlib import Path
 
@@ -12,6 +15,16 @@ ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
+import signers  # noqa: E402
+import manifest  # noqa: E402
+import releasespec  # noqa: E402
+import appsecrets  # noqa: E402
+import routing  # noqa: E402
+import relfix  # noqa: E402
+import overview  # noqa: E402
+import backupstate  # noqa: E402
+import exposure  # noqa: E402
+import backuprun  # noqa: E402
 import samples  # noqa: E402
 
 DIGEST = "127.0.0.1:5000/testapp@sha256:" + "a" * 64
@@ -118,9 +131,9 @@ class TestUtils(unittest.TestCase):
 
     def test_loopback(self):
         for a in ("127.0.0.1", "[::1]", "127.0.0.53%lo"):
-            self.assertTrue(pctl.is_loopback(a))
+            self.assertTrue(exposure.is_loopback(a))
         for a in ("0.0.0.0", "*", "[::]", "10.0.2.15"):
-            self.assertFalse(pctl.is_loopback(a))
+            self.assertFalse(exposure.is_loopback(a))
 
     def test_forecast(self):
         pts = [(i * 3600.0, 100 + i * 10) for i in range(48)]
@@ -251,8 +264,8 @@ class TestEvents(Base):
             return Resp()
 
         self.ctx.p["notify_url"] = "https://alerts.example.test/notify/" + "t" * 40
-        real = pctl.urllib.request.urlopen
-        pctl.urllib.request.urlopen = fake_urlopen
+        real = urllib.request.urlopen
+        urllib.request.urlopen = fake_urlopen
         try:
             self.ctx.event("autodeploy.deployed", app="hello", env="production", commit="c" * 12,
                            release="r" * 12, subject="Fix the footer")
@@ -260,7 +273,7 @@ class TestEvents(Base):
                            release="r" * 12, subject="Big change", reason="low memory headroom")
             self.ctx.event("deploy.succeeded", app="hello", env="production")
         finally:
-            pctl.urllib.request.urlopen = real
+            urllib.request.urlopen = real
         self.assertEqual([t for t, _ in sent], ["paas: autodeploy.deployed", "paas: autodeploy.awaiting_approval"])
         self.assertEqual(sent[0][1]["subject"], "Fix the footer")
 
@@ -313,11 +326,12 @@ class TestPolicy(Base):
             c = good_compose(); c["services"]["web"].update(kw); return c
         self.assertBlocked("'volumes_from' is not allowed", svc(volumes_from=["container:paas-edge-caddy-1"]))
         self.assertBlocked("'security_opt' is not allowed", svc(security_opt=["apparmor=runc"]))
-        self.assertBlocked("'ulimits' is not allowed", svc(ulimits={"rtprio": 99}))
+        self.assertBlocked("ulimits.rtprio is not allowed", svc(ulimits={"rtprio": 99}))
         self.assertBlocked("'post_start' is not allowed", svc(post_start=[{"command": "id", "privileged": True}]))
         self.assertBlocked("'sysctls' is not allowed", svc(sysctls={"net.ipv4.ip_forward": 1}))
         self.assertBlocked("label 'paas.managed' is reserved", svc(labels={"paas.managed": "true"}))
-        self.assertBlocked("network attachment options", svc(networks={"default": {"aliases": ["x-web-1"]}}))
+        self.assertBlocked("network attachment options ['ipv4_address'] not allowed", svc(networks={"default": {"ipv4_address": "172.30.0.5"}}))
+        self.assertBlocked("routed service needs a healthcheck", svc(healthcheck={"test": ["NONE"]}))
         self.assertBlocked("uid 0 is reserved", svc(user="0"))
         self.assertBlocked("uid 10100 is reserved", svc(user="10100:10100"))
         c = good_compose(); c["volumes"]["data"] = {"driver_opts": {"type": "none", "o": "bind", "device": "/"}}
@@ -336,6 +350,31 @@ class TestPolicy(Base):
         self.assertEqual(pctl.duration_seconds("1m30s"), 90.0)
         self.assertEqual(pctl.duration_seconds("500ms"), 0.5)
         self.assertBlocked("secrets file must be named", secrets="../hello/secrets.production.env.age", _env="production")
+
+    def test_further_names_of_a_service(self):
+        """Up to 0.26 aliases were refused: names of releases were in one network then. Each release has its own, where no other app asks."""
+        def said(aliases, net="default"):
+            c = good_compose()
+            c["services"]["db"] = dict(c["services"]["web"])
+            c["networks"] = {**(c.get("networks") or {}), "paas_svc_orders": None}
+            c["services"]["web"]["networks"] = {net: {"aliases": aliases}}
+            return [x for x in pctl.check_policy(self.ctx, "hello", PAAS, self.envc(), c) if "alias" in x]
+        self.assertEqual(said(["my-app", "my_app-1", "pay.example.org", "MySQL", "web", "_x"]), [])
+        self.assertEqual(said(["db"]), ["service web: its alias 'db' is the name of another service"])
+        for bad in ("", "-x", "a b", "x.", "a" * 254, "x\n", "a/b", "*.example.org"):
+            self.assertEqual(len(said([bad])), 1, bad)
+        self.assertIn("the platform's own networks", said(["api.example.org"], "paas_svc_orders")[0])
+
+    def test_open_files(self):
+        def said(**limits):
+            c = good_compose()
+            c["services"]["web"]["ulimits"] = limits
+            return [x for x in pctl.check_policy(self.ctx, "hello", PAAS, self.envc(), c) if "ulimits" in x]
+        for good in (1024, 262144, 524288, {"soft": 1024, "hard": 524288}, {"soft": 262144, "hard": 262144}):
+            self.assertEqual(said(nofile=good), [], good)
+        for bad in (1023, 524289, -1, 0, "65536", {"soft": 100, "hard": 65536}, {"soft": 65536, "hard": 1 << 20}, True, {"soft": 9000, "hard": 8000}):
+            self.assertEqual(len(said(nofile=bad)), 1, bad)
+        self.assertEqual(said(memlock=-1, nofile=65536), ["service web: ulimits.memlock is not allowed (nofile only)"])
 
     def test_names_and_paths(self):
         for good in (("hello", "production"), ("my-shop", "staging"), ("hello", "pr-12")):
@@ -377,6 +416,12 @@ class TestRender(Base):
         self.assertEqual(pctl.render_override(self.ctx, s)["services"]["web"]["stop_grace_period"], "120s")   # capped
         self.assertEqual(pctl.release_stop_timeout(None), 10)
 
+    def test_what_waits_for_a_slow_reader_is_bounded_in_every_service(self):
+        s = self.spec()
+        s["compose"]["services"]["worker"] = {"image": "ghcr.io/example/hello-worker"}
+        for name, o in pctl.render_override(self.ctx, s)["services"].items():
+            self.assertEqual(o["sysctls"], {"net.ipv4.tcp_notsent_lowat": "131072"}, name)
+
     def test_sealed_egress_gets_its_own_internal_network(self):
         s = self.spec()
         self.assertEqual(pctl.render_override(self.ctx, s)["networks"]["paas_app"]["name"], "paas.hello.production")
@@ -413,7 +458,7 @@ class TestRender(Base):
         self.assertEqual((e["VERCEL_ENV"], e["VERCEL_URL"]), ("production", "app.example.org"))
         self.assertNotIn("VERCEL", e)                     # would make libraries call Vercel-only endpoints
         s["env"] = "staging"
-        self.assertEqual(pctl.compat_environment(s)["VERCEL_ENV"], "preview")
+        self.assertEqual(releasespec.compat_environment(s)["VERCEL_ENV"], "preview")
         paas = {"route_service": "web", "port": 8080, "health_path": "/healthz"}
         v = pctl.check_policy(self.ctx, "hello", paas, {**self.envc(), "compat": "heroku"}, good_compose())
         self.assertTrue(any("compat must be" in x for x in v), v)
@@ -442,7 +487,8 @@ class TestRender(Base):
         pol = lambda variables: [x for x in pctl.check_policy(self.ctx, "hello", paas, {**self.envc(), "variables": variables},
                                                               good_compose()) if "variable" in x]
         self.assertEqual(pol({"APP_ENV": "preview", "MEDIA_STORAGE_BACKEND": "database"}), [])
-        for bad in ({"app_env": "x"}, {"PAAS_ENV": "production"}, {"VERCEL_ENV": "production"},
+        self.assertEqual(pol({"url": "https://blog.example.com"}), [])                  # Ghost's; capitals alone up to 0.26
+        for bad in ({"app-env": "x"}, {"1ST": "x"}, {"PAAS_ENV": "production"}, {"VERCEL_ENV": "production"},
                     *({k: "x"} for k in pctl.LEGACY_APP_ENV[:1]), {"PORT": 8080}, {"NOTE": "two\nlines"}, {"BIG": "x" * 5000}):
             self.assertTrue(pol(bad), bad)
         self.assertTrue(pol(["APP_ENV=preview"]))
@@ -463,10 +509,9 @@ class TestRender(Base):
         self.assertNotIn("Zq9wXk2mP4vR7tY1", text)
         self.assertEqual(o["services"]["web"]["env_file"], [str(self.ctx.run / "secrets" / s["project"] / ".binding.env")])
         self.assertNotIn("DATABASE_URL", o["services"]["web"]["environment"])
-        self.assertEqual(pctl.binding_env_text(s["_binding_env"]),
+        self.assertEqual(appsecrets.binding_env_text(pctl, s["_binding_env"]),
                          "DATABASE_URL='postgresql://app:Zq9wXk2mP4vR7tY1@172.30.0.10:5432/app'\n")
-        with self.assertRaises(pctl.PctlError):
-            pctl.binding_env_text({"X": "it's"})
+        self.assertEqual(appsecrets.binding_env_text(pctl, {"X": "it's"}), "X=it's\n")       # raw, and named as raw (env_file)
         s["meta"]["bindings"]["DATABASE_URL"]["inject"] = "file"
         self.assertNotIn("env_file", pctl.render_override(self.ctx, s)["services"]["web"])
 
@@ -504,9 +549,9 @@ class TestRender(Base):
                                                                  "upstream": pctl.upstream_for(s), "release": "r1"}})
         self.assertEqual(cfg["admin"]["listen"], "unix//run/caddy-admin/admin.sock")
         routes = cfg["apps"]["http"]["servers"]["edge"]["routes"]
-        self.assertIs(routes[1], pctl.CLIENT_IP_ROUTE)  # the visitor's address, before every app route
+        self.assertIs(routes[1], routing.CLIENT_IP_ROUTE)  # the visitor's address, before every app route
         self.assertEqual(routes[2]["handle"][0]["status_code"], 403)  # ops host refused by default
-        rp = routes[3]["handle"][0]
+        rp, _ = relfix.ways(routes[3]["handle"][-1])
         self.assertEqual(rp["upstreams"][0]["dial"], "hello-production-01234567-web-1:8080")
         self.assertEqual(rp["stream_close_delay"], "5m")
         self.assertEqual(routes[-1]["handle"][0]["status_code"], 404)
@@ -520,10 +565,11 @@ class TestRender(Base):
         routes = {"hello/production": {"hosts": ["hello.poc.test"], "upstream": pctl.upstream_for(s), "release": "r1"}}
         cfg = pctl.render_caddy(self.ctx, routes, live=True)
         h = cfg["apps"]["http"]["servers"]["edge"]["routes"][3]["handle"]
-        self.assertEqual(h[0], {"handler": "vars", "paas_up": "{file./srv/live/hello.production.up}",
-                                "paas_rel": "{file./srv/live/hello.production.rel}"})
-        self.assertEqual(h[1]["upstreams"][0]["dial"], "{http.vars.paas_up}")
-        self.assertEqual(h[1]["headers"]["response"]["set"]["X-Paas-Release"], ["{http.vars.paas_rel}"])
+        self.assertEqual(h[0], {"handler": "vars", "paas_rel": "{file./srv/live/hello.production.rel}"})
+        # the address is read at each try: the app may come back on another one, or as another release, which then names itself
+        for part, label in zip(relfix.ways(h[1]), ("{http.vars.paas_rel}", "{file./srv/live/hello.production.rel}")):
+            self.assertEqual(part["upstreams"], [{"dial": "{file./srv/live/hello.production.up}"}])
+            self.assertEqual(part["headers"]["response"]["set"]["X-Paas-Release"], [label])
         # a release switch changes only the files: the rendered config is byte-identical (no reload)
         routes2 = {"hello/production": dict(routes["hello/production"], upstream="other-1:8080", release="r2")}
         self.assertEqual(pctl.canonical(cfg), pctl.canonical(pctl.render_caddy(self.ctx, routes2, live=True)))
@@ -537,12 +583,13 @@ class TestRender(Base):
         import re
         s = self.spec()
         routes = {"hello/production": {"hosts": ["hello.poc.test"], "upstream": pctl.upstream_for(s), "release": "r1"}}
-        want = {"Cache-Control": [{"search_regexp": pctl.BROWSER_SWR_RE, "replace": "public, max-age=0, must-revalidate"}]}
+        want = {"Cache-Control": [{"search_regexp": routing.BROWSER_SWR_RE, "replace": "public, max-age=0, must-revalidate"}]}
         for live in (False, True):
             h = pctl.render_caddy(self.ctx, routes, live=live)["apps"]["http"]["servers"]["edge"]["routes"][3]["handle"]
-            self.assertEqual(h[-1]["headers"]["response"]["replace"], want)
-        self.assertNotIn("{", pctl.BROWSER_SWR_RE)            # Caddy would read braces as a placeholder
-        rx = re.compile(pctl.BROWSER_SWR_RE)                   # the pattern uses only syntax Python and RE2 share
+            for part in relfix.ways(h[-1]):
+                self.assertEqual(part["headers"]["response"]["replace"], want)
+        self.assertNotIn("{", routing.BROWSER_SWR_RE)            # Caddy would read braces as a placeholder
+        rx = re.compile(routing.BROWSER_SWR_RE)                   # the pattern uses only syntax Python and RE2 share
         rewritten = ["s-maxage=3600, stale-while-revalidate=82800", "s-maxage=60, stale-while-revalidate=3540",
                      "s-maxage=1, stale-while-revalidate", "S-MaxAge=5, Stale-While-Revalidate=7",
                      "public, s-maxage=60, stale-while-revalidate=30, stale-if-error=86400"]
@@ -551,13 +598,13 @@ class TestRender(Base):
                 "no-store, stale-while-revalidate=5", "private, no-cache, no-store, max-age=0, must-revalidate",
                 "public, max-age=31536000, immutable", "public, s-maxage=600, max-age=600, must-revalidate", ""]
         for v in rewritten:
-            self.assertEqual(rx.sub(pctl.BROWSER_REVALIDATE, v), pctl.BROWSER_REVALIDATE, v)
+            self.assertEqual(rx.sub(routing.BROWSER_REVALIDATE, v), routing.BROWSER_REVALIDATE, v)
         for v in kept:
-            self.assertEqual(rx.sub(pctl.BROWSER_REVALIDATE, v), v, v)
+            self.assertEqual(rx.sub(routing.BROWSER_REVALIDATE, v), v, v)
 
     def test_live_files_written_in_safe_order(self):
         routes = {"hello/production": {"hosts": ["h"], "upstream": "u-1:8080", "release": "r1"}}
-        names = pctl.write_live(self.ctx, routes)
+        names = routing.write_live(pctl, self.ctx, routes)
         d = self.ctx.state / "caddy" / "live"
         self.assertEqual(names, ["hello.production"])
         self.assertEqual((d / "hello.production.up").read_text(), "u-1:8080")
@@ -630,11 +677,12 @@ class TestHostDirs(Base):
              "compose": good_compose(), "env_config": self.envc(),
              "meta": {"route_service": "web", "port": 8080, "health_path": "/healthz", "backup_volumes": ["data"]},
              "secrets_sha256": None, "violations": []}
-        self.assertNotIn("volumes", pctl.render_override(self.ctx, s)["services"]["web"])   # nothing declared: unchanged
+        own = [{"type": "volume", "source": "data", "target": "/data", "volume": {"nocopy": True}}]        # the app's own volume (test_newvolumes)
+        self.assertEqual(pctl.render_override(self.ctx, s)["services"]["web"]["volumes"], own)              # nothing declared: nothing of the server
         mount = {"type": "bind", "source": str(self.media), "target": "/srv/media", "read_only": True,
                  "bind": {"create_host_path": False}}
         s["meta"]["host_dirs"] = [mount]
-        self.assertEqual(pctl.render_override(self.ctx, s)["services"]["web"]["volumes"], [mount])
+        self.assertEqual(pctl.render_override(self.ctx, s)["services"]["web"]["volumes"], own + [mount])
 
     def test_granted_directories_are_backed_up(self):
         ctx = self.ctx_with(self.grant("hello/production:rw") +
@@ -738,15 +786,15 @@ class TestDurableIO(Base):
         (d / "link").symlink_to("/etc/hostname")
         with open(d / "sparse", "wb") as f:
             f.truncate(2 * 1024**3)
-        self.assertIsNone(pctl.safe_digest(None, str(d / "link")))
-        self.assertTrue(pctl.safe_digest(None, str(d / "sparse")).startswith("size:"))
-        self.assertEqual(len(pctl.safe_digest(None, str(d / "real"))), 64)
+        self.assertIsNone(backuprun.safe_digest(None, str(d / "link")))
+        self.assertTrue(backuprun.safe_digest(None, str(d / "sparse")).startswith("size:"))
+        self.assertEqual(len(backuprun.safe_digest(None, str(d / "real"))), 64)
 
     def test_raw_forbidden_flow_and_quoted(self):
         for text in ('web: {extends: {file: /dev/zero, service: a}}', '"include": [x]', "  env_file: a",
                      "volumes_from: [x]"):
-            self.assertTrue(pctl.RAW_FORBIDDEN.search(text), text)
-        self.assertFalse(pctl.RAW_FORBIDDEN.search("image: ghcr.io/extends-lib/app@sha256:aa"))
+            self.assertTrue(manifest.RAW_FORBIDDEN.search(text), text)
+        self.assertFalse(manifest.RAW_FORBIDDEN.search("image: ghcr.io/extends-lib/app@sha256:aa"))
 
     def test_caller_roles(self):
         old = os.environ.pop("SUDO_UID", None)
@@ -785,7 +833,11 @@ class TestIntel(unittest.TestCase):
         cases = {"secrets scope mismatch: file is bound": "secrets_scope", "Error: manifest unknown": "image_missing",
                  "container x is unhealthy": "health_timeout", "OOMKilled true": "oom",
                  "EROFS: read-only file system, open '/app/.next/cache'": "readonly_fs",
-                 "pull access denied for ghcr.io/x": "registry_auth", "weird": "unknown"}
+                 "pull access denied for ghcr.io/x": "registry_auth", "weird": "unknown",
+                 f"Error response from daemon: manifest for ghcr.io/x/y@sha256:{'0' * 64} not found: manifest unknown: manifest unknown": "image_missing",
+                 f"Error response from daemon: manifest for 127.0.0.1:5000/a@sha256:{'0' * 64} not found: manifest unknown: manifest unknown": "own_image_missing",
+                 f"docker: Error response from daemon: No such image: 127.0.0.1:5000/import/a/web@sha256:{'0' * 64}": "own_image_missing",
+                 f'failed to resolve reference "127.0.0.1:5000/a@sha256:{"0" * 64}": 127.0.0.1:5000/a@sha256:{"0" * 64}: not found': "own_image_missing"}
         for text, cls in cases.items():
             self.assertEqual(intel.classify_failure(text, "a", "b")["class"], cls, text)
         self.assertIn("a/b", " ".join(intel.classify_failure("secrets scope mismatch", "a", "b")["actions"]))
@@ -798,6 +850,10 @@ class TestIntel(unittest.TestCase):
                              "resp_headers": {"X-Paas-Release": ["new" if i >= 100 else "old"]}}) for i in range(200)]
         lines.append("not json")
         reqs = intel.parse_access_logs(lines)
+        cut = intel.parse_access_logs([json.dumps({"logger": "http.log.access.log0", "request": {"host": "x.test"}, "status": 502, "duration": 6.2,
+                                                   "ts": 1.8e9, "resp_headers": {"X-Paas-Unreached": ["new"], "Server": ["Caddy"]}})] * 60)
+        self.assertEqual(intel.release_signals(cut, {"x.test"})["new"]["errors_5xx"], 60, "what the proxy says itself is an error of the release (R14-245)")
+        self.assertEqual(intel.window_signals(intel.fold_requests({}, cut), {"x.test"}, 1.8e9 - 60)["new"]["error_rate"], 1.0)
         sig = intel.release_signals(reqs, {"x.test"})
         self.assertEqual(sig["new"]["requests"], 100)
         self.assertAlmostEqual(sig["new"]["error_rate"], 0.1)
@@ -886,6 +942,46 @@ class TestIntel(unittest.TestCase):
         d = intel.release_diff(a, b)
         self.assertEqual({c["area"] for c in d["changes"]}, {"image", "environment", "resources", "secrets"})
 
+    def test_release_diff_names_everything_a_release_is_made_of(self):                                       # R14-233
+        """Up to 0.26 two releases that differed in one of these alone were "identical", in `pctl diff`, in the preview of a rollback and
+        in Bridge."""
+        web = {**good_compose()["services"]["web"], "labels": {"x": "1"}}
+        a = {"release": "a" * 64, "compose": {**good_compose(), "services": {"web": web}}, "secrets_sha256": None, "render": "r1", "violations": [],
+             "env_config": {"memory": "128m", "hosts": ["x.test"], "variables": {"MODE": "slow", "SAME": "1"}, "_env": "production", "port": 8080},
+             "meta": {"port": 8080, "health_path": "/", "jobs": {"nightly": {"schedule": "0 3 * * *"}}, "bindings": {"db": {"service": "main"}}}}
+
+        def changed(*path, to=None) -> list:
+            b, at = json.loads(json.dumps(a)), None
+            b["release"], at = "b" * 64, b
+            for k in path[:-1]:
+                at = at.setdefault(k, {})
+            if to is None:
+                del at[path[-1]]
+            else:
+                at[path[-1]] = to
+            back = intel.release_diff(b, a)["changes"]
+            there = intel.release_diff(a, b)["changes"]
+            self.assertEqual([(c["area"], c["field"], c["after"], c["before"]) for c in back], [(c["area"], c["field"], c["before"], c["after"]) for c in there])
+            return [(c["area"], c["field"], c["before"], c["after"]) for c in there]
+        self.assertEqual(intel.release_diff(a, {**a, "release": "b" * 64}), {"from": "a" * 64, "to": "b" * 64, "changes": [], "summary": {}})
+        self.assertEqual(changed("env_config", "private", to=True), [("routing", "private", False, True)])
+        self.assertEqual(changed("env_config", "private", to=False), [], "the same as not to say it")
+        self.assertEqual(changed("env_config", "variables", "MODE", to="fast"), [("environment", "variables.MODE", "slow", "fast")])
+        self.assertEqual(changed("env_config", "variables"), [("environment", "variables.MODE", "slow", None), ("environment", "variables.SAME", "1", None)])
+        self.assertEqual(changed("env_config", "replicas", to=2), [("settings", "replicas", None, 2)])
+        self.assertEqual(changed("env_config", "_env", to="x"), [], "how the platform keeps it")
+        self.assertEqual(changed("env_config", "port", to=9), [], "what `meta` has too stands there as it works")
+        self.assertEqual(changed("meta", "port", to=9), [("settings", "port", 8080, 9)])
+        self.assertEqual(changed("meta", "jobs", "nightly", to={"schedule": "0 4 * * *"}), [("jobs", "nightly", {"schedule": "0 3 * * *"}, {"schedule": "0 4 * * *"})])
+        self.assertEqual(changed("meta", "jobs"), [("jobs", "nightly", {"schedule": "0 3 * * *"}, None)])
+        self.assertEqual(changed("meta", "bindings", "db", to={"service": "other"}), [("settings", "bindings.db", {"service": "main"}, {"service": "other"})])
+        self.assertEqual(changed("meta", "release_command", to=["migrate"]), [("settings", "release_command", None, ["migrate"])])
+        self.assertEqual(changed("compose", "services", "web", "labels", to={"x": "2"}), [("runtime", "web.labels", {"x": "1"}, {"x": "2"})])
+        self.assertEqual(changed("compose", "services", "web", "stop_grace_period", to="30s"), [("runtime", "web.stop_grace_period", None, "30s")])
+        self.assertEqual(changed("compose", "volumes", "more", to={}), [("runtime", "volumes.more", None, {})])
+        self.assertEqual(changed("render", to="r2"), [("platform", "render", "r1", "r2")])
+        self.assertEqual(changed("secrets_sha256", to="s"), [("secrets", "ciphertext", None, "s")])
+
     def test_detect_framework(self):
         with tempfile.TemporaryDirectory() as t:
             root = Path(t)
@@ -912,40 +1008,49 @@ class TestIntel(unittest.TestCase):
             return "\n\n".join(blocks) + "\n"
         timers = [{"next": 1796199714263028, "last": 1796199684242325, "unit": "paas-reconcile.timer"},
                   {"next": 0, "unit": "paas-watchdog.timer"}, {"unit": "paas-metrics.timer"}]
-        on = pctl.automation_state(pctl.parse_unit_show(show(True)), timers)
+        on = overview.automation_state(pctl, overview.parse_unit_show(show(True)), timers)
         self.assertEqual(on["mode"], "on")
         self.assertEqual(on["jobs"][0]["last_run"], "2026-12-02T08:21:24Z")
         self.assertEqual(on["jobs"][0]["next_run"], "2026-12-02T08:21:54Z")
         self.assertEqual([j["next_run"] for j in on["jobs"][1:]], [None] * (len(pctl.AUTOMATION_JOBS) - 1))
         self.assertIsNone(on["jobs"][3]["last_run"])                       # backup: not run yet
-        self.assertIsNone(pctl.unit_time("n/a"))
+        self.assertIsNone(overview.unit_time(pctl, "n/a"))
         self.assertTrue(on["console"]["listening"])
         st = {"proxy": True, "apps": []}
         doc = lambda a: intel.doctor(st, {"findings": []}, {"issues": []}, {}, {}, [], 1.0, None, a)
         self.assertEqual(doc(on), [])
-        bad = pctl.automation_state(pctl.parse_unit_show(show(True, failed=("metrics", "reconcile"))))
+        bad = overview.automation_state(pctl, overview.parse_unit_show(show(True, failed=("metrics", "reconcile"))))
         f = doc(bad)
         self.assertEqual([x["title"] for x in f], ["Background job 'reconcile' failed", "Background job 'metrics' failed"])
         self.assertEqual([x["severity"] for x in f], ["high", "medium"])
-        off = pctl.automation_state(pctl.parse_unit_show(show(False)))
+        off = overview.automation_state(pctl, overview.parse_unit_show(show(False)))
         self.assertEqual((off["mode"], [x["severity"] for x in doc(off)]), ("off", ["low"]))
-        part = pctl.parse_unit_show(show(True))
+        # installed, and `install.sh --finish` not yet: only the watchdog and the audit run. Nobody stopped the others
+        new = overview.parse_unit_show(show(True))
+        for n in ("reconcile", "backup", "metrics"):
+            new[f"paas-{n}.timer"].update(ActiveState="inactive", UnitFileState="disabled")
+        f = doc(overview.automation_state(pctl, new))
+        self.assertEqual([(x["severity"], x["title"], x["actions"][0]["command"]) for x in f],
+                         [("low", "This server is installed, not set up yet", "pctl guide")])
+        new["paas-backup.timer"]["UnitFileState"] = "enabled"              # one of them was switched on once: then somebody did
+        self.assertIn("Some background jobs are off", doc(overview.automation_state(pctl, new))[0]["title"])
+        part = overview.parse_unit_show(show(True))
         part["paas-audit.timer"]["ActiveState"] = "inactive"
-        f = doc(pctl.automation_state(part))
+        f = doc(overview.automation_state(pctl, part))
         self.assertEqual((f[0]["severity"], f[0]["title"]), ("medium", "Some background jobs are off: audit"))
-        self.assertEqual(pctl.automation_state({})["mode"], "off")
+        self.assertEqual(overview.automation_state(pctl, {})["mode"], "off")
         # an owner pause is a decision, not a fault: mode stays "on", doctor says why (low)
-        held = pctl.parse_unit_show(show(True))
+        held = overview.parse_unit_show(show(True))
         held["paas-reconcile.timer"]["ActiveState"] = "inactive"
         pause = {"reconcile": {"since": "2026-12-02T09:00:00Z", "reason": "until virtio + GitOps trust", "by": "root"}}
-        st_ = pctl.automation_state(held, [], pause)
+        st_ = overview.automation_state(pctl, held, [], pause)
         self.assertEqual((st_["mode"], st_["jobs"][0]["paused"]["reason"]), ("on", "until virtio + GitOps trust"))
         f = doc(st_)
         self.assertEqual([(x["severity"], x["title"]) for x in f],
                          [("low", "Automatic reconcile paused by root: until virtio + GitOps trust")])
         self.assertIn("not applied", f[0]["observations"][1])
         # a paused job whose timer runs anyway is a contradiction worth a high finding
-        f = doc(pctl.automation_state(pctl.parse_unit_show(show(True)), [], pause))
+        f = doc(overview.automation_state(pctl, overview.parse_unit_show(show(True)), [], pause))
         self.assertEqual(f[0]["severity"], "high")
 
     def test_doctor_on_state_signing(self):
@@ -959,12 +1064,27 @@ class TestIntel(unittest.TestCase):
         # an older key on the host: medium, with the command that moves it
         self.assertEqual(doc("/root/.poc/signing"),
                          [("medium", "Desired state can be signed on this host (p)", "sudo pctl setup --move-signer"),
-                          ("low", "Desired state comes from a local repository on this host", "move the state repository to GitHub")])
+                          ("low", "Desired state comes from a local repository on this host", "move the state repository to a Git host (docs/repositories.md)")])
         # the standalone setup's own key: one information line that says the trade-off
         f = doc(intel.STANDALONE_KEY)
         self.assertEqual([x[0] for x in f], ["info"]); self.assertIn("keeps and signs its own desired state", f[0][1])
         # a remote repository with a key on the host: still medium, and the advice is an off-host key
-        self.assertEqual(doc(intel.STANDALONE_KEY, "remote")[0][0], "medium")
+        level, _, first = doc(intel.STANDALONE_KEY, "remote")[0]
+        self.assertEqual((level, first.startswith("add your own SSH signing key")), ("medium", True), first)
+
+    def test_after_the_state_repository_moved_the_servers_own_key_is_the_last_step(self):
+        """docs/repositories.md, step 4: the doctor called that key "left from a test" and asked for a key that was there already."""
+        go = {"repo": {"kind": "remote"}, "signers": [{"principal": "you@example.com", "fingerprint": "SHA256:" + "y" * 43},
+                                                      {"principal": "platform-host", "fingerprint": "SHA256:" + "x" * 43, "private_key_on_host": intel.STANDALONE_KEY}]}
+        f, = intel._desired_state(go)
+        self.assertTrue(f["actions"][0]["command"].startswith("once a commit that you signed was applied, take the line of platform-host out of"), f["actions"])
+        self.assertIn("before the state repository moved", f["hypotheses"][0]["text"])
+
+    def test_a_failure_without_an_app_names_its_commit(self):
+        events = [{"event": "deploy.failed", "stage": "signature", "commit": "0a1b2c3d", "ts": "t1"}, {"event": "deploy.failed", "app": "a", "env": "b", "ts": "t2"},
+                  *[{"event": "backup.failed", "stage": "restic", "ts": "t3"}] * 3]
+        f = next(x for x in intel._events(events) if "failures among" in x["title"])
+        self.assertEqual(f["observations"][:3], ["deploy.failed commit 0a1b2c3d t1", "deploy.failed a/b t2", "backup.failed restic t3"])      # was "deploy.failed / t1"
 
     def test_doctor_is_evidence_based(self):
         st = {"proxy": False, "apps": [{"app": "a", "env": "production", "pending": None,
@@ -1027,14 +1147,25 @@ class TestRecovery(Base):
         subprocess.run(["age-keygen", "-o", str(ident)], capture_output=True, check=True)
         rec = [l.split(": ")[1] for l in ident.read_text().splitlines() if l.startswith("# public key")][0]
         out = Path(self.tmp.name) / "kit.age"
+        m = mock.patch.object(pctl, "_snapshots", lambda ctx: [])         # restic asks a server that is not there for a minute
+        m.start()
+        self.addCleanup(m.stop)
         res = pctl.recovery_kit(self.ctx, rec, False, out)
         self.assertEqual(oct(out.stat().st_mode & 0o777), "0o600")
         self.assertNotIn("correct horse", out.read_bytes().decode(errors="replace"))
         tgz = subprocess.run(["age", "-d", "-i", str(ident), str(out)], capture_output=True, check=True).stdout
         names = tarfile.open(fileobj=io.BytesIO(tgz)).getnames()
         self.assertIn("keys/restic.pass", names); self.assertIn("RECOVERY.md", names)
-        st = pctl.backup_status(self.ctx)
-        self.assertTrue(st["keys_escrowed"]); self.assertTrue(res["encrypted_to"].startswith("public key age1"))
+        st = pctl.backup_status(self.ctx)                 # on this server's disk: it counts once somebody opened it (DR-16)
+        self.assertEqual((st["keys_escrowed"], st["kit_unconfirmed"]), (False, True))
+        self.assertNotIn("code", st["recovery_kit"])
+        code = re.search(r"--confirm (\S+)", tarfile.open(fileobj=io.BytesIO(tgz)).extractfile("RECOVERY.md").read().decode()).group(1)
+        import recoverykit
+        with self.assertRaises(pctl.PctlError):
+            recoverykit.confirm(pctl, self.ctx, "AAAA-BBBB-CCCC")
+        recoverykit.confirm(pctl, self.ctx, code.lower().replace("-", " "))
+        self.assertTrue(pctl.backup_status(self.ctx)["keys_escrowed"])
+        self.assertTrue(res["encrypted_to"].startswith("public key age1"))
         (kd / "restic.pass").write_text("rotated\n")
         self.assertTrue(pctl.backup_status(self.ctx)["keys_changed_since_kit"])
         with self.assertRaises(pctl.PctlError):
@@ -1124,12 +1255,12 @@ class TestGitopsStatus(Base):
         allowed.write_text("".join(f'{who} namespaces="git" {" ".join(p.read_text().split()[:2])}\n'
                                    for who, p in (("ci", t / "keys" / "ci.pub"), ("owner", t / "owner.pub"))))
         self.ctx.p["allowed_signers"] = str(allowed)
-        old = pctl.KEY_SEARCH
-        pctl.KEY_SEARCH = (str(t / "keys"), str(t))
+        old = signers.KEY_SEARCH
+        signers.KEY_SEARCH = (str(t / "keys"), str(t))
         try:
             g = pctl.gitops_status(self.ctx)
         finally:
-            pctl.KEY_SEARCH = old
+            signers.KEY_SEARCH = old
         by = {s["principal"]: s for s in g["signers"]}
         self.assertEqual(by["ci"]["private_key_on_host"], str(t / "keys" / "ci"))
         self.assertIsNone(by["owner"]["private_key_on_host"])
@@ -1147,7 +1278,7 @@ class TestEpochs(unittest.TestCase):
         self.assertFalse(any("locks" in x for x in prefixes))
         self.assertTrue(all(x["condition"] == {"type": "Age", "maxAgeSeconds": 45 * 86400} for x in r["lock"]["rules"]))
         self.assertEqual(r["lifecycle"]["rules"][0]["deleteObjectsTransition"]["condition"]["maxAge"], 80 * 86400)
-        self.assertEqual(pctl.backup_epoch(dt.datetime(2027, 1, 31, tzinfo=dt.timezone.utc)), "epoch-2027-01")
+        self.assertEqual(backupstate.backup_epoch(dt.datetime(2027, 1, 31, tzinfo=dt.timezone.utc)), "epoch-2027-01")
         with self.assertRaises(pctl.PctlError):
             pctl.lock_rules(dt.date(2026, 12, 2), 3, 7)            # shorter than an epoch: newest snapshot unprotected
 
@@ -1203,13 +1334,33 @@ class TestDriftWithoutPrivileges(unittest.TestCase):
         pctl.can_drop_privileges = lambda *a: False
         self.assertEqual(pctl.drift_cached(self.ctx, 120), {"issues": [], "pending": True})
         self.assertEqual(self.calls, 0)
-        self.assertFalse((self.ctx.run / "cache" / "drift.json").exists())
+        self.assertEqual(list((self.ctx.run / "cache").glob("drift*")), [])
         pctl.can_drop_privileges = lambda *a: True                          # the metrics timer computes it
         self.assertEqual(len(pctl.drift_cached(self.ctx, 300)["issues"]), 1)
         self.assertEqual(self.calls, 1)
         pctl.can_drop_privileges = lambda *a: False                         # the broker now sees that result
         self.assertEqual(len(pctl.drift_cached(self.ctx, 0)["issues"]), 1)
         self.assertEqual(self.calls, 1)
+
+    def test_what_was_deployed_or_removed_after_the_reading_is_no_difference(self):
+        """An app that had been serving for a minute was "desired but not deployed" in the doctor and in Bridge, with a step to take."""
+        import doctor
+        at = time.time() - 60
+        self.ctx.env_dir, self.ctx.repo = lambda app, env: Path(self.tmp.name) / app / env, Path(self.tmp.name)
+        for app, when in (("new", 5), ("old", -5), ("approved", 5), ("held", -5)):
+            f = self.ctx.env_dir(app, "p") / "active.json"
+            f.parent.mkdir(parents=True)
+            f.write_text("{}")
+            os.utime(f, (at + when, at + when))
+        never, stays = "never/p: desired but not deployed", ["old/p: 0/1 containers running", "proxy: on-disk config differs from rendered routes"]
+        pctl.drift = lambda ctx: {"ts": pctl.iso(at), "ok": False, "waiting": {"approved/p": {}, "held/p": {}, "first/p": {}}, "issues": [
+            "new/p: desired but not deployed", never, "gone/p: running but not in desired state (orphan)", *stays]}
+        for read in (lambda: pctl.drift_cached(self.ctx, 300), lambda: doctor._drift(pctl, self.ctx, True)):
+            pctl.can_drop_privileges = lambda *a: True
+            got = read()
+            self.assertEqual((got["issues"], sorted(got["waiting"]), got["ok"]), ([never, *stays], ["first/p", "held/p"], False))
+        pctl.drift = lambda ctx: {"ts": pctl.iso(at), "ok": False, "issues": ["new/p: desired but not deployed"]}
+        self.assertTrue(pctl.drift_cached(self.ctx, 0)["ok"])
 
 
 class TestDriftSwitchedOff(unittest.TestCase):
@@ -1234,6 +1385,19 @@ class TestDriftSwitchedOff(unittest.TestCase):
             finally:
                 for n, v in saved.items():
                     setattr(pctl, n, v)
+
+    def test_a_reading_is_as_old_as_its_beginning(self):
+        """What was deployed while it looked is asked again by whoever reads it later (readmodels._still)."""
+        t = [1000.0]
+
+        def looks_long(ctx, repo, errors=None):
+            t[0] += 60
+            return []
+        with tempfile.TemporaryDirectory() as d, mock.patch.multiple(
+                pctl, now=lambda: t[0], desired_targets=looks_long, all_active=lambda ctx: [], routes_table=lambda ctx: {}, live_routing=lambda ctx: None,
+                render_caddy=lambda ctx, r, live=None: {}, canonical=lambda x: "{}", containers=lambda labels: [], read_json=lambda p: {}):
+            self.assertEqual(pctl.drift(type("C", (), {"repo": Path(d), "state": Path(d)})())["ts"], pctl.iso(1000.0))
+        self.assertEqual(t, [1060.0])
 
     def test_switched_off_and_stopped_is_in_sync(self):
         self.assertEqual(self._drift({("shop", "production"): {"release": "r1"}}), [])
@@ -1287,7 +1451,7 @@ class TestAuditWithoutFirewallAccess(unittest.TestCase):
         pctl.can_read_firewall = lambda *a: False
         self.assertEqual(pctl.audit_cached(self.ctx, 60), {"findings": [], "pending": True})
         self.assertEqual(self.calls, 0)
-        self.assertFalse((self.ctx.run / "cache" / "audit.json").exists())
+        self.assertEqual(list((self.ctx.run / "cache").glob("audit*")), [])
         pctl.can_read_firewall = lambda *a: True
         self.assertTrue(pctl.audit_cached(self.ctx, 600)["ok"])
         pctl.can_read_firewall = lambda *a: False
@@ -1334,7 +1498,7 @@ class TestPlaneFrontDoor(Base):
                                               ["/auth/v1/*", "/storage/v1/object/public/*", "/storage/v1/object/sign/*",
                                                "/storage/v1/object/upload/sign/*"], None])
         self.assertEqual(hs[0][1]["status_code"], 404)
-        self.assertEqual(hs[1][1]["upstreams"], [{"dial": "172.30.249.13:8000"}])
+        self.assertEqual([part["upstreams"] for part in relfix.ways(hs[1][1])], [[{"dial": "172.30.249.13:8000"}]] * 2)
         self.assertEqual(hs[2][1]["status_code"], 404)              # the host's own fallback: never an app route
 
     def test_plane_routes_come_before_wildcard_app_routes(self):
@@ -1351,8 +1515,7 @@ class TestPlaneFrontDoor(Base):
         routes = {"a/production": {"hosts": ["api.shop.test"], "upstream": "a-1:80", "release": "r1"}}
         hs = self.plane_handlers(pctl.render_caddy(self.ctx, routes), "api.shop.test")
         self.assertEqual(len(hs), 1)                                 # the app's own route only
-        self.assertIn("upstreams", hs[0][1])
-        self.assertEqual(hs[0][1]["upstreams"], [{"dial": "a-1:80"}])
+        self.assertEqual(relfix.ways(hs[0][1])[0]["upstreams"], [{"dial": "a-1:80"}])
 
     def test_a_stopped_plane_answers_503_on_its_name(self):
         self.plane()
@@ -1375,13 +1538,24 @@ class TestPlaneFrontDoor(Base):
         self.assertEqual((pr["allow"], pr["read"]), (["/auth/v1/"], ["/rest/v1/"]))
         rs = [r for srv in pctl.render_caddy(self.ctx, {})["apps"]["http"]["servers"].values() for r in srv["routes"]
               if (r.get("match") or [{}])[0].get("host") == ["api.shop.test"]]
-        ro = [r for r in rs if (r["match"][0].get("path") == ["/rest/v1/*"])]
+        ro = [r for r in rs if r["match"][0].get("path") == ["/rest/v1/*"] and r.get("terminal")]
         self.assertEqual(ro[0]["match"][0]["method"], ["GET", "HEAD"])
-        self.assertIn("upstreams", ro[0]["handle"][-1])
+        self.assertIn("upstreams", relfix.ways(ro[0]["handle"][-1])[0])
         self.assertEqual(ro[1]["handle"][-1]["status_code"], 405)            # POST, PATCH, DELETE: refused
         self.assertLess(rs.index(ro[1]), len(rs) - 1)                        # before the host's 404 fallback
         self.plane(paths=["rest", "rest-read"])                              # the full set wins
         self.assertEqual(pctl.plane_routes(self.ctx)[0]["read"], [])
+
+    def test_a_request_that_is_too_large_for_the_data_api_does_not_reach_it(self):
+        """R14-94: PostgREST was killed for its memory by one of 4 MB in small rows."""
+        for paths in (["rest"], ["rest-read"]):
+            self.plane(paths=paths)
+            rs = [r for srv in pctl.render_caddy(self.ctx, {})["apps"]["http"]["servers"].values() for r in srv["routes"]
+                  if (r.get("match") or [{}])[0].get("host") == ["api.shop.test"]]
+            of_data = [r for r in rs if r["match"][0].get("path") == ["/rest/v1/*"]]
+            self.assertEqual(of_data[0]["handle"], [{"handler": "request_body", "max_size": 2 << 20}])
+            self.assertNotIn("terminal", of_data[0])                         # what it lets through goes on to the plane
+            self.assertIn("upstreams", relfix.ways(of_data[1]["handle"][-1])[0])
 
     def test_wider_path_sets_are_explicit(self):
         self.plane(paths=["auth", "rest"])

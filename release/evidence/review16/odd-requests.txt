@@ -1,0 +1,14 @@
+Requests at random (seeded; words, numbers, lists, paths, half characters, 10^60, nested values) to every address. 2026-12-23.
+
+to                                                          requests   500 before   500 after
+the web sign-in, passkeys, SSO, invitations (no account)       3,000   17 *         0
+the remote AI address: metadata, register, authorize, token    6,000    0           0
+Bridge's 34 pages, signed in, on an installed server           1,900    5 **        0
+Bridge's 61 actions as admin and as deploy, same server        3,200    0           0
+`pctl mcp`, every tool, same server                              500   ended ***    0
+
+*   half a character ("\ud800") in an invitation
+**  limit=, n=, minutes= with something that is no number
+*** a call whose parameters were a word ended the program; by hand besides: tokens whose parts are lists (Access), JSON nested
+    3,900 deep on Python 3.11 (upload token, client registration, passkey)
+No request took more than five seconds. Afterwards on the server: no failed unit, and Bridge still reaches all of its files.

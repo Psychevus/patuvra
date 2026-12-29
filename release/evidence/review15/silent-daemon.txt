@@ -1,0 +1,21 @@
+# The Docker daemon stopped with SIGSTOP beside apps that print without pause (R14-71, R14-82), 2026-12-23
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd). This is not the VM release gate (docs/release-gate.md).
+silent:
+      reconcile: {}
+ok    the watchdog starts it again, and every container stayed
+ok    pctl status says that Docker does not answer  (25 s)
+ok    pctl watchdog says that Docker does not answer  (20 s)
+ok    pctl doctor says that Docker does not answer  (61 s)
+ok    pctl reconcile says that Docker does not answer  (60 s)
+ok    no visitor noticed any of it  (2494 requests, 0 lost [], 0 closed by one of 0 reloads)
+      reconcile: {"deployed": ["hello/production"]}
+ok    the next run goes on where it had stopped
+ok    a Git server that does not answer: the pass says so and ends  (46 s: vered": [],
+  "gc": []
+}
+{"ts": "2026-12-22T20:34:05Z", "level": "warn", "msg": "repo sync failed; reconciling last known commit", "error": "git ls-remote: 127.0.0.1 did not answer within 45 seconds"})
+ok      and nobody waits behind it  (0 s)
+ok    no visitor noticed any of it  (817 requests, 0 lost [], 0 closed by one of 0 reloads)
+      reconcile: {"deployed": ["hello/production"]}
+all checks passed
+END 0

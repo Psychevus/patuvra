@@ -5,8 +5,9 @@ After=paas-intake.socket
 
 [Service]
 # Parses HTTP from the internet, so it runs as its own user with no capabilities, no Docker socket, no keys and
-# no state repository. It can write only its own directory, read the feed root writes for it, and reach the
-# loopback registry and GitHub's key endpoint. pctl autodeploy (root) checks every upload again before deploying.
+# no state repository. It can write only its own directory, read the feed root writes for it, and reach GitHub's key
+# endpoint; the image registry refuses it (paas-registry-fence.service). pctl autodeploy (root) checks every upload
+# again, brings it into the registry and deploys it.
 Type=simple
 User=paas-intake
 Group=paas-intake

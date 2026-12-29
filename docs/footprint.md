@@ -89,6 +89,19 @@ derived from (`basis`). A figure over its limit fails the gate step; a figure th
 that has not run yet) is listed under `unmeasured`, never counted as within budget. Raising a limit is a change to
 that file, reviewed like any other.
 
+## While nothing happens
+
+A server at rest is not idle: reconcile, the watchdog, metrics, jobs and autodeploy run every 30 or 60 seconds whether
+or not anything changed. `tools/bench/routine.py` measures what each run costs in CPU seconds, with the timers stopped
+meanwhile, and adds them up to a share of one core. It reads the commands and their intervals from the units, so a new
+timer is in the figure by itself; one without a limit fails. `release/routine-budget.json` holds the limits, and the gate judges
+them on a fresh install with one app.
+
+Two things keep the figure small whatever the number of apps: what Compose made of a file is kept until the file changes
+(`pctl/composecache.py`), and the platform asks Docker its routine questions over the socket, through the Docker guard
+like everything else, instead of with a `docker` process each (`pctl/engineapi.py`; a start of that program costs 25 ms,
+and a pass of the watchdog asked 19 times). What the socket does not answer as expected is asked with the command.
+
 ## Reproducing it
 
 On any installation, as root, read-only:
@@ -96,6 +109,7 @@ On any installation, as root, read-only:
 ```bash
 sudo tools/bench/footprint.py --label "my server"            # about a minute; --out FILE keeps the JSON
 sudo tools/bench/footprint.py --state at-rest --budget release/footprint-budget.json
+sudo tools/bench/routine.py --budget release/routine-budget.json    # stops the timers for about a minute
 tools/bench/startup.py --tree /path/to/older/checkout --tree .   # what starting a command costs, both trees
 tools/bench/unit_memory.py                                   # each paas-* unit's memory peak this boot (systemd 255+)
 ```

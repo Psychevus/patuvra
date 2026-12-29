@@ -92,7 +92,7 @@ class Server:
         sh("restic", "init", env=self.env)
         sh("restic", "backup", "--tag", "paas", str(self.data), env=self.env)
         vault.CONF, vault.SIGN_KEY = self.etc / "vault.json", self.keys / "vault_sign"
-        os.environ.update({"PAAS_CONFIG": str(conf)})
+        os.environ.update({"PAAS_CONF": str(conf)})
         self.ctx = pctl.Ctx(conf)
         vault.recipient_add(self.owner, "laptop", pctl.iso())
         res = vault.package(pctl, self.ctx, base / "out")

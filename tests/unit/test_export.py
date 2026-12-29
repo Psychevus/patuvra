@@ -7,10 +7,12 @@ import tempfile
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 import export  # noqa: E402
+import standby  # noqa: E402
 
 
 class Ctx:
@@ -28,7 +30,7 @@ class Refusals(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory()
         self.root = Path(self.tmp.name)
         self.ctx = Ctx(self.root)
-        self.p = types.SimpleNamespace(run=lambda *a, **k: types.SimpleNamespace(stdout=""))
+        self.p = types.SimpleNamespace(all_active=lambda ctx: [], run=lambda *a, **k: types.SimpleNamespace(stdout=""))
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -80,6 +82,18 @@ class Readme(unittest.TestCase):
         self.assertIn("their keys are in the recovery kit, not here", text)
         self.assertIn("Not proof of deletion", text)
         self.assertIn("* service s: x", text)
+
+    def test_what_cannot_be_read_is_not_said_to_be_nowhere(self):
+        """"None configured, so no copy leaves this server that way" is a claim about people's data; it was made when the
+        settings could not be read."""
+        def broken(ctx):
+            raise PermissionError(13, "Permission denied", "/etc/paas/backup.env")
+        with mock.patch.object(standby, "load_conf", broken):
+            said = "\n".join(export.residency(types.SimpleNamespace(backup_status=broken, redact=str), Ctx(Path("/nonexistent"))))
+        self.assertIn("* Backups: not known, its settings could not be read ([Errno 13] Permission denied: '/etc/paas/backup.env').", said)
+        self.assertIn("* Warm standby: not known", said)
+        self.assertNotIn("none configured", said)
+        self.assertNotIn("not paired", said)
 
 
 if __name__ == "__main__":

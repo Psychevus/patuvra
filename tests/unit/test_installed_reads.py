@@ -39,7 +39,7 @@ BROKER = {"PAAS_SANDBOXED": "1"}
 class Ctx:
     def __init__(self, state: Path, feed: Path, intake: Path):
         self.state = state
-        self.p = {"intake_feed_dir": str(feed), "intake_state_dir": str(intake)}
+        self.p = {"intake_feed_dir": str(feed), "intake_state_dir": str(intake), "build_dir": str(state.parent / "builds")}
 
 
 class Deployments(unittest.TestCase):
@@ -103,10 +103,19 @@ class Deployments(unittest.TestCase):
         self.assertEqual(facts["uploads"]["shop"]["sha"], "c" * 40)
 
     def test_every_run_writes_it(self):
-        src = (ROOT / "pctl" / "autodeploy.py").read_text()
-        run = src[src.index("def run(pctl, ctx"):src.index("def build_behind")]
-        self.assertIn("out.update(intake_facts(ctx, cfgs))", run)
-        self.assertLess(run.index("intake_facts"), run.index('"last_run.json"'))
+        (self.feed / "apps.json").write_text("{}")
+        self.pc.PctlError = ad.AutodeployError
+        self.pc.iso.return_value = "2026-12-16T00:00:00Z"
+        self.pc.open_lock.side_effect = lambda f: os.open(self.t / "lock", os.O_RDWR | os.O_CREAT)
+        self.pc.write_atomic.side_effect = lambda f, text, *a, **k: Path(f).write_text(text)
+        self.ctx.run = self.t
+        with mock.patch.object(ad, "_sync"), mock.patch.object(ad, "configs", return_value=[]), \
+                mock.patch.object(ad, "publish_apps"), mock.patch.object(ad, "take_retries", return_value=set()):
+            ad.run(self.pc, self.ctx, dry_run=True)
+            self.assertFalse((self.t / "state" / "autodeploy" / "last_run.json").exists())
+            ad.run(self.pc, self.ctx)
+        last = json.loads((self.t / "state" / "autodeploy" / "last_run.json").read_text())
+        self.assertEqual((last["intake_ready"], last["uploads"]), (True, {}))
 
 
 class Catalog(unittest.TestCase):

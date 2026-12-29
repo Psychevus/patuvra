@@ -26,7 +26,9 @@ sudo pctl ask engine cloud|off     # on (the connected provider) or off
 With a preset the endpoint is fixed, so the key is only ever sent to that provider. The model is picked from the
 provider's own list when you save (previews and special-purpose models are skipped), so the presets do not go stale
 as models change. Answers usually take a second or two plus the time to read the server's data. When the provider
-fails or its rate limit is reached, Bridge says so; nothing is retried elsewhere.
+fails or its rate limit is reached, Bridge says so in the provider's own words; nothing is retried elsewhere. One question
+is answered at a time and ends after four minutes. A model that thinks before it writes has 4,000 tokens for both; an
+answer that needed more says that it was cut off.
 
 To keep everything on your own machines, run a model server yourself and connect it as Other. Patuvra does not ship
 or download a model (0.14.0 could run one on the server; upgrading removes it, its units and its key).

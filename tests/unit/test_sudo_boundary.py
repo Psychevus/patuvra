@@ -49,10 +49,10 @@ class SudoBoundary(unittest.TestCase):
 
 class CallersDirectory(unittest.TestCase):
     """Under sudo, root's pctl starts in the caller's directory. Programs that look there for their own files run
-    from / instead: git (a repository found in the working directory) and findmnt (a mount source that is not a
-    path resolved against it: what the harness saw in the sandbox)."""
+    from / instead: git (a repository found in the working directory). findmnt was the other one until 0.26, which reads
+    /proc/self/mountinfo itself."""
 
-    def test_git_and_findmnt_run_from_the_root_directory(self):
+    def test_git_runs_from_the_root_directory(self):
         import importlib.util
         import os
         import sys
@@ -75,8 +75,6 @@ class CallersDirectory(unittest.TestCase):
             pctl.gittrust.ensure_home = lambda ctx: Path(t) / "githome"
             pctl.git(ctx, "ls-remote", "https://example.org/x.git")
         self.assertEqual(seen, [("git", "/")])
-        src = (ROOT / "pctl" / "pctl.py").read_text()
-        self.assertIn('run(["findmnt", "-no", "SOURCE", "/"], check=False, cwd="/")', src)
 
 
 if __name__ == "__main__":

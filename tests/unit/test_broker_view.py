@@ -49,7 +49,7 @@ KEYS = "/etc/paas/keys"
 
 # what the broker sees of /etc/paas/keys, and why
 SEEN = {
-    "tunnel": ("rw", "Bridge sets the tunnel's token (pctl.domain_action, pctl.mcp_route)"),
+    "tunnel": ("rw", "Bridge sets the tunnel's token (pctl.domain_action, mcptools.through_tunnel)"),
     "deploy": ("rw", "an app's deploy key and the hosts it trusts (gitrepo.ensure_key, gitrepo.trust)"),
     "users": ("rw", "the accounts of people who sign in on the web (users.edit)"),
     "host.recipient": ("ro", "the host's public key: what Bridge encrypts to before the integration store has its own"),

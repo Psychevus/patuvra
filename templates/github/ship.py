@@ -59,24 +59,28 @@ def mb(n: int) -> str:
 
 
 # --------------------------------------------------------------------------------------------- identity
-_tok = {"value": "", "exp": 0.0}
+_tok: dict[str, tuple[str, float]] = {}       # audience -> token, when it expires
 
 
-def token() -> str:
-    """A fresh GitHub OIDC token for the server, renewed a minute before it expires."""
-    if _tok["value"] and time.time() < _tok["exp"] - 60:
-        return _tok["value"]
+def token(says: str = "") -> str:
+    """A fresh GitHub OIDC token for the server, renewed a minute before it expires. says: a statement of this job's (the
+    digest of the image it delivers, "ci-success"), put into the audience, which GitHub signs: the server's root believes
+    that, not the service the upload went through."""
+    audience = f"{AUDIENCE}/says/{says}" if says else AUDIENCE
+    value, exp = _tok.get(audience, ("", 0.0))
+    if value and time.time() < exp - 60:
+        return value
     req_url, req_tok = os.environ.get("ACTIONS_ID_TOKEN_REQUEST_URL"), os.environ.get("ACTIONS_ID_TOKEN_REQUEST_TOKEN")
     if not req_url or not req_tok:
         fail("no GitHub identity token: add `permissions: id-token: write` to the workflow")
-    url = f"{req_url}{'&' if '?' in req_url else '?'}audience={quote(AUDIENCE, safe='')}"
+    url = f"{req_url}{'&' if '?' in req_url else '?'}audience={quote(audience, safe='')}"
     for attempt in range(5):
         try:
             r = urllib.request.urlopen(urllib.request.Request(url, headers={"Authorization": f"bearer {req_tok}",
                                                                             "User-Agent": UA}), timeout=30)
             value = json.loads(r.read())["value"]
             claims = json.loads(base64.urlsafe_b64decode(value.split(".")[1] + "=="))
-            _tok.update(value=value, exp=float(claims.get("exp", time.time() + 300)))
+            _tok[audience] = value, float(claims.get("exp", time.time() + 300))
             return value
         except (urllib.error.URLError, OSError, ValueError, KeyError) as e:
             if attempt == 4:
@@ -175,7 +179,7 @@ def push(path: str) -> None:
             dt = max(time.time() - t1, 0.001)
             say(f"  [{i}/{len(missing)}] {d[7:19]} {mb(size)} in {dt:.1f}s ({size / dt / 1e6:.1f} MB/s)")
         for attempt in range(3):
-            code, r = call("POST", f"/sessions/{sid}/commit", {})
+            code, r = call("POST", f"/sessions/{sid}/commit", {"proof": token(digest)})
             if code == 200:
                 break
             if code in (409, 422) and r.get("blob"):         # one blob arrived damaged: send it again from its offset
@@ -232,7 +236,8 @@ def wait_ci(workflow: str, limit: int = 3600) -> None:
                                          "run_url": r.get("html_url")})
                     summary(f"### Not deployed\n\n{workflow} {r.get('conclusion')} on this commit: {r.get('html_url')}")
                     fail(f"{workflow} {r.get('conclusion')} on this commit: not deploying ({r.get('html_url')})")
-                code, out = call("POST", "/ci", {"sha": SHA, "conclusion": "success", "run_url": r.get("html_url")})
+                code, out = call("POST", "/ci", {"sha": SHA, "conclusion": "success", "run_url": r.get("html_url"),
+                                                 "proof": token("ci-success")})
                 if code != 200:
                     fail(f"the server did not take the CI result: {out.get('error')}")
                 say(f"{workflow} passed: {r.get('html_url')}")

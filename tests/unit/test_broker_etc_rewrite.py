@@ -116,7 +116,7 @@ class TheBroker(unittest.TestCase):
         st = {"bridge_host": "bridge.example.test", "port": 51820}
         with mock.patch.object(wgaccess, "load", return_value={}), \
                 mock.patch.object(wgaccess, "configure", return_value=st), \
-                mock.patch.object(wgaccess, "save"), mock.patch.object(wgaccess, "apply", return_value=[]), \
+                mock.patch.object(wgaccess, "enable", return_value=[]), \
                 mock.patch.object(wgaccess, "public_endpoints", return_value={}), \
                 mock.patch.object(pctl, "run", side_effect=lambda argv, **k: ran.append(argv)):
             pctl.access_action(ctx, args, "root")

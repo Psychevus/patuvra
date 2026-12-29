@@ -57,7 +57,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -282,6 +281,7 @@ def follow(events: list[dict], pctl: str, start_cwd: str) -> dict:
         if e["call"] == "chdir" and e["ret"].startswith("0"):
             first_cwd = first_string(e["args"])
     execs, names, connects = [], [], []
+    program = {top: (pctl, [])}         # what each process runs, with its arguments: a child is its parent's until it starts something
     for e in events[start:]:
         pid, call, args, ret = e["pid"], e["call"], e["args"], e["ret"]
         if call in ("clone", "clone3", "fork", "vfork") and pid in ours:
@@ -289,12 +289,15 @@ def follow(events: list[dict], pctl: str, start_cwd: str) -> dict:
             if child.isdigit():
                 ours.add(child)
                 cwd[child] = cwd.get(pid, "")
+                program[child] = program.get(pid, ("", []))
             continue
         if pid not in ours:
             continue
         if call == "execve":
             execs.append({"pid": pid, "path": first_string(args), "env": re.findall(r'"((?:[^"\\]|\\.)*)"',
                           args.split("], [", 1)[1] if "], [" in args else ""), "ret": ret})
+            if ret.startswith("0"):
+                program[pid] = (first_string(args) or "", re.findall(r'"((?:[^"\\]|\\.)*)"', args.split("], [", 1)[0])[1:])
             continue
         if call == "chdir":
             p = first_string(args) or ""
@@ -317,7 +320,8 @@ def follow(events: list[dict], pctl: str, start_cwd: str) -> dict:
                 p = os.path.join(dirfd.group(1), p)
             else:
                 p = os.path.join(cwd.get(pid) or first_cwd, p)
-        names.append({"pid": pid, "call": call, "path": p, "ret": ret[:60], "args": args[:400]})
+        names.append({"pid": pid, "call": call, "path": p, "ret": ret[:60], "args": args[:400],
+                      "program": program.get(pid, ("", []))[0], "argv": program.get(pid, ("", []))[1]})
     return {"found": True, "top": top, "pids": sorted(ours), "execs": execs, "names": names, "connects": connects,
             "cwd": first_cwd}
 

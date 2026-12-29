@@ -5,12 +5,14 @@
 
 What it proves, one line of JSON per check and exit 1 on any failure:
   fresh       ensure_volume says whether it created the volume now (only a new volume is ever seeded)
-  volume      seed_volume copies the source environment's volume: contents, owners, modes, a symlink as a symlink
+  volume      seeding copies the source environment's volume: contents, owners, modes, a symlink as a symlink
               (never followed out of the volume), nested folders
   not-empty   a volume that already holds files is never seeded
+  half        a copy that was cut off is made again from the start, not taken for the environment's own data
   owner       a source volume labelled for another app is refused
   database    seed_copy fills a regular environment's database created just now: rows, sequences, the new role owns
               every table and the source's role owns nothing there
+  name        and it has its own name only once all of it is there; one that was cut off is dropped first
   tables      a target database that already holds tables is refused, and it is left as it was
 """
 from __future__ import annotations
@@ -19,12 +21,16 @@ import argparse
 import json
 import subprocess
 import sys
+import tempfile
 import time
+import types
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import making  # noqa: E402
 import pctl  # noqa: E402
+import seeding  # noqa: E402
 import services as svc  # noqa: E402
 
 RESULTS: list[dict] = []
@@ -39,8 +45,8 @@ def sh(*a, **k):
     return subprocess.run(list(a), capture_output=True, text=True, **k)
 
 
-def volumes(bb: str) -> None:
-    app = "clonee2e"
+def volumes(bb: str, tmp: str) -> None:
+    app, ctx = "clonee2e", types.SimpleNamespace(state=Path(tmp) / "state", p={"ledger_dir": f"{tmp}/ledger"})
     src, dst, other = (pctl.vol_name(app, "production", "media"), pctl.vol_name(app, "staging", "media"),
                        pctl.vol_name("someone", "production", "media"))
     for v in (src, dst, other, pctl.vol_name(app, "qa", "media")):
@@ -53,23 +59,30 @@ def volumes(bb: str) -> None:
         first = pctl.ensure_volume(dst, {"paas.app": app, "paas.env": "staging"})
         again = pctl.ensure_volume(dst, {"paas.app": app, "paas.env": "staging"})
         check("fresh", first is True and again is False)
-        r = pctl.seed_volume(app, "production", "staging", "media")
+        r = seeding._fill(pctl, ctx, app, "production", "staging", "media")
         out = sh("docker", "run", "--rm", "--network", "none", "-v", f"{dst}:/v:ro", bb, "sh", "-c",
                  "cat /v/a/b/c.txt; stat -c '%u:%g %a' /v/a/b/c.txt; readlink /v/link; [ -L /v/link ] && echo L;"
                  " stat -c %s /v/big").stdout.split("\n")
         check("volume", out[:5] == ["hello", "10001:10001 640", "/etc/shadow", "L", str(3 << 20)] and r["bytes"] >= 3 << 20,
               got=out[:5], seeded=r)
         try:
-            pctl.seed_volume(app, "production", "staging", "media")
+            seeding._fill(pctl, ctx, app, "production", "staging", "media")
             check("not-empty", False)
         except pctl.PctlError as e:
             check("not-empty", "not empty" in str(e), error=str(e))
+        # half a copy (a kill in the middle) is made again from the start by the next deploy
+        making.begin(pctl, ctx, "seed", dst, "pctl", volumes=[dst])
+        sh("docker", "volume", "create", "--label", f"paas.app={app}", "--label", "paas.env=staging", dst, check=True)
+        sh("docker", "run", "--rm", "--network", "none", "-v", f"{dst}:/v", bb, "sh", "-c", "echo half > /v/half", check=True)
+        again = seeding.volume(pctl, ctx, {"app": app, "env": "staging", "meta": {"seed": "production", "backup_volumes": []}}, "media")
+        out = sh("docker", "run", "--rm", "--network", "none", "-v", f"{dst}:/v:ro", bb, "sh", "-c", "ls /v").stdout.split()
+        check("half", again and out == ["a", "big", "link"] and not list((Path(tmp) / "ledger").glob("*")), got=out)
         pctl.ensure_volume(other, {"paas.app": "someone", "paas.env": "production"})
         sh("docker", "volume", "rm", "-f", src)
         sh("docker", "volume", "create", "--label", "paas.app=someone", "--label", "paas.env=production", src, check=True)
         pctl.ensure_volume(pctl.vol_name(app, "qa", "media"), {"paas.app": app, "paas.env": "qa"})
         try:
-            pctl.seed_volume(app, "production", "qa", "media")
+            seeding._fill(pctl, ctx, app, "production", "qa", "media")
             check("owner", False)
         except pctl.PctlError as e:
             check("owner", "belongs to someone/production" in str(e), error=str(e))
@@ -80,7 +93,7 @@ def volumes(bb: str) -> None:
 
 def database(pg: str) -> None:
     name = "paas-clone-e2e-pg"
-    sh("docker", "rm", "-f", name)
+    sh("docker", "rm", "-f", "-v", name)
     sh("docker", "run", "-d", "--name", name, "--network", "none", "-e", "POSTGRES_PASSWORD=x", pg, check=True)
     s = {"name": "e2e", "container": name, "kind": "postgres"}
     try:
@@ -95,8 +108,10 @@ def database(pg: str) -> None:
           'INSERT INTO orders (total) SELECT g FROM generate_series(1, 500) g; CREATE SCHEMA billing;'
           'CREATE TABLE billing.invoices (id int, note text); INSERT INTO billing.invoices VALUES (1, $$a'
           "'quote$$);", db="shop_production")
-        X('CREATE ROLE "shop_staging" LOGIN; CREATE DATABASE "shop_staging" OWNER "shop_staging";')
-        r = svc.seed_copy(pctl, s, "shop_production", "shop_staging", "shop_staging", fresh=True)
+        X('CREATE ROLE "shop_staging" LOGIN;')
+        X(f'CREATE DATABASE "{seeding.filling("shop_staging")}" OWNER "shop_staging"')                     # a copy that was cut off
+        r = seeding.database(svc, pctl, s, {"database": "shop_staging", "role": "shop_staging", "seed": "shop_production"})
+        check("name", not X("SELECT datname FROM pg_database WHERE datname LIKE 'seeding%'").strip())
         rows = X("SELECT count(*), sum(total) FROM orders", db="shop_staging").strip()
         seq = X("SELECT nextval('orders_id_seq')", db="shop_staging").strip()
         owners = X("SELECT DISTINCT tableowner FROM pg_tables WHERE schemaname IN ('public','billing')", db="shop_staging").split()
@@ -113,7 +128,7 @@ def database(pg: str) -> None:
             has_orders = X("SELECT to_regclass('orders') IS NOT NULL", db="shop_qa").strip()
             check("tables", "already holds tables" in str(e) and left == "7" and has_orders == "f", error=str(e))
     finally:
-        sh("docker", "rm", "-f", name)
+        sh("docker", "rm", "-f", "-v", name)
 
 
 def main() -> int:
@@ -121,7 +136,8 @@ def main() -> int:
     ap.add_argument("--busybox", default="mirror.gcr.io/library/busybox:1.37")
     ap.add_argument("--postgres", default="mirror.gcr.io/library/postgres:17-alpine")
     a = ap.parse_args()
-    volumes(a.busybox)
+    with tempfile.TemporaryDirectory() as tmp:
+        volumes(a.busybox, tmp)
     database(a.postgres)
     bad = [r["check"] for r in RESULTS if not r["ok"]]
     print(json.dumps({"passed": len(RESULTS) - len(bad), "failed": bad}))

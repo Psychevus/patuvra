@@ -1,6 +1,7 @@
 """Standalone setup (pctl/standalone.py): the plan from facts, the configuration edit, and the apply against a real
 git repository in a temp directory. Docker is faked; the signed first commit needs ssh-keygen."""
 import importlib.util
+import os
 import shutil
 import subprocess
 import sys
@@ -14,6 +15,7 @@ sys.path.insert(0, str(ROOT / "pctl"))
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
+import signers  # noqa: E402
 import standalone as sa  # noqa: E402
 
 TEMPLATE = (ROOT / "host" / "files" / "platform.production.toml").read_text()
@@ -100,8 +102,8 @@ class Host:
                 self.containers[cmd[-1]] = True
             return subprocess.CompletedProcess(cmd, 0, "", "")
         pctl.run = run; test.addCleanup(setattr, pctl, "run", real)
-        search = pctl.KEY_SEARCH
-        pctl.KEY_SEARCH = (str(self.d / "keys"),); test.addCleanup(setattr, pctl, "KEY_SEARCH", search)
+        search = signers.KEY_SEARCH
+        signers.KEY_SEARCH = (str(self.d / "keys"),); test.addCleanup(setattr, signers, "KEY_SEARCH", search)
         facts = pctl.signer_key_facts                       # a root shell's view: scan the key directories
         test.addCleanup(setattr, pctl, "signer_key_facts", facts)
 
@@ -181,6 +183,33 @@ class RegistryNamedLikeItsVolume(unittest.TestCase):
         self.assertFalse([c for c in calls if c[:2] == ["docker", "start"]])
 
 
+class RegistryPortIsTaken(unittest.TestCase):
+    """Port 5000 is a favourite of others too. `pctl setup` ended with 800 characters of Docker's download, the reason last (R14-318)."""
+    def says(self, there: bool, words: str) -> str:
+        import types
+        from unittest import mock
+
+        def run(cmd, check=True, **kw):
+            if cmd[:2] == ["docker", "inspect"]:
+                return subprocess.CompletedProcess(cmd, 0 if there else 1, "[{}]" if there else "[]", "")
+            raise pctl.PctlError(f"command failed (125): docker run -d --name...: Pull complete\n{words}")
+        import regfence
+        with mock.patch.object(regfence, "apply", lambda *a, **k: None), self.assertRaises(pctl.PctlError) as e:
+            sa._start_registry(types.SimpleNamespace(run=run, PctlError=pctl.PctlError))
+        return str(e.exception)
+
+    def test_the_port_is_named_and_the_command_that_goes_on(self):
+        for there in (False, True):                       # the second try finds the container that the first one left
+            for words in ("failed to bind host port 127.0.0.1:5000/tcp: address already in use", "Bind for 127.0.0.1:5000 failed: port is already allocated"):
+                said = self.says(there, words)
+                self.assertIn("needs 127.0.0.1:5000, and another program listens there", said)
+                self.assertIn("sudo pctl setup --apply", said)
+                self.assertNotIn("Pull complete", said)
+
+    def test_another_reason_stays_as_it_is(self):
+        self.assertIn("no space left on device", self.says(False, "no space left on device"))
+
+
 class TestApply(unittest.TestCase):
     def test_apply_then_everything_is_in_place_and_verifiable(self):
         h = Host(self)
@@ -211,12 +240,38 @@ class TestApply(unittest.TestCase):
         self.assertEqual(subprocess.run(["git", "--git-dir", str(h.repo), "rev-parse", "main"], capture_output=True, text=True).stdout, head)
         self.assertEqual((h.conf.read_text(), (h.d / "allowed_signers").read_text()), (conf, signers))
 
+    def test_a_new_signing_key_leaves_bridges_way_to_its_own_keys_open(self):
+        """The directory of the keys has an entry for the broker's group. chmod 0700 set the entry's mask to nothing, and after
+        `pctl setup --apply --move-signer` Bridge reached no deploy key, no tunnel and no integration any more."""
+        import struct
+        h = Host(self)
+        h.key.parent.mkdir(exist_ok=True)
+        acl = struct.pack("<I", 2) + b"".join(struct.pack("<HHI", *e) for e in (
+            (0x01, 7, 0xffffffff), (0x04, 0, 0xffffffff), (0x08, 1, 4242), (0x10, 1, 0xffffffff), (0x20, 0, 0xffffffff)))
+        try:
+            os.setxattr(h.key.parent, "system.posix_acl_access", acl)
+        except OSError as e:
+            self.skipTest(f"no access lists on this file system: {e}")
+        sa._make_signer(pctl, h.ctx(), h.key)
+        self.assertEqual(os.getxattr(h.key.parent, "system.posix_acl_access"), acl)
+        self.assertEqual(oct(h.key.stat().st_mode & 0o777), "0o400")
+
     def test_an_interrupted_run_continues(self):
         h = Host(self)
         sa._make_signer(pctl, h.ctx(), h.key)               # stopped after the first step
         r = h.apply()
         self.assertEqual(r["applied"], ["repo", "registry", "conf"]); self.assertEqual(r["todo"], 0)
         self.assertEqual((h.d / "allowed_signers").read_text().count(sa.PRINCIPAL), 1)
+
+    def test_one_that_lost_its_power_while_git_made_the_repository_continues(self):
+        for left in ({"HEAD.lock": ""}, {"config.lock": "", "HEAD": "ref: refs/heads/main\n"}):
+            with self.subTest(left):
+                h = Host(self)
+                (h.repo / "refs" / "heads").mkdir(parents=True)
+                for name, body in left.items():
+                    (h.repo / name).write_text(body)
+                    os.utime(h.repo / name, (1, 1))
+                self.assertEqual(h.apply()["todo"], 0)
 
     def test_move_signer_from_an_older_key_on_the_host(self):
         """A host set up before `pctl setup` signs with a key elsewhere (a test signer). --move-signer creates the

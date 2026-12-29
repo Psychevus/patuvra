@@ -54,18 +54,18 @@ class _Host(unittest.TestCase):
 
 
 class Exposure(_Host):
-    def test_a_repository_in_the_brokers_state_tree_is_named(self):
-        repo = self.t / "state" / "restic"
+    def test_a_repository_in_a_tree_the_broker_writes_is_named(self):
+        repo = self.t / "state" / "integrations" / "restic"
         t = self.target(repo)
-        self.assertIn(str(self.t / "state"), t.get("exposed", ""))
+        self.assertIn(str(self.t / "state" / "integrations"), t.get("exposed", ""))
         self.assertTrue(t["does_not_protect_against"][0].startswith("Bridge's console broker taken over"))
         f = self.titles(t)[TITLE]
         self.assertEqual(f["severity"], "high")
         self.assertTrue(all("backup.env" in a["command"] for a in f["actions"]), f["actions"])
 
     def test_through_a_link_too(self):
-        (self.t / "state" / "inner").mkdir()
-        os.symlink(self.t / "state" / "inner", self.t / "repo-link")
+        (self.t / "state" / "vault" / "inner").mkdir(parents=True)
+        os.symlink(self.t / "state" / "vault" / "inner", self.t / "repo-link")
         self.assertIn("console broker", self.target(self.t / "repo-link" / "restic").get("exposed", ""))
 
     def test_a_directory_root_alone_writes_is_not_named(self):

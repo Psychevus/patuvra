@@ -24,20 +24,16 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
-from words import size_text
+from words import SIZE_RE, size_text
+import clock
 import safefs
 
 def catalog_file() -> Path:
-    """The catalog: in a checkout <repo>/templates/catalog/apps.toml next to <repo>/pctl; on an installed host the
-    modules are in /usr/local/lib/<id> and the templates in /usr/local/share/<id>/templates (host/bootstrap.sh)."""
+    """The catalog: templates/catalog/apps.toml beside pctl/, in a checkout as in an installed release
+    (host/releases.sh)."""
     if os.environ.get("PAAS_CATALOG"):
         return Path(os.environ["PAAS_CATALOG"])
-    lib = Path(__file__).resolve().parent
-    rel = Path("templates") / "catalog" / "apps.toml"
-    for f in (lib.parent / rel, lib.parent.parent / "share" / lib.name / rel):
-        if f.is_file():
-            return f
-    return lib.parent / rel
+    return Path(__file__).resolve().parent.parent / "templates" / "catalog" / "apps.toml"
 
 
 CATALOG = catalog_file()
@@ -50,7 +46,6 @@ TAG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,127}\Z")
 MOUNT_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,120}\Z")
 ENV_NAME_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]{0,127}\Z")      # GITEA__server__ROOT_URL is mixed case
 TMPFS_RE = re.compile(r"^/[A-Za-z0-9._/-]{1,80}:size=[0-9]{1,4}m(,uid=[0-9]{1,6},gid=[0-9]{1,6})?\Z")
-SIZE_RE = re.compile(r"^[0-9]{2,5}[mg]\Z")
 ACCEPT = ("application/vnd.oci.image.manifest.v1+json", "application/vnd.docker.distribution.manifest.v2+json")
 CHUNK = 1024 * 1024
 
@@ -134,8 +129,8 @@ def present(e: dict, registry=None) -> bool:
 
 def here(ctx, e: dict, registry=None) -> bool:
     """Whether the entry's image is on this server, for Bridge. Root asks the registry itself (present). The broker's own
-    user cannot: the registry answers root and the intake only (R3-3, pctl/regfence.py), so up to 0.23's release gate
-    Bridge listed every fetched app as "not fetched" on an installed server (release gate 0.23.0 r2, R11-25). There it
+    user cannot: the registry answers root only (pctl/regfence.py), so up to 0.23's release gate
+    Bridge listed every fetched app as "not fetched" on an installed server (release gate 0.23.0 r2). There it
     reads root's record of its verified fetch: "ready" with the entry's pinned digest. The record is only what Bridge
     shows: a launch is checked by root (onboarding, rootcall), against the registry."""
     if registry is None and os.environ.get("PAAS_SANDBOXED") == "1":
@@ -158,7 +153,7 @@ def record(ctx, eid: str) -> dict:
 
 
 def _save(ctx, eid: str, rec: dict) -> None:
-    safefs.replace_in_dir(state_dir(ctx) / f"{eid}.json", json.dumps(rec), 0o644)   # the state tree (R9-5)
+    safefs.replace_in_dir(state_dir(ctx) / f"{eid}.json", json.dumps(rec), 0o644)   # the state tree
 
 
 def status(ctx, registry=None, path: Path | None = None) -> dict:
@@ -168,7 +163,7 @@ def status(ctx, registry=None, path: Path | None = None) -> dict:
         rec = record(ctx, eid)
         is_here = here(ctx, e, registry)
         state = "ready" if is_here else rec.get("state") if rec.get("state") in ("fetching", "failed") else "not fetched"
-        if state == "fetching" and time.time() - float(rec.get("t", 0)) > 3600:
+        if state == "fetching" and not clock.within(rec.get("t", 0), 3600):
             state = "failed"                                  # a fetch that died without saying so
         out.append({"id": eid, "title": e["title"], "about": e["about"], "license": e["license"], "homepage": e["homepage"],
                     "version": e["tag"], "upstream": f"{e['image']}:{e['tag']}", "digest": e["digest"],
@@ -269,6 +264,8 @@ def fetch(ctx, eid: str, registry=None, opener=None, path: Path | None = None) -
                 raise CatalogError(f"the registry stored {got[:19]}, not the pinned digest")
     except (CatalogError, intake.Refused, urllib.error.URLError, OSError, ValueError) as ex:
         msg = str(getattr(ex, "reason", None) or ex)[:300]
+        if isinstance(ex, urllib.error.URLError):               # "Name or service not known" of whom?
+            msg = f"{host} answered HTTP {ex.code} ({msg})" if isinstance(ex, urllib.error.HTTPError) else f"{host} does not answer: {msg}"
         _save(ctx, eid, {"state": "failed", "t": time.time(), "digest": e["digest"], "error": msg})
         ctx.event("catalog.fetch_failed", app=eid, error=msg)
         raise CatalogError(f"{eid}: {msg}") from ex
@@ -299,8 +296,9 @@ def analysis(e: dict) -> dict:
 
 def compose(e: dict, name: str, image: str, host: str) -> str:
     q = json.dumps
+    origin = e.get("origin") or f"upstream {e['image']}:{e['tag']} = {e['digest']}, copied into this server's registry"
     lines = [f"# {name}: {e['title']} {e['tag']} from the {e['id']} catalog entry (edit freely; Git is the source of truth)",
-             f"# upstream {e['image']}:{e['tag']} = {e['digest']}, copied into this server's registry", "services:", "  web:",
+             f"# {origin}", "services:", "  web:",
              f"    image: {image}", f"    user: {q(e['user'])}", "    read_only: true"]
     if e["tmpfs"]:
         lines.append(f"    tmpfs: [{', '.join(q(t) for t in e['tmpfs'])}]")

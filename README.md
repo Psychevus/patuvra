@@ -24,9 +24,9 @@
 Patuvra turns one Linux server into a private platform for your apps. You describe what should run in a Git
 repository; the server builds it, proves it healthy, switches visitors over without dropping a connection, and
 keeps it running. It has no database of its own and no third-party code in its control plane. Its own memory at
-rest, measured by the 0.24.0 release gate on a fresh Ubuntu 24.04 install with one app, is 283 MB including the Docker
-engine and 131 MB without it; with Bridge open (its console front and broker running), 326 MB and 176 MB (Debian 12:
-308 and 146 at rest, 360 and 193 with Bridge open; [release/evidence](release/evidence/0.24.0.json),
+rest, measured by the 0.25.0 release gate on a fresh Ubuntu 24.04 install with one app, is 283 MB including the Docker
+engine and 131 MB without it; with Bridge open (its console front and broker running), 327 MB and 176 MB (Debian 12:
+308 and 142 at rest, 356 and 188 with Bridge open; [release/evidence](release/evidence/0.25.0.json),
 [how it is measured](docs/footprint.md)).
 
 **Bridge**, its web console, answers "is everything fine?" in one sentence and shows the evidence behind every
@@ -49,6 +49,10 @@ you run (you should, for anything that runs as root):
 curl -fsSLO https://psychevus.com/patuvra/get.sh && less get.sh && sudo bash get.sh --domain example.com
 ```
 
+**No domain yet?** `--trial` instead of `--domain example.com` makes a name of the server's address, deploys a first app
+and prints its HTTPS address; `pctl setup --domain` moves it to your own domain later
+([what that means](docs/install.md#try-it-first)).
+
 Then `pctl guide` says what is set up and the one next step: where desired state lives, how visitors reach your
 apps (a Cloudflare Tunnel with no open ports, or direct HTTPS), your first app from Bridge, and backups.
 Everything else: [docs/install.md](docs/install.md).
@@ -61,14 +65,14 @@ Everything else: [docs/install.md](docs/install.md).
 | **No Dockerfile needed** | Next.js, Nuxt, SvelteKit, Astro, Remix, Vite, Django, FastAPI, Flask, Go, Rust and static sites build as they are. The Dockerfile Patuvra writes is shown in full, pins every base image by digest and runs the app as an ordinary user; take it over with one command. |
 | **Any Git host** | GitHub, GitLab, Gitea, Forgejo, Codeberg, Bitbucket or your own server. Private repositories are read with a read-only key per app and a pinned host key. |
 | **Team accounts** | Invite people by email with a role (read, deploy, admin). They sign in with a passkey, single sign-on through Google Workspace, Microsoft Entra ID, Okta, Keycloak or any OpenID Connect provider, or a password and a one-time code. Every action is recorded under the person's name. |
-| **Releases that cannot break the site** | A new version must pass its health check before any visitor sees it. The switch is atomic, the proxy is not reloaded, open connections stay open. One step back to the previous release, also offline. |
+| **Releases that cannot break the site** | A new version must pass its health check, and answer where visitors will ask, before any of them sees it. The switch is atomic, the proxy is not reloaded, open connections stay open. One step back to the previous release, also offline, and it stays there until you say otherwise. |
 | **Previews** | Every pull request can get its own private environment and address. |
 | **Live traffic** | Requests, errors and the slowest 5% per app, from the proxy's own log: no agent, no external service. |
 | **Ready-made apps and Compose import** | Uptime Kuma and Gitea in two clicks, pinned by digest. Or paste a `compose.yaml`: every change shown before it is made, passwords sealed as secrets, a non-root user per service. |
 | **HTTPS, your choice** | Through a Cloudflare Tunnel with no open web ports, or direct HTTPS with automatic certificates. |
 | **Databases** | PostgreSQL, Valkey and a Supabase-compatible data plane, with their own lifecycle and backups. |
 | **Secrets** | Encrypted in Git with age, decrypted only into memory on the server, never in logs or environment listings. |
-| **Backups you can trust** | Encrypted restic backups and restores that are actually tested. |
+| **Backups you can trust** | Encrypted restic backups, databases and volumes together, and a proof every week that they restore. A lost server comes back on a new one [with one command](docs/runbooks/disaster-recovery.md). |
 | **It explains itself** | `pctl doctor`, `pctl explain` and `pctl situation` say what was observed, the likely cause and the next step, without any AI. |
 | **AI, on a leash** | Ask Bridge (Claude, Gemini, ChatGPT or any OpenAI-compatible endpoint, including one you host) and remote MCP with sign-in through Bridge. Agents read freely and can prepare a rollback; a person confirms anything that changes production. |
 
@@ -110,6 +114,8 @@ privately as described there.
 
 ## Documentation
 
+[Five pages to run a server, then everything else by subject](docs/README.md). The same by topic:
+
 | Topic | Where |
 |---|---|
 | Install, remove, upgrade | [install](docs/install.md), [upgrade](docs/upgrade.md) |
@@ -118,7 +124,7 @@ privately as described there.
 | Domains, tunnel, direct HTTPS | [domains](docs/domains.md), [network](docs/network.md) |
 | Signing in to Bridge, team accounts, audit trail | [access](docs/access.md), [team accounts and single sign-on](docs/team.md), [audit](docs/audit.md) |
 | Databases and caches, rollbacks and your data | [services](docs/services.md), [rollbacks](docs/rollback.md) |
-| Backups and restore, taking your data with you | [backup and restore](docs/runbooks/backup-restore.md), [vault](docs/vault.md), [export](docs/export.md) |
+| Backups and restore, taking your data with you | [backup and restore](docs/runbooks/backup-restore.md), [a server is lost](docs/runbooks/disaster-recovery.md), [any second back](docs/pitr.md), [warm standby](docs/standby.md), [vault](docs/vault.md), [export](docs/export.md) |
 | Alerts on your phone | [notifications](docs/notifications.md) |
 | When something breaks | [troubleshooting](docs/runbooks/troubleshooting.md), [incidents](docs/runbooks/incident.md), [situation](docs/situation.md) |
 | Ask Bridge, MCP, coding agents | [Ask Bridge](docs/ask-bridge.md), [MCP](docs/mcp.md), [agents](docs/agents.md) |
@@ -137,7 +143,8 @@ privately as described there.
 ## Development
 
 ```bash
-python3 -m unittest discover -s tests/unit     # about 15 seconds, no root, no network
+python3 -m unittest tests.unit.test_decide     # one module: seconds, no root, no network
+python3 tools/unittest_clean.py                # all of them, as CI runs them: 10 to 20 minutes, most of it the deploy model
 E2E_AUTOMATION=1 poc/e2e.sh                    # fresh VM (nested KVM) -> install -> acceptance suite
 poc/install-test.sh                            # fresh VM -> public installer, setup, first app, direct HTTPS, uninstall
 node tests/browser/mock_console.js --fixtures tests/browser/fixtures/demo   # Bridge without a server

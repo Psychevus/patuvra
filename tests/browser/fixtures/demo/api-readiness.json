@@ -2,7 +2,7 @@
  "body": {
   "items": [
    {
-    "action": "private state repo on GitHub + your SSH signing key (A5, A9)",
+    "action": "keep the state repository on a Git host of yours and sign it with your own SSH key (docs/repositories.md)",
     "detail": "repository: local path; signers: platform-ci (key on host)",
     "id": "signing",
     "label": "Desired state is signed off this host",
@@ -16,7 +16,7 @@
     "ok": true
    },
    {
-    "action": "connect Cloudflare R2 (A7)",
+    "action": "connect Cloudflare R2",
     "detail": "restic REST server at 127.0.0.1",
     "id": "offsite",
     "label": "Backups leave this host",
@@ -65,7 +65,7 @@
     "ok": true
    },
    {
-    "action": "host/ssh-access.sh install-keys <your.pub>",
+    "action": "sudo /usr/local/lib/patuvra/current/host/ssh-access.sh install-keys <your.pub>",
     "detail": "0 key(s) for root",
     "id": "ssh",
     "label": "Your SSH key is installed",

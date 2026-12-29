@@ -45,12 +45,12 @@ exchange.
   - Bridge's TLS is Python's `ssl` on the host's OpenSSL. Measured with Bridge's own TLS context
     (`tests/realistic/pq_tls_e2e.py`, `release/evidence/review9/pq_tls_e2e.jsonl`): on Ubuntu 24.04
     (OpenSSL 3.0.13) a browser gets X25519 and an offer of X25519MLKEM768 alone is refused; on Ubuntu
-    26.04 (OpenSSL 3.5.5) the same code agrees on X25519MLKEM768 with a browser, with no change. A
-    custom OpenSSL build on the production host is not worth it; see the migration plan below.
+    26.04 (OpenSSL 3.5.5) the same code agrees on X25519MLKEM768 with a browser, with no change. An
+    OpenSSL of your own on the server is not worth the updates it misses; see the migration plan below.
 - **Outbound API calls:** a recorded token is useful only while it is valid. Rotating tokens bounds
   the risk. The vault content is already post-quantum encrypted before it reaches Telegram's API.
-- **restic transport:** the repository is local today. restic 0.20.0 is built with Go 1.27, whose TLS
-  offers `X25519MLKEM768` by default. Whether a remote target uses it depends on the provider, and
+- **restic transport:** a repository on this server has none. To a remote one, restic 0.20.0 is built with Go 1.27, whose
+  TLS offers `X25519MLKEM768` by default. Whether the target uses it depends on the provider, and
   `pctl crypto` reports it as "depends on the provider" until it is measured.
 - **Signatures:** Ed25519 everywhere. Nothing recorded today helps a future forger. Migrate when
   OpenSSH and age ship post-quantum signatures; nothing to do now.
@@ -98,8 +98,8 @@ reference on every vector, and a dependency would add compiled code (and its upd
   in signature checking is above.
 - No post-quantum TLS on Bridge on Ubuntu 24.04 or Debian 12 (their OpenSSL 3.0 has no ML-KEM).
 - No post-quantum signatures anywhere (the tools do not ship them yet).
-- The Cloudflare Tunnel's post-quantum status is not measured, because no tunnel runs. When one runs,
-  `pctl crypto` lists it as "classical key exchange" with "not verified" until it is measured.
+- The Cloudflare Tunnel's post-quantum status is not measured: where one runs, `pctl crypto` lists it as "classical key
+  exchange" with "not verified".
 
 ## How TLS is measured
 

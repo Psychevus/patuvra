@@ -1,9 +1,13 @@
 """Supabase-compatible data plane: pure logic and key material (pctl/supabase.py)."""
 import base64
+import contextlib
+import http.server
 import json
 import subprocess
 import sys
 import tempfile
+import threading
+import types
 import unittest
 from unittest import mock
 from pathlib import Path
@@ -11,9 +15,75 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import making  # noqa: E402
 from svcrec import full  # noqa: E402
 import services as S  # noqa: E402
 import supabase as SB  # noqa: E402
+
+
+class LastWords(unittest.TestCase):
+    def test_a_part_that_ended_is_quoted_with_its_reason(self):
+        log = "".join(json.dumps({"level": "info", "msg": "> %s", "args": [f"migration_{i}"]}) + "\n" for i in range(90))
+        end = json.dumps({"level": "fatal", "msg": "running db migrations: conn closed"}) + "\n"
+        said = lambda err, out="": SB.last_words(types.SimpleNamespace(stderr=err, stdout=out))  # noqa: E731
+        self.assertEqual(said(log + end), "running db migrations: conn closed")
+        self.assertEqual((said("docker: no such image\n"), said("", "[1]"), said("", "")), ("docker: no such image", "[1]", ""))
+
+
+class MoreMemory(unittest.TestCase):
+    """A part that runs with less than this release gives it has the rest at the next start, without a new container (R14-250)."""
+
+    def start(self, state: str, rc: int = 0) -> list[list[str]]:
+        ran, svc = [], {"name": "p", "container": "paas-svc-p", "subnet": "172.30.9.0/24", "network": "n", "memory": "1536m", "components": ["storage"]}
+
+        def run(cmd, **kw):
+            ran.append(cmd)
+            return subprocess.CompletedProcess(cmd, rc if cmd[1] == "inspect" else 0, state, "")
+        p = types.SimpleNamespace(run=run, parse_size=FakeP.parse_size)
+        with mock.patch.object(SB, "materialize"), mock.patch.object(SB, "wait_ready", return_value=True), \
+                mock.patch.object(making, "started", return_value=True), mock.patch.object(SB, "component_args", lambda *a: ["docker", "run", str(a[-1] >> 20)]):
+            SB.start_components(S, p, None, svc)
+        return [c for c in ran if "inspect" not in c]
+
+    def test_only_where_it_has_less(self):
+        had, has, name = 192 << 20, 256 << 20, "paas-svc-p-storage"
+        more = [["docker", "update", "--memory", str(has), "--memory-swap", str(has), name]]
+        for state, want in ((f"true {had}\n", more), (f"false {had}\n", more), (f"true {has}\n", []), (f"true {has + 1}\n", []),
+                            ("true 0\n", []), ("true\n", [])):              # no limit at all, and an answer without one
+            self.assertEqual(self.start(state), want, state)
+        self.assertEqual(self.start("", rc=1), [["docker", "run", "256"]])
+
+
+class Addresses(unittest.TestCase):
+    def test_each_part_that_starts_gets_its_own(self):
+        """R14-258. The gateway has one in the network of the front door as well."""
+        svc = {"name": "p", "container": "paas-svc-p", "subnet": "172.30.9.0/24", "network": "paas-svc-p", "ip": "172.30.9.10", "memory": "1536m",
+               "components": ["rest", "gw", "auth"], "public": {"host": "api.x.test", "subnet": "172.30.8.0/24"}}
+        p = types.SimpleNamespace(run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "true 0" if cmd[-1].endswith("-auth") else "false 0", ""), parse_size=FakeP.parse_size)
+        way = mock.Mock(return_value=contextlib.nullcontext())
+        with mock.patch.object(SB, "materialize"), mock.patch.object(SB, "wait_ready", return_value=True), mock.patch.object(SB, "ensure_public_network"), \
+                mock.patch.object(making, "started", return_value=True), mock.patch.object(making, "way", way):
+            SB.start_components(S, p, None, svc)
+        asked = {c.args[1]: {n: a for n, a in c.args[2].items() if a} for c in way.call_args_list}
+        self.assertEqual(asked, {"paas-svc-p-rest": {"paas-svc-p": SB.component_ip(svc, "rest")},
+                                 "paas-svc-p-gw": {"paas-svc-p": SB.component_ip(svc, "gw"), "paas-svc-p-pub": SB.public_gw_ip(svc)}}, "one that runs is left alone")
+
+
+class AnotherAuthority(unittest.TestCase):
+    def test_apps_that_trust_the_one_before_are_noted(self):
+        """R14-242: an app reads the certificate of the authority when it starts."""
+        with tempfile.TemporaryDirectory() as d:
+            there, asked = "-----BEGIN CERTIFICATE-----\n1", []
+            p = types.SimpleNamespace(run=lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, there + "\n\n", ""), write_atomic=FakeP.write_atomic)
+            f = Path(d) / "p" / "ca.crt"
+            f.parent.mkdir()
+            with mock.patch.object(S, "state_dir", lambda ctx: Path(d)), \
+                    mock.patch("stale.ask", lambda p, ctx, service, why: asked.append((service, why, f.read_text()))):
+                for n, want in (("1", 0), ("1", 0), ("2", 1), ("2", 1)):
+                    there = there[:-1] + n
+                    self.assertEqual(SB.record_ca(S, p, None, {"name": "p", "container": "paas-svc-p"}), there + "\n")
+                    self.assertEqual((f.read_text(), len(asked)), (there + "\n", want))
+            self.assertEqual(asked, [("p", "the certificate", there[:-1] + "1\n")], "noted before the new one is written")
 
 
 class FakeP:
@@ -146,6 +216,70 @@ class Rendering(unittest.TestCase):
         with self.assertRaises(SB.SupabaseError):
             SB.render_lds({**self.keys, "secret_key": "x|y"}, "https://h")
 
+    def test_the_gateways_configuration_is_the_same_on_every_start(self):
+        """Envoy makes a new listener of a changed file and keeps the old one for ten minutes: 1 to 12 MB for each `start`."""
+        self.assertEqual(SB.render_lds(self.keys, "https://h"), SB.render_lds(self.keys, "https://h"))
+        self.assertNotEqual(SB.render_lds(self.keys, "https://h"), SB.render_lds({**self.keys, "secret_key": "sb_secret_z"}, "https://h"))
+
+    def test_envoy_has_two_workers_on_every_host_and_the_tls_end_waits_when_it_is_full(self):
+        ctx = type("C", (), {"run": Path("/run/paas")})()
+        svc = {**self.svc, "network": "paas-svc-cs", "container": "paas-svc-cs", "volume": "paas-svc-cs-data", "memory": "1g"}
+        for part in ("gw", "egress"):
+            a = SB.component_args(None, ctx, svc, part, 96 * 2**20)
+            self.assertEqual(a[a.index("--concurrency") + 1], "2")          # not one for each core of the host
+        a = SB.component_args(None, ctx, svc, "tls", 48 * 2**20)
+        self.assertEqual(a[a.index("--ulimit") + 1], "nofile=288:288")
+        self.assertIn("GOMEMLIMIT=36MiB", a[:a.index(SB.COMPONENTS["tls"]["image"])])
+        self.assertLess(a.index("--ulimit"), a.index(SB.COMPONENTS["tls"]["image"]))
+
+    def test_the_gateway_lets_in_no_more_than_its_memory_holds(self):
+        import re
+        from supabase_gateway import CDS_YAML, ENVOY_YAML
+        self.assertEqual(re.findall(r"max_active_downstream_connections: (\d+)", SB.render_envoy()), ["400"])
+        self.assertEqual(SB.render_envoy().replace("connections: 400", "connections: 30000"), ENVOY_YAML)        # and nothing else differs
+        self.assertEqual(set(re.findall(r" max_connections: (\d+)", SB.render_cds(self.svc))), {"200"})
+        self.assertEqual(len(re.findall(r" max_connections: ", SB.render_cds(self.svc))), CDS_YAML.count(" max_connections: "))
+
+    def test_docker_looks_at_a_new_container_every_second_until_it_is_well(self):
+        """R14-312: up to 0.26 for the first time after a whole interval. Each engine and each part that answered at once held up what is
+        started after it: ten seconds, and five for each part."""
+        ctx = type("C", (), {"run": Path("/run/paas"), "p": {}})()
+        svc = {**self.svc, "network": "paas-svc-cs", "container": "paas-svc-cs", "volume": "paas-svc-cs-data", "memory": "1g", "cpus": 1, "ip": "172.30.240.10"}
+        one = full({"name": "main", "kind": "postgres"})
+        made = [SB.engine_args(FakeP, svc, 512 << 20), *(SB.component_args(None, ctx, svc, x, 96 << 20) for x in SB.COMPONENTS),
+                S.run_args(FakeP, one), S.run_args(FakeP, full({"name": "cache", "kind": "valkey"}))]
+        looked = [a for a in made if "--health-cmd" in a]
+        self.assertEqual(len(looked), len(SB.COMPONENTS) + 2, "all but PostgREST, whose image has no shell")
+        for a in looked:
+            i = a.index("--health-start-period")
+            self.assertEqual(a[i:i + 4], ["--health-start-period", "30s", "--health-start-interval", "1s"])
+            self.assertLess(i, max(k for k, x in enumerate(a) if "@sha256:" in x), "before the image: after it these are the program's")
+
+    def test_storage_knows_how_much_memory_it_has(self):
+        """R14-250: Node counts on 262 MB for its own objects, however small its container is."""
+        ctx = type("C", (), {"run": Path("/run/paas")})()
+        svc = {**self.svc, "network": "paas-svc-cs", "container": "paas-svc-cs", "volume": "paas-svc-cs-data", "memory": "1g"}
+        for mb, own in ((256, 112), (192, 84)):
+            a = SB.component_args(None, ctx, svc, "storage", mb << 20)
+            self.assertEqual(a[a.index("--memory") + 1], str(mb << 20))
+            self.assertTrue(a[-1].endswith(f"; exec node --max-old-space-size={own} dist/start/server.js"), a[-1])
+
+    def test_what_a_connection_holds_is_bounded_in_every_part_that_has_no_way_out(self):
+        """R14-93: what waits in a connection is counted as the part's memory. Measured with these: 400 clients that read slowly or
+        send what nobody takes need 82 MB of the gateway's 96, 144 at the HTTPS end about 43 of its 48."""
+        import re
+        from supabase_gateway import CDS_YAML
+        ctx = type("C", (), {"run": Path("/run/paas")})()
+        svc = {**self.svc, "network": "paas-svc-cs", "container": "paas-svc-cs", "volume": "paas-svc-cs-data", "memory": "1g"}
+        for part in SB.COMPONENTS:
+            a = SB.component_args(None, ctx, svc, part, 96 * 2**20)
+            own = [x for x in a[:a.index(SB.COMPONENTS[part]["image"])] if x.startswith("net.ipv4.tcp_")]
+            self.assertEqual(own, [] if part == "egress" else ["net.ipv4.tcp_rmem=4096 16384 32768", "net.ipv4.tcp_wmem=4096 16384 32768"], part)
+        cds = SB.render_cds(self.svc)
+        self.assertEqual(re.findall(r"per_connection_buffer_limit_bytes: (\d+)", cds), ["16384"] * CDS_YAML.count(" connect_timeout: "))
+        self.assertEqual(re.sub(r"\n +per_connection_buffer_limit_bytes: \d+", "", cds).count("\n"), CDS_YAML.count("\n"))        # nothing else is added
+        self.assertEqual(re.findall(r"per_connection_buffer_limit_bytes: (\d+)", SB.render_lds(self.keys, "https://h")), ["16384"])
+
     def test_every_key_a_binding_hands_out_is_one_the_gateway_accepts(self):
         import re
         lds = SB.render_lds(self.keys, "https://172.30.250.14")
@@ -165,6 +299,8 @@ class Rendering(unittest.TestCase):
         self.assertIn("https://172.30.250.14 {", c)
         self.assertIn("reverse_proxy 172.30.250.13:8000", c)
         self.assertIn("admin off", c)
+        c = SB.render_caddyfile({**self.svc, "public": {"host": "api.shop.test"}})
+        self.assertEqual(c.count("\trequest_body /rest/v1/* {\n\t\tmax_size 5242880\n\t}\n\treverse_proxy"), 2)          # both names (R14-94)
 
     def test_postgrest_reads_credentials_from_files(self):
         c = SB.postgrest_conf()
@@ -244,6 +380,19 @@ class Restore(unittest.TestCase):
         with self.assertRaises(SB.SupabaseError):
             SB.memory_split(FakeP, "400m", list(SB.ORDER))
 
+    def test_a_plane_made_when_storage_had_less_goes_on(self):
+        """R14-250: Storage has 256 MB. A plane of 0.25 whose engine had its least share keeps that, and Storage what is left, 192 MB at least."""
+        def share(total, parts=SB.ORDER):
+            m = SB.memory_split(FakeP, total, list(parts))
+            self.assertEqual(sum(m.values()), FakeP.parse_size(total))
+            return m["db"] >> 20, m.get("storage", 0) >> 20
+        self.assertEqual([share(x) for x in ("1536m", "1152m", "1120m", "1088m")], [(640, 256), (256, 256), (256, 224), (256, 192)])
+        without = [c for c in SB.ORDER if c != "storage"]
+        self.assertEqual(share("896m", without), (256, 0))
+        for total, parts in (("1087m", list(SB.ORDER)), ("895m", without)):
+            with self.assertRaisesRegex(SB.SupabaseError, "leaves 255 MiB for the engine"):
+                SB.memory_split(FakeP, total, parts)
+
     def test_dump_scripts_match_the_cli_exclusions(self):
         self.assertIn("--no-role-passwords", SB.DUMP_ROLES_SH)
         self.assertIn("session_replication_role = replica", SB.DUMP_DATA_SH)
@@ -297,13 +446,13 @@ class Restore(unittest.TestCase):
         self.assertIn("defaclrole <> 'supabase_admin'::regrole", SB.RESTORE_PRELUDE)   # the dump never restores its lines
         self.assertTrue(SB.RESTORE_POSTLUDE.startswith("RESET ROLE;"))
         self.assertIn("DROP ROLE paas_restore", SB.RESTORE_POSTLUDE)
-        self.assertEqual(SB.RESTORE_ORDER, ("roles", "schema", "data", "cron", "vault"))
+        self.assertEqual(SB.RESTORE_ORDER, ("roles", "own_functions", "schema", "data", "cron", "vault", "own"))
         privileges = SB.schema_sections()["privileges"]
         self.assertIn("pg_default_acl", privileges)                     # default privileges are part of the proof
         self.assertIn("regexp_replace(pg_get_constraintdef", SB.schema_sections()["constraints"])
 
     def test_cron_jobs_are_a_part_of_their_own(self):
-        self.assertEqual([k for k, _ in SB.DUMPS], ["roles", "schema", "data", "cron", "vault"])
+        self.assertEqual([k for k, _ in SB.DUMPS], ["roles", "schema", "data", "cron", "vault", "own_functions", "own"])
         self.assertIn("COPY cron.job TO STDOUT", SB.DUMP_CRON_SH)
         self.assertIn("cron.jobid_seq", SB.DUMP_CRON_SH)
         self.assertIn("SET TRANSACTION SNAPSHOT", SB.DUMP_CRON_SH)
@@ -376,7 +525,7 @@ class Restore(unittest.TestCase):
 
     def test_plane_fingerprint_definition_names_every_section(self):
         d = SB.fp_definition()
-        self.assertEqual(set(d["schema"]), set(SB.schema_sections()))
+        self.assertEqual(set(d["schema"]), {*SB.schema_sections(), "additions"})
         self.assertEqual(d, SB.fp_definition())                                  # deterministic
 
 
@@ -474,7 +623,7 @@ class StorageEgressPublic(unittest.TestCase):
         self.assertIn("vault.create_secret", SB.DUMP_VAULT_SH)
         self.assertIn("SET TRANSACTION SNAPSHOT", SB.DUMP_VAULT_SH)
         self.assertIn("cannot be decrypted", SB.DUMP_VAULT_SH)
-        self.assertEqual(SB.RESTORE_ORDER[-1], "vault")
+        self.assertGreater(SB.RESTORE_ORDER.index("vault"), SB.RESTORE_ORDER.index("data"))
         self.assertIn("vault_digest", SB.inventory_sql(SB.INVENTORY_RELATIONS))
         a = {"vault_secrets": 2, "vault_digest": "x"}
         self.assertFalse(SB.inventory_checks(a, {"vault_secrets": 2, "vault_digest": "y"})["counts_equal"])
@@ -567,36 +716,50 @@ class StorageEgressPublic(unittest.TestCase):
 class ImportScratchCleanup(unittest.TestCase):
     """The import's scratch volume holds plain-text dumps: it goes away even when the import fails."""
 
+    def setUp(self):
+        import test_making
+        d = tempfile.TemporaryDirectory()
+        self.addCleanup(d.cleanup)
+        self.ctx = types.SimpleNamespace(state=Path(d.name) / "paas", p={"ledger_dir": d.name + "/ledger"})
+        self.p, self.seen = test_making.Engine(), []
+
+    def run_import(self, act, **kw):
+        def fake(S_, p, ctx, svc, url, dry_run, accept, network, scratch, source_api=None):
+            self.seen.append((scratch, making.unfinished(self.ctx, "import", "x")["volumes"]))
+            p.volumes.add(scratch)
+            return act()
+        with mock.patch.object(SB, "_import_hosted", fake):
+            return SB.import_hosted(S, self.p, self.ctx, {"kind": "supabase", "name": "x"}, "postgresql://u@h/db", **kw)
+
     def test_removed_on_failure(self):
-        ran = []
-
-        class P:
-            def run(self, cmd, check=True):
-                ran.append(cmd)
-
-        def boom(S_, p, ctx, svc, url, dry_run, accept, network, made, source_api=None):
-            made.append("paas-import-x-abc123")
+        def boom():
             raise SB.SupabaseError("restore failed")
-        orig, SB._import_hosted = SB._import_hosted, boom
-        try:
-            with self.assertRaises(SB.SupabaseError):
-                SB.import_hosted(None, P(), None, {"kind": "supabase", "name": "x"}, "postgresql://u@h/db")
-        finally:
-            SB._import_hosted = orig
-        self.assertEqual(ran, [["docker", "volume", "rm", "-f", "paas-import-x-abc123"]])
+        with self.assertRaises(SB.SupabaseError):
+            self.run_import(boom)
+        self.assertEqual((self.p.volumes, making.unfinished(self.ctx, "import", "x")), (set(), None))
 
-    def test_nothing_to_remove_on_dry_run(self):
-        ran = []
+    def test_the_dumps_go_into_that_volume(self):
+        """0.26 made its name before the import and lost it again on the way: every import ended with "None"."""
+        one = types.SimpleNamespace(q=lambda *a, **k: "0", close=lambda: None)
 
-        class P:
-            def run(self, cmd, check=True):
-                ran.append(cmd)
-        orig, SB._import_hosted = SB._import_hosted, lambda *a: {"ok": True}
-        try:
-            self.assertEqual(SB.import_hosted(None, P(), None, {}, "postgresql://u@h/db", dry_run=True), {"ok": True})
-        finally:
-            SB._import_hosted = orig
-        self.assertEqual(ran, [])
+        def made(p, name):
+            raise SB.SupabaseError(f"into {name}")
+        import resticcmd
+        with mock.patch.multiple(SB, Session=lambda *a, **k: one, local_session=lambda *a: one, inventory=lambda s: {}, scratch_volume=made), \
+                mock.patch.object(resticcmd, "ensure_repository") as repository, \
+                self.assertRaisesRegex(SB.SupabaseError, "into paas-import-x-[0-9a-f]{6}"):
+            self.p.backup_env = lambda ctx: {"RESTIC_REPOSITORY": "r"}
+            SB.import_hosted(S, self.p, self.ctx, {"kind": "supabase", "name": "x", "container": "c"}, "postgresql://postgres:p@h/db")
+        # R14-59: on a new server, or on the first of a month, an import is what uses the repository first
+        self.assertEqual(repository.call_args.args[1]["RESTIC_REPOSITORY"], "r")
+
+    def test_written_down_before_it_is_there(self):
+        """A kill leaves the note, and every reconcile reads it (test_making.Sweep)."""
+        self.assertEqual(self.run_import(lambda: {"ok": True}, dry_run=True), {"ok": True})
+        (scratch, noted), = self.seen
+        self.assertEqual(noted, [scratch])
+        self.assertRegex(scratch, r"paas-import-x-[0-9a-f]{6}")
+        self.assertEqual(self.p.volumes, set())
 
 
 if __name__ == "__main__":
@@ -707,6 +870,28 @@ class FunctionsPart(unittest.TestCase):
         self.assertIn('crypto.subtle.digest("SHA-256"', F.ROUTER_TS)
         self.assertNotRegex(F.ROUTER_TS, r"import\s.*https?://")      # the router never downloads code
 
+    def test_a_function_that_asks_for_a_token_is_called_with_one(self):
+        """R14-58: called without one, the answer was the router's 401, and every function with the default setting was
+        reported as not started."""
+        class Router(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                ok = self.headers.get("Authorization") == "Bearer the-anon-token"
+                self.send_response(204 if ok else 401)
+                if not ok:
+                    self.send_header("x-paas-router", "1")
+                self.end_headers()
+
+            def log_message(self, *_a):
+                pass
+        srv = http.server.HTTPServer(("127.0.0.1", 0), Router)
+        self.addCleanup(srv.server_close)
+        threading.Thread(target=srv.serve_forever, daemon=True).start()
+        self.addCleanup(srv.shutdown)
+        port = {**SB.COMPONENTS["functions"], "port": srv.server_port}
+        with mock.patch.object(SB, "component_ip", return_value="127.0.0.1"), mock.patch.dict(SB.COMPONENTS, {"functions": port}):
+            self.assertEqual(SB.probe_function(self.svc, "job", "the-anon-token"), {"booted": True, "status": 204})
+            self.assertEqual(SB.probe_function(self.svc, "job", "another")["booted"], False)
+
 
 class AuthMailRelay(unittest.TestCase):
     """Auth ran the no-op mailer on every plane, so an app's admin invitation (auth.admin.inviteUserByEmail)
@@ -809,6 +994,8 @@ class ConfigureMailRelay(unittest.TestCase):
         smtp = {"relay": "smtp.example.net:465", "user": "mailer", "sender": "info@shop.test", "sender_name": "Shop"}
         with self.assertRaisesRegex(S.ServiceError, "needs its password"):
             self.configure(smtp=smtp)
+        with mock.patch("hostclaims.owner", return_value="shop/production"), self.assertRaisesRegex(S.ServiceError, "already belongs to shop/production"):
+            self.configure(public_host="api.shop.test")
         self.assertFalse(self.sealed.exists())
         out = self.configure(smtp=smtp, smtp_password=self.PW + "\n")
         self.assertEqual(out["recreated"], ["egress", "auth"])

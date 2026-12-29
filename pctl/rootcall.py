@@ -1,4 +1,4 @@
-"""Bridge's changes to what runs, done by root outside the broker (A-CONSOLIDATE; R10-2's residual).
+"""Bridge's changes to what runs, done by root outside the broker (R10-2's residual).
 
 Bridge's broker authenticates the person, checks their role and the typed confirmation, and used to do the change
 itself: a rollback ran the whole deploy engine (image checks, the release command, containers, the route switch,
@@ -20,8 +20,8 @@ that contract, so that they cannot drift apart:
 
 What a broker taken over gains from these: nothing it did not have. It could run these changes itself before, and
 root's watchdog already rolls back from the same state (stage_release renders the release in a root-only directory and
-load_release re-checks it against the current policy, R7-1). What changes is where the code runs: the release
-command of a rolled-back release is now started and witnessed by root (the ledger's mirror, R10-2), and the broker's
+load_release re-checks it against the current policy). What changes is where the code runs: the release
+command of a rolled-back release is now started and witnessed by root (the ledger's mirror), and the broker's
 process no longer starts or switches an app's containers for these changes. For the desired state it loses something:
 up to 0.22.0 it could read /etc/paas/keys/state-signing, the key reconcile trusts, and sign any commit (a new image for
 an app that already has its secrets, say), here or anywhere it copied the key to. Now it can ask only for the four
@@ -51,9 +51,10 @@ SHAPES = {
     "canary-promote": ((NAME, NAME), ()),
     "canary-abort": ((NAME, NAME), (("--schema-changed-ok", None),)),
     "confirm": ((AID,), ()),
+    "approve": ((NAME, NAME, RID), ()),          # the release that waits: what root records is root's
     "backup-run": ((), ()),
     "backup-verify": ((), ()),
-    "backup-verify-lock": ((), ()),           # root proves this month's bucket lock with backup.env's key (B-BACKUP)
+    "backup-verify-lock": ((), ()),           # root proves this month's bucket lock with backup.env's key
     "service-create": ((KIND, SVC), (("--memory", SIZE),)),
     "service-backup": ((SVC,), ()),
     "service-drill": ((SVC,), ()),
@@ -104,7 +105,7 @@ def lock_name(action: str, words: list[str]) -> str | None:
         return f"service-{words[0]}"
     if action == "vault-push":
         return "vault"
-    if action in REVIEWS:
+    if action in REVIEWS or action == "approve":        # a person's answer waits for no deploy; the CLI's takes no lock either
         return None
     if action in PAYLOADS:
         return "state-commit"           # one of Bridge's commits at a time (each also checks its base, and never forces)
@@ -326,8 +327,8 @@ def audit(ctx, action: str, words: list[str], who: str, out: dict) -> None:
                   via="paas-broker", unit=os.environ.get("INVOCATION_ID", "")[:32] or None,
                   ok=bool(out.get("ok")), busy=bool(out.get("busy")), held=bool(out.get("schema")),
                   error=(str(out.get("error"))[:200] if not out.get("ok") else None))
-    except Exception as e:  # noqa: BLE001 - the record must never change the answer, but its loss is said (§14)
-        with contextlib.suppress(Exception):         # to the unit's journal, which root's own record (R11-69) backs
+    except Exception as e:  # noqa: BLE001 - the record must never change the answer, but its loss is said
+        with contextlib.suppress(Exception):         # to the unit's journal, which root's own record backs
             print(json.dumps({"level": "error", "msg": "rootcall: the audit event was not written", "action": action,
                               "error": f"{type(e).__name__}: {str(e)[:200]}"}), file=sys.stderr, flush=True)
 
@@ -344,6 +345,8 @@ def _do(p, ctx, action: str, words: list[str], who: str, flags: dict, payload: d
                           schema_changed_ok=bool(flags.get("schema_changed_ok")))
     if action == "confirm":
         return p.confirm_action(ctx, words[0])
+    if action == "approve":
+        return {"approved": p.approve(ctx, *words)}
     import canary
     app, env = words
     p.validate_target(app, env)
@@ -365,12 +368,7 @@ def _data(p, ctx, action: str, words: list[str], who: str, flags: dict):
         if action == "backup-run":
             return p.backup_run(ctx)
         if action == "backup-verify":
-            r = p.run(["restic", "check", "--read-data-subset=10%"], env=p.backup_env(ctx), check=False,
-                      timeout=LONG - 60)
-            ok = r.returncode == 0
-            ctx.event("backup.verify" if ok else "backup.failed", stage="verify")
-            p.backup_note(ctx, "verify", ok=ok, read_data_subset="10%")
-            return {"ok": ok}
+            return p.backup_verify(ctx, timeout=LONG - 60)
         if action == "backup-verify-lock":
             return {"lock": p.backup_lock_check(ctx)}
         if action == "service-create":

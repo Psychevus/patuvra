@@ -20,6 +20,8 @@
 # than the one this copy comes from, checks the tag out and runs `./install.sh` from it. Nothing else is downloaded
 # or run. The whole script is one function called on the last line, so a download cut off half-way runs nothing.
 set -euo pipefail
+export LC_ALL=C.UTF-8 PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"; unset LANGUAGE CDPATH; umask 022      # the same for whoever calls (host/os.sh)
+for v in ${!DOCKER_@} ${!COMPOSE_@}; do [[ $v == DOCKER_CONFIG ]] || unset "$v"; done; export DOCKER_CONTEXT=default
 
 main() {
   # Set at publication (docs/publishing.md): the public repository and the release keys, one allowed-signers line
@@ -32,7 +34,7 @@ KEYS
 )
   # the release this copy of get.sh comes from: a repository or mirror whose newer tags were removed, or whose tag
   # names were moved onto older signed tags, cannot hand out an older release with the bugs a newer one fixed
-  local FLOOR="v0.25.0"
+  local FLOOR="v0.27.0"
   local DIR=/opt/patuvra VERSION="" UNSIGNED=0 OLDER=0
   local -a PASS=()
   say()  { printf '%s\n' "$*"; }
@@ -65,7 +67,14 @@ KEYS
   step "Getting git"
   if ! command -v git >/dev/null; then
     command -v apt-get >/dev/null || die "git is missing and this is not an apt system (Ubuntu 24.04 or Debian 12)"
-    DEBIAN_FRONTEND=noninteractive apt-get update -qq && DEBIAN_FRONTEND=noninteractive apt-get install -y -qq git ca-certificates >/dev/null
+    local said="" n
+    for ((n = 0; n < 60; n++)); do      # a new server often fetches its first updates by itself at this moment, and has apt's locks
+      said=$({ export DEBIAN_FRONTEND=noninteractive; apt-get update -qq && apt-get install -y -qq git ca-certificates; } 2>&1 >/dev/null) && break
+      [[ $said == *"Could not get lock"* ]] || break
+      ((n)) || say "  ...   the system's own update has the package manager: waiting for it, ten minutes at most"
+      sleep 10
+    done
+    hash -r; command -v git >/dev/null || die "git could not be installed: ${said:-apt-get does not say why}"
   fi
   say "  ok    $(git --version)"
 
@@ -114,8 +123,18 @@ KEYS
 
   git -C "$DIR" -c advice.detachedHead=false checkout -q "refs/tags/$VERSION"
   [[ -x $DIR/install.sh ]] || die "$VERSION has no install.sh"
-  step "Running install.sh from $DIR"
   cd "$DIR"
+  # a server that has the platform is upgraded, with an upgrade's checks and its way back; until 0.25 the new release was
+  # installed over it without either
+  if [[ -x /usr/local/sbin/pctl && -f /etc/paas/platform.toml ]]; then
+    step "The platform is installed here: upgrading it to $VERSION"
+    local -a UP=(--upgrade --to "$VERSION")
+    [[ " ${PASS[*]:-} " != *" --yes "* && " ${PASS[*]:-} " != *" -y "* ]] || UP+=(--yes)
+    if ((UNSIGNED)); then UP+=(--unsigned); fi
+    if ((OLDER)); then UP+=(--allow-older); fi
+    exec ./install.sh "${UP[@]}"
+  fi
+  step "Running install.sh from $DIR"
   exec ./install.sh "${PASS[@]}"
 }
 

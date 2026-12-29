@@ -46,6 +46,9 @@ COMMANDS = ("pctl", "paas-console-front", "paas-routewatch", "paas-intake", "paa
 
 def links_of(tree: Path) -> dict[str, str]:
     """name -> file in pctl/, as this checkout's host/bootstrap.sh links /usr/local/sbin."""
+    if (tree / "host" / "releases.sh").exists():                # from 0.26: a directory for each release
+        names = re.search(r"^COMMANDS=\(([^)]+)\)", (tree / "host" / "releases.sh").read_text(), re.M).group(1).split()
+        return {n: "entry.py" for n in names}
     text = (tree / "host" / "bootstrap.sh").read_text()
     if 'ln -s "$LIB/entry.py" "/usr/local/sbin/$link"' in text:
         names = re.search(r"^for link in ([^;]+); do", text, re.M).group(1).split()

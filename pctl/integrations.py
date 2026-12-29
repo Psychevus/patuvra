@@ -8,7 +8,7 @@ Security model (docs/integrations.md):
 * Credentials are age-encrypted in /etc/paas/integrations/<id>.age (root 0600) to the store's own recipient
   (integrations.agekey beside host.agekey, since 0.23; earlier, the host's), and decrypted only in memory. The store has
   its own identity because Bridge needs these credentials and must not hold the host's age identity, which decrypts
-  every app's secrets (A-BROKER-UID): the broker's unit hides host.agekey, and root re-encrypts an older store once
+  every app's secrets: the broker's unit hides host.agekey, and root re-encrypts an older store once
   (`pctl integrations rekey`, run by bootstrap; after it the host's identity never opens anything there: the broker
   writes this directory). Non-secret metadata and probe results live in /var/lib/paas/integrations/. Secret values are never returned by any API, never put on a command
   line (auditd records argv) and are registered with pctl.redact before any network call.
@@ -39,7 +39,7 @@ import urllib.request
 from pathlib import Path
 
 from product import PRODUCT   # noqa: E402
-import safefs  # noqa: E402 - pctl's own module (R9-5)
+import safefs  # noqa: E402 - pctl's own module
 UA = "paas-integrations"
 P = PRODUCT["name"]
 SECRET_DIR = Path(os.environ.get("PAAS_INTEGRATION_SECRET_DIR", "/etc/paas/integrations"))
@@ -56,7 +56,9 @@ AI_PRESETS = {
     "openai": {"name": "ChatGPT (OpenAI)", "base_url": "https://api.openai.com/v1", "prefer": "mini"},
     "custom": {"name": "Other OpenAI-compatible endpoint", "base_url": "", "prefer": ""},
 }
-AI_SKIP = ("lite", "nano", "image", "tts", "audio", "preview", "exp", "live", "embed", "realtime", "search", "transcribe", "thinking")
+AI_SKIP = ("lite", "nano", "image", "tts", "audio", "preview", "exp", "live", "embed", "realtime", "search", "transcribe", "thinking",
+           "codex", "deep-research", "instruct")
+_DATED = re.compile(r"-(?:\d{4}-\d{2}-\d{2}|\d{8}|\d{3,4})(?=$|[-@:])")       # the day a model was made is not its version
 
 
 def ai_headers(cfg: dict) -> dict:
@@ -68,7 +70,7 @@ def ai_headers(cfg: dict) -> dict:
 
 def ai_limits(provider: str | None, tokens: int, temperature: float | None = None) -> dict:
     """OpenAI's newer models take max_completion_tokens and only their default temperature; the others take the
-    classic fields."""
+    classic fields. For all of them what the model thinks before it writes counts too."""
     if provider == "openai":
         return {"max_completion_tokens": tokens}
     return {"max_tokens": tokens, **({"temperature": temperature} if temperature is not None else {})}
@@ -77,21 +79,21 @@ def ai_limits(provider: str | None, tokens: int, temperature: float | None = Non
 def pick_model(ids: list[str], prefer: str) -> str | None:
     """The newest model whose name has `prefer` and none of the special-purpose words."""
     ok = [i for i in ids if prefer and prefer in i.lower() and not any(w in i.lower() for w in AI_SKIP)]
-    key = lambda i: [int(n) for n in re.findall(r"\d+", i)] + [-len(i)]
+    key = lambda i: ([int(n) for n in re.findall(r"\d+", _DATED.sub("", i))], -len(i))
     return max(ok, key=key) if ok else None
 
 
 PROVIDERS: dict[str, dict] = {
     "github": {
-        "name": "GitHub", "group": "Source", "credential": "GitHub App (read, plus deploy status; created in one click)",
+        "name": "GitHub", "group": "Source", "credential": "GitHub App (shows deploys on GitHub; created in one click)",
         "base": "https://api.github.com",
         "fields": [{"key": "app_id", "label": "App ID"}, {"key": "slug", "label": "App slug"},
                    {"key": "client_id", "label": "Client ID"},
                    {"key": "private_key", "label": "Private key (PEM)", "secret": True, "multiline": True}],
-        "caps": {"repo.read": "Read the repositories you select", "actions.read": "Read build (Actions) status",
-                 "deployments.write": "Show each deploy on GitHub (Deployments: queued, live, failed, waiting)",
-                 "events": "Receive push events (needs a public tunnel)"},
-        "never": ["push, merge or open pull requests", "change workflows or settings", "read Actions secrets",
+        # Up to 0.26 the App also asked for Contents: read and Actions: read, "for imports and build status". Nothing here
+        # ever read either with it: Launch and push-to-deploy read a repository over HTTPS or with a deploy key of its own.
+        "caps": {"deployments.write": "Show each deploy on GitHub (Deployments: queued, live, failed, waiting)"},
+        "never": ["read your code", "push, merge or open pull requests", "change workflows or settings", "read Actions secrets",
                   "push images", "sign commits the host would accept"],
         "setup": "manifest",
         "docs": "https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest",
@@ -102,7 +104,7 @@ PROVIDERS: dict[str, dict] = {
         "fields": [{"key": "username", "label": "GitHub user (ideally a machine user)"},
                    {"key": "token", "label": "Token with only read:packages", "secret": True},
                    {"key": "package", "label": "A package to test, e.g. owner/app (optional)", "optional": True}],
-        "caps": {"pull": "Pull private images by digest"},
+        "caps": {"pull": "Take the images of push-to-deploy from private packages"},
         "never": ["push or delete images", "read source code"],
         "setup": "token",
         "steps": ["Public images need no credential at all: skip this if your packages are public.",
@@ -129,9 +131,9 @@ PROVIDERS: dict[str, dict] = {
     },
     "r2": {
         # Since 0.24 Bridge keeps no key to the bucket: the backups' own key is in backup.env, which root reads and the
-        # broker cannot, and root proves the lock with it after every backup (R11-37). The bucket-scoped key Bridge kept
+        # broker cannot, and root proves the lock with it after every backup. The bucket-scoped key Bridge kept
         # up to 0.23 could write and delete every object a lock rule did not cover, and the broker decrypts the
-        # integration store (B-BACKUP). What Bridge shows here is root's record of the backups.
+        # integration store. What Bridge shows here is root's record of the backups.
         "name": "Cloudflare R2", "group": "Backups",
         "credential": "The backups' own key in /etc/paas/backup.env, read by root; Bridge keeps none",
         "base": None,   # https://<account_id>.r2.cloudflarestorage.com
@@ -174,7 +176,7 @@ PROVIDERS: dict[str, dict] = {
                   "Create a NEW private channel just for the vault (no public link). Channel settings > Administrators > Add "
                   "the bot and allow ONLY 'Post messages' (turn off Edit, Delete and everything else).",
                   "Post any message in the channel (so the bot can find it), then connect here or run "
-                  f"'{P.lower()} vault connect' over SSH (the token is read without echo).",
+                  "'sudo pctl vault connect' over SSH (the token is read without echo).",
                   "Add your age PUBLIC key as a recipient (post-quantum age1pq1... recommended; the private key never comes here).",
                   "After the first copy, pin the message that starts with 'Vault index' in the channel (once)."],
         "link": "https://t.me/BotFather",
@@ -221,42 +223,28 @@ PROVIDERS: dict[str, dict] = {
                   "Ollama on another machine or on 127.0.0.1."],
         "link": "",
     },
-    "neon": {
-        "name": "Neon", "group": "Databases", "credential": "Project-scoped API key",
-        "base": "https://console.neon.tech/api/v2",
-        "fields": [{"key": "project_id", "label": "Project ID"}, {"key": "api_key", "label": "Project-scoped API key", "secret": True}],
-        "caps": {"project": "Read the project", "branches": "Create and delete database branches for previews"},
-        "never": ["delete the project", "manage members or other projects"],
-        "setup": "token",
-        "steps": ["In Neon: Organization settings > API keys > create a key scoped to one project (Editor on that project only)."],
-        "link": "https://console.neon.tech/app/settings/api-keys",
-    },
-    "supabase": {
-        "name": "Supabase", "group": "Databases", "credential": "Scoped access token",
-        "base": "https://api.supabase.com",
-        "fields": [{"key": "project_ref", "label": "Project ref"}, {"key": "access_token", "label": "Scoped access token", "secret": True}],
-        "caps": {"health": "Read project health", "pooler": "Read pooler connection settings"},
-        "never": ["read data in your database", "change project settings"],
-        "setup": "token",
-        "steps": ["Create a scoped access token limited to this project with read access to project health and connection "
-                  "pooling. Apps connect with their own Postgres role, never postgres or service_role."],
-        "link": "https://supabase.com/dashboard/account/tokens",
-    },
 }
+
+# Connections that earlier versions took and that nothing in the platform ever used: Bridge promised "a database per
+# preview" for a Neon key and "database health next to the apps" for a Supabase token, and no code did either. None is
+# taken any more; one that is kept is shown, and named by the doctor, until it is removed.
+RETIRED = {"neon": ("Neon", "https://console.neon.tech/app/settings/api-keys"),
+           "supabase": ("Supabase", "https://supabase.com/dashboard/account/tokens")}
+UNUSED = "Nothing here uses this key, and no version ever did. Disconnect it, then revoke it at {}."
 
 # capabilities whose "untested" state must never count as available (security claims need proof)
 PROOF_REQUIRED = {("r2", "lock")}
 
-# platform features and what unlocks them: (provider, capability) pairs, all required
+# what the platform can do and what unlocks it: (provider, capability) pairs, all required; none: it needs no connection.
+# Each is something the code does: a line here is a promise on Bridge's Integrations page and to every AI client.
 FEATURES = [
-    {"id": "import", "name": "Import from GitHub", "needs": [("github", "repo.read")],
-     "benefit": f"Pick a repository; {P} reads it to detect the framework, env vars and build strategy."},
-    {"id": "build_status", "name": "Live build progress", "needs": [("github", "actions.read")],
-     "benefit": "Deploy progress starts at the CI build, not when the image appears."},
+    {"id": "import", "name": "Launch from a repository", "needs": [],
+     "benefit": f"Give Launch an address on GitHub, GitLab or any Git server; {P} reads it to find the framework, the "
+                "variables and how to build it. A private repository gets a key of its own."},
     {"id": "deploy_status", "name": "Deploys on GitHub", "needs": [("github", "deployments.write")],
      "benefit": "Each pushed commit shows its deploy (queued, live, failed, waiting for approval) with the live URL."},
-    {"id": "private_images", "name": "Private images", "needs": [("ghcr", "pull")],
-     "benefit": "Pull private GHCR images by digest (public images need nothing)."},
+    {"id": "private_images", "name": "Private images from GitHub", "needs": [("ghcr", "pull")],
+     "benefit": "Push-to-deploy takes an app's image from a private GitHub package (public ones need nothing)."},
     {"id": "domains", "name": "Public domains, no open ports", "needs": [("cloudflare", "tunnel"), ("cloudflare", "dns")],
      "benefit": "Each app and preview gets a hostname through an outbound-only tunnel."},
     {"id": "protected", "name": "Login-protected URLs", "needs": [("cloudflare", "access")],
@@ -271,10 +259,9 @@ FEATURES = [
      "benefit": "Failed deploys, crash loops, failed backups and serious problems reach your phone or chat."},
     {"id": "ask_cloud", "name": "Ask Bridge on a cloud model", "needs": [("ai", "chat")],
      "benefit": "Faster, stronger answers in Ask Bridge; the questions and the data they need leave the server."},
-    {"id": "preview_db", "name": "A database per preview", "needs": [("neon", "branches")],
-     "benefit": "Every preview gets its own copy-on-write Postgres branch, deleted with the preview."},
-    {"id": "managed_pg", "name": "Managed Postgres health", "needs": [("supabase", "health")],
-     "benefit": "Database health and pooler settings next to the apps that use them."},
+    {"id": "preview_db", "name": "A database per preview", "needs": [],
+     "benefit": "A preview gets an empty database of its own, or a copy of another environment's, on this server; it goes "
+                "with the preview."},
 ]
 
 
@@ -333,7 +320,7 @@ def identities(ctx) -> list[str]:
 
 def _encrypt(ctx, cfg: dict, out: Path) -> None:
     """The ciphertext comes back on age's stdout and is written by safefs: the broker writes this directory, and up
-    to 0.23 root's `age -o <id>.tmp`, chmod and rename followed a link it left at that name (R11-2)."""
+    to 0.23 root's `age -o <id>.tmp`, chmod and rename followed a link it left at that name."""
     p = subprocess.run(["age", "-r", _recipient(ctx)], input=json.dumps(cfg).encode(), capture_output=True, timeout=30)
     if p.returncode != 0 or not p.stdout:
         raise RuntimeError("age encryption failed")
@@ -369,6 +356,11 @@ def _decrypt(data: bytes | None, ident: str) -> dict | None:
     except ValueError:
         return None
     return got if isinstance(got, dict) else None
+
+
+def opened(f: Path, ident: Path) -> dict | None:
+    """A credential of another server's store, with that server's own identity (a standby and its primary's)."""
+    return _decrypt(_ciphertext(f), str(ident)) if ident.is_file() else None
 
 
 def load_secret(ctx, pid: str) -> dict | None:
@@ -428,7 +420,7 @@ def public_meta(pid: str, cfg: dict) -> dict:
 
 
 def _write(path: Path, data: dict) -> None:
-    safefs.replace_in_dir(path, json.dumps(data, indent=1))                         # the state tree (R9-5)
+    safefs.replace_in_dir(path, json.dumps(data, indent=1))                         # the state tree
 
 
 def _read(path: Path) -> dict:
@@ -520,46 +512,39 @@ def probe_github(cfg: dict) -> dict:
         raise ProbeError(code, "GitHub rejected the app credentials" if code in (401, 403) else f"GitHub /app returned {code}")
     code, inst = jget("GET", f"{base}/app/installations", gh_headers(jwt))
     insts = inst if isinstance(inst, list) else []
-    caps = {"repo.read": {"state": "missing", "detail": "install the app on at least one repository"},
-            "actions.read": {"state": "missing", "detail": "app has no Actions: read permission"},
-            "deployments.write": {"state": "missing", "detail": "app has no Deployments: write permission"},
-            "events": {"state": "missing", "detail": "needs a public URL (Cloudflare Tunnel); polling is used until then"}}
+    caps = {"deployments.write": {"state": "missing", "detail": "the app has no Deployments: write permission"}}
     actions, extra = [], []
-    perms = app.get("permissions") or {}
-    over = [k for k, v in perms.items() if v == "write" and k != "deployments"]
-    if over:
-        extra.append(f"the app can write: {', '.join(sorted(over))} - {P} only needs read (and Deployments: write)")
+    more = sorted(k for k in app.get("permissions") or {} if k not in ("metadata", "deployments"))
+    if more:
+        extra.append(f"the app may also use: {', '.join(more)}. Nothing here does: take it away in the app's settings on GitHub "
+                     "(Permissions)")
     if not insts:
-        actions.append({"text": f"Install the app on the repositories {P} may read",
+        caps["deployments.write"]["detail"] = "install the app on at least one repository"
+        actions.append({"text": "Install the app on the repositories whose deploys it shows",
                         "link": f"https://github.com/apps/{app.get('slug') or cfg.get('slug')}/installations/new"})
     repos = 0
     if insts:
         i = insts[0]
-        ip = i.get("permissions") or {}
         code, tok = jget("POST", f"{base}/app/installations/{i['id']}/access_tokens", gh_headers(jwt),
-                         {"permissions": {"contents": "read", "metadata": "read"}} if ip.get("contents") else {})
+                         {"permissions": {"metadata": "read"}})
         if code == 201 and tok.get("token"):
             code, rr = jget("GET", f"{base}/installation/repositories?per_page=1", gh_headers(tok["token"]))
             repos = rr.get("total_count", 0) if code == 200 else 0
-        if ip.get("contents") in ("read", "write") and repos:
-            caps["repo.read"] = {"state": "granted", "detail": f"{repos} repositor{'y' if repos == 1 else 'ies'} "
-                                 f"({i.get('repository_selection', 'selected')}) on {i.get('account', {}).get('login', '?')}"}
-        if ip.get("actions") in ("read", "write"):
-            caps["actions.read"] = {"state": "granted", "detail": "workflow runs readable"}
-        if ip.get("deployments") == "write":
-            caps["deployments.write"] = {"state": "granted", "detail": "deploys are shown on GitHub"}
+        if (i.get("permissions") or {}).get("deployments") == "write":
+            caps["deployments.write"] = {"state": "granted", "detail": f"on {repos} repositor{'y' if repos == 1 else 'ies'} "
+                                         f"({i.get('repository_selection', 'selected')}) of {i.get('account', {}).get('login', '?')}"}
     return {"identity": f"app {app.get('slug')} (id {app.get('id')})", "caps": caps, "actions": actions, "notes": extra,
             "scope": {"installations": len(insts), "repositories": repos}}
 
 
 def github_manifest(origin: str, instance_id: str = "paas", instance_name: str = "") -> dict:
-    """The manifest Bridge posts to GitHub. Read permissions plus Deployments: write (deploy status); no webhook until a tunnel exists."""
+    """The manifest Bridge posts to GitHub: Deployments: write, the one thing the App is for, and the Metadata every App has."""
     if not re.match(r"^https?://(127\.0\.0\.1|localhost|\[::1\])(:\d{1,5})?$|^https://[a-z0-9.-]+$", origin or ""):
         raise ValueError("origin must be the console address")
     name = f"{instance_id[:24]}-{secrets.token_hex(3)}"
-    return {"name": name, "url": "https://github.com", "description": f"{instance_name or instance_id} ({P}): read access for imports and build status; deploy status",
+    return {"name": name, "url": "https://github.com", "description": f"{instance_name or instance_id} ({P}): shows each deploy on GitHub",
             "redirect_url": f"{origin}/github-callback", "setup_url": f"{origin}/github-callback",
-            "public": False, "default_permissions": {"contents": "read", "metadata": "read", "actions": "read", "deployments": "write"},
+            "public": False, "default_permissions": {"metadata": "read", "deployments": "write"},
             "default_events": []}
 
 
@@ -621,15 +606,15 @@ def probe_cloudflare(cfg: dict) -> dict:
 
 # ----------------------------------------------------------------------- R2 (SigV4)
 def sigv4(method: str, url: str, cfg: dict, body: bytes = b"", now: dt.datetime | None = None,
-          region: str = "auto", service: str = "s3") -> dict:
-    """AWS Signature V4 headers for one S3 request (R2 uses region 'auto')."""
+          region: str = "auto", service: str = "s3", extra: dict | None = None) -> dict:
+    """AWS Signature V4 headers for one S3 request (R2 uses region 'auto'). `extra`: more x-amz-* headers, signed too."""
     now = now or dt.datetime.now(dt.timezone.utc)
     u = urllib.parse.urlsplit(url)
     amz, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
     payload = hashlib.sha256(body).hexdigest()
     q = "&".join(f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(v, safe='-_.~')}"
                  for k, v in sorted(urllib.parse.parse_qsl(u.query, keep_blank_values=True)))
-    headers = {"host": u.netloc, "x-amz-content-sha256": payload, "x-amz-date": amz}
+    headers = {"host": u.netloc, "x-amz-content-sha256": payload, "x-amz-date": amz, **(extra or {})}
     signed = ";".join(sorted(headers))
     canon = "\n".join([method, urllib.parse.quote(u.path or "/", safe="/-_.~"), q,
                        "".join(f"{k}:{headers[k]}\n" for k in sorted(headers)), signed, payload])
@@ -640,7 +625,7 @@ def sigv4(method: str, url: str, cfg: dict, body: bytes = b"", now: dt.datetime 
         k = hmac.new(k, part.encode(), hashlib.sha256).digest()
     sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
     return {"Authorization": f"AWS4-HMAC-SHA256 Credential={cfg['access_key_id']}/{scope}, SignedHeaders={signed}, Signature={sig}",
-            "x-amz-content-sha256": payload, "x-amz-date": amz}
+            "x-amz-content-sha256": payload, "x-amz-date": amz, **(extra or {})}
 
 
 def s3(method: str, cfg: dict, key: str = "", query: str = "", body: bytes = b"") -> tuple[int, bytes]:
@@ -655,7 +640,7 @@ LOCKED = (409, 403)          # R2 answers 409 ObjectLockedByBucketPolicy for loc
 def lock_probe_key(epoch: str) -> str:
     """This month's probe object, beside its repository (epoch-YYYY-MM/lockprobe, locked by that month's rule of
     'pctl backup lock-rules'). Until 0.24 it was one lockprobe/paas-probe for every month: it proved a rule for
-    lockprobe/ and nothing about the months the backups write to (R11-37)."""
+    lockprobe/ and nothing about the months the backups write to."""
     if not re.fullmatch(r"epoch-\d{4}-\d{2}", epoch or ""):
         raise ValueError(f"not a backup epoch: {epoch!r}")
     return f"{epoch}/lockprobe"
@@ -691,46 +676,6 @@ def cloudflare_can_unlock(cf: dict, r2: dict) -> bool | None:
     code, _ = jget("GET", f"{base_url('cloudflare')}/accounts/{r2['account_id']}/r2/buckets/{r2['bucket']}/lock",
                    {"Authorization": f"Bearer {cf['api_token']}"})
     return True if code == 200 else False if code in (401, 403, 404) else None
-
-
-# ------------------------------------------------------------------------------ Neon
-def probe_neon(cfg: dict) -> dict:
-    base, h = base_url("neon"), {"Authorization": f"Bearer {cfg['api_key']}"}
-    code, proj = jget("GET", f"{base}/projects/{cfg['project_id']}", h)
-    if code in (401, 403, 404):
-        raise ProbeError(code, "Neon rejected the key for this project")
-    if code != 200:
-        raise ProbeError(code, f"Neon returned {code}")
-    code, br = jget("GET", f"{base}/projects/{cfg['project_id']}/branches", h)
-    n = len(br.get("branches", [])) if code == 200 else 0
-    p = proj.get("project") or {}
-    return {"identity": f"project {p.get('name') or cfg['project_id']} ({p.get('region_id', '?')})",
-            "caps": {"project": {"state": "granted", "detail": f"Postgres {p.get('pg_version', '?')}"},
-                     "branches": {"state": "untested" if code == 200 else "missing",
-                                  "detail": f"{n} branches; creating one is proven by the first preview" if code == 200 else f"HTTP {code}"}},
-            "actions": [], "notes": []}
-
-
-# --------------------------------------------------------------------------- Supabase
-def probe_supabase(cfg: dict) -> dict:
-    base, h = base_url("supabase"), {"Authorization": f"Bearer {cfg['access_token']}"}
-    ref = cfg["project_ref"]
-    code, health = jget("GET", f"{base}/v1/projects/{ref}/health?services=db,pooler", h)
-    if code in (401, 404):
-        raise ProbeError(code, "Supabase rejected the token for this project")
-    caps = {}
-    if code == 200 and isinstance(health, list):
-        bad = [s.get("name") for s in health if s.get("status") not in ("ACTIVE_HEALTHY", "HEALTHY", None)]
-        caps["health"] = {"state": "granted", "detail": "healthy" if not bad else f"unhealthy: {', '.join(bad)}"}
-    else:
-        caps["health"] = {"state": "missing" if code == 403 else "error",
-                          "detail": "missing: " + ", ".join(health.get("missing_permissions", [])) if code == 403 else f"HTTP {code}"}
-    code, pool = jget("GET", f"{base}/v1/projects/{ref}/config/database/pooler", h)
-    caps["pooler"] = {"state": "granted", "detail": f"{(pool[0] if isinstance(pool, list) and pool else pool).get('pool_mode', '?')} pooling"}\
-        if code == 200 else {"state": "missing" if code == 403 else "error", "detail": f"HTTP {code}"}
-    if all(c["state"] != "granted" for c in caps.values()):
-        raise ProbeError(code, "the token cannot read this project")
-    return {"identity": f"project {ref}", "caps": caps, "actions": [], "notes": []}
 
 
 # --------------------------------------------------------------------------- Telegram
@@ -879,13 +824,18 @@ def probe_ai(cfg: dict) -> dict:
     if code == 429:
         return {"identity": who, "caps": {"chat": {"state": "untested", "detail": "the key works but its limit is reached right now"}},
                 "actions": [], "notes": ["rate limited (HTTP 429): try again in a minute"]}
+    said = (body.get("error") or {}) if isinstance(body, dict) else {}
+    said = str(said.get("message") if isinstance(said, dict) else said or "")
+    # a model that thinks first finds no room for a word in this test, and some providers call that a bad request
+    if code == 400 and re.search(r"max_(completion_|output_)?tokens|output limit", said) and "nsupported" not in said:
+        code, body = 200, {"choices": [{}]}
     if code != 200 or not body.get("choices"):
-        raise ProbeError(code, f"unexpected answer from the provider (HTTP {code})")
+        raise ProbeError(code, f"unexpected answer from the provider (HTTP {code})" + (f": {' '.join(said.split())[:200]}" if said else ""))
     return {"identity": who, "caps": {"chat": {"state": "granted", "detail": "test request answered"}}, "actions": [], "notes": []}
 
 
 PROBES = {"ai": probe_ai, "github": probe_github, "ghcr": probe_ghcr, "cloudflare": probe_cloudflare,
-          "neon": probe_neon, "supabase": probe_supabase, "telegram": probe_telegram, "notify": probe_notify}
+          "telegram": probe_telegram, "notify": probe_notify}
 
 
 # --------------------------------------------------------------------------- operations
@@ -938,14 +888,21 @@ def register_secrets(pctl, cfg: dict, pid: str) -> None:
                     pctl._KNOWN_SECRETS.add(line)
 
 
-ROOT_HELD = {"r2": "R2 is set in /etc/paas/backup.env on the server, which root reads: since 0.24 Bridge keeps no key "
+NOT_TAKEN = {"r2": "R2 is set in /etc/paas/backup.env on the server, which root reads: since 0.24 Bridge keeps no key "
                    "to the bucket (a key it kept could write and delete what no lock rule covers). Put the bucket's S3 key "
-                   "there (docs/runbooks/backup-restore.md), then Verify deletion protection"}
+                   "there (docs/runbooks/backup-restore.md), then Verify deletion protection",
+             **{pid: f"a {name} key is not taken: nothing here would use it. An app reaches a database at its provider with a "
+                     "secret of the app (docs/onboarding.md)" for pid, (name, _) in RETIRED.items()}}
+
+
+def unused(ctx) -> list[str]:
+    """The connections of RETIRED whose key is still kept here."""
+    return [pid for pid in RETIRED if (SECRET_DIR / f"{pid}.age").exists() or (state_dir(ctx) / f"{pid}.json").exists()]
 
 
 def connect(pctl, ctx, pid: str, fields: dict, who: str = "") -> dict:
-    if pid in ROOT_HELD:
-        raise ValueError(ROOT_HELD[pid])
+    if pid in NOT_TAKEN:
+        raise ValueError(NOT_TAKEN[pid])
     try:
         cfg = validate_fields(pid, fields)
     except ValueError as e:              # a form problem, not a transport error: nothing stored
@@ -960,18 +917,14 @@ def connect(pctl, ctx, pid: str, fields: dict, who: str = "") -> dict:
     _write(state_dir(ctx) / f"{pid}.json", meta)
     _write(state_dir(ctx) / f"{pid}.status.json", res)
     ctx.event("integration.connected", provider=pid, identity=res.get("identity"), by=who)
-    if pid == "ai":                               # connected to be used: Ask Bridge answers with it from now on
-        with contextlib.suppress(Exception):
-            import ask
-            ask.save_settings(ctx, {**ask.settings(ctx), "engine": "cloud"})
     return {"saved": True, **res}
 
 
 def check(pctl, ctx, pid: str) -> dict:
+    if pid in NOT_TAKEN:
+        raise ValueError(NOT_TAKEN[pid])
     if pid not in PROVIDERS:                      # never decrypt arbitrary files (review BR-11)
         raise ValueError(f"unknown integration {pid!r}")
-    if pid in ROOT_HELD:
-        raise ValueError(ROOT_HELD[pid])
     cfg = load_secret(ctx, pid)
     if not cfg:
         raise ValueError(f"{pid} is not connected")
@@ -1014,14 +967,17 @@ def unlock_check(pctl, ctx, target: dict | None) -> dict:
 
 
 def legacy_key(ctx) -> bool:
-    """A key to the bucket that Bridge kept up to 0.23 (the broker decrypts it): Disconnect removes it (B-BACKUP)."""
+    """A key to the bucket that Bridge kept up to 0.23 (the broker decrypts it): Disconnect removes it."""
     return (SECRET_DIR / "r2.age").exists() or (state_dir(ctx) / "r2.json").exists()
 
 
 def disconnect(ctx, pid: str, who: str = "") -> dict:
-    if pid not in PROVIDERS:
+    if pid not in PROVIDERS and pid not in RETIRED:
         raise ValueError(f"unknown integration {pid!r}")
-    for p in (SECRET_DIR / f"{pid}.age", state_dir(ctx) / f"{pid}.json", state_dir(ctx) / f"{pid}.status.json"):
+    held = [p for p in (SECRET_DIR / f"{pid}.age", state_dir(ctx) / f"{pid}.json", state_dir(ctx) / f"{pid}.status.json") if p.exists()]
+    if not held:
+        raise ValueError(f"{pid} is not connected")
+    for p in held:
         p.unlink(missing_ok=True)
     ctx.event("integration.disconnected", provider=pid, by=who)
     return {"disconnected": pid, "note": "revoke the credential at the provider too"}
@@ -1031,34 +987,37 @@ R2_HOST = "{}.r2.cloudflarestorage.com"
 
 
 def backup_protection(target: dict | None, nightly: dict | None, unlockable: bool | None = None) -> dict:
-    """Do the backups themselves sit where deletion protection was proven, for this month's repository (R11-37)?
+    """Do the backups themselves sit where deletion protection was proven, for this month's repository?
 
     target: root's record of where the backups write (pctl.backup_target, with the bucket and the month); nightly:
     root's own probe with the backups' key from backup.env (pctl.backup_lock_check, after each backup and on Verify);
     unlockable: whether the Cloudflare token Bridge keeps can change the bucket's lock rules (unlock_check; it only
     ever lowers the claim). Until 0.24 the claim came from Bridge's R2 connection: a delete refused in lockprobe/ of
-    whatever bucket was connected, with a key Bridge kept (B-BACKUP), while the backups could go to a local directory,
-    another bucket, or nowhere, and the months' rules could have run out. {"uses_bucket", "protected", "detail"}."""
+    whatever bucket was connected, with a key Bridge kept, while the backups could go to a local directory,
+    another bucket, or nowhere, and the months' rules could have run out. {"uses_bucket", "protected", "detail"}, and
+    "immutable" when root's probe says that nobody can lift the lock (Object Lock in compliance mode, s3lock.py)."""
     t = target or {}
     host, bucket, epoch = t.get("endpoint"), t.get("bucket"), t.get("epoch")
     out = lambda ok, why: {"uses_bucket": bool(r2_target(t)), "protected": ok, "detail": why}   # noqa: E731
     if not t or t.get("where") in (None, "nowhere"):
         return out(False, "the backups are not configured: there is no repository to protect")
     where = f"{t.get('provider')} at {host}" + (f"/{bucket}" if bucket else "")
-    if t.get("provider") != "Cloudflare R2":
-        return out(False, f"the backups go to {where}: only R2 bucket locks are verified here")
+    if not r2_target(t) and (t.get("kind") != "s3" or not bucket):
+        return out(False, f"the backups go to {where}: deletion protection is verified on S3 only (R2's bucket locks, or "
+                          "Object Lock on any other S3 server; Backblaze B2 through its S3 address)")
     if not epoch:
         return out(False, "one repository for every month (RESTIC_REPOSITORY): an age-based lock frees objects its newest "
                           "snapshot still needs; set RESTIC_REPOSITORY_BASE and RESTIC_EPOCH=monthly (backup-restore.md)")
-    if t.get("prefix"):
+    if t.get("prefix") and r2_target(t):
         return out(False, f"the monthly repositories lie below {t['prefix']}/ in the bucket: the lock rules name epoch-* "
                           "at the bucket's root")
-    if unlockable:
+    if unlockable and r2_target(t):
         return out(False, "the Cloudflare token on this host can change the bucket's lock rules: remove R2 admin rights "
                           "from it (or keep backups in a separate account)")
     n = nightly or {}
-    if n.get("epoch") == epoch and n.get("endpoint") == host and n.get("bucket") == bucket:
-        return out(n.get("state") == "granted", f"{n.get('detail')} (checked by root with the backups' own key, {n.get('ts')})")
+    if (n.get("epoch"), n.get("endpoint"), n.get("bucket"), n.get("prefix") or "") == (epoch, host, bucket, t.get("prefix") or ""):
+        return {**out(n.get("state") == "granted", f"{n.get('detail')} (checked by root with the backups' own key, {n.get('ts')})"),
+                "immutable": n.get("state") == "granted" and n.get("immutable") is True}
     if n.get("state") == "granted":
         return out(False, f"verified for {n.get('bucket')}/{n.get('epoch')}, not for this month's repository "
                           f"{bucket}/{epoch}: Verify deletion protection again, or wait for tonight's backup")
@@ -1116,14 +1075,14 @@ def _r2_status(ctx, backups: dict, prot: dict) -> tuple[bool, dict, dict]:
 
 def overview(ctx, backups: dict | None = None) -> dict:
     """Everything Bridge needs: providers with public metadata + probe status, and the feature map. With `backups`
-    ({"target", "lock"}: root's record of them) the two backup features judge the backups themselves (R11-37)."""
+    ({"target", "lock"}: root's record of them) the two backup features judge the backups themselves."""
     provs, granted = [], set()
     backups_ = backups or {}
     prot = protection(ctx, backups_)
     for pid, p in PROVIDERS.items():
         meta = _read(state_dir(ctx) / f"{pid}.json")
         st = _read(state_dir(ctx) / f"{pid}.status.json") if meta else {}
-        if pid == "r2":                           # root's record, not a connection of Bridge's (B-BACKUP)
+        if pid == "r2":                           # root's record, not a connection of Bridge's
             on, pub, st = _r2_status(ctx, backups_, prot)
             meta = {"public": pub, "connected_at": None} if on else {}
         for c, v in (st.get("caps") or {}).items():
@@ -1136,6 +1095,13 @@ def overview(ctx, backups: dict | None = None) -> dict:
                       "steps": p.get("steps", []), "link": p.get("link"), "docs": p.get("docs"), "check": p.get("check"),
                       "connected": bool(meta), "meta": meta.get("public", {}), "connected_at": meta.get("connected_at"),
                       "status": st or None, **({"legacy_key": legacy_key(ctx)} if pid == "r2" else {})})
+    for pid in unused(ctx):
+        name, link = RETIRED[pid]
+        meta = _read(state_dir(ctx) / f"{pid}.json")
+        provs.append({"id": pid, "name": name, "group": "Not used", "credential": "A key an earlier version took", "fields": [], "caps": {},
+                      "never": [], "setup": "retired", "steps": [], "link": link, "docs": None, "check": None, "connected": True,
+                      "meta": meta.get("public", {}), "connected_at": meta.get("connected_at"),
+                      "status": {"status": "needs attention", "caps": {}, "actions": [], "notes": [UNUSED.format(name)]}})
     feats = []
     for f in FEATURES:
         missing = [{"provider": pid, "cap": c, "label": PROVIDERS[pid]["caps"][c], "provider_name": PROVIDERS[pid]["name"]}

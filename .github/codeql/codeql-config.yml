@@ -1,0 +1,6 @@
+# What CodeQL scans. tests/ and poc/ are unit fixtures and VM-gate harnesses that never run on an installed server
+# (they run in CI and on throw-away gate VMs only); they were 67 of the 102 alerts of the first scan (0.25.0), all in test code that
+# writes throw-away files, fake keys and local servers on purpose. Everything that ships is scanned.
+paths-ignore:
+  - tests
+  - poc

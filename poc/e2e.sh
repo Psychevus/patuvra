@@ -26,7 +26,9 @@ $S 'sudo bash /opt/platform/tests/acceptance/run.sh'
 rc=$?
 T4=$(t)
 if [[ ${E2E_AUTOMATION:-0} == 1 ]]; then   # timers must be back and every job must run cleanly after the suite
-  sleep 75; $S 'sudo pctl status | sed -n 2p; sudo pctl --json status | jq -c ".automation.jobs[] | [.name, .result, .last_run]"'
+  sleep 75; $S 'sudo pctl status | sed -n 2p'
+  $S 'sudo pctl --json status' | python3 -I -c 'import json, sys
+for j in json.load(sys.stdin)["automation"]["jobs"]: print(j["name"], j.get("result"), j.get("last_run"))'
 fi
 echo "timings: vm_boot=$((T1 - T0))s bootstrap=$((T2 - T1))s seed=$((T3 - T2))s tests=$((T4 - T3))s total=$((T4 - T0))s"
 exit $rc

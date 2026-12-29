@@ -6,12 +6,15 @@ import importlib.util
 import json
 import os
 import shutil
+import socket
 import subprocess
 import sys
 import tempfile
+import time
 import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
@@ -240,6 +243,33 @@ class Git(unittest.TestCase):
             with self.assertRaises(ad.AutodeployError):
                 ad.branch_head(ctx, {**cfg, "branch": "nope"})
 
+    def test_a_server_that_never_answers_is_asked_once_in_a_run(self):
+        """Each app that lives there cost the run two minutes, and its previews two more; those that live elsewhere waited
+        behind them (R14-70)."""
+        self.addCleanup(ad.SILENT.clear)
+        real, ctx = ad._git, types.SimpleNamespace(state=Path("/nonexistent"), p={})
+        with socket.create_server(("127.0.0.1", 0)) as s, \
+                mock.patch.object(ad, "_git", lambda *a, **k: real(*a, **{**k, "timeout": 1})):
+            url = f"https://127.0.0.1:{s.getsockname()[1]}/acme/shop.git"
+            cfg = {"repo": url, "branch": "main", "github": "Acme/shop", "git": {"transport": "https", "host": "git.example.com"}}
+            began = time.monotonic()
+            for _ in range(4):
+                with self.assertRaisesRegex(ad.AutodeployError, "^git.example.com does not answer; the next run asks again$"):
+                    ad.branch_head(ctx, cfg)
+            with self.assertRaisesRegex(ad.AutodeployError, "git.example.com does not answer"):
+                ad.remote_refs(ctx, cfg)
+            self.assertLess(time.monotonic() - began, 2.5)
+            with self.assertRaisesRegex(ad.AutodeployError, "git ls-remote did not end within 1 seconds"):
+                ad.branch_head(ctx, {**cfg, "git": {"transport": "https", "host": ""}})            # another server is asked
+
+    def test_a_fetch_that_took_too_long_silences_nobody(self):
+        self.addCleanup(ad.SILENT.clear)
+        with mock.patch.object(ad.subprocess, "run", side_effect=subprocess.TimeoutExpired(["git"], 300)), \
+                self.assertRaisesRegex(ad.AutodeployError, "git fetch did not end within 300 seconds"):
+            ad._git(types.SimpleNamespace(state=Path("/nonexistent"), p={}), "-C", "/", "fetch", "--", "https://git.example.com/a", timeout=300,
+                    remote={"transport": "https", "host": "git.example.com"})
+        self.assertEqual(ad.SILENT, {})
+
 
 class P:
     """The pctl module with the deploy machinery replaced by recorders."""
@@ -265,12 +295,12 @@ class P:
         self.synced += 1
 
     def build_spec(self, ctx, app, env):
-        return {"app": app, "env": env, "release": f"{env[:1]}{len(self.deploys):039d}", "env_config": {"hosts": [f"{env}.x"]}}
+        return {"app": app, "env": env, "release": f"{len(env):x}{len(self.deploys):063d}", "env_config": {"hosts": [f"{env}.x"]}}
 
     def recover(self, ctx):
         return []
 
-    def deploy(self, ctx, spec, *, source, approve=False, reason=""):
+    def deploy(self, ctx, spec, *, source, approve=False, reason="", ahead=None):
         # the deploy runs under pctl's lock, so the watchdog's recovery cannot tear it down mid-health-check
         fd = os.open(ctx.run / "pctl.lock", os.O_RDWR)
         try:
@@ -281,6 +311,7 @@ class P:
             raise AssertionError("deploy ran without pctl's lock")
         finally:
             os.close(fd)
+        self.waits = ahead.limit                            # for an image: other apps' pushes wait for this run
         self.deploys.append((spec["env"], spec["release"], source))
         res = self.results.get(spec["env"], "deployed")
         if isinstance(res, Exception):
@@ -298,7 +329,8 @@ class Flow(unittest.TestCase):
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
         self.events = []
-        self.ctx = types.SimpleNamespace(state=self.t / "state", run=self.t / "run", p={}, repo=self.t / "repo", actives={})
+        self.ctx = types.SimpleNamespace(state=self.t / "state", run=self.t / "run", p={"build_dir": str(self.t / "builds")}, repo=self.t / "repo", actives={}, conf_path=self.t / "none",
+                                         conf_was=None)
         self.ctx.env_dir = lambda app, env: self.ctx.state / "apps" / app / env
         self.ctx.active = lambda app, env: ({"release": self.ctx.actives[(app, env)]} if (app, env) in self.ctx.actives else None)
         self.ctx.event = lambda kind, **kv: self.events.append(kind)
@@ -334,7 +366,7 @@ class Flow(unittest.TestCase):
         r = self.check(p)
         self.assertEqual(r["state"], "awaiting-approval")
         self.assertEqual([d[0] for d in p.deploys], ["staging", "production"])
-        self.assertEqual(p.deploys[0][2], f"autodeploy:{COMMIT[:12]}")
+        self.assertEqual((p.deploys[0][2], p.waits), (f"autodeploy:{COMMIT[:12]}", 300))
         self.assertEqual((r["envs"]["staging"]["state"], r["envs"]["production"]["state"]), ("live", "awaiting-approval"))
         self.assertIn("memory headroom 10%", r["detail"])
         self.assertEqual(self.brought, [DIGEST])
@@ -384,6 +416,53 @@ class Flow(unittest.TestCase):
         self.assertIn("same content", r["detail"])
         self.assertEqual((len(p.deploys), self.brought), (2, [DIGEST]))
 
+    def test_an_app_that_was_removed_and_launched_again_starts(self):
+        """Its files wait for the first image, and the record of the app that had the name said "this image is already in", for good (R14-363)."""
+        p, unbuilt, folder = P({}), "a@" + pctl.UNBUILT, self.ctx.repo / "apps/shop"
+        self.assertEqual(self.check(p)["state"], "live")
+        folder.mkdir(parents=True, exist_ok=True)
+        for compose, again in (({"web": {"image": LOCAL}, "db": {"image": unbuilt}}, 0), ({"web": {"image": LOCAL}}, 0), ({"web": {"image": unbuilt}}, 1), (None, 0)):
+            with self.subTest(compose=compose), mock.patch.object(pctl, "normalize_compose", lambda path, compose=compose: {"services": compose} if compose else 1 / 0):
+                (folder / "compose.yaml").write_text(json.dumps(compose)) if compose else (folder / "compose.yaml").unlink()
+                before = len(self.brought), len(p.deploys)
+                self.assertEqual(self.check(p)["state"], "live")
+                self.assertEqual((len(self.brought) - before[0], len(p.deploys) - before[1]), (again, 2 * again))
+
+    def test_a_command_that_came_later_builds_the_same_commit_anew(self):
+        """[release] command was added, and the recipe's image may not have what it needs (R14-356)."""
+        p, run = P({}), ["prisma", "migrate", "deploy"]
+        self.cfg = {**ad.validate("shop", {"repo": GOOD["repo"], "build": "server"}, PAAS)}
+        entry = {"id": "1", "digest": DIGEST, "seconds": 3}
+        with mock.patch.object(ad, "bring_in_server", lambda ctx, app, cfg, e, tree: (self.brought.append(e["digest"]) or LOCAL, COMMIT)):
+            runs, asked = [], []
+            lacks = lambda cfg: run in cfg["runs"] and entry["id"] == "1"  # noqa: E731
+            fake = types.SimpleNamespace(with_runs=lambda pctl_, ctx, app, cfg: {**cfg, "runs": runs}, outgrown=lambda ctx, app, cfg, commit: lacks(cfg),
+                                         lookup=lambda ctx, app, cfg, commit, tree, **k: asked.append(cfg["runs"]) or ((None, "waiting-for-build", "queued") if lacks(cfg) else (entry, "", "")))
+            with mock.patch.object(ad, "_builder", lambda: fake):
+                self.assertEqual(self.check(p)["state"], "live")
+                self.check(p)
+                self.assertEqual(asked, [[]], "nothing new: nobody asks for a build")
+                runs = [run]
+                self.assertEqual([self.check(p)["state"] for _ in range(2)], ["waiting-for-build"] * 2)
+                self.assertEqual((asked, self.brought), ([[], [run], [run]], [DIGEST]))
+                entry.update(id="2", digest="sha256:" + "9" * 64)                             # built: the same commit, another image
+                self.assertEqual((self.check(p)["state"], self.brought), ("live", [DIGEST, "sha256:" + "9" * 64]))
+                self.check(p)
+                self.assertEqual(len(asked), 4, "and that is all")
+
+    def test_a_retry_copies_an_image_that_the_registry_lost(self):
+        """A server put back from backups without images: `--retry` is what the restore advises."""
+        p = P({})
+        self.assertEqual(self.check(p)["state"], "live")
+        for has, times in ((True, 1), (None, 2)):
+            with mock.patch.object(ad, "in_registry", lambda reg, app, digest, has=has: has if (app, digest) == ("shop", LOCAL.split("@")[1]) else 1 / 0):
+                self.check(p)                                                        # by itself it asks nobody
+                self.assertEqual(self.check(p, retry=True)["state"], "live")
+            self.assertEqual(len(self.brought), times)
+        with mock.patch.object(ad, "in_registry", side_effect=OSError("connection refused")):
+            self.check(p, retry=True)
+        self.assertEqual(len(self.brought), 2)
+
     def test_a_failed_copy_is_recorded(self):
         def boom(*a):
             raise ad.AutodeployError("docker pull failed: denied")
@@ -398,6 +477,28 @@ class Flow(unittest.TestCase):
         r = self.check(p, dry_run=True)
         self.assertEqual(r["state"], "would-deploy")
         self.assertEqual((p.deploys, self.brought, ad.load_record(self.ctx, "shop")), ([], [], {}))
+
+    def test_a_repository_that_was_too_slow_is_asked_for_at_once_when_a_person_retries(self):
+        """It rests by itself meanwhile (srccache.py): a try fetches all of it, and other apps' pushes wait for it."""
+        slow = self.t / "state-git" / "src" / "shop.slow"
+        slow.parent.mkdir(parents=True)
+        slow.write_text("300")
+        self.check(P({}))
+        self.assertGreater(slow.stat().st_mtime, 0)
+        self.check(P({}), retry=True)
+        self.assertEqual(slow.stat().st_mtime, 0)
+
+    def test_run_forgets_the_source_of_apps_that_are_gone_only_when_it_knows_which_are_there(self):
+        p, old = P({}), self.t / "state-git" / "src" / "old.git"
+        p.list_apps, p.load_paas = (lambda repo: ["shop"]), (lambda repo, app: {**PAAS, "autodeploy": GOOD})
+        old.mkdir(parents=True)
+        ad.run(p, self.ctx, dry_run=True)
+        with mock.patch.object(p, "sync_repo", side_effect=pctl.PctlError("Git does not answer"), create=True):
+            ad.run(p, self.ctx)
+        self.assertTrue(old.exists())
+        ad.run(p, self.ctx)
+        self.assertFalse(old.exists())
+        self.assertIn("autodeploy.source_removed", self.events)
 
     def test_run_isolates_apps_and_records_errors(self):
         p = P({})
@@ -434,7 +535,7 @@ class Report(unittest.TestCase):
         fake = types.SimpleNamespace(load_secret=lambda ctx, pid: {"app_id": "1"}, jget=http,
                                      github_jwt=lambda cfg: "jwt")
         sys.modules["integrations"], old = fake, sys.modules.get("integrations")
-        self.addCleanup(lambda: sys.modules.__setitem__("integrations", old))
+        self.addCleanup(lambda: sys.modules.__setitem__("integrations", old) if old else sys.modules.pop("integrations"))
         p = P({})
         cfg = ad.validate("shop", GOOD, PAAS)
         rec = {"app": "shop", "commit": COMMIT, "envs": {"staging": {"state": "live"}, "production": {"state": "awaiting-approval",
@@ -456,7 +557,7 @@ class Report(unittest.TestCase):
     def test_without_github_nothing_happens(self):
         fake = types.SimpleNamespace(load_secret=lambda ctx, pid: None)
         sys.modules["integrations"], old = fake, sys.modules.get("integrations")
-        self.addCleanup(lambda: sys.modules.__setitem__("integrations", old))
+        self.addCleanup(lambda: sys.modules.__setitem__("integrations", old) if old else sys.modules.pop("integrations"))
         ad.report(P({}), types.SimpleNamespace(state=Path("/nonexistent")), ad.validate("shop", GOOD, PAAS),
                   {"app": "shop", "commit": COMMIT, "envs": {"production": {"state": "live"}}},
                   http=lambda *a: self.fail("no call expected"))

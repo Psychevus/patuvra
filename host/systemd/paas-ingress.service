@@ -44,8 +44,10 @@ SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
 UMask=0077
-LimitNOFILE=65536
-MemoryMax=256M
+# clients at once: beyond these the next one waits, where 65536 let in more than any memory held.
+# What a slow client has not been sent yet is bounded by the root pre-step (ingress.bound_queues)
+LimitNOFILE=5120
+MemoryMax=1G
 TasksMax=256
 Restart=always
 RestartSec=2

@@ -2,7 +2,9 @@
 sign-on, and the broker's routes for them. Passkeys are made by a small software authenticator here (ES256 in plain
 Python; Ed25519 and RSA with OpenSSL when it is installed); single sign-on talks to a provider played by the test."""
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import os
 import secrets
@@ -11,8 +13,10 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -22,6 +26,7 @@ import oidc  # noqa: E402
 import pctl  # noqa: E402
 import qr  # noqa: E402
 import signatures as sg  # noqa: E402
+import teamapi  # noqa: E402
 import users as us  # noqa: E402
 import webauthn as wa  # noqa: E402
 import weblogin as wl  # noqa: E402
@@ -223,6 +228,15 @@ class Passkeys(unittest.TestCase):
         with self.assertRaises(wa.WebAuthnError):
             wa.take_challenge(self.run_dir, cid, "signin")
 
+    def test_one_address_cannot_push_out_the_others(self):
+        """A few hundred begun and never finished took everybody else's passkey request away while they looked for their finger."""
+        mine, _ = wa.new_challenge(self.run_dir, "signin", client="198.51.100.9")
+        page, _ = wa.new_challenge(self.run_dir, "invite")                                   # not everybody can begin one of these
+        for _ in range(600):
+            last, _ = wa.new_challenge(self.run_dir, "signin", client="203.0.113.7")
+        for cid, purpose in ((mine, "signin"), (page, "invite"), (last, "signin")):
+            self.assertTrue(wa.take_challenge(self.run_dir, cid, purpose))
+
     def test_cbor_limits(self):
         with self.assertRaises(wa.WebAuthnError):
             wa.cbor_one(b"\x9f\x01\xff")                                     # indefinite length
@@ -383,7 +397,7 @@ class Broker(unittest.TestCase):
         t = self.tmp.name
         conf = Path(t) / "platform.toml"
         conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\nmemory_budget = "1g"\ndomain = "poc.test"\n')
-        os.environ["PAAS_CONFIG"] = str(conf)
+        os.environ["PAAS_CONF"] = str(conf)
         os.environ["PAAS_DOCKER_DAEMON_JSON"] = str(Path(t) / "nodaemon.json")
         (Path(t) / "state").mkdir()
         self.real_ctx = pctl.Ctx
@@ -400,14 +414,21 @@ class Broker(unittest.TestCase):
         pctl.Ctx = self.real_ctx
         us.STATE, oidc._get_json = self.saved
         oidc._jwks.clear()
-        os.environ.pop("PAAS_CONFIG", None)
+        os.environ.pop("PAAS_CONF", None)
         self.tmp.cleanup()
 
     def req(self, path, method="GET", tok=None, body=None, host=HOST, via="tunnel", ip="198.51.100.7", query=None):
         h = {"Host": host, "Content-Type": "application/json", "Cf-Connecting-Ip": ip, **({"Authorization": f"Bearer {tok}"} if tok else {})}
         code, out = self.b.handle({"method": method, "path": path, "query": query or {}, "headers": h,
                                    "body": json.dumps(body or {}) if method == "POST" else "", "via": via})
-        return code, json.loads(out)
+        out = json.loads(out)
+        me = getattr(self, "people", {}).get(tok)           # what the page does with "is it you?": test_stepup.py looks at it
+        if me and out.get("again") and "again" not in (body or {}):
+            return self.req(path, method, tok, {**(body or {}), "again": self.answer(out["again"], me)}, host, via, ip, query)
+        return code, out
+
+    def answer(self, asked, me):
+        return {"id": asked["key"]["id"], "credential": me.get(asked["key"]["options"])}
 
     def join_with_passkey(self, token, a=None):
         a = a or Authenticator()
@@ -417,12 +438,13 @@ class Broker(unittest.TestCase):
         code, out = self.req("/api/session/invite/accept", "POST", body={"token": token, "method": "passkey",
                                                                          "id": inv["passkey"]["id"], "credential": cred, "name": "Ada"})
         self.assertEqual(code, 200, out)
+        self.people = {**getattr(self, "people", {}), out["token"]: a}
         return a, out["token"]
 
-    def sign_in(self, a):
-        code, beg = self.req("/api/session/passkey/begin", "POST")
+    def sign_in(self, a, ip="198.51.100.7"):
+        code, beg = self.req("/api/session/passkey/begin", "POST", ip=ip)
         self.assertEqual(code, 200, beg)
-        return self.req("/api/session/passkey/finish", "POST", body={"id": beg["id"], "credential": a.get(beg["options"])})
+        return self.req("/api/session/passkey/finish", "POST", ip=ip, body={"id": beg["id"], "credential": a.get(beg["options"])})
 
     def test_an_invited_admin_joins_with_a_passkey_and_signs_in_again(self):
         a, tok = self.join_with_passkey(self.admin_token)
@@ -432,6 +454,18 @@ class Broker(unittest.TestCase):
         me = self.req("/api/account", tok=out["token"])[1]["user"]
         self.assertEqual((me["email"], me["ways"], me["passkeys"][0]["name"]), ("ada@example.com", ["passkey"], "Passkey"))
         self.assertEqual(self.req("/api/session/invite", "POST", body={"token": self.admin_token})[0], 401)   # used
+
+    def test_the_code_that_joined_is_used_and_only_that_one(self):
+        """R14-92: joining marked the next code as used too, so whoever signed out and in again typed right codes that
+        were refused for up to a minute, and five of those close the address for an hour."""
+        inv = self.req("/api/session/invite", "POST", body={"token": self.admin_token})[1]
+        code = lambda ahead: wl.code_at(inv["totp"]["secret"], int(now // 30) + ahead)  # noqa: E731
+        login = lambda c: self.req("/api/session/login", "POST", body={"email": "ada@example.com", "password": "a long enough phrase", "code": c})[0]  # noqa: E731
+        now = time.time() // 30 * 30 + 5
+        with unittest.mock.patch("time.time", return_value=now):
+            self.assertEqual(self.req("/api/session/invite/accept", "POST", body={
+                "token": self.admin_token, "method": "password", "password": "a long enough phrase", "name": "Ada", "code": code(0)})[0], 200)
+            self.assertEqual((login(code(0)), login(code(1)), login(code(1))), (401, 200, 401))
 
     def test_people_invite_roles_and_sessions(self):
         _, admin = self.join_with_passkey(self.admin_token)
@@ -461,6 +495,35 @@ class Broker(unittest.TestCase):
                                                                        "code": wl.code_at(inv["totp"]["secret"], int(time.time() // 30))})[0], 401)
         me = next(u["id"] for u in people["users"] if u["email"] == "ada@example.com")
         self.assertIn("own account", self.req("/api/people/remove", "POST", tok=admin, body={"id": me})[1]["error"])
+
+    def test_a_damaged_list_is_said_and_not_shown_as_nobody(self):
+        """R14-63: the page said "nobody yet", and what changed the list ended Bridge's connection without an answer."""
+        tok = console.mint_token(self.b.run_dir, "admin", 600)
+        here = {"host": "127.0.0.1:7070", "via": "loopback", "tok": tok}
+        self.assertEqual(self.req("/api/people", **here)[0], 200)
+        us.STATE.write_text('{"users": {"ow')
+        for code, out in (self.req("/api/people", **here),
+                          self.req("/api/people/invite", "POST", body={"email": "lee@example.com", "role": "read"}, **here)):
+            self.assertEqual(code, 400, out)
+            self.assertIn("users.json", out["error"])
+            self.assertIn("A record cannot be read", out["error"])
+        self.assertEqual(us.STATE.read_text(), '{"users": {"ow')
+
+    def test_signing_in_says_that_the_list_cannot_be_read_not_that_it_was_never_set_up(self):
+        """The page had no way in and no reason, and the server's answer was to set it up again, over every account."""
+        said = io.StringIO()
+        us.STATE.write_text('{"users": {"ow')
+        code, out = self.req("/api/session/access", "POST")
+        self.assertEqual((code, out["methods"]["unreadable"], out["methods"]["password"]), (401, True, False))
+        with contextlib.redirect_stderr(said):
+            code, out = self.req("/api/session/login", "POST", body={"email": "ada@example.com", "password": "x" * 14, "code": "123456"})
+        self.assertEqual(code, 503)
+        self.assertIn("cannot be read", out["error"])
+        self.assertNotIn("setup", out["error"])
+        self.assertNotIn(str(us.STATE), out["error"])                  # nobody has signed in yet
+        self.assertIn(str(us.STATE), said.getvalue())
+        us.STATE.unlink()
+        self.assertNotIn("unreadable", self.req("/api/session/access", "POST")[1]["methods"])
 
     def test_an_account_limited_to_some_apps(self):
         _, admin = self.join_with_passkey(self.admin_token)
@@ -500,6 +563,25 @@ class Broker(unittest.TestCase):
             self.req("/api/session/invite", "POST", body={"token": "guess"})
         self.assertEqual(self.req("/api/session/invite", "POST", body={"token": "guess"})[0], 429)
 
+    def test_a_stranger_cannot_close_the_sign_in_for_the_people_here(self):
+        key, _ = self.join_with_passkey(self.admin_token)
+        wrong = {"email": "ada@example.com", "password": "x" * 12, "code": "123456"}
+        for i in range(20):
+            self.req("/api/session/login", "POST", body=wrong, ip=f"203.0.113.{i // 4}")
+        code, out = self.req("/api/session/login", "POST", body=wrong, ip="198.51.100.80")
+        self.assertEqual(code, 429)
+        self.assertIn("A passkey, single sign-on", out["error"])
+        self.assertEqual(self.sign_in(key, ip="198.51.100.80")[0], 200, "from an address nobody has signed in from")
+        with us.edit() as db:
+            token, _ = us.invite(db, "kim@example.com", "read", "test")
+        self.assertEqual(self.req("/api/session/invite", "POST", body={"token": token}, ip="198.51.100.81")[0], 200)
+        # worthless passkeys and invitations count for their address, and for nobody else
+        wl.unlock(self.b.run_dir)
+        for i in range(28):
+            what = ("invite", {"token": "guess"}) if i % 2 else ("passkey/finish", {"id": "x", "credential": {}})
+            self.assertEqual(self.req("/api/session/" + what[0], "POST", body=what[1], ip=f"203.0.113.{40 + i // 4}")[0], 401)
+        self.assertEqual(self.req("/api/session/login", "POST", body=wrong, ip="198.51.100.82")[0], 401)
+
     def test_single_sign_on(self):
         _, admin = self.join_with_passkey(self.admin_token)
         prov = Provider()
@@ -530,6 +612,108 @@ class Broker(unittest.TestCase):
         token = out["link"].rsplit("/", 1)[1]
         code, out = sso("sam@partner.example", sub="sub-4", invite=token)
         self.assertEqual((code, out.get("role")), (200, "deploy"), out)
+
+    def _with_sso(self):
+        key, admin = self.join_with_passkey(self.admin_token)
+        prov = Provider()
+        oidc._get_json = prov.fetch
+        code, out = self.req("/api/people/sso", "POST", tok=admin, body={
+            "issuer": Provider.ISS, "client_id": "bridge", "client_secret": "s3cret", "domains": ["example.com"], "join_role": "read"})
+        self.assertEqual(code, 200, out)
+        return key, prov
+
+    def _state(self, prov, code="c-1", **claims):
+        """A sign-in started here, which the provider would answer with this code."""
+        beg = self.req("/api/session/sso/begin", "POST", body={})[1]
+        q = dict(x.split("=", 1) for x in beg["url"].split("?", 1)[1].split("&"))
+        prov.codes[code] = {"iss": Provider.ISS, "aud": "bridge", "sub": "sub-" + code, "email": f"{code}@example.com", "email_verified": True,
+                            "nonce": q["nonce"], "exp": int(time.time()) + 300, "iat": int(time.time()), "_challenge": q["code_challenge"], **claims}
+        return q["state"]
+
+    def _finish(self, state, code="c-1"):
+        return self.req("/api/session/sso/finish", "POST", body={"code": code, "state": state})
+
+    def test_a_provider_that_hangs_holds_up_no_other_sign_in(self):
+        """It was asked under the lock every sign-in takes: while it hung, passkeys and passwords waited too."""
+        key, prov = self._with_sso()
+        asked, go, got = threading.Event(), threading.Event(), {}
+        most, real = teamapi._ASKING._initial_value, prov.fetch
+        state, late = self._state(prov), self._state(prov, "c-2")
+
+        def slow(url, **kw):
+            if url.endswith("/token"):
+                asked.set()
+                self.assertTrue(go.wait(20))
+            return real(url, **kw)
+        oidc._get_json = slow
+        t = threading.Thread(target=lambda: got.update(sso=self._finish(state)))
+        t.start()
+        try:
+            self.assertTrue(asked.wait(10))
+            begun = time.monotonic()
+            self.assertEqual(self.sign_in(key)[0], 200)
+            self.assertLess(time.monotonic() - begun, 5)
+            # and it holds only so many of Bridge's own requests
+            for _ in range(most - 1):
+                self.assertTrue(teamapi._ASKING.acquire(blocking=False))
+            code, out = self._finish(late, "c-2")
+            self.assertEqual(code, 503, out)
+            self.assertIn("has not answered the sign-ins before", out["error"])
+        finally:
+            go.set()
+            t.join(20)
+            for _ in range(most - 1):
+                teamapi._ASKING.release()
+        self.assertEqual(got["sso"][0], 200, got)
+
+    def test_a_provider_that_is_away_is_nobodys_failed_sign_in(self):
+        """Twenty of those closed the web sign-in for an hour, for the passkeys and passwords that still worked too."""
+        key, prov = self._with_sso()
+
+        def away(url, **kw):
+            raise oidc.ProviderAway("cannot reach the provider: timed out")
+        for _ in range(wl.OVERALL[0] + 2):
+            state = self._state(prov)
+            oidc._get_json = away
+            code, out = self._finish(state)
+            self.assertEqual(code, 503, out)
+            oidc._get_json = prov.fetch
+        self.assertIn("sign in with a passkey or a password", out["error"])
+        self.assertEqual(wl.limits(self.b.run_dir)["failures_last_hour"], 0)
+        self.assertEqual(self.sign_in(key)[0], 200)
+        self.assertEqual(self._finish(self._state(prov))[0], 200)
+
+    def test_what_the_provider_says_is_judged_and_counted(self):
+        key, prov = self._with_sso()
+        state = self._state(prov)
+        self.assertEqual(self._finish(state)[0], 200)
+        prov.codes["c-1"] = {}
+        code, out = self._finish(state)                                       # the answer's address opened again
+        self.assertEqual(code, 401)
+        self.assertIn("its answer was used before: start it again", out["error"])
+        for wrong, why in (({"nonce": "another"}, "answers another sign-in"), ({"aud": "someone-else"}, "another application"),
+                           ({"exp": int(time.time()) - 120}, "has expired")):
+            code, out = self._finish(self._state(prov, **wrong))
+            self.assertEqual(code, 401)
+            self.assertIn(why, out["error"])
+        self.assertEqual(wl.limits(self.b.run_dir)["failures_last_hour"], 4)
+        self._finish(self._state(prov, nonce="another"))
+        # five from this address: the next is refused before the provider is asked at all
+        state, asked = self._state(prov), len(prov.seen)
+        code, out = self._finish(state)
+        self.assertEqual((code, len(prov.seen)), (429, asked), out)
+
+    def test_what_is_the_providers_fault_and_what_is_the_answers(self):
+        """An answer with a client error is about this sign-in; none at all, or a server's own error, is not."""
+        import http.client
+        import urllib.error
+        for raised, away in ((urllib.error.HTTPError("https://x.test", 400, "bad", {}, io.BytesIO(b'{"error":"invalid_grant"}')), False),
+                             (urllib.error.HTTPError("https://x.test", 502, "bad", {}, io.BytesIO(b"")), True),
+                             (urllib.error.URLError("no route"), True), (TimeoutError("timed out"), True),
+                             (http.client.IncompleteRead(b"{"), True)):
+            with unittest.mock.patch.object(oidc, "_open", side_effect=raised), self.assertRaises(oidc.OidcError) as e:
+                self.saved[1]("https://x.test/token")
+            self.assertEqual(isinstance(e.exception, oidc.ProviderAway), away, raised)
 
 
 if __name__ == "__main__":

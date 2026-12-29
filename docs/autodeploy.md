@@ -37,7 +37,19 @@ ship.py watch: each environment shown as a GitHub deployment, the run's summary 
 - **The image must say where it came from.** Its labels must name the commit the token names
   (`org.opencontainers.image.revision`), the repository (`org.opencontainers.image.source`) and the tree
   (`paas.tree`). It must be linux/amd64. Every blob is checked against its digest. Before deploying, root checks the
-  stored token's signature, the digest and the labels again: the unprivileged intake is not trusted.
+  signature, the digest and the labels again.
+- **GitHub signs which image it is.** For the image it delivers, and for the CI run that passed, the job asks GitHub for
+  a token whose audience says so (`<this host>/says/sha256:…`, `<this host>/says/ci-success`). Root checks it with
+  GitHub's keys, which it fetches itself (`pctl/uploads.py`). The intake is the one service strangers reach with files,
+  so it is not trusted: taken over, it could hold an upload back, not change it or make one. This needs the `ship.py` of
+  0.26 or later in the repository. An older one deploys as before and the doctor names the app; from an app's first
+  statement on, root takes no upload of it without one (`intake.json` in root's ledger).
+- **The image registry is root's alone.** The intake leaves a complete image in its own directory and cannot reach the
+  registry, so whoever took it over reads no other app's image. Root brings in the one it is about to deploy, once it
+  has judged it (`pctl/outbox.py`), and tells the intake which layers the app's last images have, so that a job sends
+  only what is new. A layer another app has is not among them: an app's first image is sent whole.
+- **Uploads do not fill the disk.** One begins only when 10 GB stay free, or an eighth of a disk smaller than 80 GB, after what is new
+  of this image and what the uploads in progress have still to send. Otherwise the job says how much that is.
 - **CI first, if asked.** With `require_ci = true` the deploy waits until the job reports that the app's CI workflow
   passed on that same commit (state `waiting-for-ci`). A failed run is reported too (state `ci-failed`, with its
   link, event `autodeploy.ci_failed`); nothing deploys. Re-run the failed jobs and re-run Deploy, or push a fix: the
@@ -46,7 +58,12 @@ ship.py watch: each environment shown as a GitHub deployment, the run's summary 
   blue-green health check that keeps the previous release serving on failure. A release that breaks within
   `auto_rollback_window` is rolled back by the watchdog.
 - **Environments go in order.** One image goes to each listed environment in turn. A failure or a pending approval
-  stops the sequence, so production never gets an image that staging rejected.
+  stops the sequence, so production never gets an image that staging rejected. Reconcile keeps the same order (0.26):
+  the image is already in Git for every environment by then, so for each one it deploys only an image that the
+  environment before it serves. `pctl plan` and Bridge say what an environment waits for. A change that is not the
+  image (a setting, a secret) does not wait, and `pctl deploy APP production` goes ahead on a person's decision.
+- **A person's rollback holds.** A delivery does not bring back the release you rolled back from; its card says
+  "Rolled back" (state `held`) until the next push, `pctl resume APP ENV` or a retry ([rollback.md](rollback.md)).
 - **Approvals are picked up.** An approval given in Bridge (Deployments) or with `pctl approve` is acted on within a
   minute.
 - **GitHub catches up after an approval.** The Deploy job ends when an environment waits for approval. Its GitHub
@@ -57,9 +74,11 @@ ship.py watch: each environment shown as a GitHub deployment, the run's summary 
 - **The risk gate counts reserved memory.** "Low memory headroom" means the memory limits of every service and
   release, plus this one, leave less than 15% of `memory_budget`; current use can be much lower. `pctl capacity`
   shows the budget and what is committed.
-- **A failure is reported once and is not retried by itself.** Push a fix, run `pctl autodeploy run APP --retry`, or
+- **A failed build is reported once and is not tried again by itself.** Push a fix, run `pctl autodeploy run APP --retry`, or
   press Retry on the app's card in Bridge (deploy role): it leaves a request that the next run (the timer, within a
-  minute) takes once as `--retry` for that app, recorded as `autodeploy.retry_requested`.
+  minute) takes once as `--retry` for that app, recorded as `autodeploy.retry_requested`. A release that was built and did
+  not become healthy is another matter: it is tried twice more
+  ([deploy-and-rollback](runbooks/deploy-and-rollback.md)).
 - **Desired state stays in Git.** Each new image is a signed commit in the state repository with
   `Autodeploy-Commit`, `Autodeploy-Tree`, `Autodeploy-Image` and `Autodeploy-Run` trailers.
 - **Unchanged release ids.** The `[autodeploy]` table is not part of any release identity.
@@ -76,7 +95,17 @@ push ─► host reads the branch head (read-only deploy key, every minute) ─�
 - **A Dockerfile is optional.** A commit with a Dockerfile is built from it. A commit without one is built from a
   recipe: Next.js, Nuxt, SvelteKit, Astro, Remix, NestJS, Angular, Vite and other Node.js apps, Django, FastAPI,
   Flask and other Python apps, Go, Rust and static sites ([recipes.md](recipes.md)). The recipe writes an ordinary
-  Dockerfile, shown in the build log and in `pctl build recipe APP`, with every base image pinned by digest.
+  Dockerfile, shown in the build log and in `pctl build recipe APP`, with every base image pinned by digest. It keeps in
+  the image what the app's other commands need as well (`[release]`, `[jobs.NAME]`, a `command` in `compose.yaml`); when one of them
+  is added later, the image is built again by itself.
+- **It gets the files of exactly that commit.** Also those that `.gitattributes` keeps out of a release's archive
+  (`export-ignore`; since 0.27): a `.dockerignore` is what keeps files out of the image. Two kinds are not in a commit, and a
+  build here does not have them: the contents of a Git submodule (its folder is empty) and those of a file in Git LFS (there is
+  its pointer, three lines of text). The build's log begins with their names, a build that fails repeats them, and the plan
+  names them before an app is added. A public submodule comes in through the Dockerfile, at the commit that yours names
+  (`git submodule status`), after the `COPY` that brings the empty folder:
+  `ADD https://github.com/OWNER/THEME.git#COMMIT themes/THEME`. With a private one, or with files in LFS, let GitHub Actions build
+  the image ([setting up](#setting-up-an-app)), and add `submodules: recursive` or `lfs: true` to the workflow's checkout step.
 - **The build cannot reach the host.** The VM runs as the unprivileged user `paas-build` (only the `kvm` group), in
   the systemd unit `paas-build-vm` with no capabilities. The unit has a memory ceiling, and its CPU and I/O weight
   sit below the apps', so serving traffic keeps priority.
@@ -85,8 +114,16 @@ push ─► host reads the branch head (read-only deploy key, every minute) ─�
   keeps the internet, for package registries.
 - **Nothing carries over between builds.** Each build boots a new copy-on-write layer over the prepared base, and
   the layer is deleted afterwards. Only BuildKit's layer cache stays, on a disk of that app's own
-  (`/var/lib/paas-build/cache/<app>.qcow2`, pruned to `build_cache_keep_gb` after each build). One app's build never
-  sees another app's cache.
+  (`/var/lib/paas-build/cache/<app>.qcow2`, pruned to `build_cache_keep_gb` after each build, one that failed too).
+  One app's build never sees another app's cache.
+- **The caches have a limit together.** They stay under `build_cache_total_gb` (default 0: a fifth of the disk, at most
+  40 GB). After every build, and once a day with `pctl image-gc --apply`, whole caches go: of an app that is no longer
+  on the server, of an app not built for `build_cache_max_days` (default 30, 0 turns it off), then the one built
+  longest ago while they hold more than the limit, or while less than a tenth of the disk is free. The cost is one
+  slower build of that app. `pctl build cache` shows what each app holds and what would go, and `--apply` (admin)
+  removes it now. `build.cache_removed` is in `pctl events`.
+- **A build does not fill the disk.** A build starts only with `build_disk_reserve_gb` (default 5) free. Without it the
+  caches are cut first, and a build that still has no room waits in the queue and says so in `pctl build status`.
 - **The VM holds no key.** The source goes in as a tar of exactly that commit; the deploy key stays on the host.
   The image comes back as a file. The only values the VM gets are the app's browser-visible build variables
   (`build_env`).
@@ -105,8 +142,9 @@ push ─► host reads the branch head (read-only deploy key, every minute) ─�
 
 `pctl build status` shows the base, the VM, free memory, each app's queue and its last build. The other commands
 are `pctl build log APP [SHA]`, `pctl build recipe APP [--ref BRANCH] [--eject DIR]`, `pctl build setup [--refresh]`
-(admin), `pctl build stop` and `pctl build reset-cache APP`. Host options (in `[platform]`) are `build_vm_memory_mb`, `build_vm_cpus`,
-`build_vm_ssh_port`, `build_cache_gb`, `build_cache_keep_gb`, `build_memory_reserve_mb`, `build_base_max_days` and
+(admin), `pctl build cache [--apply]`, `pctl build stop` and `pctl build reset-cache APP`. Host options (in `[platform]`) are `build_vm_memory_mb`, `build_vm_cpus`,
+`build_vm_ssh_port`, `build_cache_gb` (how large one app's cache disk may grow during a build), `build_cache_keep_gb`,
+`build_cache_total_gb`, `build_cache_max_days`, `build_disk_reserve_gb`, `build_memory_reserve_mb`, `build_base_max_days` and
 `build_timeout_min`.
 
 ### Servers without KVM: builds in a container (opt-in)
@@ -210,6 +248,7 @@ never forks. If a server builds code you cannot vouch for, use one with KVM.
    [autodeploy.recipe]                  # build = "server" without a Dockerfile, all optional (recipes.md)
    start = "node dist/server.js"        # the command that runs the app
    build_command = "npm run build:prod" # instead of the build script
+   compiler = true                      # packages that are compiled in the build (0.27; the usual ones are known)
    ```
 4. Push. The first run shows in Bridge > Deployments (and, for GitHub, on the commit).
 
@@ -242,8 +281,18 @@ the connected GHCR credential (Bridge > Integrations, `read:packages`).
 - `pctl autodeploy status`: the same in the terminal. `pctl autodeploy run [APP] [--dry-run] [--retry]`: one pass.
   The `paas-autodeploy.timer` runs it every minute; `paas-autodeploy.path` runs it as soon as an upload lands.
 - `pctl automation pause autodeploy --reason ...`: stop it. Pushes then wait; nothing is lost.
-- Records: `/var/lib/paas/autodeploy/<app>.json` and `history.jsonl`; uploads in `/var/lib/paas-intake`; what
-  root tells the intake in `/var/lib/paas-intake-feed`. Events: `autodeploy.*`; `autodeploy.failed` and
+- **A push that stays "queued":** `pctl autodeploy status` says why (the builder's setup failed, or there is too little memory or
+  disk for a build), and after 15 minutes so does `pctl doctor`, which alerts you. A setup that failed is tried again every
+  ten minutes; `sudo pctl build setup` tries it now and shows what is missing.
+- **The copy of each app's repository** (`/var/lib/paas-git/src/<app>.git`: the newest commits, readable for root alone) needs
+  no care. What a fetch that was cut off left in it goes before the next one, a damaged copy is fetched again
+  (`autodeploy.cache_remade`), and the copy goes when the app is no longer deployed from a repository
+  (`autodeploy.source_removed`). What was recorded of its last push and of its failed builds goes with it, so an app that is
+  launched again under that name starts like a new one. A fetch has five minutes. A repository that does not come within them gets fifteen at the next
+  try, half an hour later, and after that one try every six hours; `pctl autodeploy status` says so, and
+  `sudo pctl autodeploy run APP --retry` tries at once.
+- Records: `/var/lib/paas/autodeploy/<app>.json` and `history.jsonl`; uploads in `/var/lib/paas-intake`
+  (of each app the last three that root has not taken, for a week); what root tells the intake in `/var/lib/paas-intake-feed`. Events: `autodeploy.*`; `autodeploy.failed` and
   `deploy.awaiting_approval` go to `notify_url`.
 - Intake API (`/_paas/v1`, JSON, `Authorization: Bearer <GitHub OIDC token>`): `GET /health` (no token),
   `POST /begin`, `PUT /sessions/<id>/blobs/<digest>?offset=N` (parts up to 95 MB, resumable), `POST
@@ -259,10 +308,10 @@ the connected GHCR credential (Bridge > Integrations, `read:packages`).
   until they are resolved. The data a preview sees is the app's choice in `[env.preview.bindings]`: none, an
   empty database, or a full copy of an environment's (`seed`), which holds that environment's real records:
   the preview's pass is what keeps them private.
-- A preview's address (`pr-<n>--<app>.<preview_domain>`) needs a wildcard name at the edge: on this host
-  `*.example.org` is a proxied CNAME to the tunnel and the tunnel's ingress sends `*.example.org` to Caddy after
-  the platform's own names (owner approved 2026-12-08). Names Caddy does not know get its plain 404. The hosts
-  are first-level names, so the zone's Universal SSL certificate covers them.
+- A preview's address (`pr-<n>--<app>.<preview_domain>`) needs a wildcard name in DNS: `*.example.org`, pointed at this
+  server or, behind a Cloudflare Tunnel, a proxied CNAME to the tunnel (`pctl domain apply` makes it). A name that belongs to
+  nothing gets a plain 404. The addresses are one level below the domain, so Cloudflare's free certificate for the zone
+  covers them.
 - A build that prerenders from the app's database needs that data from the runner. A data plane can serve its
   Data API read-only to the internet (`pctl service configure NAME --public-paths ...,rest-read`: GET and HEAD
   only, under the anon key and RLS), which is a change of exposure the owner decides.

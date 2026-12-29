@@ -1,0 +1,5 @@
+What a server that waits to take over says of itself (R14-178)
+
+tests/unit/test_standby_role.py named this file before it was there. No separate record of the first observation was kept: it was read on the
+installed pair of standby.txt, whose Bridge and `pctl guide` showed the standby as an empty new server.
+What stands for the repair: the tests of that module, and the takeovers between two installed servers in standby.txt.

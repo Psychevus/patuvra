@@ -1,6 +1,7 @@
 """Builds without a Dockerfile (recipes.py): which recipe a repository gets, the Dockerfile it writes, the versions
 it picks, the overrides it takes and the files `--eject` hands over. Only files are read here: nothing is built (the
 real builds are tests/realistic/recipe_builds.py)."""
+import importlib.util
 import json
 import re
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
@@ -46,6 +48,17 @@ class EveryRecipe(unittest.TestCase):
         "go": {"go.mod": "module example.com/x\n\ngo 1.26\n", "main.go": "package main\nfunc main() {}\n"},
         "rust": {"Cargo.toml": '[package]\nname = "srv"\nversion = "0.1.0"\n', "Cargo.lock": "", "src/main.rs": "fn main() {}"},
         "static": {"index.html": "<!doctype html>"},
+        "own install": {"package.json": pkg(scripts={"start": "node s.js", "postinstall": "prisma generate"}, dependencies={"@prisma/client": "6"}, devDependencies={"prisma": "6"}),
+                        "pnpm-lock.yaml": "lockfileVersion: '9.0'\n", "s.js": ""},
+        "workspace": {"package.json": pkg(scripts={"start": "yarn workspace api start"}, workspaces=["api"]), "yarn.lock": "",
+                      "api/package.json": pkg(scripts={"start": "node s.js"}, dependencies={"express": "5"})},
+        "django with styles": {"requirements.txt": "Django==5.2\n", "manage.py": "", "shop/wsgi.py": "", "package-lock.json": "{}",
+                               "package.json": pkg(scripts={"build": "tailwindcss -o static/a.css"}, devDependencies={"@tailwindcss/cli": "4"})},
+        "go with styles": {"go.mod": "module example.com/x\n\ngo 1.26\n", "main.go": "package main\nfunc main() {}\n", "package-lock.json": "{}",
+                           "package.json": pkg(scripts={"build": "vite build"}, devDependencies={"vite": "7"})},
+        "site with styles": {"public/index.html": "<!doctype html>", "package-lock.json": "{}",
+                             "package.json": pkg(scripts={"build": "tailwindcss -o public/a.css"}, devDependencies={"@tailwindcss/cli": "4"})},
+        "streamlit": {"requirements.txt": "streamlit\n", "app.py": "import streamlit as st\nst.title('x')\n"},
     }
 
     def test_images_are_pinned_by_digest(self):
@@ -53,7 +66,7 @@ class EveryRecipe(unittest.TestCase):
             p = plan(files)
             for ref in PIN.findall(dockerfile(p)):
                 with self.subTest(repo=name, image=ref):
-                    if ref in ("deps", "build", "app", "prod-deps", "runtime"):
+                    if ref in ("assets-deps", "assets", "deps", "build", "app", "prod-deps", "runtime"):
                         continue
                     self.assertRegex(ref, r"@sha256:[0-9a-f]{64}$")
                     self.assertIn(ref, r.IMAGES.values())
@@ -160,7 +173,7 @@ class Node(unittest.TestCase):
         df = dockerfile(p)
         self.assertIn('CMD ["/bin/sh", "-c", "exec node dist/server.js --trace"]', df)
         self.assertIn("npm run build:prod", df)
-        self.assertIn("start from [autodeploy]", p["evidence"])
+        self.assertIn("start from [autodeploy.recipe]", p["evidence"])
 
     def test_procfile_web_line(self):
         p = plan({"package.json": pkg(), "package-lock.json": "{}", "Procfile": "web: node web.js\nworker: node w.js\n"})
@@ -208,6 +221,78 @@ class Python(unittest.TestCase):
         df = dockerfile(plan({"requirements.txt": "flask\n", "app.py": "from flask import Flask\napp = Flask(__name__)\n"}))
         self.assertIn(f"gunicorn=={r.PINS['gunicorn']}", df)
 
+    def test_the_projects_own_gunicorn_stays(self):
+        """Also where another file of requirements names it. Up to 0.26 ours was installed over it."""
+        app = {"app.py": "from flask import Flask\napp = Flask(__name__)\n"}
+        for files in ({"requirements.txt": "flask\ngunicorn==22.0.0\n"}, {"requirements.txt": "-r requirements/prod.txt\n", "requirements/prod.txt": "-r base.txt\ngunicorn==22.0.0\n",
+                      "requirements/base.txt": "flask\n-r prod.txt\n"}):
+            df = dockerfile(plan({**app, **files}))
+            self.assertIn("gunicorn app:app", df)
+            self.assertNotIn("gunicorn==", df)
+        self.assertNotIn("gunicorn==", dockerfile(plan({"requirements.txt": "flask\ngunicorn==22.0.0\n", **app, "Procfile": "web: gunicorn app:app\n"})))
+
+    def test_a_given_command_brings_the_server_it_names(self):
+        app = {"requirements.txt": "flask\n", "app.py": "from flask import Flask\napp = Flask(__name__)\n"}
+        self.assertIn(f"RUN pip install gunicorn=={r.PINS['gunicorn']}\n", dockerfile(plan({**app, "Procfile": "web: gunicorn app:app\n"})))
+        self.assertIn(f"uvicorn=={r.PINS['uvicorn']}", dockerfile(plan(app, start="python x.py && uvicorn app:asgi")))
+        self.assertNotIn("pip install uvicorn", dockerfile(plan({**app, "requirements.txt": "fastapi[standard]\n"}, start="uvicorn app:asgi")))
+        self.assertNotIn("gunicorn", dockerfile(plan(app, start="python app.py")))
+
+    def test_commands_with_a_tool_that_the_image_has_not(self):
+        app = {"pyproject.toml": '[project]\nname="a"\nversion="1"\ndependencies=["flask","gunicorn"]\n', "uv.lock": "", "app.py": ""}
+        for line in ("uv run gunicorn app:app", "poetry run gunicorn app:app", "pipenv run gunicorn app:app", "gunicorn app:app"):
+            self.assertIn('CMD ["/bin/sh", "-c", "exec gunicorn app:app"]', dockerfile(plan({**app, "Procfile": f"web: {line}\n"})))
+
+    def test_pages_of_streamlit_and_servers_of_gradio(self):
+        p = plan({"requirements.txt": "streamlit==1.52\n", "pages/one.py": "import streamlit as st\n", "my app.py": "import os\nimport streamlit as st\n"})
+        self.assertEqual((p["label"], p["framework"]), ("Streamlit", "streamlit"))
+        df = dockerfile(p)
+        self.assertIn("exec streamlit run 'my app.py'", df)
+        self.assertIn("STREAMLIT_SERVER_ADDRESS=0.0.0.0 STREAMLIT_SERVER_PORT=8000 STREAMLIT_SERVER_HEADLESS=true", df)
+        self.assertIn("GRADIO_SERVER_NAME=0.0.0.0 GRADIO_SERVER_PORT=8000", dockerfile(plan({"requirements.txt": "gradio\n", "app.py": "import gradio\n"})))
+        self.assertIn("FLASK_RUN_PORT=9000", dockerfile(plan({"requirements.txt": "flask\n", "app.py": ""}, start="flask run", port=9000)))
+        self.assertEqual(dockerfile(plan({"requirements.txt": "fastapi\nuvicorn\n", "app.py": "app = FastAPI()\n"})).count("UVICORN_PORT="), 1)
+        with self.assertRaisesRegex(r.RecipeError, "Streamlit: no file that imports it"):
+            plan({"requirements.txt": "streamlit\n", "app.py": "print(1)\n"})
+
+    def test_an_app_that_a_function_makes(self):
+        """`app = create_app()`, and Flask's own tutorial, which has the function alone. Up to 0.26 both were refused (R14-354)."""
+        made = "from flask import Flask\n\n\ndef create_app(settings=None, *more):\n    app = Flask(__name__)\n    return app\n"
+        for files, needle in (({"flaskr/__init__.py": made}, "exec gunicorn 'flaskr:create_app()' --bind"),
+                              ({"flaskr/__init__.py": made, "wsgi.py": "from flaskr import create_app\n\napp = create_app({'a': 1})\n"}, "exec gunicorn wsgi:app --bind"),
+                              ({"shop/__init__.py": made, "run.py": "import shop\napplication: object = shop.create_app()\n"}, "exec gunicorn run:application --bind")):
+            with self.subTest(needle=needle):
+                self.assertIn(needle, dockerfile(plan({"requirements.txt": "flask\n", **files})))
+        api = "from fastapi import FastAPI\n\ndef get_application() -> FastAPI:\n    return FastAPI()\n"
+        self.assertIn("exec uvicorn app.main:app --host", dockerfile(plan({"requirements.txt": "fastapi\n", "app/main.py": api + "\napp = get_application()\n"})))
+        self.assertIn("exec uvicorn --factory app.main:get_application --host", dockerfile(plan({"requirements.txt": "fastapi\n", "app/main.py": api})))
+        for text in (made.replace("settings=None", "settings"), made.replace("create_app", "helper"), "from flask import Flask\nx = 1\n", "def create_app():\n    pass\n"):
+            with self.assertRaisesRegex(r.RecipeError, "no `app = Flask"):              # it asks for something, is called otherwise, or makes no app
+                plan({"requirements.txt": "flask\n", "app.py": text})
+        self.assertIn("exec gunicorn main:app", dockerfile(plan({"requirements.txt": "flask\n", "a.py": made, "main.py": "from flask import Flask\napp = Flask('x')\n"})))
+
+    def test_what_brings_its_database_up_to_date(self):
+        """R14-356. `flask db upgrade` finds an app of its own in app.py and wsgi.py only: elsewhere the image says where it is."""
+        made = "from flask import Flask\n\n\ndef create_app():\n    return Flask(__name__)\n"
+        flask = {"requirements.txt": "flask==3.1.2\nflask-migrate==4.1.0\npsycopg2-binary==2.9.11\n", "migrations/env.py": "", "migrations/versions/a1_init.py": "x"}
+        for files, names in (({"notes/__init__.py": made}, 'FLASK_APP="notes:create_app()"'), ({"app.py": "from flask import Flask\napp = Flask('x')\n"}, 'FLASK_APP="app:app"'),
+                             ({"notes/__init__.py": made, ".flaskenv": "FLASK_APP=notes"}, "")):
+            p = plan({**flask, **files})
+            self.assertEqual([(d["tool"], d["command"]) for d in p["database"]], [("Flask-Migrate", "flask db upgrade")])
+            self.assertIn(f" {names}\n", dockerfile(p)) if names else self.assertNotIn("FLASK_APP", dockerfile(p))
+        api = {"main.py": "from fastapi import FastAPI\napp = FastAPI()\n", "alembic.ini": "[alembic]\n", "alembic/env.py": "", "alembic/versions/a1_init.py": "x"}
+        p = plan({"requirements.txt": "fastapi\nalembic\n", **api})
+        self.assertEqual((p["database"][0]["command"], "FLASK_APP" in dockerfile(p)), ("alembic upgrade head", False))
+        self.assertEqual(plan({"requirements.txt": "fastapi\nalembic\n", **api}, start="alembic upgrade head && uvicorn main:app")["database"][0]["itself"], "alembic upgrade head")
+        self.assertEqual(plan({"requirements.txt": "fastapi\n", "main.py": api["main.py"]})["database"], [])
+
+    def test_what_else_it_is_started_with_changes_no_python_image(self):
+        files = {"requirements.txt": "fastapi\ncelery\n", "main.py": "from fastapi import FastAPI\napp = FastAPI()\n"}
+        self.assertEqual(r.plan(r.DictTree(files), ".", {}, [["celery", "-A", "work", "worker"], "alembic upgrade head"])["files"], plan(files)["files"])
+
+    def test_home_can_be_written_to(self):
+        self.assertRegex(dockerfile(plan({"requirements.txt": "", "main.py": ""})), r"(?m)^ENV PORT=8000 HOST=0\.0\.0\.0 HOME=/tmp$")
+
 
 class CompiledAndStatic(unittest.TestCase):
     def test_go_builds_a_static_binary_with_a_health_probe(self):
@@ -218,6 +303,14 @@ class CompiledAndStatic(unittest.TestCase):
         self.assertIn(r.IMAGES["static"], df)
         self.assertIn("healthcheck.go", p["files"])
         self.assertEqual(r.healthcheck(p, 8080, "/up")[:2], ["CMD", "/bin/healthcheck"])
+
+    def test_a_binary_starts_beside_the_files_of_its_repository(self):
+        """Templates, pages and migrations that it reads when it runs: up to 0.26 the image had the binary alone (R14-352)."""
+        for files, sources in (({"go.mod": "module x\n", "main.go": "package main\n"}, "*.go"), ({"Cargo.toml": '[package]\nname = "a"\n', "Cargo.lock": ""}, "*.rs")):
+            build, _, run = dockerfile(plan({**files, "templates/a.html": ""})).partition(" AS runtime\n")
+            self.assertRegex(build, rf"tar -cf - --exclude=\.git --exclude=node_modules --exclude=\./vendor --exclude=\./target --exclude='{re.escape(sources)}' \. ")
+            self.assertTrue(run.startswith("WORKDIR /srv\nCOPY --from=build /out-files ./\nCOPY --from=build /out"), run)      # /srv: uid 10001 can read there
+            self.assertIn('ENTRYPOINT ["/app"]', run)
 
     def test_go_sqlite_needs_cgo_and_glibc(self):
         p = plan({"go.mod": "module x\n\ngo 1.26\nrequire github.com/mattn/go-sqlite3 v1.14.0\n",
@@ -329,6 +422,25 @@ class Eject(unittest.TestCase):
         p = plan({"index.html": "", ".dockerignore": "secrets/\n"})
         self.assertEqual(p["files"]["Dockerfile.dockerignore"], "secrets/\n")
         self.assertIn(".env", plan({"index.html": ""})["files"]["Dockerfile.dockerignore"])
+
+
+class WhatIsBehind(unittest.TestCase):
+    """tools/recipes/pins.py, which compares the pins with what PyPI, npm and the registries have."""
+
+    def setUp(self):
+        spec = importlib.util.spec_from_file_location("recipe_pins", ROOT / "tools/recipes/pins.py")
+        self.tool = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(self.tool)
+
+    def test_it_looks_at_every_tool(self):
+        text = (ROOT / "pctl/recipes.py").read_text()
+        self.assertEqual({m[1]: m[2] for m in self.tool.tools(text)}, r.PINS)
+        self.assertEqual({m["key"] for m in self.tool.REF.finditer(text)}, set(r.IMAGES))
+
+    def test_a_pnpm_is_compared_with_its_own_major(self):
+        there = {"versions": dict.fromkeys(("7.33.7", "8.15.9", "8.15.10", "8.16.0-rc.1", "12.31.0"), {})}
+        with mock.patch.object(self.tool, "_get", lambda url, headers=None, method="GET": ({}, json.dumps(there).encode())):
+            self.assertEqual(self.tool.newest("pnpm-lock 6", "8.15.9"), "8.15.10")
 
 
 if __name__ == "__main__":

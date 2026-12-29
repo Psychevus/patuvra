@@ -8,7 +8,8 @@ After=paas-edge.socket
 # Byte relay only (splice), no parsing. It runs with no network at all (PrivateNetwork): it gets the
 # accepted TCP connections from the socket unit and reaches the proxy through a filesystem socket
 # that only the proxy's group (paas-edge = the proxy's gid under userns-remap) may open.
-ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=4096 /run/paas-edge/http.sock
+# as many as the proxy has memory for (edge/compose.yaml): the next one is turned away, and those inside go on
+ExecStart=/usr/lib/systemd/systemd-socket-proxyd --connections-max=2000 /run/paas-edge/http.sock
 DynamicUser=yes
 SupplementaryGroups=paas-edge
 PrivateNetwork=yes
@@ -36,7 +37,9 @@ SystemCallArchitectures=native
 SystemCallFilter=@system-service
 SystemCallErrorNumber=EPERM
 LimitNOFILE=16384
-MemoryMax=64M
+# 2,000 connections with both buffers full (paas-edge.socket; the kernel takes twice the number) and 40 KB of its own each: the
+# kernel counts what waits in a socket as this unit's memory. With 64 MB it was killed at about 1,600 slow clients
+MemoryMax=640M
 TasksMax=16
 Restart=always
 RestartSec=1

@@ -1,9 +1,11 @@
 """Host profile (pctl/hostprofile.py): interpretation of measurements, planner hints, drift; and the
 pctl helpers that compare profiles. No I/O except one tiny flush test in a temp directory."""
+import os
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pctl"))
 import hostprofile as H  # noqa: E402
@@ -93,6 +95,32 @@ class Drift(unittest.TestCase):
 
 
 class Measure(unittest.TestCase):
+    def test_what_is_measured_on_has_no_name(self):
+        """R14-215: for the seconds of a measurement there was a file of up to 256 MiB in the state tree, root's alone. The
+        check of what Bridge can read named it, a backup copied it, and a measurement that was killed left it there."""
+        with tempfile.TemporaryDirectory() as d:
+            left = ".paas-read-ab12cd34"                      # by a measurement of 0.26 that was killed
+            (Path(d) / left).write_bytes(b"noise")
+            seen = []
+            real = {n: getattr(H.os, n) for n in ("fdatasync", "fsync")}
+
+            def look(name):
+                return lambda fd: (seen.append(sorted(x.name for x in Path(d).iterdir())), real[name](fd))[1]
+
+            def reads(path, size, seconds, threads=1):
+                fd = os.open(path, os.O_RDONLY)               # as the readers do: by its descriptor, without a name
+                try:
+                    seen.append(sorted(x.name for x in Path(d).iterdir()))
+                    self.assertEqual((os.fstat(fd).st_size, os.fstat(fd).st_nlink), (size, 0))
+                finally:
+                    os.close(fd)
+                return {"threads": threads, "iops": 1, "p50_ms": 1.0, "p99_ms": 1.0}
+            with mock.patch.multiple(H.os, fdatasync=look("fdatasync"), fsync=look("fsync")), mock.patch.object(H, "random_reads", reads):
+                got = H.quick(d)
+            self.assertGreater(len(seen), 3)
+            self.assertEqual([x for x in seen if set(x) - {left}], [], "a name while it was measured on")
+            self.assertEqual((seen[0], list(Path(d).iterdir()), got["read_qd1_p50_ms"]), ([left], [], 1.0))
+
     def test_flush_and_reads_run_in_a_temp_dir(self):
         with tempfile.TemporaryDirectory() as d:
             f = H.flush_latency(d, seconds=0.2, max_ops=20)

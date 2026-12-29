@@ -4,6 +4,7 @@ import importlib.util
 import io
 import json
 import os
+import re
 import shutil
 import sys
 import tempfile
@@ -183,6 +184,15 @@ class TestFetch(unittest.TestCase):
         other, _, blobs = image()
         self._refused(Upstream(other, blobs), "does not match the pinned digest")
 
+    def test_a_source_that_does_not_answer_is_named(self):
+        def gone(*a, **k):
+            raise catalog.urllib.error.URLError(OSError(-2, "Name or service not known"))
+        self._refused(gone, r"demo: ghcr.io does not answer: .*Name or service not known|^ghcr.io does not answer")
+
+        def no(req, timeout=None):
+            raise catalog.urllib.error.HTTPError("https://ghcr.io/x", 404, "Not Found", None, None)
+        self._refused(no, r"ghcr.io answered HTTP 404 \(Not Found\)")
+
     def test_a_changed_layer_is_refused(self):
         tampered = dict(self.blobs)
         layer = max(tampered, key=lambda d: len(tampered[d]))
@@ -282,34 +292,32 @@ if __name__ == "__main__":
 
 
 class InstalledLayout(unittest.TestCase):
-    """On a real host the modules live in /usr/local/lib/<id> and the templates in /usr/local/share/<id>/templates
-    (host/bootstrap.sh). Round 8 of the VM test found the catalog looked for ../templates there and found nothing."""
+    """An installed release is a directory with the repository's own layout (host/releases.sh). Round 8 of the VM test
+    found the catalog looked for ../templates where the installer had put nothing."""
 
     def test_catalog_is_found_where_the_installer_puts_it(self):
         import subprocess
         with tempfile.TemporaryDirectory() as t:
-            lib, share = Path(t) / "lib" / "patuvra", Path(t) / "share" / "patuvra" / "templates"
-            lib.mkdir(parents=True)
-            for f in (ROOT / "pctl").glob("*.py"):
-                shutil.copy(f, lib / f.name)
-            shutil.copytree(ROOT / "templates", share)
+            r = subprocess.run(["bash", "-c", f'LIB={t}/lib; . {ROOT}/host/releases.sh; stage_release {ROOT}'],
+                               capture_output=True, text=True, timeout=120)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            rel = Path(t) / "lib" / "releases" / r.stdout.strip()
             env = {k: v for k, v in os.environ.items() if k != "PAAS_CATALOG"}
             out = subprocess.run([sys.executable, "-I", "-c", "import sys; sys.path.insert(0, sys.argv[1]); import catalog; "
-                                  "print(catalog.CATALOG); print(len(catalog.entries()))", str(lib)],
+                                  "print(catalog.CATALOG); print(len(catalog.entries()))", str(rel / "pctl")],
                                  capture_output=True, text=True, env=env, timeout=60)
             self.assertEqual(out.returncode, 0, out.stderr)
             where, n = out.stdout.split()
-            self.assertEqual(Path(where), share / "catalog" / "apps.toml")
+            self.assertEqual(Path(where), rel / "templates" / "catalog" / "apps.toml")
             self.assertGreaterEqual(int(n), 2)
 
-    def test_modules_never_read_repository_files_without_the_installed_fallback(self):
-        bad = []
+    def test_modules_read_only_repository_files_an_installed_release_has(self):
+        parts = re.search(r"^RELEASE_PARTS=\(([^)]+)\)", (ROOT / "host" / "releases.sh").read_text(), re.M)[1].split()
         for f in (ROOT / "pctl").glob("*.py"):
             for n, line in enumerate(f.read_text().splitlines(), 1):
-                if "__file__" in line and any(x in line for x in ('"templates"', '"console"', '"examples"', '"docs"')):
-                    bad.append(f"{f.name}:{n}")
-        self.assertEqual(bad, [], "a repository path next to the code does not exist on an installed host: "
-                                  "look in /usr/local/share/<id> too (catalog.catalog_file)")
+                if "__file__" in line or "LIB_DIR.parent" in line:
+                    for d in re.findall(r'parent[^"]*/ "([a-z]+)"', line):
+                        self.assertIn(d, parts, f"{f.name}:{n}: {d}/ is not part of an installed release")
 
 
 class BridgeFetch(unittest.TestCase):

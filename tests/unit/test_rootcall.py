@@ -27,6 +27,7 @@ import console  # noqa: E402
 import envclone  # noqa: E402
 import hostctl  # noqa: E402
 import onboarding  # noqa: E402
+import readmodels  # noqa: E402
 import services  # noqa: E402
 import vault  # noqa: E402
 
@@ -45,9 +46,9 @@ class Base(unittest.TestCase):
         t = self.tmp.name
         self.conf = conf = Path(t) / "platform.toml"
         conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\nrepo_dir = "{t}/repo"\n'
-                        f'memory_budget = "1g"\ndomain = "poc.test"\n')
+                        f'memory_budget = "1g"\ndomain = "poc.test"\nbackup_env = "{t}/backup.env"\n')
         (Path(t) / "state").mkdir()
-        self.env = mock.patch.dict(os.environ, {"PAAS_CONFIG": str(conf), "PAAS_SANDBOXED": "1",
+        self.env = mock.patch.dict(os.environ, {"PAAS_CONF": str(conf), "PAAS_SANDBOXED": "1",
                                                 "PAAS_DOCKER_DAEMON_JSON": str(Path(t) / "nodaemon.json")})
         self.env.start()
         self.real_ctx = pctl.Ctx
@@ -131,6 +132,21 @@ class TheBrokerAsksRoot(Base):
                                                "confirm": "production"}, "console:0a1b2c3d")
         self.assert_one_root_unit(["canary-abort", "shop", "production"])
 
+    def test_an_approval(self):
+        """OPX-20: the broker wrote it into root's records itself until 0.25."""
+        self.answer = {"ok": True, "result": {"approved": "f" * 64}}
+        body = {"app": "shop", "env": "production", "release": "f" * 64}
+        self.assertEqual(self.run_patched(self.api.approve, body, "console:0a1b2c3d"), {"approved": "f" * 64})
+        self.assert_one_root_unit(["approve", "shop", "production", "f" * 64])
+        self.assertEqual(self.env_files(), [])
+        for bad in ({"release": "../x"}, {"env": "../production"}):
+            with self.assertRaises((pctl.PctlError, ValueError)):
+                self.run_patched(self.api.approve, {**body, **bad}, "console:0a1b2c3d")
+        self.assertEqual(len(self.calls), 1)
+
+    def env_files(self):
+        return [str(f) for f in (Path(self.tmp.name) / "state" / "apps").rglob("*") if f.is_file()]
+
     def test_a_confirmed_request(self):
         aid = "0123456789"
         with mock.patch.object(pctl, "list_actions", lambda ctx: [{"id": aid}]):
@@ -171,8 +187,12 @@ class TheDataGoesThroughRoot(Base):
         for route, action in ((self.api.svc_backup, "service-backup"), (self.api.svc_drill, "service-drill")):
             self.calls.clear()
             self.answer = {"ok": True, "result": {"ok": True}}
+            shown = readmodels.cache_file(self.api.ctx(), "svc_health_db1")
+            shown.parent.mkdir(parents=True, exist_ok=True)
+            shown.write_text('{"last_backup": null}')
             self.run_patched(route, {"name": "db1"}, "console:0a1b2c3d")
             self.assert_one_root_unit([action, "db1"])
+            self.assertEqual(shown.exists(), route == self.api.svc_drill)       # after a backup the page asks again, not from before it
 
     def test_the_vault_push(self):
         self.answer = {"ok": True, "result": {"uploaded_volumes": 1}}
@@ -398,6 +418,7 @@ class HostctlShapes(unittest.TestCase):
                      self.rc.argv("canary-promote", ["shop", "production"], "user:kim"),
                      self.rc.argv("canary-abort", ["shop", "staging"], "console:0a1b2c3d"),
                      self.rc.argv("confirm", ["0123456789"], "console:0a1b2c3d"),
+                     self.rc.argv("approve", ["shop", "production", "0123456789ab"], "user:kim"),
                      self.rc.argv("backup-run", [], "user:kim"), self.rc.argv("backup-verify", [], "user:kim"),
                      self.rc.argv("backup-verify-lock", [], "user:kim"),
                      self.rc.argv("service-create", ["postgres", "db1"], "user:kim"),
@@ -439,6 +460,7 @@ class HostctlShapes(unittest.TestCase):
                      ["--json", "bridge", "service-drill", "db1", "db2", "--by", "user:kim"],
                      ["--json", "bridge", "vault-push", "--by", "user:kim", "--memory", "1g"],
                      ["--json", "bridge", "settings-apply", "shop", "--by", "user:kim"],
+                     ["--json", "bridge", "approve", "shop", "production", "--by", "user:kim"],
                      ["--json", "bridge", "settings-apply", "shop", "production", "memory=1g", "--by", "user:kim"],
                      ["--json", "bridge", "clone-apply", "shop", "Q", "--by", "user:kim"],
                      ["--json", "bridge", "import-apply", "web", "--by", "user:kim"],
@@ -494,6 +516,13 @@ class RootSide(Base):
         with pctl.locked(ctx):                                      # someone else holds the platform's lock
             with mock.patch.object(pctl, "rollback", ran_in_broker):
                 env = self.rc.execute(pctl, ctx, "rollback", ["shop", "production"], "user:kim", {})
+            edir = ctx.env_dir("shop", "production")                # a person's answer waits for no deploy
+            pctl.write_atomic(edir / "pending.json", json.dumps({"release": "a" * 64}))
+            said = self.rc.execute(pctl, ctx, "approve", ["shop", "production", "a" * 12], "user:kim", {})
+            self.assertEqual(said, {"ok": True, "result": {"approved": "a" * 64}})
+            self.assertTrue((edir / "approvals" / ("a" * 64)).exists())
+            said = self.rc.execute(pctl, ctx, "approve", ["shop", "production", "b" * 64], "user:kim", {})
+            self.assertIn("not awaiting approval", said["error"])
         self.assertTrue(env["busy"])
 
         env = self.rc.execute(pctl, ctx, "canary-abort", ["shop", "production"], "user:kim", {})
@@ -569,7 +598,7 @@ class RootSide(Base):
                                 "actor": "user:kim"})
         env = self.rc.execute(pctl, ctx, "backup-verify", [], "user:kim", {})     # not configured here
         self.assertEqual(env["ok"], False)
-        self.assertIn("backup not configured", env["error"])
+        self.assertIn("backups are not configured", env["error"])
         with mock.patch.object(pctl, "backup_lock_check", lambda c: {"state": "granted", "epoch": "epoch-2026-12"}):
             env = self.rc.execute(pctl, ctx, "backup-verify-lock", [], "user:kim", {})   # root's probe, backup.env's key
         self.assertEqual(env["result"], {"lock": {"state": "granted", "epoch": "epoch-2026-12"}})
@@ -640,7 +669,7 @@ class RootSide(Base):
         self.assertEqual(self.rc.timeout("settings-propose"), self.rc.REVIEW_TIMEOUT)
 
     def test_the_command_reads_the_request_on_standard_input(self):
-        env = {**ROOT_ENV, "PAAS_SANDBOXED": "0", "PAAS_CONFIG": str(self.conf)}
+        env = {**ROOT_ENV, "PAAS_SANDBOXED": "0", "PAAS_CONF": str(self.conf)}
         cmd = [sys.executable, str(ROOT / "pctl" / "pctl.py"), "--json", "bridge", "settings-propose", "shop",
                "production", "--by", "user:kim"]
         for stdin, want in ((b'{"changes": {"memory": "1g"}}', "shop"), (b"not json", "not JSON"),
@@ -652,14 +681,14 @@ class RootSide(Base):
             self.assertIn(want, last["error"], stdin[:30])
 
     def test_the_command_refuses_to_run_in_the_broker(self):
-        env = {**ROOT_ENV, "PAAS_SANDBOXED": "1", "PAAS_CONFIG": str(self.conf)}
+        env = {**ROOT_ENV, "PAAS_SANDBOXED": "1", "PAAS_CONF": str(self.conf)}
         r = subprocess.run([sys.executable, str(ROOT / "pctl" / "pctl.py"), "--json", "bridge", "rollback", "shop",
                             "production", "--by", "user:kim"], env=env, capture_output=True, text=True, timeout=60)
         self.assertEqual(r.returncode, 1)
         self.assertIn("outside the broker", r.stderr)
 
     def test_the_command_answers_in_one_line(self):
-        env = {**ROOT_ENV, "PAAS_SANDBOXED": "0", "PAAS_CONFIG": str(self.conf)}
+        env = {**ROOT_ENV, "PAAS_SANDBOXED": "0", "PAAS_CONF": str(self.conf)}
         r = subprocess.run([sys.executable, str(ROOT / "pctl" / "pctl.py"), "--json", "bridge", "rollback", "shop",
                             "production", "--by", "user:kim"], env=env, capture_output=True, text=True, timeout=60)
         last = r.stdout.strip().splitlines()[-1]
@@ -685,7 +714,7 @@ class TheSigningKey(unittest.TestCase):
         spec_.loader.exec_module(reach)
         ix = reach.Index(ROOT)
         signers = {k for k, n in ix.funcs.items() if "user.signingkey" in ast_source(k, n)}
-        self.assertTrue({"appsettings.commit_and_reconcile", "onboarding.apply", "composeimport.finish",
+        self.assertTrue({"appsettings.commit_and_reconcile", "onboarding.apply", "composeimport._finish",
                          "autodeploy.commit_state"} <= signers, signers)    # what is looked for is there
         table = reach.routes(ROOT)
         got = ix.reach(list(table.values()))

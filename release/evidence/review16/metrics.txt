@@ -1,0 +1,13 @@
+A real Prometheus scraping an installed server (container lab, the rules of docs/metrics-export.md with "for: 5s"). 2026-12-23.
+
+Before (0.25.0 to the commit before this one)
+  one app's container removed          no paas_container_healthy line for it any more; ContainerUnhealthy silent
+  a data service stopped by hand       no metric names a data service; nothing fires
+  Docker does not answer               every container's line gone; nothing fires
+
+After
+  one app's container removed,
+  another's stopped                    paas_app_up 0 for both, 1 for the three others; AppDown fires for the two
+  a data service stopped by hand       paas_service_up{kind="postgres"} 0; DataServiceDown fires
+  dockerd halted (SIGSTOP)             paas_docker_up 0 and no other _up line; the run takes 66 s and ends
+  all repaired by the watchdog         1 everywhere after the next snapshot

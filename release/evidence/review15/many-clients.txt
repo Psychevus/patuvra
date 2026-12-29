@@ -1,0 +1,40 @@
+# Many clients at once at every front door: the proxy, the ingress, a Supabase plane (R14-74, R14-75)
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-22, tree 5cf94e0f6028 of 0.26.0
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+#
+# Before (0.25.0 and up to tree 0e6069251945): the proxy's limit was 128 MiB. 500 connections took 73 MB of it; with 2,000 it was
+# killed and started again 4 times in 15 s, and no app answered meanwhile. With 1,024 MiB and 2,000 clients that do not read a
+# large answer it was still killed: 400 KB of kernel memory for each. The gateway of a plane grew by 3.6 MB with each start of
+# the plane (39 to 76 MB in ten starts) and was killed at 96.
+#
+# After, below. `most` is the number of connections open at once. The relay lets 2,000 in; the others wait or are turned away.
+
+== tests/acceptance/run.sh T44
+PASS T44 - up=200 busy=held slow=held restarts=0/0 after=served ({"clients": 2500, "most": 2335, "answers": {"200": 10423, "IncompleteReadError": 30506, "ConnectionResetError": 1382}}; slow: {"clients": 2500, "most": 2500, "answers": {"asked": 2500}})
+PASS T44 - up=200 busy=held slow=held restarts=0/0 after=served ({"clients": 2500, "most": 2443, "answers": {"200": 8677, "ConnectionResetError": 684, "IncompleteReadError": 25113}}; slow: {"clients": 2500, "most": 2500, "answers": {"asked": 2500}})
+
+== the ingress and the proxy, 2,500 to 7,000 clients (MB used / limit, restarts)
+== plain 2500
+p50 1.595 p99 1.989
+after relay 20 MB r0 paas-edge-caddy-1 135/1280 MB restarts 0
+== plain 5000 slow
+p50 0.374 p99 1.775
+after relay 21 MB r0 paas-edge-caddy-1 252/1280 MB restarts 0
+== plain 5000 idle
+p50 0.144 p99 0.948
+after relay 16 MB r0 paas-edge-caddy-1 289/1280 MB restarts 0
+200
+== tls 2500
+p50 1.347 p99 5.49
+after ingress 364 MB restarts 0 relay 2 MB r0 proxy 205/1280 MB restarts 0
+== tls 7000 slow
+p50 1.152 p99 10.732
+after ingress 347 MB restarts 0 relay 9 MB r0 proxy 185/1280 MB restarts 0
+after: 200
+END
+
+== the plane's gateway over ten starts, MB
+39.0 39.0 39.1 39.0 39.1 39.1 39.0 39.1 39.1 39.1
+
+== 2,500 clients at the plane's own address: no part killed (MB used / limit)
+gateway 37/96, Data API 57/96, HTTPS end 39/48; what is above the limits gets a 502 at once

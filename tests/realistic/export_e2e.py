@@ -21,6 +21,7 @@ import argparse
 import hashlib
 import json
 import os
+import re
 import stat
 import subprocess
 import sys
@@ -64,7 +65,7 @@ def sh(*a, **k):
 
 def cleanup():
     for c in (svc.container(NAME), "paas-export-e2e-restore"):
-        sh("docker", "rm", "-f", c)
+        sh("docker", "rm", "-f", "-v", c)
     for v in sh("docker", "volume", "ls", "-q", "--filter", f"label=paas.service-name={NAME}").stdout.split() + [VOL]:
         sh("docker", "volume", "rm", "-f", v)
     sh("docker", "network", "rm", f"paas-svc-{NAME}")
@@ -74,7 +75,10 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", default="mirror.gcr.io/library/postgres:17-alpine")
     a = ap.parse_args()
-    digest = sh("docker", "image", "inspect", a.image, "--format", "{{index .RepoDigests 0}}").stdout.strip()
+    if sh("docker", "image", "inspect", a.image).returncode:
+        sh("docker", "pull", "-q", a.image, check=True)
+    names = json.loads(sh("docker", "image", "inspect", a.image, "--format", "{{json .RepoDigests}}", check=True).stdout)
+    digest = next(n for n in names if n.startswith(re.split("[:@]", a.image)[0] + "@"))       # not the name that an import gave it in the server's own registry
     svc.IMAGE_REPOS["postgres"] = digest.split("@")[0]
     image = a.image if "@" in a.image else f"{a.image}@{digest.split('@')[1]}"
     tmp = Path(tempfile.mkdtemp(prefix="paas-export-e2e-"))

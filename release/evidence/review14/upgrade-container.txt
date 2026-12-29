@@ -1,0 +1,45 @@
+# The upgrade suite (poc/upgrade-test-guest.sh): 0.25.0 in use, upgraded to 0.26.0
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-22, tree 0989f76c4225 of 0.26.0.
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+# One step fails here and not on a server: the container's only resolver is Docker's own, which knows no outside names, so
+# the doctor reports outbound HTTPS over IPv4 as failing. The same step failed the same way for 0.24.0 to 0.25.0.
+
+ok     1  repository with the previous release (0.25.0) and this one (0.26.0), signed (1s)
+ok     2  the previous release, installed and set up (24s)
+ok     3  apps in use: a web app and one with a database of 20,000 rows (37s)
+ok     4  a failed upgrade goes back to the previous release: files, /etc/paas, apps, data (20s)
+ok     5  upgrade to this tree while visitors keep arriving: no failed request (15s)
+ok     6  nothing lost: data, apps, releases, services (2s)
+ok     7  timers run again; no platform unit failed during the upgrade (0s)
+FAIL   8  doctor after the upgrade: nothing high or critical, nothing new (0s)
+        | [critical] Outbound HTTPS over IPv4 fails  (platform)
+        |     observed: gaierror: [Errno -2] Name or service not known
+        |     next:     pctl net --probe  [safe]
+        | [medium] Backups are not configured  (platform)
+        |     observed: no backup target (backup_env, /etc/paas/backup.env by default): the nightly backup skips itself until one is set
+        |     next:     write /etc/paas/backup.env for an R2 bucket with monthly repositories (docs/runbooks/backup-restore.md), then sudo pctl backup run  [changes-state]
+        | [info] This server keeps and signs its own desired state (platform-host)  (platform)
+        |     observed: standalone setup: the state repository and its signing key are on this host
+        |     observed: signatures catch a tampered repository, not a compromised host
+        |     observed: the history of desired state is in the backups
+        |     next:     move the state repository and the signing key off the host (docs/runbooks/bootstrap.md)  [changes-state]
+        | [medium] postgres/upg: Never backed up  (platform)
+        |     observed: no backup recorded
+        |     observed: Until a backup exists the volume is the only copy.
+        |     next:     pctl service backup upg (the nightly job does it automatically)  [safe]
+        | [medium] No IPv4 resolver answers  (platform)
+        |     observed: 127.0.0.11
+        |     next:     pctl net --probe  [safe]
+        | doctor reports a high or critical finding
+ok     9  a deploy after the upgrade records the database (11s)
+ok    10  a person's rollback holds until they end it (50s)
+ok    11  an image staging rejected never reaches production (59s)
+ok    12  a crash loop waits for a person when the data cannot be compared (126s)
+ok    13  a manifest that cannot be read keeps its previews (17s)
+ok    14  a backup that lost a part says so (100s)
+ok    15  after a point-in-time replace the next backup is whole (45s)
+ok    16  an upgrade that was cut off, run again and failing: the release before it (31s)
+ok    17  an upgrade that was cut off, run again: it ends (18s)
+
+upgrade test: 16 of 17 steps passed (0.25.0 -> 0.26.0); logs in /var/lib/paas-test/upgrade
+exit 1

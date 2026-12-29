@@ -27,6 +27,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import storedrelease  # noqa: E402
 import pctl  # noqa: E402
 import canary  # noqa: E402
 
@@ -169,7 +170,7 @@ class WhatRootTakes(Base):
                                  containers=lambda *a, **k: [], materialize_secrets=lambda ctx, s: [],
                                  render_override=lambda ctx, s: {"services": {"web": {"cap_drop": ["ALL"]}}},
                                  run=lambda cmd, **k: calls.append(cmd) or subprocess.CompletedProcess(cmd, 0, "", "")), \
-                mock.patch.object(canary, "tick", lambda p, ctx: []):
+                mock.patch.object(canary, "tick", lambda *_: []):
             out = pctl.watchdog(self.ctx)
         self.assertFalse([c for c in calls if c[:2] == ["docker", "compose"] and "up" in c])
         self.assertTrue(any("refused" in a for a in out.get("actions", [])), out.get("actions"))
@@ -224,6 +225,20 @@ class OlderReleases(Base):
         self.assertRefused()
         self.assertEqual(pctl.seal_legacy(self.ctx, again=True)["sealed"], 1)   # a person looked, and chose
 
+    def test_a_damaged_list_is_not_a_server_that_never_sealed(self):
+        """The next upgrade took everything in the tree on trust again."""
+        pctl.seal_legacy(self.ctx)
+        self.older()
+        for torn in ("", "[]", '{"releases": 7}', '{"sealed_at": "2026'):
+            with self.subTest(torn=torn):
+                pctl.legacy_releases_path(self.ctx).write_text(torn)
+                r = pctl.seal_legacy(self.ctx)
+                self.assertEqual(r["sealed"], 0)
+                self.assertIn("cannot be read", r["why"])
+                self.assertRefused()
+                self.assertIsNone(pctl.release_integrity(self.ctx)["legacy"])
+        self.assertEqual(pctl.seal_legacy(self.ctx, again=True)["sealed"], 1)
+
     def test_a_release_with_its_real_id_is_never_recorded(self):
         self.assertEqual(pctl.seal_legacy(self.ctx)["sealed"], 0)
 
@@ -259,12 +274,12 @@ class EveryRootRead(unittest.TestCase):
     """Root reads a stored spec only through the check, and the check covers every stored field."""
 
     # modules that run as root and the functions there allowed to name a release's spec.json
-    ALLOWED = {("pctl.py", "persist_release"), ("pctl.py", "_stored"), ("pctl.py", "load_release"),
+    ALLOWED = {("storedrelease.py", "persist_release"), ("storedrelease.py", "_stored"), ("storedrelease.py", "load_release"),
                ("export.py", "export"),
                # image-gc reads it as text for image references to KEEP: an edited spec can only make root keep more
                # (what a rollback needs is kept by root's own record of what ran, test_image_gc)
                ("imagegc.py", "release_texts")}
-    EXISTS_ONLY = {("pctl.py", "watchdog"), ("pctl.py", "doctor_findings"), ("services.py", "bound_apps"),
+    EXISTS_ONLY = {("healing.py", "watchdog"), ("doctor.py", "_release_integrity"), ("services.py", "bound_apps"),
                    ("services.py", "plane_owners")}
     BROKER = {"console.py"}                                  # the broker reads what it writes itself
 
@@ -303,7 +318,7 @@ class EveryRootRead(unittest.TestCase):
 
     def test_the_check_covers_every_field_root_stores(self):
         spec = a_release()
-        covered = set(pctl.release_identity(spec))
+        covered = set(storedrelease.release_identity(spec))
         self.assertEqual(set(spec) - covered, {"release", "project"})
         # those two are checked by name: the location, and the project derived from it
         for k, v in (("release", "f" * 64), ("project", "x-y-z")):

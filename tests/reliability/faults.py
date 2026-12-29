@@ -204,16 +204,19 @@ def fault(scenario, app, env):
         time.sleep(1)
         sh("docker", "network", "connect", net, "paas-edge-caddy-1")
     elif scenario == "switch":
+        was = active(app, env)["release"]
         sh("pctl", "rollback", app, env)
         marks.append(("switched", time.time()))
         time.sleep(3)
-        sh("pctl", "rollback", app, env)
+        sh("pctl", "rollback", app, env, "--to", was)     # named: a second one does not go forward by itself (0.26)
+        sh("pctl", "resume", app, env)
     elif scenario == "docker-upgrade":
         here = os.path.dirname(os.path.abspath(__file__))
         r = sh("bash", os.path.join(here, "..", "..", "host", "maintenance.sh"), "docker", check=False, timeout=900)
         marks.append(("maintenance_rc", r.returncode))
         marks.append(("maintenance", (r.stdout or r.stderr).strip()[-300:]))
     elif scenario == "switch-during-restart":
+        was = active(app, env)["release"]
         d = subprocess.Popen(["systemctl", "restart", "docker"])
         time.sleep(0.3)
         r = sh("pctl", "rollback", app, env, check=False)
@@ -222,8 +225,9 @@ def fault(scenario, app, env):
         if r.returncode != 0:  # the operation failed mid-way: recovery must leave a consistent state
             marks.append(("switch_err", (r.stderr or r.stdout).strip()[-300:]))
         time.sleep(3)
-        r2 = sh("pctl", "rollback", app, env, check=False)
+        r2 = sh("pctl", "rollback", app, env, *(["--to", was] if active(app, env)["release"] != was else []), check=False)
         marks.append(("switch_back_rc", r2.returncode))
+        sh("pctl", "resume", app, env, check=False)
     marks.append(("fault_end", time.time()))
     return marks
 

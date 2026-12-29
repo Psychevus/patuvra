@@ -45,6 +45,7 @@ import secrets
 import subprocess
 import time
 from pathlib import Path
+import clock
 import safefs
 import urllib.error
 import urllib.parse
@@ -68,21 +69,24 @@ class VaultError(vr.VaultError):
 
 
 # ----------------------------------------------------------------------------- config
-def load_conf() -> dict:
+def _record(path) -> dict | None:
+    """Damaged, it was a vault that had never been set up: the next push began another one, and nothing knew the copies in the
+    channel any more."""
     try:
-        c = safefs.load_json(CONF)
-    except (OSError, ValueError):
-        c = {}
+        return safefs.record(path)
+    except (OSError, ValueError) as e:
+        raise VaultError(f"{e}. Put it back from a backup; to begin a new vault, move it away") from e
+
+
+def load_conf() -> dict:
+    c = _record(CONF) or {}
     return {**json.loads(json.dumps(DEFAULTS)), **c}        # a fresh copy: DEFAULTS holds a list
 
 
 def save_conf(c: dict) -> None:
     CONF.parent.mkdir(parents=True, exist_ok=True)
-    tmp = CONF.with_suffix(".tmp")
-    tmp.write_text(json.dumps({k: c[k] for k in DEFAULTS if k in c}, indent=1) + "\n")
-    os.chmod(tmp, 0o644)               # public keys and settings only
-    os.replace(tmp, CONF)
-    if os.geteuid() == 0:              # what the broker's plan gives it (R11-31); 0644 reads anyway
+    safefs.replace_in_dir(CONF, json.dumps({k: c[k] for k in DEFAULTS if k in c}, indent=1) + "\n", 0o644)     # public keys and settings only
+    if os.geteuid() == 0:              # what the broker's plan gives it; 0644 reads anyway
         import brokeraccess
         with contextlib.suppress(OSError):
             brokeraccess.share(CONF)
@@ -305,16 +309,13 @@ def plan_volumes(files: list[tuple[str, int]], chunk: int) -> list[list[tuple[st
 def state_path(ctx) -> Path:
     d = ctx.state / "vault"
     # on a descriptor, 0770 where the broker shares the tree: a chmod 0700 by name followed a link left here and
-    # shut the broker's own user out (R11-11)
+    # shut the broker's own user out
     safefs.ensure_dir(d, 0o700)
     return d / "state.json"
 
 
 def load_state(ctx) -> dict:
-    try:
-        st = safefs.load_json(state_path(ctx))
-    except (OSError, ValueError):
-        st = {}
+    st = _record(state_path(ctx)) or {}
     st.setdefault("vault", secrets.token_hex(8))
     st.setdefault("proof_key", secrets.token_hex(32))
     for k, v in (("gen", None), ("cleanup", []), ("orphans", []), ("manifests", []), ("alerts", [])):
@@ -323,7 +324,7 @@ def load_state(ctx) -> dict:
 
 
 def save_state(ctx, st: dict) -> None:
-    safefs.replace_in_dir(state_path(ctx), json.dumps(st, separators=(",", ":")))   # the state tree (R9-5)
+    safefs.replace_in_dir(state_path(ctx), json.dumps(st, separators=(",", ":")))   # the state tree
 
 
 def new_generation(n: int, ident: str, rdigest: str, ts: float) -> dict:
@@ -473,7 +474,7 @@ def push(pctl, ctx, *, if_configured: bool = False, bot: vr.Bot | None = None, s
         stage = "retire"
         retire(st, now)
         stage = "check"
-        full = now() - (st.get("last_full_check") or 0) > conf["full_check_days"] * 86400
+        full = not clock.within(st.get("last_full_check") or 0, conf["full_check_days"] * 86400, now())
         chk = verify(bot, chat, st, conf, full=full, now=now)
         res["check"] = {k: chk[k] for k in ("checked", "bad", "full", "pinned", "index")}
         if chk["bad"]:
@@ -506,7 +507,7 @@ def manifest_snapshots(pctl, ctx, g: dict) -> list[dict]:
         snaps = json.loads(p.stdout) if p.returncode == 0 else []
     except Exception:
         snaps = []
-    return sorted(({"id": s["id"], "time": s["time"][:19] + "Z", "tags": s.get("tags", []), "paths": len(s.get("paths", []))}
+    return sorted(({"id": s["id"], "time": clock.utc(s["time"]), "tags": s.get("tags", []), "paths": len(s.get("paths", []))}
                    for s in snaps if f"snapshots/{s['id']}" in g["files"]), key=lambda s: s["time"])
 
 
@@ -899,7 +900,7 @@ def status(ctx, ig=None) -> dict:
            "bytes": sum(v["size"] for v in g.get("volumes", {}).values()), "files": len(g.get("files", {})),
            "manifest": {"n": g.get("manifest_n"), "ts": g["manifest"]["ts"]} if g.get("manifest") else None,
            "last_push": lp or None, "synced_at": synced.get("ts"), "latest_snapshot": synced.get("latest_snapshot"),
-           "fresh": age_h is not None and age_h <= FRESH_HOURS and lp.get("ok", False),
+           "fresh": age_h is not None and -0.1 <= age_h <= FRESH_HOURS and lp.get("ok", False),
            "last_check": st.get("last_check"), "last_full_check": st.get("last_full_check"), "last_proof": st.get("last_proof"),
            "cleanup": st.get("cleanup", []), "orphans": len(st.get("orphans", [])), "failures": st.get("failures", 0),
            "retired": [{k: r[k] for k in ("gen", "first", "last", "count", "bytes", "since", "search")} for r in st.get("retired", [])],

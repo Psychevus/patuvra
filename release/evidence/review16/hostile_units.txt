@@ -1,0 +1,55 @@
+tests/realistic/hostile_units_e2e.py, 2026-12-23, systemd in a container (Ubuntu 24.04, Docker 29.10), not a virtual machine.
+
+== 0.27.0, installed
+{"check": "planted", "ok": true, "users": ["paas-broker", "paas-build", "paas-console", "paas-intake"], "places": 130, "files": 4988, "units": 21, "not_root": ["paas-console-broker.service", "paas-console.service", "paas-edge-relay.service", "paas-intake.service", "paas-metrics-export.service"]}
+{"check": "control", "ok": true, "found": {"variable": true, "bait": true, "program": true, "mark": true}, "place": "/var/lib/paas/actions"}
+{"check": "paas-audit.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 4.8, "processes": 80, "files_named": 8691, "as_data": 0, "programs": ["docker", "iptables", "pctl", "restic", "ss", "systemctl", "ufw"]}
+{"check": "paas-autodeploy.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 1.2, "processes": 12, "files_named": 2019, "as_data": 17, "programs": ["git", "git-upload-pack", "pctl", "sh"]}
+{"check": "paas-backup.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 15.0, "processes": 142, "files_named": 13948, "as_data": 270, "programs": ["docker", "git", "pctl", "restic", "systemctl"]}
+{"check": "paas-build.service", "ok": true, "result": ["exit-code", "1"], "commands": 1, "seconds": 2.3, "processes": 45, "files_named": 1462, "as_data": 0, "programs": ["docker", "nft", "pctl", "systemctl"]}
+{"check": "paas-docker-guard.service", "ok": true, "result": ["exit-code", "143"], "commands": 1, "seconds": 6.8, "processes": 113, "files_named": 1202, "as_data": 0, "programs": ["pctl"], "asked": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200]}
+{"check": "paas-hostctl.service", "ok": true, "result": ["exit-code", "143"], "commands": 1, "seconds": 5.1, "processes": 22, "files_named": 1840, "as_data": 0, "programs": ["journalctl", "pctl", "systemctl"], "asked": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200]}
+{"check": "paas-image-gc.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 4.6, "processes": 62, "files_named": 1997, "as_data": 0, "programs": ["docker", "git", "pctl"]}
+{"check": "paas-ingress.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 3.9, "processes": 1, "files_named": 1161, "as_data": 0, "programs": ["pctl"]}
+{"check": "paas-jobs.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 0.9, "processes": 1, "files_named": 1275, "as_data": 0, "programs": ["pctl"]}
+{"check": "paas-maintenance.service", "ok": true, "result": ["success", "0"], "commands": 2, "seconds": 9.6, "processes": 201, "files_named": 7137, "as_data": 0, "programs": ["apt-config", "apt-get", "apt-key", "awk", "base64", "bash", "chmod", "docker", "dpkg", "gpg-connect-agent", "gpgconf", "gpgv", "https", "ischroot", "maintenance.sh", "mktemp", "python3", "rm", "sed", "sh", "tr"]}
+{"check": "paas-metrics.service", "ok": true, "result": ["success", "0"], "commands": 2, "seconds": 1.9, "processes": 10, "files_named": 4652, "as_data": 0, "programs": ["pctl", "systemctl", "wg"]}
+{"check": "paas-proof.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 1.7, "processes": 10, "files_named": 1463, "as_data": 0, "programs": ["pctl", "restic"]}
+{"check": "paas-reconcile.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 1.7, "processes": 39, "files_named": 2711, "as_data": 0, "programs": ["docker", "git", "git-upload-pack", "pctl", "sh"]}
+{"check": "paas-registry-fence.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 1.0, "processes": 2, "files_named": 1207, "as_data": 0, "programs": ["nft", "pctl"]}
+{"check": "paas-routes.service", "ok": true, "result": ["success", "15"], "commands": 1, "seconds": 5.6, "processes": 3, "files_named": 1698, "as_data": 0, "programs": ["pctl", "python3"], "asked": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200]}
+{"check": "paas-standby-ship.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 0.6, "processes": 0, "files_named": 0, "as_data": 0, "programs": [], "condition": "does not hold here", "not_seen": ["paas-standby-ship.service.ExecStart.0.trace: /usr/local/sbin/pctl was not seen to start"]}
+{"check": "paas-standby-warm.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 0.5, "processes": 0, "files_named": 0, "as_data": 0, "programs": [], "condition": "does not hold here", "not_seen": ["paas-standby-warm.service.ExecStart.0.trace: /usr/local/sbin/pctl was not seen to start"]}
+{"check": "paas-tunnel.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 3.6, "processes": 0, "files_named": 0, "as_data": 0, "programs": [], "condition": "does not hold here", "not_seen": ["paas-tunnel.service.ExecStartPre.0.trace: /usr/local/sbin/pctl was not seen to start"]}
+{"check": "paas-vault.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 0.9, "processes": 1, "files_named": 1227, "as_data": 0, "programs": ["pctl"]}
+{"check": "paas-watchdog.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 2.9, "processes": 35, "files_named": 2151, "as_data": 0, "programs": ["docker", "pctl"]}
+{"check": "paas-boot.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 15.9, "processes": 243, "files_named": 3118, "as_data": 0, "programs": ["age", "docker", "docker-compose", "nft", "pctl", "systemctl"]}
+{"summary": "PASS", "checks": 23, "failed": []}
+rc=0
+
+== 0.26.0, installed
+{"check": "planted", "ok": true, "users": ["paas-broker", "paas-build", "paas-console", "paas-intake"], "places": 15, "files": 615, "units": 21, "not_root": ["paas-console-broker.service", "paas-console.service", "paas-edge-relay.service", "paas-intake.service", "paas-metrics-export.service"]}
+{"check": "control", "ok": true, "found": {"variable": true, "bait": true, "program": true, "mark": true}, "place": "/etc/systemd/system/docker.service.d"}
+{"check": "paas-audit.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 8.3, "processes": 175, "files_named": 11797, "as_data": 0, "programs": ["docker", "iptables", "pctl", "ss", "systemctl", "ufw"]}
+{"check": "paas-autodeploy.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 1.2, "processes": 12, "files_named": 2031, "as_data": 17, "programs": ["git", "git-upload-pack", "pctl", "sh"]}
+{"check": "paas-backup.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 1.0, "processes": 1, "files_named": 1159, "as_data": 0, "programs": ["pctl"]}
+{"check": "paas-build.service", "ok": true, "result": ["exit-code", "1"], "commands": 1, "seconds": 1.5, "processes": 41, "files_named": 1483, "as_data": 0, "programs": ["docker", "nft", "pctl", "systemctl"]}
+{"check": "paas-docker-guard.service", "ok": true, "result": ["success", "143"], "commands": 1, "seconds": 9.8, "processes": 169, "files_named": 1262, "as_data": 0, "programs": ["pctl"], "asked": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200]}
+{"check": "paas-hostctl.service", "ok": true, "result": ["success", "143"], "commands": 1, "seconds": 7.9, "processes": 17, "files_named": 1683, "as_data": 0, "programs": ["journalctl", "pctl", "systemctl"], "asked": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200]}
+{"check": "paas-image-gc.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 2.6, "processes": 85, "files_named": 1869, "as_data": 11, "programs": ["docker", "git", "pctl"]}
+{"check": "paas-ingress.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 3.9, "processes": 1, "files_named": 1171, "as_data": 0, "programs": ["pctl"]}
+{"check": "paas-jobs.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 0.9, "processes": 1, "files_named": 1183, "as_data": 0, "programs": ["pctl"]}
+{"check": "paas-maintenance.service", "ok": true, "result": ["success", "0"], "commands": 2, "seconds": 15.0, "processes": 202, "files_named": 7597, "as_data": 0, "programs": ["apt-config", "apt-get", "apt-key", "awk", "base64", "bash", "chmod", "docker", "dpkg", "gpg-connect-agent", "gpgconf", "gpgv", "https", "ischroot", "maintenance.sh", "mktemp", "python3", "rm", "sed", "sh", "store", "tr"]}
+{"check": "paas-metrics.service", "ok": true, "result": ["success", "0"], "commands": 2, "seconds": 6.5, "processes": 180, "files_named": 4960, "as_data": 0, "programs": ["docker", "pctl", "sshd", "systemctl", "wg"]}
+{"check": "paas-proof.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 0.7, "processes": 1, "files_named": 1194, "as_data": 0, "programs": ["pctl"]}
+{"check": "paas-reconcile.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 3.4, "processes": 159, "files_named": 3415, "as_data": 0, "programs": ["docker", "docker-compose", "git", "git-upload-pack", "pctl", "setpriv", "sh", "systemd-run"]}
+{"check": "paas-registry-fence.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 0.9, "processes": 2, "files_named": 1213, "as_data": 0, "programs": ["nft", "pctl"]}
+{"check": "paas-routes.service", "ok": true, "result": ["success", "15"], "commands": 1, "seconds": 8.0, "processes": 57, "files_named": 1836, "as_data": 0, "programs": ["docker", "pctl", "python3"], "asked": [200, 200, 200, 200, 200, 200, 200, 200, 200, 200]}
+{"check": "paas-standby-ship.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 0.5, "processes": 0, "files_named": 0, "as_data": 0, "programs": [], "condition": "does not hold here", "not_seen": ["paas-standby-ship.service.ExecStart.0.trace: /usr/local/sbin/pctl was not seen to start"]}
+{"check": "paas-standby-warm.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 0.5, "processes": 0, "files_named": 0, "as_data": 0, "programs": [], "condition": "does not hold here", "not_seen": ["paas-standby-warm.service.ExecStart.0.trace: /usr/local/sbin/pctl was not seen to start"]}
+{"check": "paas-tunnel.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 3.5, "processes": 0, "files_named": 0, "as_data": 0, "programs": [], "condition": "does not hold here", "not_seen": ["paas-tunnel.service.ExecStartPre.0.trace: /usr/local/sbin/pctl was not seen to start"]}
+{"check": "paas-vault.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 0.9, "processes": 1, "files_named": 1225, "as_data": 0, "programs": ["pctl"]}
+{"check": "paas-watchdog.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 7.2, "processes": 286, "files_named": 2753, "as_data": 0, "programs": ["docker", "pctl"]}
+{"check": "paas-boot.service", "ok": true, "result": ["success", "0"], "commands": 1, "seconds": 15.8, "processes": 413, "files_named": 3625, "as_data": 0, "programs": ["age", "docker", "docker-compose", "nft", "pctl", "systemctl"]}
+{"summary": "PASS", "checks": 23, "failed": []}
+rc=0

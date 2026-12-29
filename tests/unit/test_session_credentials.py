@@ -8,7 +8,9 @@ passkey or password had opened went on until it expired, and an account below ad
 sessions at all (R11-38). The same held for every other way in a session could make for later: an admin's session
 invited an account or reset one and was handed the link, pointed single sign-on at a provider of its choosing that
 let its own people join as admin, gave an account more access, or made an MCP connection key (deploy, up to a year),
-and a deploy session let an MCP client in (a refresh token that each use renews) (R11-40).
+and a deploy session let an MCP client in (a refresh token that each use renews) (R11-40). From 0.24 to 0.26 each of
+these asked for a sign-in less than ten minutes old; since 0.27 it asks the person (pctl/stepup.py, test_stepup.py), so
+that the sessions here can be a minute old: `self.people` holds who answers for which session, and a thief has no entry.
 """
 import base64
 import hashlib
@@ -30,6 +32,7 @@ CB = "http://127.0.0.1:33418/callback"
 class _Base(unittest.TestCase):
     setUp, tearDown, req, join_with_passkey, sign_in = (tt.Broker.setUp, tt.Broker.tearDown, tt.Broker.req,
                                                         tt.Broker.join_with_passkey, tt.Broker.sign_in)
+    answer = tt.Broker.answer
 
     def age(self, tok, seconds):
         """Make a session look `seconds` old, the way it is after that long (its expiry stays)."""
@@ -52,8 +55,9 @@ class _Base(unittest.TestCase):
         secret = inv["totp"]["secret"]
         code, joined = self.req("/api/session/invite/accept", "POST", body={
             "token": token, "method": "password", "password": "lee's long phrase", "name": "Lee",
-            "code": wl.code_at(secret, int(time.time() // 30))})
+            "code": (spent := wl.code_at(secret, int(time.time() // 30)))})
         self.assertEqual(code, 200, joined)
+        self.spent = spent
         return joined["token"], secret
 
     def password_sign_in(self, secret):
@@ -70,26 +74,28 @@ class AddingAPasskey(_Base):
         code, out = self.add_passkey(admin, tt.Authenticator())
         self.assertEqual(code, 200, out)
 
-    def test_an_older_session_must_sign_in_again_first(self):
+    def test_a_stolen_session_adds_none(self):
         _, admin = self.join_with_passkey(self.admin_token)
-        self.age(admin, 1800)                                   # within its hour, half an hour after signing in
+        self.people.clear()
         thief = tt.Authenticator()
         code, out = self.add_passkey(admin, thief)
-        self.assertEqual(code, 400, out)
-        self.assertIn("sign in again", out["error"])
+        self.assertEqual((code, out["again"]["what"]), (400, "adding a passkey"), out)
+        out["again"]["key"]["options"]["user"] = {"id": "x"}
+        self.assertEqual(self.req("/api/account/passkey/finish", "POST", tok=admin, body={      # nor with the question's own id
+            "id": out["again"]["key"]["id"], "credential": thief.create(out["again"]["key"]["options"])})[0], 400)
         code, out = self.sign_in(thief)                         # nothing of the thief's was registered
         self.assertNotEqual(code, 200, out)
         me = self.req("/api/account", tok=admin)[1]["user"]
         self.assertEqual(len(me["passkeys"]), 1)
 
-    def test_a_ceremony_begun_fresh_cannot_finish_stale(self):
+    def test_a_ceremony_has_five_minutes(self):
         _, admin = self.join_with_passkey(self.admin_token)
         code, beg = self.req("/api/account/passkey/begin", "POST", tok=admin)
         self.assertEqual(code, 200, beg)
-        self.age(admin, 1800)
-        code, out = self.req("/api/account/passkey/finish", "POST", tok=admin,
-                             body={"id": beg["id"], "credential": tt.Authenticator().create(beg["options"])})
-        self.assertEqual(code, 400, out)
+        with mock.patch.object(tt.wa, "CHALLENGE_TTL", 0), mock.patch.object(tt.wa.time, "time", lambda: time.monotonic() + 9e9):
+            code, out = self.req("/api/account/passkey/finish", "POST", tok=admin,
+                                 body={"id": beg["id"], "credential": tt.Authenticator().create(beg["options"])})
+        self.assertNotEqual(code, 200, out)
 
 
 class EndingSessions(_Base):
@@ -134,7 +140,7 @@ class EndingSessions(_Base):
 
 
 class LastingWaysIn(_Base):
-    """An admin's or a deploy session half an hour old makes nothing that outlives it; lowering never waits (R11-40)."""
+    """A stolen session, an admin's or a deploy one, makes nothing that outlives it; lowering never waits (R11-40)."""
 
     def setUp(self):
         super().setUp()
@@ -142,13 +148,12 @@ class LastingWaysIn(_Base):
         self.lee, _ = self.invite_deploy(self.admin)
         self.lee_id = next(u["id"] for u in self.req("/api/people", tok=self.admin)[1]["users"]
                            if u["email"] == "lee@example.com")
-        self.age(self.admin, 1800)
-        self.age(self.lee, 3 * 3600)
+        self.people.clear()
 
     def refused(self, out):
-        self.assertIn("recent sign-in", out.get("error", ""), out)
+        self.assertIn("again", out, out)
 
-    def test_inviting_and_resetting_need_a_recent_sign_in(self):
+    def test_inviting_and_resetting_need_the_person(self):
         code, out = self.req("/api/people/invite", "POST", tok=self.admin, body={"email": "eve@attacker.example", "role": "admin"})
         self.assertEqual(code, 400, out)
         self.refused(out)
@@ -156,7 +161,7 @@ class LastingWaysIn(_Base):
         code, out = self.req("/api/people/reset", "POST", tok=self.admin, body={"id": self.lee_id})
         self.assertEqual(code, 400, out)
         self.assertEqual(self.req("/api/session", tok=self.lee)[0], 200)          # nothing was reset
-        _, fresh = self.join_with_passkey(self._fresh_invite())                    # a new sign-in may
+        _, fresh = self.join_with_passkey(self._fresh_invite())                    # who has the passkey may
         self.assertEqual(self.req("/api/people/invite", "POST", tok=fresh, body={"email": "kai@example.com"})[0], 200)
 
     def _fresh_invite(self):
@@ -164,7 +169,7 @@ class LastingWaysIn(_Base):
             token, _ = us.invite(db, "max@example.com", "admin", "test")
         return token
 
-    def test_single_sign_on_needs_a_recent_sign_in(self):
+    def test_single_sign_on_needs_the_person(self):
         oidc._get_json = tt.Provider().fetch
         code, out = self.req("/api/people/sso", "POST", tok=self.admin, body={
             "issuer": tt.Provider.ISS, "client_id": "bridge", "client_secret": "x", "domains": ["attacker.example"],
@@ -193,8 +198,9 @@ class LastingWaysIn(_Base):
         self.assertEqual(code, 400, out)
         self.assertEqual(self.req("/api/people/remove", "POST", tok=self.admin, body={"id": self.lee_id})[0], 200)
 
-    def test_mcp_keys_and_clients_need_a_recent_sign_in(self):
+    def test_mcp_keys_and_clients_need_the_person(self):
         import mcpremote as mr
+        (pctl.Ctx().state / pctl.EDGE_STATE).parent.mkdir(exist_ok=True)
         (pctl.Ctx().state / pctl.EDGE_STATE).write_text(json.dumps({"console": {"console_hosts": [tt.HOST]}}))
         mr.configure(pctl, pctl.Ctx(), enabled=True, host_name=MCP, bridge=f"https://{tt.HOST}", role="deploy", who="test")
         self.b = console.Broker(pctl, None, {"127.0.0.1:7070"}, wg_state=lambda: {}, web_state=lambda: self.st)
@@ -221,16 +227,16 @@ class LastingWaysIn(_Base):
         self.assertNotIn("code", parse_qs(urlsplit(out["redirect"]).query))
 
     def test_widens(self):
-        import teamapi
+        import stepup
         u = {"role": "deploy", "status": "active", "apps": {"shop": "read"}}
         cases = [({"role": "admin"}, True), ({"role": "read"}, False), ({"role": "deploy"}, False),
                  ({"active": True}, False), ({"active": False}, False), ({"apps": {}}, True),
                  ({"apps": {"shop": "deploy"}}, True), ({"apps": {"blog": "read"}}, True),
                  ({"apps": {"shop": "read"}}, False)]
         for body, want in cases:
-            self.assertEqual(teamapi.widens(u, body), want, body)
-        self.assertTrue(teamapi.widens({**u, "status": "disabled"}, {"active": True}))
-        self.assertFalse(teamapi.widens({"role": "read"}, {"apps": {"shop": "read"}}))          # every app -> one
+            self.assertEqual(stepup.widens(u, body), want, body)
+        self.assertTrue(stepup.widens({**u, "status": "disabled"}, {"active": True}))
+        self.assertFalse(stepup.widens({"role": "read"}, {"apps": {"shop": "read"}}))          # every app -> one
 
 
 if __name__ == "__main__":

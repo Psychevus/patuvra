@@ -1,0 +1,13 @@
+The remote MCP address of an installed server, used by the protocol's own client library
+(@modelcontextprotocol/sdk from npm, protocol 2025-11-25), over TLS and the tunnel's socket. 2026-12-23.
+
+without a token        UnauthorizedError; the library finds the metadata, registers itself and opens
+                       https://mcp.example.test/oauth/authorize?response_type=code&...
+/oauth/authorize       302 to https://bridge.example.test/#/authorize/<id>
+Bridge's question      client "SDK test", not verified, returns to 127.0.0.1, scopes read and propose
+allowed                access token and refresh token
+initialize             server patuvra 0.27.0
+tools/list             17 tools; sixteen called (all but rollback): each answered, none with an error
+a lost access token    the library refreshes it by itself; 17 tools again
+ping                   {}
+prompts, resources     -32601 "Method not found": the server does not announce them

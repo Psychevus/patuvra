@@ -1,6 +1,12 @@
+import contextlib
+import shutil
+import sqlite3
 import sys
+import tempfile
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pctl"))
 import situation as S  # noqa: E402
@@ -225,9 +231,46 @@ class ProofsAndTripwires(unittest.TestCase):
         self.assertIn("access-one-path", [t["id"] for t in s["next"]])
 
     def test_disk_fill_eta(self):
-        s = self.build(disk={"used_pct": 85.0, "growth_per_day": 2e9, "days_to_full": 9.0})
-        t = next(t for t in s["next"] if t["id"] == "disk-fill")
-        self.assertEqual(t["severity"], "high")
+        def trip(**d):
+            s = self.build(disk={"used_pct": 72.0, "limit_pct": 85, "slope_per_day": 12e9, "days_to_full": 4.3, "days_to_limit": 1.3, "confidence": "medium", **d})
+            return next((t for t in s["next"] if t["id"] == "disk-fill"), None)
+        t = trip()
+        self.assertEqual((t["trigger"], t["severity"]), ("in about 4 days", "medium"))
+        self.assertIn("72% used, growing 12.0 GB/day: 85% in about 1 day (medium confidence)", t["why"])
+        self.assertEqual(trip(confidence="high")["severity"], "high")
+        self.assertEqual(trip(confidence="low")["severity"], "low")
+        self.assertEqual(trip(days_to_limit=20.0, days_to_full=30.0)["severity"], "low")
+        self.assertIsNone(trip(days_to_full=90.0))
+        self.assertIsNone(trip(days_to_full=None, days_to_limit=None))
+
+    def test_situation_and_the_doctor_say_the_same_of_the_disk(self):
+        """A server that was cleaned up in the middle of the week: Situation drew its line across the cleanup and said 14 days while
+        the doctor said one."""
+        import intel
+        import overview
+        import pctl
+        import samples
+        total = shutil.disk_usage("/").total
+        with tempfile.TemporaryDirectory() as t:
+            ctx = types.SimpleNamespace(state=Path(t) / "state", metrics_dir=Path(t))
+            before = [(NOW - 7 * 86400 + i * 3600, total * (0.5 + 0.0009 * i)) for i in range(70)]            # grows, is cleaned up, grows on
+            after = [(before[-1][0] + (i + 1) * 3600, total * (0.3 + 0.0040 * i)) for i in range(98)]
+            with contextlib.closing(sqlite3.connect(Path(t) / "metrics.db")) as db:
+                db.execute("CREATE TABLE samples (ts INTEGER, scope TEXT, key TEXT, value REAL)")
+                db.executemany("INSERT INTO samples VALUES (?, 'host', 'disk_used', ?)", before + after)
+                db.commit()
+            f: dict = {}
+            S._disk(ctx, NOW, f)
+            with mock.patch.object(pctl, "now", lambda: NOW):
+                cap = overview.capacity(pctl, ctx, {"host": {"memory_budget": 0, "committed_app_memory": 0, "mem_available": 1, "mem_total": 1}})
+        self.assertEqual({k: f["disk"][k] for k in cap["forecast"]["disk_used"]}, cap["forecast"]["disk_used"])
+        self.assertLess(f["disk"]["days_to_limit"], f["disk"]["days_to_full"])
+        said = intel._capacity(cap)[0]
+        trip = next(x for x in self.build(disk={"used_pct": 69.0, **f["disk"]})["next"] if x["id"] == "disk-fill")
+        self.assertEqual(said["severity"], trip["severity"])
+        self.assertIn("The disk will be 85% full in about 2 days", said["title"])
+        self.assertIn("85% in about 2 days", trip["why"])
+        self.assertIn(f"nothing is left {trip['trigger']}", " ".join(said["observations"]))
 
     def test_what_if_names_what_keeps_serving(self):
         s = self.build()
@@ -252,6 +295,24 @@ class ReviewRegressions(unittest.TestCase):
         d = S.build(f, NOW)
         self.assertTrue(d["headline"].startswith("shop/production"), d["headline"])
         self.assertIn("IPv6", d["headline"], "both failures are named")
+
+    def test_a_closed_way_out_says_nothing_about_who_comes_in(self):
+        """Up to 0.26 a probe that could not reach the outside read "IPv4 is down, taking down SSH access", on the screen of
+        somebody who had come in over SSH."""
+        one = S.build(facts(net=dict(facts()["net"], families={"4": True}, outbound={"4": False})), NOW)
+        self.assertTrue(one["headline"].startswith("Outbound HTTPS over IPv4 is down"), one["headline"])
+        out = next(a for a in one["affected"] if a["node"] == "out:v4")
+        self.assertEqual([n for n in out["takes_down"] if n in ("SSH access", "Cloudflare Tunnel", "shop/production")], [])
+        self.assertIn("github.com", out["takes_down"])
+        self.assertNotIn("net:v4", [a["node"] for a in one["affected"]])
+        # the tunnel is asked itself: connected is connected; when it is down too, the way out is named as the reason
+        both = dict(facts()["net"], outbound={"4": False, "6": False})
+        self.assertNotIn("shop/production", S.build(facts(net=both), NOW)["headline"])
+        d = S.build(facts(net=both, tunnel=False), NOW)
+        self.assertTrue(d["headline"].startswith("Outbound HTTPS over IPv4 and Outbound HTTPS over IPv6 are down, taking down docs/production"), d["headline"])
+        lost = next(w for w in one["what_if"] if w["id"] == "ipv4")
+        self.assertIn("SSH access", lost["stops_now"])
+        self.assertFalse([x for x in lost["stops_now"] if x.startswith("Outbound")], lost)
 
     def test_failures_combine_both_families_down_take_the_tunnel_and_apps(self):
         d = S.build(facts(net=dict(facts()["net"], families={"4": False, "6": False})), NOW)
@@ -281,6 +342,73 @@ class ReviewRegressions(unittest.TestCase):
         self.assertTrue(d["headline"].startswith("Container engine is down"), d["headline"])
         self.assertIn("shop/production", d["headline"])
         self.assertIn("app state", d["caveats"])
+
+    def test_an_environment_nothing_serves_yet_is_named_and_is_no_outage(self):
+        said = "nothing serves: release 0123456789ab failed at health: DATABASE_URL is not set"
+        d = S.build(facts(not_serving=[{"app": "blog", "env": "production", "said": said}]), NOW)
+        self.assertTrue(d["headline"].startswith(f"Serving, with blog/production not live ({said})"), d["headline"])
+        row = next(a for a in d["affected"] if a["label"] == "blog/production")
+        self.assertEqual((row["state"], row["detail"], row["suspects"], row["takes_down"]), ("not live", said, [], []))
+        import cmd_apps
+        text = cmd_apps._human_situation(d)
+        self.assertIn(f"  blog/production is not live\n    {said}\n", text)
+        self.assertNotIn("no recorded change upstream", text)
+
+    def test_a_server_without_samples_yet_has_a_disk(self):
+        """Its first minute, or one that is installed and not set up: the briefing said that the disk could not be read."""
+        with tempfile.TemporaryDirectory() as t:
+            ctx, f = types.SimpleNamespace(state=Path(t) / "state", metrics_dir=Path(t) / "metrics"), {}
+            S._disk(ctx, NOW, f)
+            self.assertEqual(list(f["disk"]), ["used_pct"])
+            ctx.metrics_dir.mkdir()
+            (ctx.metrics_dir / "metrics.db").write_bytes(b"no database, " * 100)
+            with self.assertRaises(sqlite3.DatabaseError):                       # one that is there and of no use is still said
+                S._disk(ctx, NOW, f)
+            (ctx.metrics_dir / "metrics.db").unlink()
+            with contextlib.closing(sqlite3.connect(ctx.metrics_dir / "metrics.db")) as db:
+                db.execute("CREATE TABLE samples (ts INTEGER, scope TEXT, key TEXT, value REAL)")
+                db.executemany("INSERT INTO samples VALUES (?, 'host', 'disk_used', ?)", [(NOW - 3 * 86400 + i * 3600, 1e9 + i * 1e6) for i in range(72)])
+                db.commit()
+            S._disk(ctx, NOW, f)
+            self.assertAlmostEqual(f["disk"]["slope_per_day"], 24e6, delta=1e3)
+            self.assertGreater(f["disk"]["days_to_full"], 0)
+
+    def test_what_status_says_reaches_the_briefing(self):
+        def health(**st):
+            import tempfile
+            from pathlib import Path
+            # the other parts have nothing to read here; as Bridge, which keeps no note of a part that failed
+            with tempfile.TemporaryDirectory() as td, mock.patch.dict("os.environ", {"PAAS_SANDBOXED": "1"}):
+                ctx = types.SimpleNamespace(state=Path(td), run=Path(td), p={})
+                p = types.SimpleNamespace(
+                    read_events=lambda c, n: [], read_json=lambda path, d=None: d, log=lambda *a, **kw: None,
+                    status=lambda c: {"apps": [{"app": "shop", "env": "production", "release": "ab" * 8, **st.pop("app", {})}],
+                                      "proxy": True, **st})
+                f = S.collect(p, ctx)
+                return f["apps"][0]["healthy"], "app state" in f["unread"], f["not_serving"]
+        up = {"name": "x", "state": "running", "health": "healthy"}
+        self.assertEqual(health(app={"containers": [up]}), (True, False, []))
+        self.assertEqual(health(app={"containers": []}), (False, False, []), "every container is gone: that is down, not healthy")
+        self.assertEqual(health(app={"containers": []}, docker=False), (None, True, []), "nobody could look")
+        self.assertEqual(health(app={"containers": [up]}, not_serving=[{"app": "blog", "env": "production", "said": "s", "state": "rejected"}]),
+                         (True, False, [{"app": "blog", "env": "production", "said": "s"}]))
+
+    def test_a_persons_rollback_and_an_undone_deploy_say_what_they_were(self):
+        rid = "abcdef0123456789"
+        said = [c["title"] for c in S.event_changes([
+            {"ts": iso(NOW - 60), "event": "deploy.succeeded", "app": "shop", "env": "production", "release": rid,
+             "reason": "rollback:manual"},
+            {"ts": iso(NOW - 50), "event": "deploy.succeeded", "app": "shop", "env": "production", "release": rid, "reason": "deploy"},
+            {"ts": iso(NOW - 40), "event": "deploy.recovered", "app": "shop", "env": "production", "release": rid,
+             "outcome": "undone", "action": "x"},
+            {"ts": iso(NOW - 30), "event": "deploy.recovered", "app": "shop", "env": "production", "release": rid,
+             "action": "shop/production: rolled back interrupted deploy of abcdef012345 (phase starting)"},
+            {"ts": iso(NOW - 20), "event": "deploy.recovered", "app": "shop", "env": "production", "release": rid,
+             "action": "shop/production: completed interrupted switch to healthy abcdef012345"}])]
+        self.assertEqual(said, ["shop/production went back to abcdef01", "shop/production deployed abcdef01",
+                                "shop/production: an interrupted deploy of abcdef01 was undone",
+                                "shop/production: an interrupted deploy of abcdef01 was undone",
+                                "shop/production: an interrupted deploy of abcdef01 was finished"])
 
     def test_folded_churn_neither_hides_nor_misplaces_proof_debt(self):
         drill = NOW - 30 * H

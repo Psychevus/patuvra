@@ -2,7 +2,6 @@
 
 Owner decision, 2026-12-09: the Community edition is open source under the **GNU Affero General Public
 License, version 3** (SPDX `AGPL-3.0-only`), with a **commercial licence** available from Psychevus.
-The repository is still private; this document describes the terms it will be published under.
 
 ## Which licence applies where
 | Part | Licence | Why |
@@ -12,7 +11,7 @@ The repository is still private; this document describes the terms it will be pu
 | Code adapted from third parties | its own licence (`THIRD_PARTY_NOTICES.md`) | required by those licences |
 
 `pctl/product.py` carries the same identifier (`PRODUCT["license"]`), and Bridge shows it on the
-Platform page together with a link to the source once a public repository is set.
+Platform page together with a link to the source.
 
 ## What the AGPL means in practice
 * **Running your applications on it puts no condition on them.** Applications, their images, their
@@ -50,7 +49,7 @@ logo (`docs/brand/`) identify the software published by Psychevus.
 * A changed version that you distribute or offer to others needs its own name and logo, so nobody
   mistakes it for the original. The code keeps the product name in one place for this purpose
   (`pctl/product.py`).
-* Trademark registration is not done yet (see below).
+* Trademark registration is not done yet (below).
 
 ## Third-party software
 Used as separate programs or container images (Docker, Caddy, restic, age, cloudflared and the
@@ -58,19 +57,14 @@ others in `THIRD_PARTY_NOTICES.md`), each under its own licence. The control pla
 the Python standard library. Three small pieces of third-party code are included in the source and
 keep their BSD and Apache-2.0 notices; all three licences are compatible with the AGPL.
 
-## Before publication
-`tests/unit/test_publication.py` keeps this list honest: `PAAS_RELEASE=1 python3 -m unittest
-tests/unit/test_publication.py` fails while a file still carries an open item.
+## What is still open
+The repository has been public since December 2026. `PAAS_RELEASE=1 python3 -m unittest tests/unit/test_publication.py`
+fails while a file still carries a placeholder, and runs before every release.
 
-| Item | Where | State |
-|---|---|---|
-| Licensor of the CLA: the maintainer publishing as Psychevus, passing to a successor company | `CLA.md` | done; a lawyer's review before the first outside contribution is merged |
-| Contact address for security and conduct reports: security@psychevus.com | `SECURITY.md`, `CODE_OF_CONDUCT.md` | done |
-| Private vulnerability reporting on the public repository | repository settings | at publication |
-| Public repository URL | `pctl/product.py` (`PRODUCT["repository"]`), `get.sh` (`REPO`) | done |
-| History: publish from a fresh history, not from the private development history | docs/publishing.md, `tools/publish/fresh-history.sh` | done |
-| The release key (SSH Ed25519, kept offline) and the first signed release tag | `release-signers`, `get.sh` (`KEYS`), docs/upgrade.md | key done; tag at publication |
-| Professional trademark clearance and registration (classes 9, 42 and 45) | `docs/brand/patuvra.md` | open, not a blocker |
+| Item | Where |
+|---|---|
+| A lawyer's review of the CLA, before the first outside contribution is merged. Its licensor is the maintainer publishing as Psychevus, passing to a successor company | `CLA.md` |
+| Professional trademark clearance and registration (classes 9, 42 and 45) | `docs/brand/patuvra.md` |
 
 ## Why this model
 | Option | Fits | Trade-off |

@@ -152,7 +152,7 @@ class Rotation(Base):
         src = (ROOT / "pctl" / "services.py").read_text()
         self.assertIn('rotate_history(state_dir(ctx) / name / "drills.jsonl"', src)  # 0.21.0: appended for ever
         self.assertIn('rotate_history(state_dir(ctx) / name / "backups.jsonl"', src)
-        self.assertIn('/ "imports.jsonl", max_bytes', (ROOT / "pctl" / "cli.py").read_text())
+        self.assertIn('/ "imports.jsonl", max_bytes', (ROOT / "pctl" / "cmd_service.py").read_text())
         pctl.rotate_history(f, max_bytes=4 * 1024 * 1024, keep_lines=500)
         self.assertEqual(len(f.read_text().splitlines()), 500)
 

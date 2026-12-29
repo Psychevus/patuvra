@@ -1,0 +1,40 @@
+tests/realistic/host_dirs_e2e.py on an installed server (a container of the lab), 2026-12-23: R14-114 and R14-115
+
+== before R14-114 was fixed (as in 0.25 and 0.26): a grant was taken back and the container removed
+$ pctl watchdog
+  "other/production: not revived: host_dirs.media: platform.toml grants it to no \"other/production:rw\" or \":ro\"; ..."
+$ pctl status
+  other/production   017fb1bb17d8  no containers       0 B  other.poc.test
+$ pctl doctor     # ten findings, and none of them says that an app is down
+
+== with the fix
+{"check": "not_granted", "ok": true}
+{"check": "whose", "ok": true}
+{"check": "written", "ok": true}
+{"check": "shared", "ok": true}
+{"check": "in_backup", "ok": true}
+{"check": "taken_away", "ok": true}
+{"check": "given_back", "ok": true}
+{"check": "image_gone", "ok": true}
+{"check": "no_way_back", "ok": true}
+a directory of this server inside an app: 9 of 9 passed
+
+two earlier runs failed on the test itself: it counted the events of the run before it, and the watchdog's own timer brought
+a container back between the removal of the container and of its image
+
+== deliberate errors (tools/mutation/run.py --area bringback)
+BB01  bringback    noticed by test_a_start_that_fails_is_not_called_done (test_engine.Watching.test_a_start_that_fails_is_not_called_done)
+BB02  bringback    noticed by test_what_policy_refuses_is_not_revived (test_engine.Watching.test_what_policy_refuses_is_not_revived)
+BB03  bringback    noticed by test_what_policy_refuses_is_not_revived (test_engine.Watching.test_what_policy_refuses_is_not_revived)
+BB04  bringback    noticed by test_a_start_that_fails_is_not_called_done (test_engine.Watching.test_a_start_that_fails_is_not_called_done)
+BB05  bringback    noticed by test_a_start_that_fails_is_not_called_done (test_engine.Watching.test_a_start_that_fails_is_not_called_done)
+BB06  bringback    noticed by test_a_start_that_fails_is_not_called_done (test_engine.Watching.test_a_start_that_fails_is_not_called_done)
+BB07  bringback    noticed by test_an_error_on_the_way_is_told_too (test_engine.Watching.test_an_error_on_the_way_is_told_too)
+BB08  bringback    noticed by test_an_image_that_is_gone_is_fetched_again (test_engine.Watching.test_an_image_that_is_gone_is_fetched_again)
+BB09  bringback    noticed by test_an_image_that_is_gone_is_fetched_again (test_engine.Watching.test_an_image_that_is_gone_is_fetched_again)
+BB10  bringback    noticed by test_a_start_that_fails_is_not_called_done (test_engine.Watching.test_a_start_that_fails_is_not_called_done)
+BB11  bringback    noticed by test_the_doctor_says_whose_it_has_to_be (test_hostdirs.Closed.test_the_doctor_says_whose_it_has_to_be)
+BB12  bringback    noticed by test_who_may_write_and_who_may_read (test_hostdirs.Closed.test_who_may_write_and_who_may_read)
+BB13  bringback    noticed by test_the_doctor_says_whose_it_has_to_be (test_hostdirs.Closed.test_the_doctor_says_whose_it_has_to_be)
+BB14  bringback    noticed by test_what_is_not_known_is_not_judged (test_hostdirs.Closed.test_what_is_not_known_is_not_judged)
+noticed 14 of 14

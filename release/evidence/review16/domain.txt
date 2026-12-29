@@ -1,0 +1,31 @@
+The platform's domain and its tunnel on an installed server (Docker 29, userns-remap, the pinned cloudflared 2026.11.2; 2026-12-23)
+Cloudflare's API is a stand-in on the server itself; the connector is the real one.
+
+Before, on 0.27 without R14-120 and R14-121 (0.25 and 0.26 have the same code):
+
+  pctl domain apply, pctl mcp remote on --host mcp.example.test, pctl domain apply once more
+    rules before:  bridge status docs ops example.test mcp *.example.test 404
+    rules after:   bridge status docs ops example.test *.example.test 404
+    pctl mcp remote status   "remote MCP: on at https://mcp.example.test/mcp"
+  a connector that cannot start: systemctl show: ActiveState=activating SubState=auto-restart NRestarts=15
+    pctl doctor: 12 findings, none of the tunnel; no event, no message
+  a connector without a connection (its own /ready: HTTP 503, readyConnections 0) for 35 s and more
+    ActiveState=active; pctl domain status: "tunnel_service": "active"
+
+After, tests/realistic/domain_e2e.py, 78 s:
+{"check": "connected", "ok": true}
+{"check": "planned", "ok": true}
+{"check": "half", "ok": true}
+{"check": "applied", "ok": true}
+{"check": "again", "ok": true}
+{"check": "kept", "ok": true}
+{"check": "private", "ok": true}
+{"check": "shut", "ok": true}
+{"check": "dies", "ok": true}
+{"check": "back", "ok": true}
+{"check": "off", "ok": true}
+the domain and its tunnel: 11 of 11 passed
+
+The first run of the test had 10 of 11: `pctl mcp remote off` left its route in the tunnel, though the page about it says that it
+takes it away. Not covered: a connection to the real Cloudflare (this network does not reach it); "back" uses a stand-in for the
+connector that answers with four connections.

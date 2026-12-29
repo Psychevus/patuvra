@@ -25,7 +25,9 @@ sys.path.insert(0, str(ROOT / "pctl"))
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
+import backupstate  # noqa: E402
 import intel  # noqa: E402
+import recoverykit  # noqa: E402
 
 ACCT = "0123456789abcdef0123456789abcdef"
 BASE = f"s3:https://{ACCT}.r2.cloudflarestorage.com"
@@ -44,7 +46,7 @@ class _Host(unittest.TestCase):
                         f'backup_env = "{self.env_file}"\nledger_dir = "{t}/ledger"\n')
         self.ctx = pctl.Ctx(conf)
         self.ig = t / "state" / "integrations"; self.ig.mkdir(parents=True)
-        self.epoch = pctl.backup_epoch()
+        self.epoch = backupstate.backup_epoch()
 
     def tearDown(self):
         self.tmp.cleanup()
@@ -74,6 +76,32 @@ class _Host(unittest.TestCase):
             return {i["id"]: i for i in pctl.readiness(self.ctx)["items"]}
 
 
+class Sftp(_Host):
+    def test_the_backups_own_key_goes_with_the_settings(self):
+        keys = Path(self.tmp.name) / "keys"
+        self.env_file.write_text("RESTIC_REPOSITORY=sftp:me@203.0.113.9:/srv/p\nRESTIC_PASSWORD_FILE=/k/restic.pass\n")
+        self.assertEqual(pctl.backup_env(self.ctx)[backupstate.resticcmd.SSH_ARGS], "")
+        (keys / "backup_key").write_text("k")
+        self.assertIn(f"-i {keys}/backup_key", pctl.backup_env(self.ctx)[backupstate.resticcmd.SSH_ARGS])
+        self.env_file.write_text("RESTIC_REPOSITORY_BASE=sftp:me@203.0.113.9:/srv/p\nRESTIC_EPOCH=monthly\n")
+        self.assertIn("backup_key", pctl.backup_env(self.ctx)[backupstate.resticcmd.SSH_ARGS])                # a repository a month
+        self.env_file.write_text(MONTHLY)
+        self.assertNotIn(backupstate.resticcmd.SSH_ARGS, pctl.backup_env(self.ctx))                           # nothing to do with S3
+
+    def test_a_lost_server_is_put_back_with_the_key_of_its_kit(self):
+        kit = Path(self.tmp.name) / "kit" / "keys"
+        kit.mkdir(parents=True)
+        (kit / "backup_key").write_text("k")
+        self.env_file.write_text("RESTIC_REPOSITORY=sftp:me@203.0.113.9:/srv/p\n")
+        self.ctx.restic_password = str(kit / "restic.pass")
+        self.assertIn(f"-i {kit}/backup_key", pctl.backup_env(self.ctx)[backupstate.resticcmd.SSH_ARGS])
+
+    def test_none_is_configured_says_where_to_read_how(self):
+        with self.assertRaises(pctl.PctlError) as e:
+            pctl.backup_env(self.ctx)
+        self.assertIn("backup-restore.md", e.exception.hint)
+
+
 class Target(_Host):
     def test_the_documented_r2_layout_is_where_the_backups_go(self):
         self.env_file.write_text(MONTHLY)
@@ -94,6 +122,13 @@ class Target(_Host):
         t = pctl.backup_target("rest:https://user:hunter2secret@backup.example.org:8000/repo")
         self.assertNotIn("hunter2secret", json.dumps(t))
         self.assertEqual(t["endpoint"], "backup.example.org")
+
+    def test_only_a_host_under_r2_is_named_cloudflare_r2(self):
+        # CodeQL (0.25.0 scan): the provider was judged by the host's text ending, so a host that only ends in the
+        # same letters (no dot before r2) was named Cloudflare R2 and taken for R2's lock checks.
+        for host in (f"evil{ACCT}r2.cloudflarestorage.com", "evilr2.cloudflarestorage.com.example.org", "xr2.cloudflarestorage.com"):
+            self.assertNotEqual(pctl.backup_target(f"s3:https://{host}/bkt/epoch-2026-12")["provider"], "Cloudflare R2", host)
+        self.assertEqual(pctl.backup_target(f"s3:https://{ACCT}.R2.cloudflarestorage.com./bkt")["provider"], "Cloudflare R2")
 
     def test_offsite_readiness_and_the_doctor_see_the_r2_layout(self):
         self.env_file.write_text(MONTHLY)
@@ -173,11 +208,29 @@ class Kit(_Host):
             return tar.extractfile("RECOVERY.md").read().decode()
 
     def test_the_kit_names_the_monthly_repositories(self):
-        self.env_file.write_text(MONTHLY)
+        self.env_file.write_text(MONTHLY.replace("/k/", f"{self.tmp.name}/keys/"))
         r = self.readme()
         self.assertIn(f"backup target: Cloudflare R2 at {ACCT}.r2.cloudflarestorage.com, bucket patuvra-backups (off-server)", r)
-        self.assertIn("RESTIC_REPOSITORY_BASE from etc/backup.env + /epoch-YYYY-MM", r)
-        self.assertIn(self.epoch, r)
+        self.assertIn("export RESTIC_REPOSITORY=$RESTIC_REPOSITORY_BASE/" + self.epoch, r)
+        self.assertIn("Each month is its own repository, epoch-YYYY-MM", r)
+        self.assertIn("restic check --read-data", r)
+        self.assertIn("services/<service>/dump.rdb > dump.rdb      (Valkey)", r)        # every kind of database by hand
+        self.assertNotIn("sftp.args", r)                                               # an S3 target needs no key file
+
+    def test_an_sftp_kit_reads_the_backups_with_its_own_key(self):
+        """The backups over SFTP are an ordinary restic repository too, but only the key that wrote them opens them, and the
+        kit carries it: every by-hand command names it, or a lost server could not be read at all."""
+        keys = Path(self.tmp.name) / "keys"
+        (keys / "backup_key").write_text("PRIVATE")
+        (keys / "backup_known_hosts").write_text("[203.0.113.9]:22 ssh-ed25519 AAAA")
+        self.env_file.write_text("RESTIC_REPOSITORY_BASE=sftp:keeper@203.0.113.9:/srv/keep\nRESTIC_EPOCH=monthly\n"
+                                 f"RESTIC_PASSWORD_FILE={keys}/restic.pass\n")
+        r = self.readme()
+        self.assertIn("backup target: SFTP", r)
+        self.assertIn("- keys/backup_key\n", r)                                         # it travels in the kit
+        self.assertIn(recoverykit.SFTP + " check --read-data", r)
+        self.assertIn(recoverykit.SFTP + " dump --tag svc:<service> latest services/<service>/dump.rdb", r)
+        self.assertNotIn("PRIVATE", r)                                                  # the key's bytes are never in the text
 
     def test_a_kit_without_backups_says_so(self):
         self.assertIn("backup target: not configured", self.readme())

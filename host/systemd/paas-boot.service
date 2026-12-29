@@ -1,12 +1,13 @@
 [Unit]
 Description=PaaS: restore edge and active releases after boot
-Documentation=file:///opt/platform/docs/runbooks/recovery.md
+Documentation=file:///opt/platform/docs/runbooks/troubleshooting.md
 Requires=docker.service
 After=docker.service network-online.target
 Wants=network-online.target
-# a boot that could not start the edge proxy has started the apps and fails: run it again, a bounded number of times
+# a boot that could not start the edge proxy has started the apps and fails: run it again, a bounded number of times. Each restart of Docker is
+# a start of this unit as well: after five within two hours, the owner's and the watchdog's together, systemd refused it (R14-311)
 StartLimitIntervalSec=2h
-StartLimitBurst=5
+StartLimitBurst=20
 
 [Service]
 Type=oneshot
@@ -15,18 +16,22 @@ ExecStart=/usr/local/sbin/pctl boot
 Restart=on-failure
 RestartSec=60
 TimeoutStartSec=15min
+# what takes longer by a limit of its own asks for more (pctl/unittime.py)
+NotifyAccess=main
 UMask=0077
 NoNewPrivileges=yes
 ProtectSystem=full
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelTunables=yes
+# all of the kernel's settings but these: the apps' way out is switched on again (pctl/forwarding.py)
+ReadWritePaths=/proc/sys/net/ipv4
 ProtectKernelModules=yes
 RestrictSUIDSGID=yes
 Environment=DOCKER_CONFIG=/etc/paas/docker
 # root's own home, which the console broker cannot write: tools root runs read their settings from
 # $HOME (curl's .curlrc, rsync's .popt, git's config, a Python program's user site-packages), and up to
-# 0.22.0 it was the state tree (R11-14)
+# 0.22.0 it was the state tree
 Environment=HOME=/var/lib/paas-home PYTHONNOUSERSITE=1
 StateDirectory=paas-home
 StateDirectoryMode=0700

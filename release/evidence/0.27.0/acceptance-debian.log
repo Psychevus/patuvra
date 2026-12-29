@@ -1,0 +1,195 @@
+Running as unit: paas-install-test-vm.service; invocation ID: 82e2383113aa4ac7952970123b26f4a0
+gpg: directory '/root/.gnupg' created
+gpg: keybox '/root/.gnupg/pubring.kbx' created
+gpg: /root/.gnupg/trustdb.gpg: trustdb created
+[bootstrap] done: mode=poc docker=29.10.2 changed=126
+Unable to find image 'registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c' locally
+docker.io/library/registry@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c: Pulling from library/registry
+881fc932939e: Already exists
+91cd85cbb999: Pulling fs layer
+77c315b2f195: Pulling fs layer
+ccf28731d908: Pulling fs layer
+ca774b37efed: Pulling fs layer
+ca774b37efed: Waiting
+91cd85cbb999: Verifying Checksum
+91cd85cbb999: Download complete
+ccf28731d908: Verifying Checksum
+ccf28731d908: Download complete
+91cd85cbb999: Pull complete
+ca774b37efed: Verifying Checksum
+ca774b37efed: Download complete
+77c315b2f195: Verifying Checksum
+77c315b2f195: Download complete
+77c315b2f195: Pull complete
+ccf28731d908: Pull complete
+ca774b37efed: Pull complete
+Digest: sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+Status: Downloaded newer image for registry@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c
+seeded: 32a2c10 seed: hello v1 (production+staging), other v1 | images: v1 944e2754491044888455c53475007cca5f8215a1ed3c03424cf4e37dcf5e7a83 v2 e5dfcae8037f8cdd1324d484f73b6d4b40c85b9222c6ed56fa6025489
+debconf: unable to initialize frontend: Dialog
+debconf: (Dialog frontend will not work on a dumb terminal, an emacs shell buffer, or without a controlling terminal.)
+debconf: falling back to frontend: Readline
+debconf: unable to initialize frontend: Readline
+debconf: (This frontend requires a controlling tty.)
+debconf: falling back to frontend: Teletype
+dpkg-preconfigure: unable to re-open stdin: 
+timers paused for the run: paas-autodeploy.timer
+--- T01
+PASS T01 - bootstrap re-run is idempotent: [bootstrap] done: mode=poc docker=29.10.2 changed=0
+--- T02
+{"ts": "2026-12-29T12:35:55Z", "level": "info", "msg": "deploy.succeeded", "app": "hello", "env": "production", "release": "caec381c9809c1e7819ee3726305be18a4113f87d50b02e15f6d2b287fc25bdf", "seconds": 3.14, "reason": "deploy", "risk": "medium", "secrets": 2}
+{"ts": "2026-12-29T12:35:59Z", "level": "info", "msg": "deploy.succeeded", "app": "hello", "env": "staging", "release": "a9c91c5c0a937926fb71b56d007b2c6529fc0a03568d5c73eda13170430d1fb3", "seconds": 3.52, "reason": "deploy", "risk": "low", "secrets": 0}
+{"ts": "2026-12-29T12:36:03Z", "level": "info", "msg": "deploy.succeeded", "app": "other", "env": "production", "release": "b0798dd6e801ee22afb3f5e633667adb78e33ad8654ffab976ad066084ed8c2a", "seconds": 3.81, "reason": "deploy", "risk": "medium", "secrets": 0}
+PASS T02 - reconcile from signed Git commit deployed hello/production, hello/staging, other/production in 11086 ms
+--- T03
+PASS T03 - secrets delivered as files to production only (prod={"API_TOKEN":"d7ca52a78b0a","DATABASE_URL":"40dc00a705fd"} staging={})
+--- T04
+{"ts": "2026-12-29T12:36:14Z", "level": "info", "msg": "deploy.succeeded", "app": "hello", "env": "production", "release": "dd7f6c53d2a9d0dd17bc158dfb23c3670ad4471b3e7451e1443c10edef0b4832", "seconds": 6.85, "reason": "deploy", "risk": "low", "secrets": 2}
+{"ts": "2026-12-29T12:36:21Z", "level": "info", "msg": "deploy.succeeded", "app": "hello", "env": "staging", "release": "456e63bc50a77deb9eda8380582078678ecd9b156fcad16f61bccfa552da1474", "seconds": 7.0, "reason": "deploy", "risk": "low", "secrets": 0}
+PASS T04 - blue/green v1->v2 under load: {"requests":20931,"errors":0,"rps":837.2,"p95_ms":25.24,"max_ms":149.96}, 2 releases served, deploy 14599 ms
+--- T05
+PASS T05 - unhealthy v3 rejected in 70130 ms (rc=1), v2 kept serving: {"requests":18049,"errors":0}; retry suppressed=2; explain=rejected:health_answer
+--- T06
+{"ts": "2026-12-29T12:37:44Z", "level": "info", "msg": "rollback.schema", "app": "hello", "env": "production", "release": "caec381c9809c1e7819ee3726305be18a4113f87d50b02e15f6d2b287fc25bdf", "state": "unknown", "changes": ["it keeps data in volume data, which the platform does not read"], "accepted": false}
+{"ts": "2026-12-29T12:37:51Z", "level": "info", "msg": "deploy.succeeded", "app": "hello", "env": "production", "release": "caec381c9809c1e7819ee3726305be18a4113f87d50b02e15f6d2b287fc25bdf", "seconds": 7.38, "reason": "rollback:manual", "risk": "low", "secrets": 2}
+PASS T06 - rollback to previous immutable release (v1) in 7580 ms with 0 errors; it holds over two reconciles (v1); after pctl resume: v2
+--- T07
+PASS T07 - unsigned commit refused (still v2, signature events=1); signed commit accepted again
+--- T08
+PASS T08 - policy blocked privileged+ports change (rc=1, violations reported=2, release unchanged=yes), app still serving 200
+--- T09
+PASS T09 - isolation: other by name=BLOCKED gaierror, other by IP=BLOCKED TimeoutError, same-app staging=BLOCKED TimeoutError, host sshd via gateway=BLOCKED TimeoutError (expected BLOCKED on poc), internet egress=REACHABLE, proxy from an app container=<urlopen error [Errno 111] Connection refused>
+--- T10
+PASS T10 - limits mem=134217728 cpu='50000 100000' pids=128, threads capped at 125; 200MB alloc OOM-killed (kernel oom=1, restarts 0->1, told=1, a unit=1), recovered in 3011 ms; neighbour 'other' {"requests":11050,"errors":0,"p95_ms":53.34}
+--- T11
+PASS T11 - process crash -> restarted by runtime policy, serving again in 1850 ms (restarts 1->2)
+--- T12
+PASS T12 - unhealthy container detected and restarted by watchdog ["hello-production-dd7f6c53d2a9-web-1: restarted (unhealthy)"], healthy again in 3739 ms
+--- T13
+{"ts": "2026-12-29T12:39:22Z", "level": "info", "msg": "rollback.started", "app": "hello", "env": "production", "release": "dd7f6c53d2a9d0dd17bc158dfb23c3670ad4471b3e7451e1443c10edef0b4832", "reason": "hello-production-dd7f6c53d2a9-web-1 starting after 5 restarts in 60 min"}
+{"ts": "2026-12-29T12:39:22Z", "level": "info", "msg": "rollback.schema", "app": "hello", "env": "production", "release": "caec381c9809c1e7819ee3726305be18a4113f87d50b02e15f6d2b287fc25bdf", "state": "unknown", "changes": ["it keeps data in volume data, which the platform does not read"], "accepted": false}
+{"ts": "2026-12-29T12:39:28Z", "level": "info", "msg": "deploy.succeeded", "app": "hello", "env": "production", "release": "caec381c9809c1e7819ee3726305be18a4113f87d50b02e15f6d2b287fc25bdf", "seconds": 5.81, "reason": "rollback:watchdog", "risk": "low", "secrets": 2}
+{"ts": "2026-12-29T12:39:28Z", "level": "info", "msg": "rollback.auto", "app": "hello", "env": "production", "release": "dd7f6c53d2a9d0dd17bc158dfb23c3670ad4471b3e7451e1443c10edef0b4832", "to": "caec381c9809c1e7819ee3726305be18a4113f87d50b02e15f6d2b287fc25bdf", "reason": "hello-production-dd7f6c53d2a9-web-1 starting after 5 restarts in 60 min"}
+PASS T13 - crash-loop (["hello/production: auto-rollback to caec381c9809"]) -> automatic rollback to v1; reconcile did not re-apply bad release (still v1, marked failed=yes); restored v2
+--- T14
+{"ts": "2026-12-29T12:39:47Z", "level": "info", "msg": "host.profiled", "flush_p50_ms": 2.888, "read_qd1_iops": 7184, "queue_scaling": 11.5, "safe_budget_mb": 1792}
+{"ts": "2026-12-29T12:39:51Z", "level": "info", "msg": "doctor.finding", "severity": "high", "title": "Backups are not configured", "subject": "platform", "detail": "no backup target (backup_env, /etc/paas/backup.env by default): the nightly backup skips itself until one is set", "next": "write /etc/paas/backup.env for an R2 bucket with monthly repositories (docs/runbooks/backup-restore.md), then sudo pctl backup run", "first": "2026-12-29T12:39:51Z"}
+{"ts": "2026-12-29T12:39:51Z", "level": "info", "msg": "doctor.finding", "severity": "high", "title": "t10-memory.service ran out of memory", "subject": "memory:t10-memory.service", "detail": "its limit or the server's memory was reached, and the kernel stopped a process in it, last 2026-12-29T12:38:35Z", "next": "journalctl -u t10-memory.service -n 50, and pctl capacity: is there memory left on this server?", "first": "2026-12-29T12:39:51Z"}
+{"ts": "2026-12-29T12:39:53Z", "level": "info", "msg": "audit.violation", "severity": "high", "kind": "public_port", "detail": "implicit 8080/tcp -> 0.0.0.0:9998"}
+{"ts": "2026-12-29T12:39:53Z", "level": "info", "msg": "audit.violation", "severity": "high", "kind": "public_port", "detail": "rogue 8080/tcp -> 0.0.0.0:9999"}
+PASS T14 - audit clean={"ok":true,"findings":["exposed_socket","exposed_socket","exposed_socket","exposed_socket"]}; injected rogue container flagged ["public_port:implicit 8080/tcp -> 0.0.0.0:9998","unmanaged_container:implicit","public_port:rogue 8080/tcp -> 0.0.0.0:9999","unmanaged_container:rogue"]; implicit -p bound to 127.0.0.1:9998 (daemon default 127.0.0.1)
+--- T15
+PASS T15 - canary secrets found in git/state/etc/journal/inspect/proc/pctl output: 0; positive control on tmpfs: 2 file(s), mode/owner '400 110001'
+--- T16
+Unable to find image 'restic/rest-server@sha256:5922067eb6f1ed8a632bc56101677ab4968a3b88a28806423e95ebb5eeecdebb' locally
+docker.io/restic/rest-server@sha256:5922067eb6f1ed8a632bc56101677ab4968a3b88a28806423e95ebb5eeecdebb: Pulling from restic/rest-server
+881fc932939e: Already exists
+7fe80f0328bf: Pulling fs layer
+cd777689a056: Pulling fs layer
+f5cca92e323d: Pulling fs layer
+4893511313c9: Pulling fs layer
+e7bfc4248221: Pulling fs layer
+4893511313c9: Waiting
+e7bfc4248221: Waiting
+7fe80f0328bf: Verifying Checksum
+7fe80f0328bf: Download complete
+cd777689a056: Verifying Checksum
+cd777689a056: Download complete
+7fe80f0328bf: Pull complete
+f5cca92e323d: Verifying Checksum
+f5cca92e323d: Download complete
+4893511313c9: Verifying Checksum
+4893511313c9: Download complete
+cd777689a056: Pull complete
+f5cca92e323d: Pull complete
+e7bfc4248221: Verifying Checksum
+e7bfc4248221: Download complete
+4893511313c9: Pull complete
+e7bfc4248221: Pull complete
+Digest: sha256:5922067eb6f1ed8a632bc56101677ab4968a3b88a28806423e95ebb5eeecdebb
+Status: Downloaded newer image for restic/rest-server@sha256:5922067eb6f1ed8a632bc56101677ab4968a3b88a28806423e95ebb5eeecdebb
+{"ts": "2026-12-29T12:40:23Z", "level": "info", "msg": "backup.succeeded", "snapshot": "80b887a088aa6ad046ced7073b5d72b405cd0b244dbd8bff4ab938b2acbc7918", "files": 131, "bytes": 888472, "paths": 6, "point": "rp-20261229T124022Z-fe4e6281", "seconds": 6.2}
+{"ts": "2026-12-29T12:40:25Z", "level": "info", "msg": "backup.retention", "ok": true, "removed": 0, "kept": 3}
+{"ts": "2026-12-29T12:40:26Z", "level": "info", "msg": "backup.restore_test", "snapshot": "80b887a0", "checked": 3, "mismatched": 0, "manifest_restored": true, "manifest_verified": true, "ok": true, "point": "rp-20261229T124022Z-fe4e6281"}
+{"ts": "2026-12-29T12:40:27Z", "level": "info", "msg": "backup.verify", "stage": "verify"}
+Summary: Restored 10 / 4 files/dirs (768.000 KiB / 768.000 KiB) in 0:00
+PASS T16 - backup {"snapshot":"80b887a088aa6ad046ced7073b5d72b405cd0b244dbd8bff4ab938b2acbc7918","files":131,"bytes":888472,"seconds":6.2} in 7919 ms; restore-test {"snapshot":"80b887a0","checked":3,"mismatched":0,"manifest_restored":true,"manifest_verified":true,"ok":true,"point":"rp-20261229T124022Z-fe4e6281"}; verify=true; data loss {} -> restored identical=yes; delete with backup credential: '403 Forbidden', snapshots 1 -> 1, locks left 0
+--- T17
+PASS T17 - registry down: rollback ok (v1), new image failed at 'pull' (rc=1) while v2 kept serving; git remote down: reconcile reported sync failure (1, rc=1) and kept serving v2
+--- T18
+{"ts": "2026-12-29T12:40:51Z", "level": "info", "msg": "doctor.resolved", "title": "Backups are not configured", "since": "2026-12-29T12:39:51Z"}
+{"ts": "2026-12-29T12:40:51Z", "level": "info", "msg": "doctor.resolved", "title": "Security: public port", "since": "2026-12-29T12:39:55Z"}
+PASS T18 - drift detected ["hello/production: 0/1 containers running","hello/production: live route file .up is 172.30.1.3:8080, expected hello-production-dd7f6c53d2a9-web-1:8080"] -> healed by watchdog, drift ok=true; unmanaged container flagged ["stray"]
+--- T19
+PASS T19 - preview pr-7 up in 4485 ms serving v1 with its pass, 401 without (mem.max=100663296, secrets={}); on close: net-gone vol-gone route=404
+--- T20
+PASS T20 - MCP: 17 tools (context tools present: true), status isError=false, deploy plan of 3 environments, mutation without operator flag refused ('mutations disabled for this MCP session '), canary leaks=0
+--- T21
+PASS T21 - ops dashboard served through the front door (2 match); app containers cannot reach the proxy (T09)
+--- T22
+PASS T22 - dockerd restart (7012 ms) with live-restore: {"requests":17104,"errors":0,"max_ms":1044.92}; secrets intact {"API_TOKEN":"d7ca52a78b0a","DATABASE_URL":"40dc00a705fd"}
+--- T23
+PASS T23 - proxy {"rps":949.6,"p50_ms":13.78,"p99_ms":46.68,"errors":0} vs direct {"rps":887.8,"p50_ms":9.63,"p99_ms":65.16,"errors":0}; no-op reconcile 202 ms; RSS dockerd=107MB caddy=55MB containerd=55MB python=64MB containerd-shim=82MB python3=18MB ; idle CPU 95%
+--- T24
+PASS T24 - security-review regressions blocked: 23/23
+--- T25
+PASS T25 - 20 real proxy reloads under keep-alive load: {"requests":22330,"errors":10,"resets":10,"statuses":{"200":22320,"RemoteDisconnected":10},"p99_ms":41.89,"max_ms":84.57} (informational; Go clients such as cloudflared retry idempotent requests on such resets)
+--- T26
+PASS T26 - agent account: status=0 rollback=77 secrets-restore=77 read-age-key=1 read-state=2 docker=1 sudo-E=1 sudo-bash=1 mcp-rollback='rollback needs the deploy role'
+--- T27
+/opt/platform/tests/acceptance/run.sh: line 395: 156939 Killed                  PAAS_FAULT=$p pctl reconcile > /dev/null 2>&1
+/opt/platform/tests/acceptance/run.sh: line 395: 158645 Killed                  PAAS_FAULT=$p pctl reconcile > /dev/null 2>&1
+/opt/platform/tests/acceptance/run.sh: line 395: 160662 Killed                  PAAS_FAULT=$p pctl reconcile > /dev/null 2>&1
+/opt/platform/tests/acceptance/run.sh: line 395: 161874 Killed                  PAAS_FAULT=$p pctl reconcile > /dev/null 2>&1
+PASS T27 - after-start:journal=1->0,changed=no,consistent=yes,containers=1 after-switching:journal=1->0,changed=no,consistent=yes,containers=1 after-switch:journal=1->0,changed=yes,consistent=yes,containers=1 after-commit:journal=1->0,changed=yes,consistent=yes,containers=1
+--- T28
+PASS T28 - torn history/events lines: status=0 reconcile=0 rollback-dry-run=0 doctor=1 timer-jobs=0 tracebacks=0
+--- T29
+PASS T29 - rollback+reconcile+watchdog in parallel under load: {"requests":20075,"errors":0,"resets":0}, status during=0, containers after=1, drift=true
+--- T30
+{"ts": "2026-12-29T12:44:09Z", "level": "info", "msg": "backup.restore_test", "snapshot": "a1b9128a", "checked": 4, "mismatched": 0, "manifest_restored": true, "manifest_verified": true, "ok": true, "point": "rp-20261229T124406Z-5588ec2f"}
+PASS T30 - sparse 1G + symlink to /etc/shadow + fifo in a volume: backup {"snapshot":"a1b9128a267d","files":177}, manifest: sparse.bin=size:1073741824 , restore-test {"ok":true,"checked":4,"mismatched":0}
+--- T31
+{"ts": "2026-12-29T12:44:11Z", "level": "info", "msg": "console.session", "role": "read"}
+{"ts": "2026-12-29T12:44:12Z", "level": "info", "msg": "console.session", "role": "deploy"}
+PASS T31 - static=200 csp=1 noauth=401 read=200 rebind=421 tunnelport=200 readpost=403 csrf=403 formpost=415 badtarget=400 leaks=0 rollback=deployed
+--- T32
+{"ts": "2026-12-29T12:44:25Z", "level": "info", "msg": "action.requested", "app": "hello", "env": "production", "kind": "rollback", "id": "522914d854", "by": "mcp:admin"}
+PASS T32 - MCP rollback -> awaiting-human-confirmation (unchanged until confirmed: yes), pending listed=1, human confirm -> changed=yes, replay rc=1
+--- T33
+PASS T33 - help=0 unknown=2 json=ok doctor=ok explain=serving:none dryrun-unchanged=yes diff-changes=1 signals-releases=2 init=nextjs:5 generated-manifest-valid=0
+--- T34
+PASS T34 - live routing=1; 2 release switches under load -> proxy reloads=0; keep-alive {"requests":11310,"errors":0,"resets":0}; new connections {"requests":5482,"errors":0,"resets":0}
+--- T35
+{"ts": "2026-12-29T12:45:00Z", "level": "info", "msg": "console.session", "role": "read"}
+{"ts": "2026-12-29T12:45:01Z", "level": "info", "msg": "console.session", "role": "deploy"}
+{"ts": "2026-12-29T12:45:14Z", "level": "info", "msg": "console.session", "role": "admin"}
+PASS T35 - console via front: api=200; front runs as paas-console with CapEff=0000000000000000; token store blocked, docker.sock blocked; broker from another user: PermissionError; tunnel socket with a loopback Host: 421, from another user: PermissionError; rollback through the broker: deployed, its root unit logged 12 lines; backup check through the broker: true, its root unit logged 6 lines; settings review: 08444cb80b01b292, apply on a stale base: the app's settings changed since this page loaded: review the change again, their root units logged 9 lines; backup credentials, vault key, state signing key and host age identity the broker sees: 0 lines; the build tree to the broker: read-only; password hashes, SSH host key, an unlisted key and the build VM's key the broker sees: 0 lines; the build VM's monitor from the broker: FileNotFoundError (from the host: CONNECTED); the deploy keys to the broker: writable; the store's recipient: 1 line(s); in its keys directory beyond the list: nothing
+--- T36
+PASS T36 - created=2 bound=yes superuser=refused otherdb=refused other-app=BLOCKED published=0 flushall=refused index-hint=1 drill-pg=true_20000/20000_rows_4.6s drill-vk=true_200/200_keys_2s proved-pg=restored,bytes,content,schema,sequences,roles,app-login,app-checks proved-vk=restored,bytes,counts tamper=rc3_public.orders second-writer=refused delete-bound=refused cleaned=0
+--- T37
+PASS T37 - as the front's user, claiming an admin device over WireGuard: nofd=403_unverifiable ownsocket=403_unverifiable 
+--- T38
+PASS T38 - recorded=DATABASE_URL released=yes dryrun=warns plain=held event=9 decided=back cleaned=0
+--- T39
+PASS T39 - missing=0 events=read append=yes active=read lock=opened toml=read routes=read routewrite=no agekey=no secret=no proxyadmin=no git=no
+--- T40
+{"ts": "2026-12-29T12:47:13Z", "level": "info", "msg": "console.session", "role": "read"}
+PASS T40 - api=200 user=paas-broker capeff=0000000000000000 capbnd=0000000000000000 hostctl=root:paas-broker:660 guard=root:paas-broker:660 other=0 logline=1 leak=0 edgelog=read
+--- T41
+PASS T41 - broker=refused planted=paas-broker ran= home=root:700 HOME=/var/lib/paas-home doctor=1
+--- T42
+PASS T42 - broker=refused linked=paas-broker made=no dir=root:750 db=root:640 read=ok write=refused
+--- T43
+PASS T43 - timer=installed api_delete=405 plan=t43 rc=0 removed=404 kept=2/2 record=0
+--- T44
+PASS T44 - up=200 busy=held slow=held upload=held https=held/0 restarts=0/0 after=served ({"clients": 2500, "most": 2388, "answers": {"200": 9838, "ConnectionResetError": 8153, "IncompleteReadError": 29861}}; slow: {"clients": 2500, "most": 2500, "answers": {"asked": 2500}}; upload: {"clients": 2500, "most": 2500, "answers": {"sending": 2930, "ConnectionResetError": 286, "BrokenPipeError": 144, "TimeoutError": 2500}}; https: {"clients": 2500, "most": 2500, "answers": {"asked": 2500}}; at most: relay 187M, proxy 802M, ingress 296M)
+--- T45
+PASS T45 - removed=served cut_off=served silent=false again=served said=started,joined,started
+--- T46
+PASS T46 - two=other/0 told=0 given=hello+other/0 told=0 by=hello lost=0 releases=2 back=0/hello,hello undone=0/hello,other swapped=hello+other/0 told=0 by=hello,other lost=0+0 back=other+hello/0 told=0 by=other asked-again=0
+--- T47
+PASS T47 - shut=401/200 back=0/200 strangers=401 said=true open=200
+=== ALL PASSED ===
+timers resumed: paas-autodeploy.timer
+timings: vm_boot=14s bootstrap=108s seed=12s tests=996s total=1130s

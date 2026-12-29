@@ -31,7 +31,9 @@ import re
 import time
 import zlib
 from pathlib import Path
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import readmodels  # noqa: E402 - pctl's own modules: safefs reads below the broker's trees
+import safefs  # noqa: E402
+from words import in_days, recovered
 
 DAY = 86400.0
 SEV = {"critical": 0, "high": 1, "medium": 2, "low": 3, "info": 4}
@@ -139,9 +141,10 @@ def fold_packages(recs: list[dict], gap: float = 600) -> list[dict]:
 EVENT_CHANGES = {  # event -> (kind, node template, title template)
     "deploy.succeeded": ("deploy", "app:{app}/{env}", "{app}/{env} deployed {release_short}"),
     "deploy.failed": ("deploy_failed", "app:{app}/{env}", "{app}/{env} deploy failed"),
-    "deploy.recovered": ("deploy", "app:{app}/{env}", "{app}/{env} recovered after a failed deploy"),
+    "deploy.recovered": ("deploy", "app:{app}/{env}", "{app}/{env}: an interrupted deploy of {release_short} was {ended}"),
     "rollback.auto": ("rollback", "app:{app}/{env}", "{app}/{env} rolled back automatically"),
-    "rollback.done": ("rollback", "app:{app}/{env}", "{app}/{env} rolled back"),
+    "rollback.held": ("rollback_waits", "app:{app}/{env}", "{app}/{env}: the automatic rollback waits for a person"),
+    "rollback.failed": ("rollback_failed", "app:{app}/{env}", "{app}/{env}: the automatic rollback failed"),
     "destroyed": ("removed", "app:{app}/{env}", "{app}/{env} removed"),
     "service.created": ("service", "svc:{service}", "service {service} created"),
     "service.deleted": ("service", "svc:{service}", "service {service} deleted"),
@@ -188,6 +191,9 @@ def event_changes(events: list[dict]) -> list[dict]:
         job = str(e.get("job") or "job")
         f["job"] = {"reconcile": "reconciliation", "backup": "backups"}.get(job, f"{job} job")
         f["job_node"] = {"reconcile": "plat:reconcile", "backup": "plat:backups"}.get(job, f"plat:{job}")
+        f["ended"] = recovered(e)
+        if e.get("event") == "deploy.succeeded" and str(e.get("reason") or "").startswith("rollback:"):
+            kind, title = "rollback", "{app}/{env} went back to {release_short}"     # a person's rollback is a deploy too
         if kind == "action" and not e.get("app"):
             node = "plat:reconcile"
         out.append({"ts": t, "source": "events", "kind": kind, "nodes": [node.format_map(f)],
@@ -256,18 +262,21 @@ def graph(f: dict) -> dict:
     node("host:os", "Operating system", "host")
     node("host:docker", "Container engine", "host", "ok" if f.get("docker", True) else "down")
     node("net:host", "Host network and firewall", "network")
-    fams = (f.get("net") or {}).get("families") or {}
+    fams, way_out = ((f.get("net") or {}).get(k) or {} for k in ("families", "outbound"))
     for fam, ok in fams.items():
         node(f"net:v{fam}", f"IPv{fam}", "network", "ok" if ok else "down")
-        edge("net:host", f"net:v{fam}")
+        # the probe's answer is about the way out, over HTTPS and by name: a firewall, a proxy or a resolver can close it while
+        # SSH and visitors come in as before. Up to 0.26 it read "IPv4 is down, taking down SSH access", over that SSH access
+        node(f"out:v{fam}", f"Outbound HTTPS over IPv{fam}", "network", "ok" if way_out.get(fam, True) else "down")
+        edge("net:host", f"net:v{fam}"); edge(f"net:v{fam}", f"out:v{fam}")
     node("edge:proxy", "Edge proxy", "edge", "ok" if f.get("proxy", True) else "down")
     tun = f.get("tunnel")
     if tun is not None:
         node("edge:tunnel", "Cloudflare Tunnel", "edge", "ok" if tun else "down")
         node("ext:cloudflare", "Cloudflare network", "external")
         edge("ext:cloudflare", "edge:tunnel")
-        for fam in fams:
-            edge(f"net:v{fam}", "edge:tunnel", group="egress")
+        for fam in fams:        # a tunnel that is seen connected has its way out, whatever HTTPS says
+            edge(f"net:v{fam}" if tun else f"out:v{fam}", "edge:tunnel", group="egress")
         edge("host:boot", "edge:tunnel", "on_restart")
     node("access:ssh", "SSH access", "access")
     for fam in fams:
@@ -282,7 +291,7 @@ def graph(f: dict) -> dict:
         i = "ext:" + d["host"]
         node(i, d["host"], "external", "ok", d.get("why", ""))
         for fam in d.get("families") or []:
-            edge(f"net:v{fam}", i, group="reach")
+            edge(f"out:v{fam}", i, group="reach")
     gh = next((n for n in nodes if n.startswith("ext:github")), None)
 
     rec = f.get("reconcile") or {}
@@ -297,7 +306,9 @@ def graph(f: dict) -> dict:
         node("plat:keys", "Backup keys", "platform", "unknown", "backup state could not be read")
         bk = {}
     else:
-        node("plat:backups", "Backups", "platform", "ok" if bk.get("last_run_ok", True) else "degraded",
+        no_copy = bk.get("level") in ("none", "never")
+        node("plat:backups", "Backups", "platform", "exposed" if no_copy else "ok" if bk.get("last_run_ok", True) else "degraded",
+             ("none is configured" if bk.get("level") == "none" else "none was complete yet") if no_copy else
              "kept on " + ((f"another site ({bk['off_server_via']}, daily)" if bk.get("off_server_via") else "another site")
                             if bk.get("off_server") else "this host only"))
         # "exposed" is a standing risk (a tripwire), not an outage: it never counts as affected
@@ -328,6 +339,8 @@ def graph(f: dict) -> dict:
             edge("edge:tunnel", i)
         for b in a.get("bindings") or []:
             edge(f"svc:{b}", i)
+    for r in f.get("not_serving") or []:         # Git asks for it and nothing serves: never "serving normally" beside it
+        node(f"app:{r['app']}/{r['env']}", f"{r['app']}/{r['env']}", "app", NOT_LIVE, str(r.get("said") or "")[:240])
     return {"nodes": nodes, "edges": edges}
 
 
@@ -365,6 +378,9 @@ def upstream(g: dict, node: str, when: tuple[str, ...] = ("serving",)) -> dict[s
     return dist
 
 
+LOOK = {"high": "Look first at what changed just before", "medium": "The nearest change before it", "low": "The last change before it, long ago or far from it"}
+
+
 def confidence(distance: int, before_s: float) -> str:
     """How much a suspect deserves attention: graph distance and time before the onset, nothing else."""
     if distance <= 1 and before_s <= 3600:
@@ -397,10 +413,13 @@ def causes(g: dict, ledger: list[dict], node: str, onset: float, window: float =
     return out[:5]
 
 
-FAIL_EVENTS = {"external.down": "site:{host}", "watchdog.giveup": "app:{app}/{env}", "deploy.failed": "app:{app}/{env}",
-               "backup.failed": "plat:backups", "service.failed": "svc:{service}"}
-OK_EVENTS = {"external.up": "site:{host}", "watchdog.revived": "app:{app}/{env}", "deploy.succeeded": "app:{app}/{env}",
-             "deploy.recovered": "app:{app}/{env}", "rollback.auto": "app:{app}/{env}", "rollback.done": "app:{app}/{env}",
+FAIL_EVENTS = {"external.down": "site:{host}", "edge.down": "edge:proxy", "door.closed": "edge:tunnel", "watchdog.giveup": "app:{app}/{env}", "deploy.failed": "app:{app}/{env}",
+               "boot.app_failed": "app:{app}/{env}",
+               "watchdog.revive_refused": "app:{app}/{env}", "watchdog.revive_failed": "app:{app}/{env}",
+               "rollback.held": "app:{app}/{env}", "rollback.failed": "app:{app}/{env}", "app.unreached": "app:{app}/{env}",
+               "backup.failed": "plat:backups", "backup.incomplete": "plat:backups", "service.failed": "svc:{service}"}
+OK_EVENTS = {"external.up": "site:{host}", "edge.up": "edge:proxy", "door.open": "edge:tunnel", "watchdog.revived": "app:{app}/{env}", "deploy.succeeded": "app:{app}/{env}",
+             "deploy.recovered": "app:{app}/{env}", "rollback.auto": "app:{app}/{env}", "app.reached": "app:{app}/{env}",
              "backup.succeeded": "plat:backups"}
 
 
@@ -410,16 +429,21 @@ def onsets(events: list[dict]) -> dict[str, float]:
     for e in sorted((e for e in events if ts(e.get("ts"))), key=lambda e: ts(e["ts"])):
         ev = e.get("event", "")
         f = _Blank({k: v for k, v in e.items() if isinstance(v, (str, int, float))})
+        them = [f"app:{k}" for k in e["apps"]] if isinstance(e.get("apps"), list) else None             # one event about several (reach.py)
         if ev in FAIL_EVENTS:
-            on.setdefault(FAIL_EVENTS[ev].format_map(f), ts(e["ts"]))
+            for n in them or [FAIL_EVENTS[ev].format_map(f)]:
+                on.setdefault(n, ts(e["ts"]))
         elif ev in OK_EVENTS:
-            on.pop(OK_EVENTS[ev].format_map(f), None)
+            for n in them or [OK_EVENTS[ev].format_map(f)]:
+                on.pop(n, None)
         elif ev == "network.degraded":
             m = re.search(r"IPv([46])", str(e.get("title", "")))
-            if m:
-                on.setdefault(f"net:v{m[1]}", ts(e["ts"]))
+            for n in (f"net:v{m[1]}", f"out:v{m[1]}") if m else ():
+                on.setdefault(n, ts(e["ts"]))
         elif ev == "network.recovered":
-            on.pop("net:v4", None); on.pop("net:v6", None)
+            m = re.search(r"IPv([46])", str(e.get("title", "")))        # up to 0.26 it did not say which
+            for v in m[1] if m else "46":
+                on.pop(f"net:v{v}", None); on.pop(f"out:v{v}", None)
     return on
 
 
@@ -485,27 +509,34 @@ def proofs_and_tripwires(f: dict, g: dict, ledger: list[dict], now: float) -> tu
                                   "no successful drill" if not t else f"last drill {age(t, now)} ago, {len(since)} deploys since",
                                   f"pctl service drill {s['name']}", lab(users)))
 
-    # 3. losing the host
-    known = f.get("backup") is not None
+    # 3. losing the host. A server that waits to take over has nothing of its own: what is backed up is the other one
+    waits = f.get("standby") is not None
+    known = f.get("backup") is not None and not waits
     bk = f.get("backup") or {}
     drill = bk.get("drill") or {}
     dt_ = ts(drill.get("ts")) if drill.get("ok") else None
     proofs.append({"id": "host-loss", "question": "Can everything be rebuilt if this server is lost?",
                    "proof": "recovery drill from the backups", "proven_at": iso(dt_), "proof_age": age(dt_, now),
-                   "debt": 0, "debt_items": [], "debt_ts": [], "ok": bool(bk.get("off_server") and bk.get("keys_escrowed")),
-                   "verdict": (bk.get("verdict") or "unknown")})
-    if not known:
+                   "debt": 0, "debt_items": [], "debt_ts": [], "ok": waits or bool(bk.get("off_server") and bk.get("keys_escrowed")),
+                   "verdict": "nothing here is its own: it holds a copy of the server it waits for" if waits else (bk.get("verdict") or "unknown")})
+    if not known and not waits:
         trips.append(tripwire("backup-unknown", "any loss of data", "medium", "Backup state could not be read",
                               "the backup status or recovery overview failed while this briefing was computed",
                               "pctl backup status", lab(n for n in g["nodes"] if n.startswith(("svc:", "app:")))))
-    if known and not bk.get("off_server"):
+    if known and bk.get("level") in ("none", "never"):       # it said "only on this server" about backups that did not exist
+        trips.append(tripwire("backups-none", "loss of this server, or of one file", "high" if bk.get("severity") == "high" else "medium",
+                              "No backup of this server exists", "; ".join([bk.get("said") or "", *(bk.get("why") or [])]),
+                              "set a backup target, then: pctl backup run" if bk.get("level") == "none" else "pctl backup run",
+                              lab(n for n in g["nodes"] if n.startswith(("svc:", "app:"))), owner=True,
+                              runbook="docs/runbooks/backup-restore.md"))
+    elif known and not bk.get("off_server"):
         trips.append(tripwire("backups-local", "loss of this server (disk, provider, compromise)", "high",
                               "Backups exist only on this server",
                               "the backup repository is on this host: one failure takes the data and its backups",
                               "connect off-site storage (R2) and run a backup there",
                               lab(n for n in g["nodes"] if n.startswith(("svc:", "app:"))), owner=True,
                               runbook="docs/runbooks/backup-restore.md"))
-    if known and not bk.get("keys_escrowed"):
+    if known and not bk.get("keys_escrowed") and bk.get("level") != "none":
         trips.append(tripwire("keys-local", "loss of this server", "high", "Backup keys exist only on this server",
                               "without the keys, off-site backups cannot be decrypted",
                               "pctl recovery-kit --to <your age public key>, store it off the server", owner=True))
@@ -527,14 +558,16 @@ def proofs_and_tripwires(f: dict, g: dict, ledger: list[dict], now: float) -> tu
                                       ", ".join(sorted(names[e] for e in ext)),
                                       "nothing to do unless IPv" + fam + " is unreliable here; the provider publishes no "
                                       "IPv6 address for these, so they cannot fail over",
-                                      lab(n for n in latent if not n.startswith(("ext:", "net:"))), act=False))
+                                      lab(n for n in latent if not n.startswith(("ext:", "net:", "out:"))), act=False))
 
     # 5. capacity over time
     d = f.get("disk") or {}
     if d.get("days_to_full") is not None and d["days_to_full"] < 60:
-        trips.append(tripwire("disk-fill", f"in about {d['days_to_full']:.0f} days", "high" if d["days_to_full"] < 14 else "medium",
+        import samples
+        trips.append(tripwire("disk-fill", in_days(d["days_to_full"]), samples.pressing(d) or "low",
                               "The disk fills at the current rate", f"{d.get('used_pct', 0):.0f}% used, growing "
-                              f"{d.get('growth_per_day', 0) / 1e9:.2f} GB/day", "pctl image-gc, or remove old releases",
+                              f"{d.get('slope_per_day', 0) / 1e9:.1f} GB/day: {d['limit_pct']}% {in_days(d['days_to_limit'])} ({d['confidence']} confidence)",
+                              "pctl build cache and pctl image-gc say what they can free; du -xhd2 /var | sort -h | tail shows what grows",
                               lab(impact(g, {"host:disk"} | base) - gone)))
 
     # 6. getting in
@@ -581,7 +614,7 @@ def what_if(g: dict) -> list[dict]:
         apps = [n for n in g["nodes"] if n.startswith("app:")]
         keeps = [names[a] for a in apps if a not in now_ and a not in start and a not in gone_now]
         out.append({"id": sid, "if": title,
-                    "stops_now": sorted(names[n] for n in now_ if not n.startswith("ext:")),
+                    "stops_now": sorted(names[n] for n in now_ if not n.startswith(("ext:", "out:"))),
                     "unreachable": sorted(names[n] for n in now_ | start if n.startswith("ext:")),
                     "waits": sorted(names[n] for n in later if not n.startswith("ext:")),
                     "keeps_serving": sorted(keeps)})
@@ -589,7 +622,8 @@ def what_if(g: dict) -> list[dict]:
 
 
 # --------------------------------------------------------------------------- the briefing
-STATE_RANK = {"down": 0, "degraded": 1}
+NOT_LIVE = "not live"            # an environment Git asks for that no release serves yet: no outage, and not fine either
+STATE_RANK = {"down": 0, "degraded": 1, NOT_LIVE: 2}
 
 
 def _join(xs: list[str]) -> str:
@@ -615,7 +649,6 @@ def build(f: dict, now: float | None = None, since: float | None = None) -> dict
     # the tunnel is lost although neither alone takes it. Each failure is credited with what it adds.
     base = down_now(g)
     gone_now = impact(g, base, ("serving",))
-    gone_later = impact(g, base, ("serving", "on_deploy", "on_restart", "on_recovery")) - gone_now
     bad = {n for n, v in g["nodes"].items() if v["state"] in STATE_RANK}
     affected = []
     for n in bad:
@@ -631,8 +664,9 @@ def build(f: dict, now: float | None = None, since: float | None = None) -> dict
             at_risk = impact(g, {n} | base, ("serving",)) - gone_now - base
         onset = started.get(n)
         clr: list = []
-        sus = causes(g, raw, n, onset or now, cleared=clr, booted=booted) if v["kind"] != "site" else []
-        if not sus and v["kind"] != "site":     # nothing in the window: name the last upstream change, if any
+        sus = causes(g, raw, n, onset or now, cleared=clr, booted=booted) if v["kind"] != "site" and v["state"] != NOT_LIVE else []
+        if not sus and v["kind"] != "site" and v["state"] != NOT_LIVE:   # nothing in the window: name the last upstream
+            # change, if any (an environment that is not live says its own reason)
             live = upstream(g, n)
             last = next((c for c in reversed(raw) if c["ts"] <= (onset or now) + 60 and set(c["nodes"]) & set(live)), None)
             if last:
@@ -688,7 +722,7 @@ def build(f: dict, now: float | None = None, since: float | None = None) -> dict
         actions.insert(0, {"do": plan, "because": f"{hosts(xs)} {'is' if len(xs) == 1 else 'are'} down; this is your plan "
                                                   f"for {'it' if len(xs) == 1 else 'them'}", "owner": True, "runbook": None})
     for a in reversed([a for a in own if a["root"]][:3]):
-        why = a["detail"] if a["state"] == "degraded" and a["detail"] else a["state"]
+        why = a["detail"] if a["state"] != "down" and a["detail"] else a["state"]
         actions.insert(0, {"do": f"look at {a['label']}" + (f": suspect {a['suspects'][0]['title']}" if a["suspects"] else ""),
                            "because": f"{a['label']} is {why}"[:200], "owner": False, "runbook": "docs/runbooks/incident.md"})
 
@@ -706,8 +740,8 @@ def build(f: dict, now: float | None = None, since: float | None = None) -> dict
                (f", taking down {', '.join(lost[:3])}" + (f" and {len(lost) - 3} more" if len(lost) > 3 else "") if lost else "")
         if a["suspects"]:
             sp = a["suspects"][0]
-            head += (f". Most likely cause: {sp['title']} ({sp['before']} before)." if sp["confidence"] != "low" else
-                     f". Possible cause (low confidence): {sp['title']} ({sp['before']} before).")
+            # nearness is all that is known: a change to look at, never "the cause" (docs/situation.md)
+            head += f". {LOOK[sp['confidence']]}: {sp['title']} ({sp['before']} before)."
         else:
             head += ". No recorded change upstream explains it: look outside (provider, network, dependency)."
     elif own:
@@ -715,6 +749,9 @@ def build(f: dict, now: float | None = None, since: float | None = None) -> dict
                (f" ({own[0]['detail']})" if own[0]["detail"] else "") + "."
     elif caveats:
         head = f"No failure seen, but {_join(caveats)} could not be read."
+    elif f.get("standby") is not None:
+        import standbyrole
+        head = standbyrole.headline(f["standby"], now)
     elif not any(n.startswith("app:") for n in g["nodes"]):        # nothing deployed: "serving" would be a claim
         head = "Ready for a first app: the platform runs, nothing is deployed yet." if not sites else \
             "This server has no app deployed yet."
@@ -737,15 +774,34 @@ def build(f: dict, now: float | None = None, since: float | None = None) -> dict
 
 
 # --------------------------------------------------------------------------- facts from this host
+def _disk(ctx, now: float, f: dict) -> None:
+    """How full the disk is, and how fast it fills by the minutely samples. A new server has none yet."""
+    import contextlib
+    import shutil
+
+    import samples
+    du = shutil.disk_usage("/")
+    f["disk"] = {"used_pct": 100 * du.used / du.total}
+    if not samples.db_path(ctx).exists():
+        return
+    with contextlib.closing(samples.open_ro(ctx)) as db:     # root's own directory, the broker reads it
+        f["disk"].update(samples.growth(db, "disk_used", du.total, now))
+
+
 def collect(p, ctx) -> dict:
     """Gathers facts through the pctl module `p`. Needs root (sshd -T, passwd -S, the disk); callers
     without privileges must use the cache instead."""
-    import contextlib
     import shutil
     import subprocess
+
+    import aside
+    unread: list[str] = []          # facts that could not be read: the briefing says so instead of guessing
+
+    def part(name: str):
+        return aside.part(p, ctx, name, unread)
     now = time.time()
-    f: dict = {"now": now}
-    with contextlib.suppress(Exception):
+    f: dict = {"now": now, "unread": unread}
+    with part("the last boot"):
         up = float(safefs.read_text(Path("/proc/uptime")).split()[0])
         f["boot"] = {"booted_at": now - up, "kernel": os.uname().release,
                      "reboot_required": os.path.exists("/run/reboot-required"),
@@ -755,31 +811,30 @@ def collect(p, ctx) -> dict:
         if bpf:
             import bootpath
             f["boot"]["findings"] = bootpath.findings(bpf)
-    unread: list[str] = []          # facts that could not be read: the briefing says so instead of guessing
-    f["unread"] = unread
     f["packages"] = read_dpkg(now - 40 * DAY)
     f["events"] = p.read_events(ctx, 3000)
-    with contextlib.suppress(Exception):
+    with part("the container engine"):
         f["docker"] = subprocess.run(["systemctl", "is-active", "-q", "docker"], timeout=5).returncode == 0
     st: dict = {}
-    try:
+    with part("app state"):
         st = p.status(ctx)
-    except Exception:         # e.g. the container engine is down: the apps still exist, their health is unknown
-        unread.append("app state")
-        with contextlib.suppress(Exception):
+    if not st:                # e.g. the container engine is down: the apps still exist, their health is unknown
+        with part("the list of apps"):
             st = {"apps": [{"app": a, "env": e, "release": (ctx.active(a, e) or {}).get("release"), "containers": None}
                            for a, e in p.all_active(ctx)], "proxy": f.get("docker", True)}
+    if st.get("docker") is False:                   # systemd calls a daemon that hangs "active"
+        f["docker"] = False
     f["proxy"] = bool(st.get("proxy", True))
     f["reconcile"] = {"paused": False}
-    with contextlib.suppress(Exception):
+    with part("whether deploys are paused"):
         f["reconcile"]["paused"] = "reconcile" in p.automation_paused(ctx)
-    with contextlib.suppress(Exception):
+    with part("where the desired state is"):
         f["reconcile"]["remote"] = p.gitops_status(ctx)["repo"]["kind"] == "remote"
     routes: dict = {}
-    with contextlib.suppress(Exception):
+    with part("the routes"):
         routes = p.routes_table(ctx)
     binds: dict[str, list[str]] = {}
-    with contextlib.suppress(Exception):
+    with part("the databases"):
         import services as svc
         for s in svc.all_services(ctx):
             for u in svc.bound_apps(ctx, s["name"], p):
@@ -792,24 +847,31 @@ def collect(p, ctx) -> dict:
                           "running": p.container_running(f"paas-svc-{s['name']}"),
                           "stopped": bool(s.get("stopped")), "used_by": sorted(users.get(s["name"], []))}
                          for s in svc.all_services(ctx)]
+    if st.get("docker") is False and "app state" not in unread:
+        unread.append("app state")
+
     def health(a):
         cs = a.get("containers")
-        if cs is None:
+        if cs is None or st.get("docker") is False:
             return None
-        return not any(c.get("health") == "unhealthy" or c.get("state") not in ("running", None) for c in cs)
+        return bool(cs) and not any(c.get("health") == "unhealthy" or c.get("state") not in ("running", None) for c in cs)
     f["apps"] = [{"app": a["app"], "env": a["env"], "release": a.get("release"),
                   "hosts": a.get("hosts") or (routes.get(f"{a['app']}/{a['env']}") or {}).get("hosts") or [],
                   "healthy": health(a), "bindings": binds.get(f"{a['app']}/{a['env']}", [])} for a in st.get("apps", [])]
-    try:
+    f["not_serving"] = [{"app": r["app"], "env": r["env"], "said": r["said"]} for r in st.get("not_serving") or []]
+    with part("backup state"):
         bk = p.backup_status(ctx)
         ro = p.recovery_overview(ctx)
         f["backup"] = {"off_server": (bk.get("target") or {}).get("where") == "off-server" or bool(bk.get("offsite_copy")),
                        "off_server_via": (bk.get("offsite_copy") or {}).get("where"),
                        "keys_escrowed": bk.get("keys_escrowed"), "last_run_ok": (bk.get("last_run") or {}).get("ok", True),
-                       "drill": bk.get("last_drill"), "verdict": ro.get("verdict")}
-    except Exception:
-        unread.append("backup state")
-    with contextlib.suppress(Exception):
+                       "drill": bk.get("last_drill"), "verdict": ro.get("verdict"),
+                       **{k: (bk.get("safety") or {}).get(k) for k in ("level", "severity", "said", "why")}}
+    with part("its part in a pair of servers"):
+        import standbycare
+        pair = standbycare.role(p, ctx)
+        f["standby"] = (pair.get("standby") or {}) if pair.get("waiting") else None
+    with part("the sites watched elsewhere"):
         ext = p.read_json(ctx.state / "external.json", {}) or {}
         hosted = {h for r in routes.values() for h in r.get("hosts") or []} | \
                  {h for a in st.get("apps", []) for h in a.get("hosts") or []}
@@ -821,46 +883,30 @@ def collect(p, ctx) -> dict:
                          "plan": str(plans.get(r["host"]) or "")[:200] or None}
                         for r in ext.get("results") or []
                         if r.get("host") and r.get("host") not in hosted and r["host"].lower() in declared]
-    try:
+    with part("network state"):
         n = p.read_json(ctx.state / "network.json", {}) or {}
         probe = (n.get("probe") or {}).get("families") or {}
-        fam = {}
         # every family with a global address counts: one that is configured but not up is down, not absent
-        for k, v in ((n.get("snapshot") or {}).get("families") or {}).items():
-            if any(x.get("global") for x in v.get("addresses") or []):
-                fam[k] = bool(v.get("up")) and bool((probe.get(k) or {}).get("https", {}).get("ok", True))
-        for k, v in probe.items():
-            fam.setdefault(k, bool(v.get("https", {}).get("ok")))
-        f["net"] = {"families": fam, "deps": (n.get("probe") or {}).get("dependencies") or []}
-    except Exception:
-        unread.append("network state")
-    with contextlib.suppress(Exception):
+        fam = {k: bool(v.get("up")) for k, v in ((n.get("snapshot") or {}).get("families") or {}).items()
+               if any(x.get("global") for x in v.get("addresses") or [])}
+        f["net"] = {"families": {**{k: True for k in probe}, **fam}, "deps": (n.get("probe") or {}).get("dependencies") or [],
+                    "outbound": {k: bool((v.get("https") or {}).get("ok", True)) for k, v in probe.items()}}
+    with part("the tunnel"):
         # a tunnel exists only once the platform domain is set up; until then there is no tunnel node
+        import doors
         f["tunnel"] = subprocess.run(["systemctl", "is-active", "-q", "paas-tunnel.service"], timeout=5).returncode == 0 \
-            if (p.edge_state(ctx) or {}).get("domain") else None
-    with contextlib.suppress(Exception):
-        du = shutil.disk_usage("/")
-        f["disk"] = {"used_pct": 100 * du.used / du.total}
-        import samples
-        with contextlib.closing(samples.open_ro(ctx)) as db:     # root's own directory, the broker reads it (R11-23)
-            rows = db.execute("SELECT ts, value FROM samples WHERE scope='host' AND key='disk_used' AND ts > ? "
-                              "ORDER BY ts", (now - 7 * DAY,)).fetchall()
-        if len(rows) >= 10 and rows[-1][0] - rows[0][0] > DAY:
-            n_, sx, sy = len(rows), sum(r[0] for r in rows), sum(r[1] for r in rows)
-            sxx, sxy = sum(r[0] * r[0] for r in rows), sum(r[0] * r[1] for r in rows)
-            slope = (n_ * sxy - sx * sy) / max(1e-9, n_ * sxx - sx * sx) * DAY
-            f["disk"]["growth_per_day"] = slope
-            if slope > 0:
-                f["disk"]["days_to_full"] = du.free / slope
-    with contextlib.suppress(Exception):
-        t = subprocess.run(["sshd", "-T"], capture_output=True, text=True, timeout=10).stdout
+            and not doors.closed(p, ctx, "tunnel") if (p.edge_state(ctx) or {}).get("domain") else None
+    with part("the disk"):
+        _disk(ctx, now, f)
+    with part("administrative access"):
+        t = subprocess.run(["sshd", "-T"], capture_output=True, text=True, timeout=10).stdout if shutil.which("sshd") else ""
         pw = re.search(r"^passwordauthentication (\w+)", t, re.M)
         # the console runs with ProtectHome=yes and cannot see /root: signer_key_facts answers from the cache root
         # refreshes, and None (unknown) is never read as "no key"
         keys = p.signer_key_facts(ctx).get("authorized_keys")
         if keys is not None:
             f["access"] = {"password_login": bool(pw and pw[1] == "yes"), "keys": int(keys)}
-    with contextlib.suppress(Exception):
+    with part("the doctor's findings"):
         f["findings"] = [{"severity": x.get("severity"), "title": x.get("title"), "subject": x.get("subject")}
                          for x in p.doctor_findings(ctx, st or None, fast=True)]
     return f
@@ -868,7 +914,7 @@ def collect(p, ctx) -> dict:
 
 def cached(p, ctx, max_age: float = 900) -> dict:
     """What the broker serves: the briefing a privileged run wrote, or a note that it is pending."""
-    path = ctx.run / "cache" / "situation.json"
+    path = readmodels.cache_file(ctx, "situation")
     with __import__("contextlib").suppress(OSError, ValueError):
         d = safefs.load_json(path)
         a = max(0.0, time.time() - path.stat().st_mtime)      # never negative after a clock step
@@ -879,7 +925,7 @@ def cached(p, ctx, max_age: float = 900) -> dict:
 
 def refresh(p, ctx) -> dict:
     s = build(collect(p, ctx))
-    path = ctx.run / "cache" / "situation.json"
+    path = readmodels.cache_file(ctx, "situation")
     path.parent.mkdir(parents=True, exist_ok=True)
     p.write_atomic(path, json.dumps(s))
     return s

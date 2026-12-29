@@ -1,0 +1,42 @@
+A data service that was deleted with --purge comes back from its backup, on an installed server (Docker 29, userns-remap; 2026-12-23)
+
+PostgreSQL, tests/realistic/service_restore_e2e.py: 10 of 10, "pg-purged" among them: record, volume and passwords gone,
+`pctl service restore NAME`, every row and every login as before.
+
+Supabase plane, tests/realistic/supabase_plane_e2e.py --quick. The first run ended after "kept": the test itself read the
+record of the plane after it had deleted it.
+{"check": "created", "ok": true}
+{"check": "used", "ok": true}
+{"check": "crowded", "ok": true, "parts": ["/paas-svc-restsb-auth 0 false", "/paas-svc-restsb-rest 0 false", "/paas-svc-restsb-storage 0 false", "/paas-svc-restsb-functions 0 false", "/paas-svc-restsb-gw 0 false", "/paas-svc-restsb-tls 0 false", ""], "after": 200}
+{"check": "imported", "ok": true}
+{"check": "backup", "ok": true}
+{"check": "drill", "ok": true}
+{"check": "refuses", "ok": true}
+{"check": "lost", "ok": true}
+{"check": "lost-data", "ok": true}
+{"check": "cut-off", "ok": true, "after": 10.3}
+{"check": "cut-off", "ok": true, "after": 31.0}
+{"check": "files-gone", "ok": true}
+{"check": "parts-gone", "ok": true, "parts": ["config"]}
+{"check": "parts-gone", "ok": true, "parts": ["storage"]}
+{"check": "parts-gone", "ok": true, "parts": ["functions", "tls"]}
+{"check": "parts-gone", "ok": true, "parts": ["config", "storage", "functions", "tls"]}
+{"check": "parts-cut-off", "ok": true, "at": "storage"}
+{"check": "parts-cut-off", "ok": true, "at": "functions"}
+{"check": "parts-cut-off", "ok": true, "at": "start"}
+{"check": "kept", "ok": true}
+(ended there)
+
+The rest, after the test was mended (--only deleted):
+{"check": "created", "ok": true}
+{"check": "used", "ok": true}
+{"check": "backup", "ok": true}
+{"check": "kept", "ok": true}
+{"check": "purged", "ok": true}
+{"check": "key-lost", "ok": true}
+{"check": "half-made", "ok": true, "after": 13.5}
+{"check": "half-made", "ok": true, "after": 40.5}
+{"passed": 8, "failed": []}
+
+"purged": seen with the tokens of before the deletion: rows through the API, a private file, the function, the Vault's secret,
+the sign-in of an old session, all as before; no volume of the plane was left in between.

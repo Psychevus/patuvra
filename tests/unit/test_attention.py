@@ -6,7 +6,9 @@ history) but the doctor named none of them: a canary held because the database d
 share of traffic with no finding, a release command cut off half way showed only when the next deploy refused to go,
 and a migration that contradicted its declaration, or a deploy undone by recovery after its migration ran, left only
 an event. Each test below fails on the 0.24.0 tree (no finding) and passes here."""
+import fcntl
 import json
+import os
 import shutil
 import sys
 import tempfile
@@ -110,10 +112,10 @@ class Migrations(Base):
         self.assertEqual(len(f), 1, self.doctor())
         self.assertIn("table orders: column total added", f[0]["observations"])
 
-    def test_a_deploy_undone_by_recovery_is_urgent(self):
+    def test_a_deploy_undone_by_recovery_is_critical(self):
         self.history({"result": "failed", "stage": "recovery", "error": "the host stopped during the switch"})
         f = self.titled("undone by recovery")
-        self.assertEqual([x["severity"] for x in f], ["urgent"], self.doctor())
+        self.assertEqual([x["severity"] for x in f], ["critical"], self.doctor())
 
     def test_a_clean_deploy_is_not_a_finding(self):
         self.history({"result": "active", "migration": "expand"})
@@ -134,6 +136,71 @@ class OneCheckFailing(Base):
             f = attention.findings(pctl, self.ctx)
         self.assertEqual(len([x for x in f if "is held" in x["title"]]), 1, f)
         self.assertTrue(any(k.get("check") == "migration_findings" for _, k in logged), logged)
+
+
+class UnfinishedUpgrade(Base):
+    """An upgrade that was cut off left its timers off and half of each release behind, and nothing said so."""
+
+    def setUp(self):
+        super().setUp()
+        import attention
+        self.d = self.tmp / "upgrades"
+        self.d.mkdir()
+        m = mock.patch.object(attention, "UPGRADES", str(self.d))
+        m.start()
+        self.addCleanup(m.stop)
+
+    def cut_off(self):
+        (self.d / "unfinished.json").write_text(json.dumps({"label": "v0.26.0", "from_version": "0.25.0", "from": "a" * 40,
+                                                            "started": "2026-12-22T05:00:00Z", "timers": ["paas-watchdog.timer"]}))
+
+    def test_it_is_named_with_the_way_on(self):
+        self.assertEqual(self.titled("was cut off"), [])
+        self.cut_off()
+        f, = self.titled("The upgrade to v0.26.0 was cut off")
+        self.assertEqual((f["severity"], f["actions"][0]["command"]), ("high", "systemctl start paas-upgrade-resume.service"))
+        self.assertIn("paas-watchdog.timer", " ".join(f["observations"]))
+        self.assertIn("The next boot takes it up", " ".join(f["observations"]))
+
+    def test_one_that_went_wrong_both_ways_is_critical(self):
+        self.cut_off()
+        rec = json.loads((self.d / "unfinished.json").read_text())
+        (self.d / "unfinished.json").write_text(json.dumps({**rec, "phase": "needs-person", "copy": "/k/x.etc-paas.tgz"}))
+        f, = self.titled("going back did not work either")
+        self.assertEqual(f["severity"], "critical")
+        self.assertIn("/k/x.etc-paas.tgz", " ".join(f["observations"]))
+
+    def test_bridge_says_it_too(self):
+        """Its broker cannot open root's directory: the finding was missing there, and nothing said that it was."""
+        import attention
+        self.cut_off()
+        attention.tell_bridge(pctl, self.ctx)
+        f = self.ctx.state / attention.FROM_ROOT
+        was = f.stat().st_mtime_ns
+        attention.tell_bridge(pctl, self.ctx)
+        self.assertEqual(f.stat().st_mtime_ns, was)                     # nothing changed: nothing written
+        with mock.patch.dict(os.environ, {"PAAS_SANDBOXED": "1"}), mock.patch.object(attention, "UPGRADES", "/nowhere"):
+            self.assertEqual(len(self.titled("The upgrade to v0.26.0 was cut off")), 1)
+            f.write_text('["x", 1, {"title": ""}]')
+            self.assertEqual(self.titled("cut off"), [])
+        (self.d / "unfinished.json").unlink()
+        attention.tell_bridge(pctl, self.ctx)
+        self.assertEqual(json.loads(f.read_text()), [])
+
+    def test_one_that_was_taken_back_is_said_until_the_next_passes(self):
+        self.assertEqual(self.titled("was taken back"), [])
+        (self.d / "taken-back.json").write_text(json.dumps({"label": "v0.26.0", "from_version": "0.25.0", "log": "/k/x.log",
+                                                            "reason": "Bridge's API does not answer", "ts": "2026-12-22T05:00:00Z"}))
+        f, = self.titled("The upgrade to v0.26.0 was taken back")
+        self.assertEqual(f["severity"], "medium")
+        self.assertIn("Bridge's API does not answer", " ".join(f["observations"]))
+
+    def test_one_that_runs_is_not_a_finding(self):
+        self.cut_off()
+        fd = os.open(self.d, os.O_RDONLY)
+        self.addCleanup(os.close, fd)
+        fcntl.flock(fd, fcntl.LOCK_EX)                                 # host/upgrade.sh holds it to its end
+        self.assertEqual(self.titled("was cut off"), [])
 
 
 class EveryCommandNamedExists(Base):
@@ -161,10 +228,13 @@ class EveryCommandNamedExists(Base):
 
 class TheDoctorAsksIt(unittest.TestCase):
     def test_doctor_findings_calls_attention(self):
-        src = (ROOT / "pctl" / "pctl.py").read_text()
-        body = src[src.index("def doctor_findings("):]
-        body = body[:body.index("\ndef ", 10)]
-        self.assertIn("attention.findings(_SELF, ctx)", body)
+        import attention
+        import doctor
+        with mock.patch.object(attention, "findings", return_value=[{"severity": "low"}]) as asked:
+            r = doctor.Run(pctl, "ctx", False)
+            dict(doctor.CHECKS)["what waits for a person"](r, {}, {})
+        self.assertEqual(asked.call_args.args, (pctl, "ctx"))
+        self.assertEqual(r.out, [{"severity": "low"}])
 
 
 if __name__ == "__main__":

@@ -12,6 +12,7 @@ import socketserver
 import sys
 import tempfile
 import threading
+import time
 import unittest
 from pathlib import Path
 
@@ -50,7 +51,7 @@ class Origins(unittest.TestCase):
         conf = Path(t) / "platform.toml"
         conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\nrepo_dir = "{t}/repo"\n'
                         'memory_budget = "1g"\ndomain = "poc.test"\n')
-        os.environ["PAAS_CONFIG"] = str(conf)
+        os.environ["PAAS_CONF"] = str(conf)
         os.environ["PAAS_DOCKER_DAEMON_JSON"] = str(Path(t) / "nodaemon.json")
         (Path(t) / "state").mkdir()
         self.real_ctx = pctl.Ctx
@@ -71,7 +72,7 @@ class Origins(unittest.TestCase):
         for s in self.socks:
             s.close()
         pctl.Ctx = self.real_ctx
-        os.environ.pop("PAAS_CONFIG", None)
+        os.environ.pop("PAAS_CONF", None)
         self.tmp.cleanup()
 
     def front(self, req, conn):
@@ -159,6 +160,49 @@ class Origins(unittest.TestCase):
                 time.sleep(0.05)
         body = json.loads(r.read())
         self.assertEqual((r.status, body.get("role"), body.get("via")), (200, "read", "ssh"), body)
+
+    def test_a_body_as_long_as_the_front_lets_through_reaches_the_broker(self):
+        """A Compose file of 60 KB with many quotes, or in Persian, was a text inside a text on its way to the broker, twice to six times as long and over what
+        that takes: "console back end unavailable - retry in a moment", each time again (up to 0.26)."""
+        path = "/api/import/propose"
+        most, each = console.BODY_MAX[path], console.LONG_FIELDS[(path, "text")]
+        conn = self.keep(*visitor(self.keep(listener())))
+        for what in ("x", '"', "\u067e", "\U0001f6a2"):
+            text = what * min(each, (most - 40) // 2 // len(json.dumps(what, ensure_ascii=False)[1:-1].encode()))
+            body = json.dumps({"text": text, "env": text}, ensure_ascii=False).encode()
+            self.assertTrue(2 * each < len(body) <= most, len(body))
+            req = {"method": "POST", "path": path, "query": {}, "body": body, "via": "loopback", "headers": {"Host": "127.0.0.1:7070", "Content-Type": "application/json"}}
+            self.assertEqual(self.front(req, conn)[0], 401, what)                                       # read whole, and there is no session
+
+    def test_a_frame_that_says_more_than_a_body_may_be_ends_the_connection(self):
+        conn = self.keep(*visitor(self.keep(listener())))
+        for raw in (max(console.BODY_MAX.values()) + 1, -1, "12", None, 1.5):
+            head = json.dumps({"method": "POST", "path": "/api/session", "query": {}, "via": "loopback", "headers": {"Host": "127.0.0.1:7070"}, "raw": raw}).encode()
+            with self.subTest(raw=raw), socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(10)
+                s.connect(self.path)
+                console._send_origin(s, conn)
+                s.sendall(len(head).to_bytes(4, "big") + head)
+                self.assertRaises((ConnectionError, ValueError), console._recv_frame, s, 1 << 20)
+        self.assertEqual(self.front({"method": "GET", "path": "/api/session", "query": {}, "body": b"", "via": "loopback", "headers": {"Host": "127.0.0.1:7070"}}, conn)[0], 401)
+
+    def test_an_answer_that_is_there_at_once_is_read(self):
+        """A request without a body went in two pieces, and the second one had nothing in it. When the front did not run between the two, the broker
+        had answered and closed: the page said "console back end unavailable" (R14-296)."""
+        conn = self.keep(*visitor(self.keep(listener())))
+
+        class Slow(socket.socket):
+            def sendall(self, data, *flags):
+                super().sendall(data, *flags)
+                time.sleep(0.2)                     # as on a busy server: something else runs now
+
+        for body in (b"", b"{}", ""):
+            with self.subTest(body=body), Slow(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(10)
+                s.connect(self.path)
+                console._send_origin(s, conn)
+                console._send_frame(s, {"method": "GET", "path": "/api/session", "query": {}, "body": body, "via": "loopback", "headers": {"Host": "127.0.0.1:7070"}})
+                self.assertEqual(console._recv_frame(s, 1 << 20)["code"], 401)
 
 
 if __name__ == "__main__":

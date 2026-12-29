@@ -11,12 +11,15 @@ import tempfile
 import time
 import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 import autodeploy as ad  # noqa: E402
+import brokeraccess as ba  # noqa: E402
 import gitrepo as gr  # noqa: E402
+import safefs  # noqa: E402
 
 PAAS = {"name": "shop", "route_service": "web", "port": 3000, "health_path": "/", "env": {"production": {}, "preview": {}}}
 SSHD = shutil.which("sshd") or ("/usr/sbin/sshd" if Path("/usr/sbin/sshd").exists() else None)
@@ -26,6 +29,26 @@ def ctx_in(tmp: Path):
     (tmp / "state").mkdir(exist_ok=True)
     return types.SimpleNamespace(p={"deploy_key_dir": str(tmp / "keys"), "domain": "example.org"}, state=tmp / "state",
                                  run=tmp / "run", event=lambda *a, **k: None)
+
+
+BRIDGE = 65534                                 # nobody: ssh-keygen wants a user it can look up
+
+
+def as_installed(case, tmp: Path) -> bool:
+    """The key directory as bootstrap makes it: Bridge's user has it, and all that is made in it, through an ACL. False where
+    the file system knows none."""
+    d = tmp / "keys"
+    d.mkdir(mode=0o700)
+    try:
+        os.setxattr(d, ba.ACCESS, ba.access_acl(0o700, BRIDGE, 7))
+        os.setxattr(d, ba.DEFAULT, ba.default_acl(BRIDGE))
+    except OSError:
+        return False
+    for p in (unittest.mock.patch.object(ba, "uid", return_value=BRIDGE), unittest.mock.patch.object(ba, "gid", return_value=BRIDGE),
+              unittest.mock.patch.object(safefs, "SHARED", {d})):
+        p.start()
+        case.addCleanup(p.stop)
+    return True
 
 
 class Addresses(unittest.TestCase):
@@ -47,10 +70,39 @@ class Addresses(unittest.TestCase):
                 r = gr.parse(url)
                 self.assertEqual((r["transport"], r["forge"], r["github"], r["url"]), (transport, forge, github, canonical))
 
+    def test_a_server_with_nothing_but_git_and_ssh(self):
+        """Its repositories are directories. Every address lost its slash and got a .git: the server looked in the user's home, and the owner
+        was told that the repository was not found and to look at the deploy key. A forge takes both forms, so only what is known to be one is
+        written the same way always."""
+        cases = {
+            ("ssh://git@git.example.org/srv/git/shop.git", None): ("git", "ssh://git@git.example.org/srv/git/shop.git"),
+            ("git@git.example.org:/srv/git/shop.git", None): ("git", "ssh://git@git.example.org/srv/git/shop.git"),
+            ("git@git.example.org:/srv/git/shop", None): ("git", "ssh://git@git.example.org/srv/git/shop"),
+            ("ssh://git@git.example.org:2222/srv/shop", None): ("gitea", "ssh://git@git.example.org:2222/srv/shop"),
+            ("git@git.example.org:shop.git", None): ("git", "git@git.example.org:shop.git"),
+            ("git@gitlab.example.org:shop.git", None): ("git", "git@gitlab.example.org:shop.git"),
+            ("git@git.example.org:team/shop", None): ("gitea", "git@git.example.org:team/shop"),
+            ("git@git.example.org:~/shop.git", None): ("git", "git@git.example.org:~/shop.git"),
+            ("git@src.example.org:~acme/shop", None): ("git", "git@src.example.org:~acme/shop"),
+            ("git@git.example.org:team/shop.git", "git"): ("git", "git@git.example.org:team/shop.git"),
+            ("git@git.example.org:team/shop", "gitea"): ("gitea", "git@git.example.org:team/shop.git"),
+            ("ssh://git@git.example.org/team/shop.git", "gitea"): ("gitea", "git@git.example.org:team/shop.git"),
+            ("ssh://git@github.com/Acme/shop", None): ("github", "git@github.com:Acme/shop.git"),
+            ("https://git.example.org/a/b/c", None): ("git", "https://git.example.org/a/b/c.git"),
+        }
+        for (url, hint), want in cases.items():
+            with self.subTest(url, hint=hint):
+                r = gr.parse(url, hint)
+                self.assertEqual((r["forge"], r["url"]), want)
+        with self.assertRaisesRegex(gr.RepoError, "'shop.git' is not a repository path like owner/repo"):
+            gr.parse("git@git.example.org:shop.git", "gitea")
+        self.assertIn("a line in ~git/.ssh/authorized_keys", gr.how_to_add(gr.parse("git@src.example.org:/srv/git/shop.git")))
+
     def test_refused(self):
         for url in ("http://github.com/a/b", "https://user:pw@" + "github.com/a/b", "https://tok@" + "gitlab.com/a/b",
                     "git@localhost:a/b", "https://github.com/a", "https://github.com/a/b/c", "git@host:../x.git",
-                    "ext::sh -c id", "--upload-pack=touch /tmp/x", "file:///etc", "git@host:/abs/path",
+                    "ext::sh -c id", "--upload-pack=touch /tmp/x", "file:///etc", "git@host:/../abs/path", "git@github.com:shop.git",
+                    "git@host:~", "git@host:/", "git@host:.git", "git@host:a/~b", "git@host:-oProxyCommand=id",
                     "ssh://git@host:99999/a/b", "https://exa mple.com/a/b", "git@-host:a/b", ""):
             with self.subTest(url=url), self.assertRaises(gr.RepoError):
                 gr.parse(url)
@@ -196,7 +248,7 @@ class EndToEnd(unittest.TestCase):
     trusted, the key added, then read, fetched and built from; a changed host key stops it."""
 
     def setUp(self):
-        self.tmp = tempfile.TemporaryDirectory()
+        self.tmp = tempfile.TemporaryDirectory(dir="/var/tmp")     # a repository path has six parts at most
         t = self.t = Path(self.tmp.name)
         os.chmod(t, 0o755)
         self.port = _free_port()
@@ -225,7 +277,7 @@ class EndToEnd(unittest.TestCase):
                         f"PidFile {self.t / 'sshd.pid'}\nAuthorizedKeysFile {self.t / 'authorized_keys'}\n"
                         "PasswordAuthentication no\nKbdInteractiveAuthentication no\nUsePAM no\nStrictModes no\n"
                         "PermitRootLogin prohibit-password\n")
-        Path("/run/sshd").mkdir(exist_ok=True)
+        Path("/run/sshd").mkdir(mode=0o755, exist_ok=True)
         self.proc = subprocess.Popen([SSHD, "-D", "-e", "-f", str(conf)], stderr=subprocess.DEVNULL)
         for _ in range(50):
             with socket.socket() as s:
@@ -262,6 +314,92 @@ class EndToEnd(unittest.TestCase):
         self.start("b")                                         # the host's key changes: nothing is read
         with self.assertRaisesRegex(ad.AutodeployError, "not the one this server trusts"):
             ad.branch_head(ctx, cfg)
+
+    def test_a_key_that_bridges_user_may_read_too(self):
+        """ssh ignores a private key when anybody but its owner has a permission on it, and here Bridge's user has one: no
+        private repository could be read with an app's own key, and the owner was told to add the key they had added."""
+        ctx = ctx_in(self.t)
+        if not as_installed(self, self.t):
+            self.skipTest("no ACLs on this file system")
+        fp = gr.fingerprint((self.t / "host_a.pub").read_text())
+        r = gr.inspect(ctx, "site", self.url, fp)
+        self.assertEqual(r["state"], "key")
+        (self.t / "authorized_keys").write_text(r["key"]["public_key"] + "\n")
+        self.assertEqual(gr.inspect(ctx, "site", self.url)["state"], "ok")
+        k = gr.key_path(ctx, "site")
+        self.assertEqual((k.stat().st_uid, k.stat().st_mode & 0o777), (BRIDGE, 0o400))
+        # as earlier releases left it, and as setting the ACLs again leaves one of root's
+        os.chown(k, 0, 0)
+        os.setxattr(k, ba.ACCESS, ba.access_acl(0o400, BRIDGE, 4))
+        self.assertEqual(k.stat().st_mode & 0o777, 0o440)
+        cfg = ad.validate("site", {"repo": self.url, "build": "server"}, PAAS)
+        self.assertTrue(ad.branch_head(ctx, cfg))
+        self.assertEqual((k.stat().st_uid, k.stat().st_mode & 0o777), (BRIDGE, 0o400))
+
+
+@unittest.skipUnless(os.geteuid() == 0, "needs root (it becomes another user)")
+class WhoseKey(unittest.TestCase):
+    def setUp(self):
+        t = tempfile.TemporaryDirectory(dir="/var/tmp")          # where another user may go
+        self.addCleanup(t.cleanup)
+        self.t = Path(t.name)
+        self.ctx = ctx_in(self.t)
+        if not as_installed(self, self.t):
+            self.skipTest("no ACLs on this file system")
+
+    def test_the_key_bridge_makes_is_its_own_alone(self):
+        self.t.chmod(0o711)
+        r, w = os.pipe()
+        pid = os.fork()
+        if pid == 0:                                                     # the broker: its own user, no more
+            code = 1
+            try:
+                os.setgroups([])
+                os.setgid(BRIDGE)
+                os.setuid(BRIDGE)
+                tempfile.tempdir = "/var/tmp"                            # the suite's own temporary directory is root's alone
+                gr.ensure_key(self.ctx, "site")
+                os.write(w, oct(gr.key_path(self.ctx, "site").stat().st_mode & 0o777).encode())
+                code = 0
+            except BaseException as e:
+                os.write(w, repr(e).encode()[-400:])
+            finally:
+                os._exit(code)
+        os.close(w)
+        os.waitpid(pid, 0)
+        with os.fdopen(r) as said:
+            self.assertEqual(said.read(), "0o400")
+        self.assertTrue(gr.git_ssh(self.ctx, gr.key_path(self.ctx, "site")))       # root's ssh asks nothing about it
+        self.assertEqual(gr.key_path(self.ctx, "site").stat().st_uid, BRIDGE)
+
+    def test_nothing_else_is_given_away(self):
+        keys, other = self.t / "keys", self.t / "other"
+        other.write_text("root's")
+        other.chmod(0o440)
+        (keys / "link").symlink_to(other)
+        os.link(other, keys / "hard")
+        mine = keys / "mine"
+        mine.write_text("a key")
+        os.removexattr(mine, ba.ACCESS)
+        mine.chmod(0o440)                                                # some group's, not Bridge's
+        away = self.t / "elsewhere"
+        away.write_text("a key of the server's own")
+        os.setxattr(away, ba.ACCESS, ba.access_acl(0o400, BRIDGE, 4))
+        for k in (keys / "link", keys / "hard", other, mine, away, keys / "absent"):
+            gr.ssh_may_read(self.ctx, k)
+        self.assertEqual((other.stat().st_uid, other.stat().st_mode & 0o777), (0, 0o440))
+        self.assertEqual((away.stat().st_uid, away.stat().st_mode & 0o777), (0, 0o440))
+        self.assertEqual((mine.stat().st_uid, mine.stat().st_mode & 0o777), (0, 0o400))
+
+    def test_ssh_that_ignores_the_key_is_not_called_the_repositorys_no(self):
+        said = gr.explain("Permissions 0440 for 'k' are too open.\nThis private key will be ignored.\nLoad key \"k\": bad permissions\n"
+                          "git@git.example.org: Permission denied (publickey).")
+        self.assertIn("because of the file's permissions", said)
+
+    def test_a_host_that_never_answers_is_said(self):
+        with unittest.mock.patch.object(gr.subprocess, "run", side_effect=subprocess.TimeoutExpired("git", 60)), \
+                self.assertRaisesRegex(gr.RepoError, "git.example.org takes the question and does not answer"):
+            gr.heads(self.ctx, gr.parse("https://git.example.org/a/b.git"))
 
 
 if __name__ == "__main__":

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """Model checking of the deploy intent journal: pctl.deploy, recover, the watchdog and boot, driving the real code
-(docs/architecture.md, "Deploys survive a crash"; docs/threat-model.md R10-6).
+(docs/architecture.md, "A deploy survives being killed"; docs/threat-model.md R10-6).
 
     python3 tools/model/deploy_model.py [--tree DIR] [--json] [--no-nested]
 
@@ -31,6 +31,9 @@ code under test can swallow it. The model keeps what the code cannot see (does a
   I2  active.json never names a release that did not pass the deploy's own gate (healthy containers AND a 200 through
       the edge from that release): missing evidence is not proof
   I3  after the watchdog has run, no deploy journal is left and only the active release's containers exist
+  I4  after the watchdog has run, the last release history.jsonl calls active is the one active.json names: a rollback
+      chooses from that history, and what a release declared about its data is read there (0.26: a cut-off between the
+      two files left the release out for good, and the next rollback went back one release too far)
 
 A violation is reported with the first scenario that reaches it. Exit 1 when any invariant is violated.
 """
@@ -40,6 +43,7 @@ import argparse
 import contextlib
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -58,9 +62,13 @@ os.environ.pop("PAAS_SANDBOXED", None)
 os.environ.pop("PAAS_FAULT", None)
 import pctl  # noqa: E402
 import canary  # noqa: E402
+import forwarding  # noqa: E402
+import overload  # noqa: E402
+import routing  # noqa: E402
 import services  # noqa: E402
 
 APP, ENV, HOST = "shop", "production", "shop.x.test"
+LIVE_MOUNT = getattr(pctl, "LIVE_MOUNT", None) or __import__("routing").LIVE_MOUNT      # --tree: up to 0.26 it stood in pctl.py
 UNIT = Path(ARGS.tree) / "host" / "systemd" / "paas-boot.service"
 BOOT_RETRIED = "Restart=on-failure" in (UNIT.read_text() if UNIT.exists() else "")     # what systemd does after it
 KEY = f"{APP}/{ENV}"
@@ -88,8 +96,10 @@ class World:
         self.containers: dict[str, dict] = {}
         self.specs: dict[str, dict] = {}            # Compose project -> release spec
         self.quality: dict[str, str] = {}           # release -> good | unhealthy | http500 (the model's truth)
-        self.proxy = Proxy()
-        self.serial = 0
+        self.proxy, self.asked = Proxy(), (None, {})
+        self.serial, self.settings = 0, 0           # the second: what the platform writes for each container now, which an upgrade may change
+        self.ends: dict[str, int] = {}              # a service whose program does one thing and ends -> its exit code
+        self.ran: list[str] = []                    # each time one of them ran
         self.effects = 0
         self.crash_at: int | None = None
         self.trail: list[str] = []
@@ -153,11 +163,15 @@ class World:
         pctl.render_override = lambda ctx, spec: {}
         pctl.ensure_network = lambda *a, **k: None
         pctl.ensure_volume = lambda *a, **k: False
-        pctl.boot_convergence = lambda ctx, wait=90: {}
+        pctl.boot_convergence = lambda ctx, wait=90, down=(): {}
         pctl.probe = self.probe
+        routing.behind = self.behind
         pctl.edge_up = self.edge_up
         services.all_services = lambda ctx: []
-        canary.tick = lambda p, ctx: []
+        services.docker_away = lambda p, ctx: None       # the directory of this machine's own Docker says nothing here
+        forwarding.left = lambda: True                   # nor do the switches of its kernel, and nothing here turns them
+        canary.tick = lambda *_: []
+        overload.times = lambda save: {"of": "", "waits": 1, "write": 0.0}        # whatever the machine is short of that this runs on
 
         def load_release(ctx, app, env, rid):
             spec = pctl.read_json(ctx.release_dir(app, env, rid) / "spec.json")
@@ -175,6 +189,12 @@ class World:
             self.trail.append(what)
 
     counting = False
+
+    def socket_down(self) -> None:
+        """The proxy's listening socket goes with the process (its name on disk is the caller's business)."""
+        if self._sock:
+            self._sock.close()
+        self._sock = None
 
     def socket_up(self):
         path = self.ctx.run / "caddy-admin" / "admin.sock"
@@ -198,7 +218,7 @@ class World:
         self.socket_up()
         return True
 
-    def edge_up(self, ctx):
+    def edge_up(self, ctx, server=None):
         self.effect("edge up")
         self.proxy.dirs_ok = True                        # edge_up makes its directories first, then starts it
         if not self.proxy_start():
@@ -216,7 +236,10 @@ class World:
         """Docker cannot start a container whose bind-mounted file is gone (measured: Docker 29.9.3)."""
         return all(os.path.lexists(m["Source"]) for m in c["HostConfig"]["Mounts"])
 
-    def compose_up(self, project: str, wait: bool) -> int:
+    def compose_up(self, project: str, wait: bool, how: tuple = ()) -> int:
+        """Compose's own numbers: a container that is made anew in its place keeps its name (--force-recreate, or when it was made from
+        other settings than the file has now: an upgrade may change them), and one that is made for a missing one gets the next
+        number after the highest, not the free one (measured, Compose 5.8)."""
         spec = self.specs.get(project)
         if spec is None:
             return 1
@@ -224,24 +247,53 @@ class World:
         q = self.quality[rid]
         if not self.secret_file(project).exists():           # compose reads the secret's file at up
             return 1
-        names = [f"{project}-{s}-1" for s in spec["compose"]["services"]]
-        for name in names:
-            c = next((c for c in self.containers.values() if c["Name"] == "/" + name), None)
-            if c is None:
-                self.serial += 1
-                cid = f"{self.serial:064x}"
-                c = self.containers[cid] = {
-                    "Id": cid, "Name": "/" + name, "RestartCount": 0,
-                    "Config": {"Labels": {"paas.managed": "true", "paas.app": APP, "paas.env": ENV, "paas.release": rid,
-                                          "com.docker.compose.project": project}},
-                    "NetworkSettings": {"Networks": {pctl.net_name(APP, ENV): {"IPAddress": f"10.9.0.{self.serial % 250 + 2}"}}},
-                    "HostConfig": {"Mounts": [{"Type": "bind", "Source": str(self.secret_file(project)),
-                                               "Target": "/run/secrets/API_KEY", "ReadOnly": True}]},
-                    "State": {"Running": True, "Status": "running"}}
-            c["State"] = self.running_state(rid)
+        services, told = spec["compose"]["services"], self.told(project)
+        named = [part for part in services if part in how]
+        for part in sorted(named or services, key=lambda x: bool((services[x] or {}).get("depends_on"))):       # what is waited for comes first
+            if any(self.ends.get(x) is not None and (told.get(x, {}).get("restart") != "no" or self.ends[x])
+                   for x, on in (services[part].get("depends_on") or {}).items() if on["condition"] == "service_completed_successfully"):
+                return 1                                      # started again for ever it never ends, and one that failed did not complete
+            there = [c for c in self.containers.values() if c["Name"].startswith(f"/{project}-{part}-")]
+            copies = pctl.replicas(spec["env_config"]) if part == spec["meta"].get("route_service") else 1
+            anew = [c for c in there if "--force-recreate" in how or c["settings"] != self.settings and "--no-recreate" not in how]
+            for c in there:
+                if c in anew:
+                    self.containers.pop(c["Id"])
+                    self.make(project, part, rid, self.number(c))
+                else:                                                     # one that does not run is started, one that runs is left
+                    c["State"] = self.running_state(rid, part)
+            for _ in range(copies - len(there)):
+                self.make(project, part, rid, 1 + max((self.number(c) for c in self.containers.values()
+                                                       if c["Name"].startswith(f"/{project}-{part}-")), default=0))
         return 1 if wait and q == "unhealthy" else 0
 
-    def running_state(self, rid: str) -> dict:
+    @staticmethod
+    def number(c: dict) -> int:
+        return int(c["Name"].rsplit("-", 1)[1])
+
+    def told(self, project: str) -> dict:
+        """What the platform's own file beside the app's says of each service: Compose reads both."""
+        f = self.tmp / "exec" / project / "override.json"
+        return json.loads(f.read_text()).get("services", {}) if f.is_file() else {}
+
+    def make(self, project: str, part: str, rid: str, n: int) -> None:
+        self.serial += 1
+        cid = f"{self.serial:064x}"
+        self.containers[cid] = {
+            "Id": cid, "Name": f"/{project}-{part}-{n}", "RestartCount": 0, "Created": pctl.iso(), "settings": self.settings,
+            "Config": {"Labels": {"paas.managed": "true", "paas.app": APP, "paas.env": ENV, "paas.release": rid,
+                                  "paas.service": part, "com.docker.compose.project": project, **self.told(project).get(part, {}).get("labels", {}),
+                                  "com.docker.compose.service": part, "com.docker.compose.container-number": str(n)}},
+            "NetworkSettings": {"Networks": {pctl.net_name(APP, ENV): {"IPAddress": f"10.9.0.{self.serial % 250 + 2}"},
+                                             f"{project}_default": {"IPAddress": f"10.8.0.{self.serial % 250 + 2}"}}},
+            "HostConfig": {"Mounts": [{"Type": "bind", "Source": str(self.secret_file(project)),
+                                       "Target": "/run/secrets/API_KEY", "ReadOnly": True}]},
+            "State": self.running_state(rid, part)}
+
+    def running_state(self, rid: str, part: str = "") -> dict:
+        if (code := self.ends.get(part)) is not None:
+            self.ran.append(part)
+            return {"Running": False, "Status": "exited", "ExitCode": code}
         q = self.quality[rid]
         return {"Running": True, "Status": "running",
                 **({"Health": {"Status": "unhealthy" if q == "unhealthy" else "healthy"}} if q != "http500" else {})}
@@ -265,14 +317,15 @@ class World:
                 return done()
             if args[:1] == ["up"]:
                 self.effect(f"compose up {project[-12:]}")
-                return done(self.compose_up(project, "--wait" in args), err="unhealthy")
+                return done(self.compose_up(project, "--wait" in args, tuple(args)), err="unhealthy")
             return done()                                           # pull, logs
         if cmd[:3] == ["docker", "image", "inspect"]:
             return done()
         if cmd[:2] == ["docker", "ps"]:
             want = [a.split("=", 1)[1] for a in cmd if a.startswith("label=")]
             ids = [cid for cid, c in self.containers.items()
-                   if all(c["Config"]["Labels"].get(k) == v for k, v in (x.split("=", 1) for x in want))
+                   if all(c["Config"]["Labels"].get(k) == v if eq else k in c["Config"]["Labels"]
+                          for k, eq, v in (x.partition("=") for x in want))
                    and ("-a" in cmd or c["State"]["Running"])]
             return done(out="\n".join(ids))
         if cmd[:2] == ["docker", "inspect"]:
@@ -284,7 +337,7 @@ class World:
                     c = self.by_name(names[0])
                     return done(out=f"{str(c['State']['Running']).lower()}\n") if c else done(1, err="No such object")
                 if fmt.startswith("{{range .Mounts}}"):
-                    return done(out=f"{pctl.LIVE_MOUNT} /etc/caddy \n")
+                    return done(out=f"{LIVE_MOUNT} /etc/caddy \n")
                 if fmt.startswith("{{.Name}}"):
                     lines, missing = [], False
                     for n in names:
@@ -316,6 +369,14 @@ class World:
             if c:
                 self.containers.pop(c["Id"])
             return done()
+        if cmd[:2] == ["docker", "rm"]:                               # without -f: only what does not run
+            self.effect(f"rm {cmd[-1][-4:]}")
+            there = [c for c in map(self.by_name, cmd[2:]) if c]
+            for c in there:
+                if not c["State"]["Running"]:
+                    self.containers.pop(c["Id"])
+            busy = any(c["State"]["Running"] for c in there)
+            return done(1 if busy else 0, err="container is running: stop the container before removing or force remove" if busy else "")
         if cmd[:2] in (["docker", "restart"], ["docker", "start"]):
             self.effect(f"{cmd[1]} {cmd[-1][-4:]}")
             c = self.by_name(cmd[-1])
@@ -325,21 +386,31 @@ class World:
             if c:
                 c["State"]["Running"] = True
             return done()
-        if cmd[:3] == ["docker", "network", "ls"]:
-            return done()
+        if cmd[:3] == ["docker", "network", "ls"]:                    # Docker's own, without which it is of no use (dockerdown.renew)
+            return done(out="none\t\n")
         if cmd[:2] == ["docker", "network"]:
             return done()
         return done()
 
     # ------------------------------------------------------------ what a browser gets (the model's truth)
-    def served(self) -> tuple[int, str, str | None]:
+    def whose(self, host: str) -> str:
+        """The live files the proxy's configuration has for a name: one can be given to another app."""
+        if self.asked[0] is not self.proxy.config:
+            self.asked = self.proxy.config, {}
+        if host not in self.asked[1]:
+            files = [re.search(re.escape(LIVE_MOUNT) + r"/([^/}]+)\.rel", json.dumps(r)) for s in json.loads(self.proxy.config)["apps"]["http"]["servers"].values()
+                     for r in s["routes"] if any(host in (m.get("host") or []) for m in r.get("match") or [])]
+            self.asked[1][host] = next((f.group(1) for f in files if f), pctl.live_name(KEY))
+        return self.asked[1][host]
+
+    def served(self, host: str = HOST) -> tuple[int, str, str | None]:
         """(status, release label the edge sends, release whose container answered)."""
-        if not self.proxy.running or not self.proxy.config or HOST not in self.proxy.config:
+        if not self.proxy.running or not self.proxy.config or host not in self.proxy.config:
             return 0, "", None
         live = self.ctx.state / "caddy" / "live"
-        name = pctl.live_name(KEY)
+        name = self.whose(host)
         rel, up = pctl.read_text(live / f"{name}.rel"), pctl.read_text(live / f"{name}.up")
-        if pctl.LIVE_MOUNT in self.proxy.config:
+        if LIVE_MOUNT in self.proxy.config:
             if rel is None or up is None:
                 return 502, "", None
         else:
@@ -349,15 +420,23 @@ class World:
         addr = target.rsplit(":", 1)[0]
         c = next((c for c in self.containers.values() if c["State"]["Running"] and (
             c["Name"].lstrip("/") == addr or
-            any(n.get("IPAddress") == addr for n in c["NetworkSettings"]["Networks"].values()))), None)
+            c["NetworkSettings"]["Networks"].get(pctl.net_name(c["Config"]["Labels"]["paas.app"], c["Config"]["Labels"]["paas.env"]), {})
+            .get("IPAddress") == addr)), None)                                       # the only one the proxy is in
         if c is None:
             return 502, rel.strip(), None
         crel = c["Config"]["Labels"]["paas.release"]
         return (200 if self.quality[crel] == "good" else 500), rel.strip(), crel
 
     def probe(self, ctx, host, path, timeout=5, gate=None, cookie=None):
-        status, rel, _ = self.served()
+        status, rel, _ = self.served(host)
         return status, rel
+
+    def behind(self, p, ctx, spec, host):
+        """What the release answers itself, asked where the proxy stands (routing.behind)."""
+        if not self.proxy.running:
+            return None
+        well = [c for c in self.containers.values() if c["State"]["Running"] and c["Config"]["Labels"]["paas.release"] == spec["release"]]
+        return (200 if self.quality[spec["release"]] == "good" else 500, spec["release"]) if well else (502, "")
 
     # ------------------------------------------------------------ scenario plumbing
     def spec(self, rid: str, strategy: str) -> dict:
@@ -391,7 +470,7 @@ class World:
         self.serial = base["serial"]
         self.proxy.running, self.proxy.config = base["proxy"]
         self.proxy.can_start, self.proxy.dirs_ok = True, True
-        self._sock = None
+        self.socket_down()
         self.socket_up()
         self.effects, self.crash_at = 0, None
 
@@ -405,7 +484,7 @@ class World:
         self.proxy.running, self.proxy.config, self.proxy.dirs_ok = False, None, False
         for d in (self.ctx.run, self.tmp / "exec"):
             shutil.rmtree(d, ignore_errors=True)
-        self._sock = None
+        self.socket_down()
         if restored:
             pctl.secrets_restore(self.ctx)
         for cid in was:
@@ -443,6 +522,10 @@ def end_ok(w: World) -> str | None:
                      if c["Config"]["Labels"]["paas.release"] != act["release"]})
     if w.journals() or others:
         return f"I3: journal {w.journals()} and containers of {others} left"
+    said = [r["release"] for r in w.ctx.history(APP, ENV) if r.get("result") == "active"]
+    if said[-1:] != [act["release"]]:
+        return (f"I4: active.json names {act['release'][:4]}, the history's last active release is "
+                f"{said[-1][:4] if said else 'none'}")
     return None
 
 
@@ -536,7 +619,7 @@ def main() -> int:
                 shutil.rmtree(w.tmp / "exec", ignore_errors=True)
                 w.containers, w.specs, w.quality = {}, {}, {O: "good", N: quality}
                 w.proxy.running, w.proxy.config, w.proxy.can_start, w.proxy.dirs_ok = True, None, True, True
-                w._sock = None
+                w.socket_down()
                 w.socket_up()
                 pctl.edge_up(w.ctx)
                 pctl.deploy(w.ctx, w.spec(O, strategy), source="model")      # O serves, through the real deploy
@@ -578,7 +661,7 @@ def main() -> int:
         for bad, tr in sorted(violations.items()):
             print(f"VIOLATION {bad} ({counts[bad]} runs), first: " + " -> ".join(tr))
         if not violations:
-            print("I1, I2 and I3 hold in every explored run")
+            print("I1, I2, I3 and I4 hold in every explored run")
     return 1 if violations else 0
 
 

@@ -1,0 +1,41 @@
+# The upgrade suite 0.25.0 -> 0.27.0 (poc/upgrade-test-guest.sh, the release gate's own), 2026-12-23
+# Where: two systemd containers (Ubuntu 24.04, their own Docker Engine, UFW and systemd). This is not the VM release gate (docs/release-gate.md).
+
+1. As the gate runs it on Ubuntu: 28 of 30 steps. Step 8 ("doctor: nothing high or critical") cannot pass here: the container
+   reaches no address over HTTPS by itself, and the doctor says so. In step 24 the test killed a command by the clock and once
+   came before anything had begun; it counts from the command's own first record now, and that step then passed on the same
+   host.
+2. The same with what Debian 12 has: Python 3.11 as python3, and neither jq nor rsync. The step that fills the disk was left
+   out, the disk of the container is the one of the machine. 28 of 29 steps, step 8 again:
+
+   Python 3.11.18
+   ok     1  repository with the previous release (0.25.0) and this one (0.27.0), signed (1s)
+   ok     2  the previous release, installed and set up (24s)
+   ok     3  apps in use: a web app and one with a database of 20,000 rows (35s)
+   ok     4  a failed upgrade goes back to the previous release: files, /etc/paas, apps, data (23s)
+   ok     5  upgrade to this tree while visitors keep arriving: no failed request (19s)
+   ok     6  nothing lost: data, apps, releases, services (1s)
+   ok     7  timers run again; no platform unit failed during the upgrade (0s)
+   FAIL   8  doctor after the upgrade: nothing high or critical, nothing new (0s)
+   ok     9  a deploy after the upgrade records the database (10s)
+   ok    10  a person's rollback holds until they end it (28s)
+   ok    11  an image staging rejected never reaches production (58s)
+   ok    12  a crash loop waits for a person when the data cannot be compared (110s)
+   ok    13  a release that declares its data's version goes back only where it can (111s)
+   ok    14  the way back tried on a copy says beforehand that it does not work (140s)
+   ok    15  a manifest that cannot be read keeps its previews (16s)
+   ok    16  a backup that lost a part says so (121s)
+   ok    17  SQLite files an app is writing are whole in the backup; old snapshots go (119s)
+   ok    18  after a point-in-time replace the next backup is whole (52s)
+   ok    19  a data service on an older engine moves to this release's (146s)
+   ok    20  pctl killed at eight points of a release switch: no lost request (92s)
+   ok    21  pctl killed while a canary starts, is promoted, retreats (104s)
+   ok    22  pctl killed while a preview is taken away: nothing of it stays (46s)
+   ok    23  pctl killed while a lost database is put back: the same command ends it (169s)
+   ok    24  pctl killed while a database service is made, proved, recovered: no half of it stays (300s)
+   ok    25  pctl killed while a new environment is copied: it starts on a whole copy (191s)
+   ok    26  a Docker that does not answer: every command says so, the next run goes on (204s)
+   ok    27  an upgrade that was killed half way goes back by itself (23s)
+   ok    28  an upgrade that was killed with the release in place ends by itself (18s)
+   ok    29  back to the release before: one command, no network, Bridge in use (19s)
+   upgrade test: 28 of 29 steps passed (0.25.0 -> 0.27.0); logs in /var/lib/paas-test/upgrade

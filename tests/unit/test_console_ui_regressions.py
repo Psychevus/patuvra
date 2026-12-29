@@ -83,7 +83,7 @@ class OverviewBudget(unittest.TestCase):
             raw = html.encode() if n == "index.html" else (d / n).read_bytes()
             sizes[n] = len(gzip.compress(raw, 9, mtime=0)) if len(raw) > 1024 and not n.endswith(".woff2") else len(raw)
         total = sum(sizes.values())
-        self.assertLess(total, OVERVIEW_BUDGET, sizes)
+        self.assertLess(total, OVERVIEW_BUDGET - 500, sizes)     # another zlib packs it less well: with Node's, in CI, 0.27.0 was 158 bytes over
 
 
 class Jobs(unittest.TestCase):

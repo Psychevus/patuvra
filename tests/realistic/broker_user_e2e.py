@@ -52,10 +52,15 @@ APP, ENV = "shop", "production"
 # what the broker must not reach: the kernel refusing these is the point
 HIDDEN = ("/etc/paas/keys/host.agekey", "/etc/paas/keys/restic.pass", "/etc/paas/keys/vault_sign",
           "/etc/paas/keys/state-signing", "/etc/paas/docker", "/etc/paas/backup.env", "/secrets/", "/caddy-admin",
-          "/svc/")
+          "/svc/",
+          # the proxy's door: who may not enter its directory asks nothing there (edgekeep.heard)
+          "/run/paas-edge",
+          # root's own records: what the broker shows of them root leaves in the state tree (attention.tell_bridge)
+          "/var/lib/paas-upgrades/", ".epoch.json", ".rehearsed.json")
 # refusals that say nothing about the broker's reach: Python's byte-code cache of a checkout root imported first, the
 # Docker CLI asking epoll about a regular file, and /root, which the broker's unit hides anyway (ProtectHome)
-NOISE = ("/__pycache__/", "epoll_ctl ", " /root/")
+# a Go program's probe for pid file descriptors, and strace's own trace of a signal's return
+NOISE = ("/__pycache__/", "epoll_ctl ", " /root/", "open_by_handle_at ", "rt_sigreturn ")
 
 
 def check(name: str, ok: bool, **detail) -> None:
@@ -145,7 +150,7 @@ def drive(out: Path, token: str, lib: Path) -> int:
             code, body = 599, json.dumps({"error": f"{type(e).__name__}: {e}"})
             traces.append(traceback.format_exc(limit=12)[-1500:])
         lines.append({"method": method, "path": path, "code": code, "ms": int((time.monotonic() - t0) * 1000),
-                      "body": body[:6000], "logs": list(logs), "traces": list(traces)})
+                      "body": body, "logs": list(logs), "traces": list(traces)})
     out.write_text("\n".join(json.dumps(x) for x in lines) + "\n")
     return 0
 
@@ -499,8 +504,9 @@ def main() -> int:
     uid = pw.pw_uid
     if subprocess.run(["docker", "image", "inspect", a.image], capture_output=True).returncode:
         subprocess.run(["docker", "pull", "-q", a.image], check=True)
-    image = subprocess.run(["docker", "image", "inspect", a.image, "--format", "{{index .RepoDigests 0}}"],
-                           capture_output=True, text=True, check=True).stdout.strip()
+    names = json.loads(subprocess.run(["docker", "image", "inspect", a.image, "--format", "{{json .RepoDigests}}"],
+                                      capture_output=True, text=True, check=True).stdout)
+    image = next(n for n in names if n.startswith(re.split("[:@]", a.image)[0] + "@"))       # not the name that an import gave it in the server's own registry
     tmp = Path(tempfile.mkdtemp(prefix="paas-broker-user-", dir="/var/tmp"))
     os.chmod(tmp, 0o711)
     etc_scratch = tmp / "etc"
@@ -557,7 +563,7 @@ def main() -> int:
         check("answers", not diffs, differ=[d["path"] for d in diffs])
         cdiffs = content_diffs(root_lines, user_lines)
         (report / "content.json").write_text(json.dumps(cdiffs, indent=1))
-        check("content", not cdiffs, differ=[d["path"] for d in cdiffs])
+        check("content", not cdiffs, differ=cdiffs[:6])       # both sides: the report directory is gone when it ends
         denied = refused(report / "strace.txt")
         (report / "refused.txt").write_text("\n".join(denied) + "\n")
         unexpected = [x for x in denied if not any(h in x for h in HIDDEN + NOISE)]

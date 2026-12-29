@@ -119,6 +119,23 @@ visitor --TLS--> paas-ingress.service (80, 443) --> front door 127.0.0.1:8080 --
   (`Cf-*`, `True-Client-Ip`, `Forwarded`) are removed.
 * **Plain HTTP only redirects** to HTTPS. HTTP/3 is off, so no UDP port is opened.
 
+### How many clients at once
+
+The front door serves 2,000 connections at a time, and direct HTTPS lets about 5,000 clients in and serves as many of them.
+Above that a new client is turned away or waits; those inside go on. Each number fits the memory of the part that holds it
+(`edge/compose.yaml`, `paas-edge-relay.service`, `paas-ingress.service`), and the release gate holds each of them at 2,500
+clients, also ones that do not read what they asked for or that send what the app does not take. A Supabase plane's gateway
+takes 400, and its own HTTPS end, which apps on the server use, about 140 at a time. There is no limit for one address: a
+single machine can take all of these places.
+Behind the tunnel that is Cloudflare's to stop; with direct HTTPS it is yours (a filter in front, or your provider's).
+
+What waits in a connection is memory of the program that holds it, and Linux counts it against the program's limit. The
+platform's own parts keep it small: 64 to 256 KB for each client. With direct HTTPS that takes one setting of the server,
+`net.ipv4.tcp_notsent_lowat`, which the ingress sets to 64 KB at its start unless you have set it. Every service of an app
+starts with that bound at 128 KB: without it a file of some megabytes, sent to a few hundred slow clients at once, waited in
+the app's memory with up to 1 MB for each of them. What the app itself reads into its memory before it sends it is still the
+app's.
+
 ### What you trade
 | | Tunnel | Direct HTTPS |
 |---|---|---|

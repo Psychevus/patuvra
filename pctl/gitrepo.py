@@ -35,7 +35,7 @@ HOST_RE = re.compile(r"^(?=.{1,253}$)(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0
 SEG_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,99}$")
 USER_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9._-]{0,31}$")
 ALIAS_RE = re.compile(r"^([A-Za-z0-9][A-Za-z0-9._-]*):([A-Za-z0-9][A-Za-z0-9-]*)/([A-Za-z0-9._-]+?)(\.git)?$")
-SCP_RE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9._-]{0,31})@([^:/\s]+):(?!/)(.+)$")
+SCP_RE = re.compile(r"^([A-Za-z0-9_][A-Za-z0-9._-]{0,31})@([^:/\s]+):(.+)$")
 URL_RE = re.compile(r"^(https|ssh)://(?:([A-Za-z0-9_][A-Za-z0-9._-]{0,31})@)?([^/:\s@]+)(?::([0-9]{1,5}))?/(.+)$")
 FP_RE = re.compile(r"^SHA256:[A-Za-z0-9+/]{43}$")
 KEY_TYPES = ("ssh-ed25519", "ecdsa-sha2-nistp256", "ecdsa-sha2-nistp384", "ecdsa-sha2-nistp521", "ssh-rsa")
@@ -98,14 +98,33 @@ def forge_of(host: str, hint: str | None = None) -> str:
             "gitea" in first or "forgejo" in first else "git")
 
 
-def _path(raw: str) -> str:
+def _plain(host: str, hint: str | None) -> bool:
+    """It may be a server with git and SSH alone: nobody said that it is a forge, and it is not one of those that everybody knows."""
+    return hint in (None, "git") and host.lower() not in KNOWN and host.lower() not in KNOWN_FORGE
+
+
+def _path(raw: str, plain: bool = False) -> str:
+    """The repository's path without .git. On a `plain` Git server it is a directory: one name is enough, and ~user is somebody's home."""
     p = raw.strip("/")
     if p.endswith(".git"):
         p = p[:-4]
     segs = p.split("/")
-    if not 2 <= len(segs) <= 6 or any(not SEG_RE.match(s) or s in (".", "..") or s.endswith(".git") for s in segs):
+    names = segs if not plain else segs[1:] or ["~"] if segs[0] == "~" else [segs[0].removeprefix("~"), *segs[1:]]
+    if not (1 if plain else 2) <= len(segs) <= 6 or any(not SEG_RE.match(s) or s in (".", "..") or s.endswith(".git") for s in names):
         raise RepoError(f"{raw!r} is not a repository path like owner/repo (GitLab: group/subgroup/repo)")
     return p
+
+
+def _ssh_url(out: dict, given: str, plain: bool) -> str:
+    """What git asks an SSH host for. A forge looks the path up among its repositories, however it is written. A `plain` server has a
+    directory there: with a slash before it from the root, without one from the user's home, and with .git only if it is called so. Until 0.27
+    every address lost its slash and got a .git, and such a server said that there was no such repository."""
+    user, host, path = out["user"], out["host"], out["path"]
+    if not plain or given.rstrip("/").endswith(".git"):
+        path += ".git"
+    if out["port"] or plain and given.startswith("/"):
+        return f"ssh://{user}@{host}{':' + str(out['port']) if out['port'] else ''}/{path}"
+    return f"{user}@{host}:{path}"
 
 
 def parse(url: str, forge: str | None = None) -> dict:
@@ -117,14 +136,15 @@ def parse(url: str, forge: str | None = None) -> dict:
                "path": f"{m.group(2)}/{m.group(3)}", "url": url}
     elif m := SCP_RE.match(url):
         user, host, path = m.groups()
-        out = {"transport": "ssh", "user": user, "host": host, "port": None, "path": _path(path)}
+        out = {"transport": "ssh", "user": user, "host": host, "port": None, "path": _path(path, _plain(host, forge))}
     elif m := URL_RE.match(url):
         scheme, user, host, port, path = m.groups()
         if scheme == "https" and user:
             raise RepoError("an https address must not carry a user or password: a private repository is read "
                             "over SSH with the app's deploy key (git@host:owner/repo.git)")
         out = {"transport": scheme, "user": user or "git", "host": host, "port": int(port) if port else None,
-               "path": _path(path)}
+               "path": _path(path, scheme == "ssh" and _plain(host, forge))}
+        path = f"/{path}"
     else:
         raise RepoError(f"{url!r} is not a repository address: use https://host/owner/repo.git (public) or "
                         "git@host:owner/repo.git (private, with a deploy key)")
@@ -141,9 +161,10 @@ def parse(url: str, forge: str | None = None) -> dict:
     if out["transport"] == "https":
         out["url"] = f"https://{host}{':' + str(out['port']) if out['port'] else ''}/{out['path']}.git"
     elif out["transport"] == "ssh":
-        out["url"] = (f"ssh://{out['user']}@{host}:{out['port']}/{out['path']}.git" if out["port"] else
-                      f"{out['user']}@{host}:{out['path']}.git")
+        out["url"] = _ssh_url(out, path, _plain(host, forge))
     out["forge"] = forge_of(host, forge if out["transport"] != "ssh-alias" else "github")
+    if _plain(host, forge) and (out["path"].count("/") != 1 if out["forge"] == "gitea" else "/" not in out["path"]) or out["path"].startswith("~"):
+        out["forge"] = "git"                    # what the host is called was a guess, and theirs are owner/repo
     if out["forge"] == "github" and host == "github.com" and out["path"].count("/") != 1:
         raise RepoError("a GitHub repository is owner/repo")
     web_host = WEB_HOST.get(host, host) if out["transport"] != "https" or not out["port"] else f"{host}:{out['port']}"
@@ -168,7 +189,8 @@ def how_to_add(repo: dict) -> str:
              "gitea": "Settings > Deploy Keys > Add Deploy Key, leave \"Enable Write Access\" off",
              "bitbucket": "Repository settings > Access keys > Add key (access keys are read-only)"}.get(f)
     return (f"In {FORGE_NAMES[f]}: {where}." if where else
-            "Add it to the repository as a read-only deploy key (or to a user that can only read it).")
+            "Add it to the repository as a read-only deploy key (or to a user that can only read it). On a server with nothing but git and SSH: "
+            f"a line in ~{repo.get('user') or 'git'}/.ssh/authorized_keys.")
 
 
 # ------------------------------------------------------------------------------------------------ deploy keys
@@ -211,13 +233,14 @@ def ensure_key(ctx, app: str, *, rotate: bool = False) -> dict:
         host = str(ctx.p.get("domain") or "server")
         # made in a directory of its own, then written into the key directory by safefs: the broker writes that
         # directory, and up to 0.23 a link it left at the key's name (between root's unlink and ssh-keygen) made
-        # root write the key through it (R11-4)
+        # root write the key through it
         with tempfile.TemporaryDirectory(prefix="paas-deploy-key-") as tmp:
             t = Path(tmp) / "key"
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", f"{PRODUCT['id']} deploy {app}@{host}",
                             "-f", str(t)], check=True, capture_output=True, timeout=30)
             safefs.write_atomic(k.with_suffix(".pub"), safefs.read_bytes(t.with_suffix(".pub")), {d}, mode=0o644)
             safefs.write_atomic(k, safefs.read_bytes(t), {d}, mode=0o400)
+        ssh_may_read(ctx, k)
         made = True
     pub = public_key(ctx, app) or ""
     return {"app": app, "public_key": pub, "fingerprint": fingerprint(pub), "made": made}
@@ -229,6 +252,32 @@ def remove_key(ctx, app: str) -> bool:
     for f in (k, k.with_suffix(".pub")):
         f.unlink(missing_ok=True)
     return gone
+
+
+def ssh_may_read(ctx, key: str | Path) -> None:
+    """ssh ignores a private key that its user owns when anybody else has a permission on the file, and in the key directory
+    Bridge's user has one: an ACL, whose mask stands where the group's permission is. Root's ssh left every app's key
+    aside ("bad permissions"), Bridge's the ones it had made itself, and both were told that the repository did not accept
+    the key. So a key is its user's alone, and that is Bridge's user: root may read it anyway, and ssh asks nothing
+    about a file of somebody else's. What sets the ACLs again widens the mask again, so this is looked at before each use."""
+    import stat
+    if not str(key).startswith(str(key_dir(ctx)) + "/"):
+        return
+    try:
+        fd = safefs.open_file(key, os.O_RDONLY, 0, {key_dir(ctx)})
+    except OSError:
+        return                                       # not there, or a link: ssh's own answer is the right one
+    try:
+        st, me = os.fstat(fd), os.geteuid()
+        if st.st_uid != me or not stat.S_IMODE(st.st_mode) & 0o077 or st.st_nlink != 1:
+            return
+        import brokeraccess
+        g, whose = brokeraccess.gid(), brokeraccess.uid()
+        if me == 0 and None not in (g, whose) and brokeraccess.group_perm(fd, g):       # it can read the key already
+            os.fchown(fd, whose, -1)
+        os.fchmod(fd, 0o400)
+    finally:
+        os.close(fd)
 
 
 def fingerprint(line: str) -> str:
@@ -278,7 +327,7 @@ def scan(host: str, port: int | None = None, timeout: int = 10) -> list[dict]:
             keys.append({"type": parts[1], "key": f"{parts[1]} {parts[2]}", "fingerprint": fingerprint(line)})
     if not keys:
         raise RepoError(f"{host}:{port or 22} answered with no SSH host key"
-                        + (f" ({p.stderr.strip()[-200:]})" if p.stderr.strip() else ""))
+                        + (f" ({'; '.join(dict.fromkeys(p.stderr.strip().splitlines()))[-200:]})" if p.stderr.strip() else ""))
     return keys
 
 
@@ -287,7 +336,7 @@ def _write(ctx, host_key: str, keys: list[str]) -> None:
     safefs.ensure_dir(kh.parent, 0o700)
     keep = [f"{h} {k}" for h, k in _entries(ctx) if host_key not in h.split(",")]
     # safefs: the broker writes this directory, and up to 0.23 root wrote known_hosts.tmp by name, so a link the
-    # broker left there got the lines it had put in known_hosts, wherever it pointed (R11-4)
+    # broker left there got the lines it had put in known_hosts, wherever it pointed
     safefs.write_atomic(kh, "".join(f"{line}\n" for line in keep + [f"{host_key} {k}" for k in keys]),
                         {kh.parent}, mode=0o644)
 
@@ -336,6 +385,7 @@ def ready(ctx, repo: dict) -> None:
 def git_ssh(ctx, key: str | Path) -> str:
     """The ssh command git runs for one app: its own key, this server's known_hosts, nothing from root's SSH config,
     no agent, no host key learnt on the way."""
+    ssh_may_read(ctx, key)
     return shlex.join(["ssh", "-F", "/dev/null", "-i", str(key), "-o", "IdentitiesOnly=yes", "-o", "IdentityAgent=none",
                        "-o", f"UserKnownHostsFile={known_hosts(ctx)}", "-o", "GlobalKnownHostsFile=/dev/null",
                        "-o", "StrictHostKeyChecking=yes", "-o", "UpdateHostKeys=no", "-o", "BatchMode=yes",
@@ -345,6 +395,9 @@ def git_ssh(ctx, key: str | Path) -> str:
 def explain(err: str, repo: dict | None = None) -> str:
     """git's own words, said as what to do."""
     e = err or ""
+    if "UNPROTECTED PRIVATE KEY FILE" in e or "bad permissions" in e:
+        return ("ssh on this server ignores the app's deploy key because of the file's permissions: "
+                "pctl repo key APP --rotate makes a new one")
     if "Permission denied (publickey" in e or "Access denied" in e or "denied to deploy key" in e.lower():
         return ("the repository does not accept this server's deploy key yet: add it as a read-only deploy key"
                 + (f" ({add_key_url(repo)})" if repo and add_key_url(repo) else ""))
@@ -375,10 +428,13 @@ def _git_env(ctx, key: Path | None) -> dict:
 def heads(ctx, repo: dict, app: str | None = None, timeout: int = 60) -> dict:
     """The default branch and the branches of a repository, read with ls-remote (the app's key over SSH)."""
     key = key_path(ctx, app) if repo["transport"] == "ssh" and app else None
-    p = subprocess.run(["git", "-c", "protocol.allow=never", "-c", f"protocol.{'ssh' if key else 'https'}.allow=always",
-                        "-c", "credential.helper=", "-c", "http.followRedirects=false", "ls-remote", "--symref", "--",
-                        repo["url"], "HEAD", "refs/heads/*"], capture_output=True, text=True, timeout=timeout,
-                       env=_git_env(ctx, key))
+    try:
+        p = subprocess.run(["git", "-c", "protocol.allow=never", "-c", f"protocol.{'ssh' if key else 'https'}.allow=always",
+                            "-c", "credential.helper=", "-c", "http.followRedirects=false", "ls-remote", "--symref", "--",
+                            repo["url"], "HEAD", "refs/heads/*"], capture_output=True, text=True, timeout=timeout,
+                           env=_git_env(ctx, key))
+    except subprocess.TimeoutExpired as e:
+        raise RepoError(f"{repo['host']} takes the question and does not answer: try again in a while") from e
     if p.returncode != 0:
         raise RepoError(explain(p.stderr, repo))
     default, branches = None, []

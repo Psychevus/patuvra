@@ -30,7 +30,6 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -39,9 +38,10 @@ spec_ = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py"
 pctl = importlib.util.module_from_spec(spec_)
 sys.modules["pctl"] = pctl
 spec_.loader.exec_module(pctl)
+import backuprun  # noqa: E402
+import services  # noqa: E402
 
 RESULTS: list[dict] = []
-STUBS = {"services": SimpleNamespace(all_services=lambda c: []), "pitr": SimpleNamespace(on=lambda s: False)}
 
 
 def check(name: str, ok: bool, **detail) -> None:
@@ -64,17 +64,18 @@ class World:
         self.events: list[tuple] = []
         # The volume lives below this test's root, not Docker's: granted as a host directory, so the snapshot holds
         # nothing `pctl backup run` would not back up (R10-5's check, which backup_plant_e2e.py tests, passes it).
-        self.ctx = SimpleNamespace(state=self.state, event=lambda kind, **kw: self.events.append((kind, kw)),
-                                   conf={"host_dirs": {"appdata": {"path": str(self.vol)}}},
-                                   p={"repo_url": "", "backup_env": str(base / "backup.env"),
-                                      "age_identity": str(base / "keys" / "host.agekey")},
-                                   conf_path=base / "platform.toml")
+        conf = base / "platform.toml"
+        conf.write_text(f'[platform]\nstate_dir = "{self.state}"\nrun_dir = "{base}/run"\nrepo_dir = "{base}/state-repo"\n'
+                        f'build_dir = "{base}/build"\nbackup_env = "{base}/backup.env"\nmemory_budget = "1g"\n'
+                        f'age_identity = "{base}/keys/host.agekey"\nrepo_url = ""\n[host_dirs.appdata]\npath = "{self.vol}"\n')
+        self.ctx = pctl.Ctx(conf)
+        self.ctx.event = lambda kind, **kw: self.events.append((kind, kw))
         subprocess.run(["restic", "init"], env=self.env, capture_output=True, check=True)
 
     def patches(self):
         return [mock.patch.object(pctl, "backup_env", return_value=self.env),
-                mock.patch.object(pctl, "backup_paths", return_value=[str(self.state), str(self.vol)]),
-                mock.patch.dict(sys.modules, STUBS)]
+                mock.patch.object(backuprun, "paths", return_value=[str(self.state), str(self.vol)]),
+                mock.patch.object(services, "all_services", return_value=[])]
 
     def backup(self, during=None) -> dict:
         real = pctl.write_atomic
@@ -153,7 +154,7 @@ def swapped_during(w: World):
 
 def untagged(w: World):
     with contextlib_all(w.patches()):
-        data = json.dumps(pctl.file_manifest([str(w.vol)]), indent=1)
+        data = json.dumps(backuprun.file_manifest([str(w.vol)]), indent=1)
     w.manifest.write_text(data)
     subprocess.run(["restic", "backup", "--json", "--tag", "paas", str(w.state), str(w.vol)], env=w.env,
                    capture_output=True, check=True)

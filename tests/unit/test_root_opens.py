@@ -25,6 +25,7 @@ import pctl  # noqa: E402
 import autodeploy  # noqa: E402
 import hostprofile  # noqa: E402
 import jobs  # noqa: E402
+import readmodels  # noqa: E402
 
 
 def within(seconds: float, fn, *a, **kw):
@@ -149,7 +150,7 @@ class SmallReads(Base):
     def test_a_fifo_in_the_cache_is_recomputed_not_waited_on(self):
         ctx = SimpleNamespace(run=self.tree / "run")
         (ctx.run / "cache").mkdir(parents=True)
-        os.mkfifo(ctx.run / "cache" / "k.json")
+        os.mkfifo(readmodels.cache_file(ctx, "k"))
         out = within(3, pctl.cached, ctx, "k", 60, lambda: {"fresh": True})
         self.assertEqual(out.get("value"), {"fresh": True})
         self.assertEqual(within(3, pctl.cached_only, ctx, "k", 60).get("value"), {"fresh": True})

@@ -1,0 +1,54 @@
+{
+ "about": "The tests that may be skipped, by the machine the suite runs on (tools/unittest_clean.py --env NAME). `reason` is the whole text of the skip, `most` how many tests at most, `covered` where what they check is checked instead. Any other skip, or one more, fails the run (docs/release-gate.md, TST-08).",
+ "environments": {
+  "ci": [
+   {
+    "reason": "release gate: set PAAS_RELEASE=1",
+    "most": 3,
+    "covered": "tools/release/publish.sh and release.yml run test_publication with PAAS_RELEASE=1 on the tree that is published"
+   },
+   {
+    "reason": "python3.11 is not installed here",
+    "most": 1,
+    "covered": "the unit suite of the release gate on Debian 12, whose python3 is 3.11"
+   },
+   {
+    "reason": "OpenSSL before 3.5 has no ML-KEM",
+    "most": 1,
+    "covered": "it runs where Python has OpenSSL 3.5 or later (no supported system has it; a developer's newer Python does). The probe's other answers are tested everywhere"
+   }
+  ],
+  "guest": [
+   {
+    "reason": "release gate: set PAAS_RELEASE=1",
+    "most": 3,
+    "covered": "tools/release/publish.sh and release.yml run test_publication with PAAS_RELEASE=1 on the tree that is published"
+   },
+   {
+    "reason": "python3.11 is not installed here",
+    "most": 1,
+    "covered": "the unit suite of the release gate on Debian 12, whose python3 is 3.11"
+   },
+   {
+    "reason": "OpenSSL before 3.5 has no ML-KEM",
+    "most": 1,
+    "covered": "it runs where Python has OpenSSL 3.5 or later (no supported system has it; a developer's newer Python does). The probe's other answers are tested everywhere"
+   },
+   {
+    "reason": "not a git checkout",
+    "most": 1,
+    "covered": "CI's checkout, and tools/release/publish.sh in the repository itself; the gate's guests get an exported tree"
+   },
+   {
+    "reason": "an exported tree has no history to resolve against",
+    "most": 1,
+    "covered": "CI's checkout, and tools/release/publish.sh in the repository itself; the gate's guests get an exported tree"
+   },
+   {
+    "reason": "an exported tree has no history",
+    "most": 1,
+    "covered": "CI's checkout, and tools/release/publish.sh in the repository itself; the gate's guests get an exported tree"
+   }
+  ]
+ }
+}

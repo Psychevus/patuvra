@@ -10,7 +10,7 @@ W=$(mktemp -d); trap 'rm -rf "$W"; for n in dev1 dev2; do ip netns del $n 2>/dev
 EP=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
 
 # 0. enable, certificate (self-signed for the test name, installed through the real deploy hook)
-pctl access enable --host $HOSTNAME_ >/dev/null || { echo "enable failed"; exit 1; }
+pctl access enable --host $HOSTNAME_ --endpoint-v4 "$EP" >/dev/null || { echo "enable failed"; exit 1; }
 for d in laptop phone; do pctl access remove $d >/dev/null 2>&1; done     # a previous run's test devices
 openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes -days 2 -subj "/CN=$HOSTNAME_" \
   -addext "subjectAltName=DNS:$HOSTNAME_" -keyout "$W/privkey.pem" -out "$W/fullchain.pem" 2>/dev/null
@@ -104,6 +104,31 @@ lt=$(pctl console --role read | sed -n 's/.*#k=\([A-Za-z0-9_-]*\).*/\1/p' | head
 c7=$(curl -s -m 5 -o /dev/null -w '%{http_code}' -H "Authorization: Bearer $lt" http://127.0.0.1:7070/api/session)
 pctl console --revoke "$(pctl console --list | jq -r '[.[] | select(.role == "read")][0].id')" >/dev/null
 report ssh-recovery-path "$([[ $c7 == 200 ]] && echo true || echo false)" "127.0.0.1:7070 with a CLI token: $c7"
+
+# 9. another port takes the firewall rule along; one that another program holds leaves the port that worked
+port() { wg show paas-wg listen-port; }
+fw() { ufw status | sed -n 's|^\([0-9]*\)/udp .*paas private access.*|\1|p' | sort -u | paste -sd,; }
+en() { pctl access enable --host $HOSTNAME_ --endpoint-v4 "$EP" --port "$1" >"$W/en" 2>&1; }
+on_fw=$(ufw status | grep -c '^Status: active')
+want() { [[ $(port) == "$1" ]] && { [[ $on_fw == 0 ]] || [[ $(fw) == "$1" ]]; }; }
+en 51999; want 51999 && moved=yes || moved="port $(port), firewall $(fw)"
+python3 -c 'import socket,time
+for f,a in ((2,"0.0.0.0"),(10,"::")):
+    try:
+        s=socket.socket(f,2); f==10 and s.setsockopt(41,26,1); s.bind((a,51998)); globals()["s%d"%f]=s
+    except OSError: pass
+time.sleep(60)' & holder=$!
+sleep 1; en 51998; taken=$?; why=$(tail -1 "$W/en" | cut -c1-160 | tr -d '"\\'); want 51999 && kept=yes || kept="port $(port), firewall $(fw)"
+kill $holder; en 51820; want 51820 && back=yes || back="port $(port), firewall $(fw)"
+report another-port "$([[ $moved == yes && $taken != 0 && $kept == yes && $back == yes ]] && echo true || echo false)" \
+  "moved: $moved; a taken port: exit $taken ($why), the old one kept: $kept; back: $back"
+
+# 10. switched off it stays off: removing a device does not open it again
+pctl access disable >/dev/null 2>&1; pctl access remove phone >/dev/null 2>&1; rmrc=$?
+off="$(systemctl is-active paas-wg.service)/$([[ -e /sys/class/net/paas-wg ]] && echo there || echo gone)/firewall:$(fw)/$(pctl access status 2>/dev/null | jq -r .providers.wireguard.enabled)"
+en 51820
+report off-stays-off "$([[ $rmrc == 0 && $off == inactive/gone/firewall:/false && $(systemctl is-active paas-wg.service) == active ]] && echo true || echo false)" \
+  "after disable and the removal of a device: $off; enabled again: $(systemctl is-active paas-wg.service)"
 
 echo "{\"summary\":\"$([[ $fails == 0 ]] && echo ALL PASSED || echo "$fails FAILED")\"}"
 exit $((fails > 0))

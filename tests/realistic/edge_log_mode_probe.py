@@ -63,6 +63,7 @@ def main() -> int:
     sys.modules["pctl"] = pctl
     spec.loader.exec_module(pctl)
     import brokeraccess as ba
+    import hostboot
     g = ba.gid()
     if g is None:
         print("no user paas-broker here (useradd --system paas-broker)", file=sys.stderr)
@@ -77,7 +78,7 @@ def main() -> int:
     writer = access["writer"]
     logs = tmp / "logs"
     logs.mkdir()
-    proxy = remapped(pctl.CADDY_UID)
+    proxy = remapped(hostboot.CADDY_UID)
     os.chown(logs, proxy, proxy)
     os.chmod(logs, 0o750)                      # as bootstrap's tmpfiles.d and edge_up make it
     ba.EDGE_LOGS = logs
@@ -91,7 +92,7 @@ def main() -> int:
     (tmp / "caddy.json").write_text(json.dumps(cfg))
     os.chmod(tmp / "caddy.json", 0o644)
     name = f"paas-edgelog-probe-{os.getpid()}"
-    run = subprocess.run(["docker", "run", "-d", "--name", name, "--user", f"{pctl.CADDY_UID}:{pctl.CADDY_UID}",
+    run = subprocess.run(["docker", "run", "-d", "--name", name, "--user", f"{hostboot.CADDY_UID}:{hostboot.CADDY_UID}",
                           "-v", f"{logs}:/var/log/edge", "-v", f"{tmp / 'caddy.json'}:/etc/caddy.json:ro", a.image,
                           "caddy", "run", "--config", "/etc/caddy.json"], capture_output=True, text=True)
     try:

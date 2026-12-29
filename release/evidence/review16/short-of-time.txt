@@ -1,0 +1,27 @@
+A server that is short of processor time, and one app that is loud (R14-341 to R14-343), installed lab hosts, December 2026
+
+For two minutes the kernel lets everything run for 3 % of each second only, then a start of the platform runs with a tenth of it.
+tests/realistic/overload_e2e.py on 604052f, 238 s: nobody's app is started again, every visitor is answered afterwards, the owner is told
+once, and an app that hangs by itself is still started again.
+  ok   nobody_again
+  ok   every_visitor
+  ok   told_once
+  ok   a_start
+  ok   one_that_hangs
+
+The start of the platform with a tenth of the time, before R14-342 (the platform gave up an app that was only slow) and after it
+before
+  deployed 5
+  {"check": "a_start", "ok": false, "rc": 0, "said": [{"ts": "2026-12-25T18:40:29Z", "event": "deploy.failed", "run": "92ec6d5d53ce41f98ea726d2433960cf", "app": "chain", "env": "production", "stage": "boot", "error": "container chain-production-7c82535fc2ac-web-1 is unhealthy; container chain-production-7c82535fc2ac-api-1 is unhea
+  END 109
+after
+  deployed 5
+  {"check": "a_start", "ok": true}
+  END 60
+
+One app writes 20,000 lines a second, another one 200 lines in all: how many of them are in the journal. The limit is journald's and stays;
+since R14-343 the platform says that lines are missing, in the log of the app that lost them and in the doctor, with who wrote most.
+  quiet: 41 of 200 kept
+  noisy: 66964 kept
+  Suppressed 309199 messages from docker.service
+  Suppressed 309199 messages from docker.service

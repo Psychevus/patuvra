@@ -19,7 +19,6 @@ from __future__ import annotations
 import contextlib
 import ipaddress
 import json
-import os
 import random
 import re
 import socket
@@ -28,7 +27,8 @@ import struct
 import subprocess
 import time
 from words import plural
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
+import ufwrules
 
 FAMILIES = {"4": socket.AF_INET, "6": socket.AF_INET6}
 PROBE_HOST = "www.cloudflare.com"       # anycast, dual-stack, answers HTTPS everywhere
@@ -69,22 +69,6 @@ def is_usable(addr: str) -> bool:
     except ValueError:
         return False
     return not (a.is_loopback or a.is_link_local or a.is_multicast or a.is_unspecified)
-
-
-def parse_ufw_status(text: str) -> dict:
-    """`ufw status` -> {"active": bool, "rules": [{"family", "to", "action", "from", "comment"}]}.
-    ufw prints IPv6 rules with a "(v6)" suffix; everything else is IPv4."""
-    out = {"active": "Status: active" in text, "rules": []}
-    for line in text.splitlines():
-        m = re.match(r"^(\S.*?)\s{2,}(ALLOW|DENY|REJECT|LIMIT)(?: (IN|OUT|FWD))?\s{2,}(.+?)\s*(?:#\s*(.*))?$", line)
-        if not m or line.startswith(("To ", "--")):
-            continue
-        to, action, direction, frm, comment = m.groups()
-        v6 = "(v6)" in to or "(v6)" in frm
-        out["rules"].append({"family": "6" if v6 else "4", "to": to.replace(" (v6)", "").strip(), "action": action,
-                             "direction": direction or "IN", "from": frm.replace(" (v6)", "").strip(),
-                             "comment": (comment or "").strip()})
-    return out
 
 
 def firewall_parity(ufw: dict) -> list[dict]:
@@ -131,21 +115,6 @@ def parse_listeners(ss_out: str, proto: str) -> list[dict]:
     return rows
 
 
-def _port_allowed(ufw: dict, fam: str, port: int, proto: str) -> bool:
-    for r in ufw["rules"]:
-        if r["family"] != fam or r["action"] not in ("ALLOW", "LIMIT") or r["direction"] != "IN":
-            continue
-        to = r["to"]
-        m = re.fullmatch(r"(\d+)(?::(\d+))?(?:/(tcp|udp))?", to)
-        if m:
-            lo, hi, p = int(m.group(1)), int(m.group(2) or m.group(1)), m.group(3)
-            if lo <= port <= hi and (p is None or p == proto):
-                return True
-        elif to in ("Anywhere",):
-            return True
-    return False
-
-
 def exposure(listeners: list[dict], ufw: dict, ufw_v6_enabled: bool, families_up: set[str]) -> list[dict]:
     """Per listener and family: reachable from the internet = bound for that family AND the host has a
     global address of that family AND (no firewall for that family OR the firewall allows the port)."""
@@ -156,7 +125,7 @@ def exposure(listeners: list[dict], ufw: dict, ufw_v6_enabled: bool, families_up
             if fam not in families_up:
                 continue
             filtered = ufw["active"] and (fam == "4" or ufw_v6_enabled)
-            if not filtered or _port_allowed(ufw, fam, l["port"], l["proto"]):
+            if not filtered or ufwrules.lets_in(ufw, l["proto"], l["port"], fam):
                 reach.append(fam)
         out.append({**l, "reachable": reach})
     return out
@@ -243,8 +212,7 @@ def snapshot() -> dict:
         info["up"] = bool(uplink_addrs and default)
         fams[fam] = info
     up = {f for f, i in fams.items() if i["up"]}
-    ufw_text = _run(["ufw", "status"]).stdout
-    ufw = parse_ufw_status(ufw_text)
+    ufw = ufwrules.read(_run(ufwrules.ASK).stdout)
     v6_enabled = _ufw_ipv6_enabled()
     policy6 = _run(["ip6tables", "-S", "INPUT"]).stdout.splitlines()[:1]
     l4 = parse_listeners(_run(["ss", "-H", "-lntp"]).stdout, "tcp") + parse_listeners(_run(["ss", "-H", "-lnup"]).stdout, "udp")
@@ -316,11 +284,14 @@ def probe(snap: dict | None = None) -> dict:
         r["dns"] = [dns_query(s, PROBE_HOST, 28 if fam == "6" else 1) for s in snap["resolvers"]
                     if (":" in s) == (fam == "6")][:3]
         r["https"] = _https(fam)
+        if not r["https"]["ok"]:                 # one lost packet is no outage
+            time.sleep(2)
+            r["https"] = _https(fam)
         full = _run(["ping", f"-{fam}", "-M", "do", "-s", str(FULL_PAYLOAD[fam]), "-c", "2", "-i", "0.3", "-W", "2", "-q",
                      PROBE_ADDR[fam]], timeout=6)
         r["full_size_packets"] = _ping_summary(full.stdout) | ({"error": full.stderr.strip()[-120:]} if full.returncode and full.stderr else {})
         out[fam] = r
-    return {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "families": out, "dependencies": dependency_families(connected_dependencies())}
+    return {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "families": out, "dependencies": dependency_families()}
 
 
 DEPENDENCIES = {   # what a typical installation talks to, and why
@@ -341,24 +312,13 @@ def os_mirror(os_release: str = "/etc/os-release") -> str:
 
 
 DEPENDENCIES[os_mirror()] = "OS updates"
-# hosted databases: a dependency only once their integration is connected (/etc/paas/integrations/<name>.age)
-OPTIONAL_DEPENDENCIES = {
-    "supabase": {"aws-0-eu-central-1.pooler.supabase.com": "Supabase (eu-central-1 pooler)"},
-    "neon": {"console.neon.tech": "Neon"},
-}
-INTEGRATIONS_DIR = "/etc/paas/integrations"
 
 
-def connected_dependencies(integrations_dir: str = INTEGRATIONS_DIR) -> dict:
-    return {h: why for name, hosts in OPTIONAL_DEPENDENCIES.items()
-            if os.path.exists(os.path.join(integrations_dir, f"{name}.age")) for h, why in hosts.items()}
-
-
-def dependency_families(extra: dict | None = None) -> list[dict]:
+def dependency_families() -> list[dict]:
     """Which address families each dependency publishes. A dependency without AAAA records is unreachable
     from an IPv6-only host (without NAT64): this is why IPv4 stays the required family."""
     rows = []
-    for host, why in {**DEPENDENCIES, **(extra or {})}.items():
+    for host, why in DEPENDENCIES.items():
         fams = set()
         for fam, af in FAMILIES.items():
             try:
@@ -371,7 +331,7 @@ def dependency_families(extra: dict | None = None) -> list[dict]:
 
 
 def _ping_summary(text: str) -> dict:
-    m = re.search(r"(\d+) packets transmitted, (\d+) received", text)
+    m = re.search(r"\b(\d+) packets transmitted, (\d+) received", text)
     rtt = re.search(r"= ([\d.]+)/([\d.]+)/([\d.]+)", text)
     res = {"sent": int(m.group(1)), "received": int(m.group(2))} if m else {"sent": 0, "received": 0}
     if rtt:
@@ -388,7 +348,9 @@ def _https(fam: str, timeout: float = 4.0) -> dict:
         t0 = time.monotonic()                          # connect and handshake only, name lookup excluded
         with socket.create_connection(infos[0][4][:2], timeout=timeout) as raw:
             tcp = time.monotonic()
-            with ssl.create_default_context().wrap_socket(raw, server_hostname=PROBE_HOST) as tls:
+            ctx = ssl.create_default_context()
+            ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+            with ctx.wrap_socket(raw, server_hostname=PROBE_HOST) as tls:
                 return {"ok": True, "peer": infos[0][4][0], "tcp_ms": round((tcp - t0) * 1000, 1),
                         "tls_ms": round((time.monotonic() - t0) * 1000, 1), "tls": tls.version()}
     except (OSError, ssl.SSLError) as e:
@@ -443,10 +405,11 @@ def findings(snap: dict, pr: dict | None = None, allowed_ports: set[int] | None 
         other = "6" if fam == "4" else "4"
         other_ok = ((pr["families"].get(other) or {}).get("https") or {}).get("ok")
         if not (r.get("https") or {}).get("ok"):
-            sev = "high" if other_ok else "critical"
-            out.append({"severity": sev, "kind": "egress_broken", "title": f"Outbound HTTPS over IPv{fam} fails",
-                        "detail": (r.get("https") or {}).get("error", ""),
-                        "next": "programs that try IPv{0} first (apt, git, docker pulls) stall or fail; fix the route or remove the address".format(fam)})
+            sev, why = "high" if other_ok else "critical", (r.get("https") or {}).get("error", "")
+            out.append({"severity": sev, "kind": "egress_broken", "title": f"Outbound HTTPS over IPv{fam} fails", "detail": why,
+                        "next": f"{PROBE_HOST} did not resolve: look at the nameservers (resolvectl status)" if why.startswith("gaierror") else
+                                f"programs that try IPv{fam} first (apt, git, docker pulls) stall or fail; fix the route or what filters it"
+                                + (", or remove the address" if other_ok else "")})
         if r.get("dns") and not any(x["ok"] for x in r["dns"]):
             out.append({"severity": "medium", "kind": "dns_unreachable", "title": f"No IPv{fam} resolver answers",
                         "detail": ", ".join(x["server"] for x in r["dns"]),

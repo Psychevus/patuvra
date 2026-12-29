@@ -1,0 +1,31 @@
+{
+ "version": 1,
+ "about": "What the platform may cost while nothing happens, judged by tools/bench/routine.py --budget in the release gate on a fresh install with one app (poc/install-test-guest.sh). cpu_s: user + system seconds of one run, the median of five; core_pct: all of them together as a share of one core. start_mb: the peak memory of the smallest command. deploy_median_s: push of a signed commit to the new release answering, the median of five (tools/bench/deploy_latency.py). guard_request_ms: what the Docker guard adds to one API call, the median (guard_overhead.py). pitr_restore_s: the slowest point-in-time restore of up to 320 MiB (pitr_restore.py --sizes 64,256). A figure over its limit, a timer that is not listed here, or a command that fails, fails the gate. docs/footprint.md, \"While nothing happens\".",
+ "basis": "10.4 of the reassessment of 0.25.0: 5 % of one core at ten apps, 0.12 s and 32 MB for the start of a command, 6 s for a deploy (the gates of 0.25.0 and 0.26.0 measured 4.9 to 5.7 s until the old release was gone too; the new one answers about 1.5 s before that, and from 0.27 that moment is what is measured). Measured in the lab, with a busy 4-core machine and Python 3.12: 0.26.0 with one app 5.1 % of a core, 0.27.0 2.3 %, and 3.8 % with 26 environments (release/evidence/review15/). The gate's machines start a command in half the lab's time (startup-<os>.json). Limits: about a third over the lab's figures, so that on the gate's machines a command that costs twice as much is found.",
+ "core_pct": 3,
+ "start_cpu_s": 0.12,
+ "start_mb": 32,
+ "deploy_median_s": 6,
+ "guard_request_ms": 1,
+ "pitr_restore_s": 30,
+ "units": {
+  "paas-reconcile": {
+   "cpu_s": 0.35
+  },
+  "paas-watchdog": {
+   "cpu_s": 0.32
+  },
+  "paas-metrics": {
+   "cpu_s": 0.45
+  },
+  "paas-jobs": {
+   "cpu_s": 0.15
+  },
+  "paas-autodeploy": {
+   "cpu_s": 0.2
+  },
+  "paas-audit": {
+   "cpu_s": 1.2
+  }
+ }
+}

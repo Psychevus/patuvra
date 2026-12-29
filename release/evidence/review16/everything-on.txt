@@ -1,0 +1,42 @@
+# The upgrade 0.25.0 -> 0.27.0 on a server with every feature switched on, 2026-12-23
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd). This is not the VM release gate (docs/release-gate.md).
+
+On the server, all of it made with 0.25.0: five apps in six environments (two replicas, a scheduled job, a release command, a
+canary, a volume, a database and a cache binding), PostgreSQL with point-in-time recovery, Valkey, a Supabase plane with Storage,
+direct HTTPS with the proxy's own CA, web sign-in and an open invitation, remote MCP, notifications to an address, builds in a
+container, a backup repository on the disk.
+
+1. Upgrade to 0.27.0: 24 s. Ten kinds of visitors kept asking while it ran (six hosts over HTTPS, the plane's gateway, both
+   PostgreSQL engines, Valkey): 1,360 requests, 0 failed. No unit failed, the same releases served, the same findings in the
+   doctor, and one more: PostgreSQL archives without compression until it is restarted.
+   "Bridge cannot reach users.json", which 0.25.0 said of itself, is gone.
+2. A change to every app: deployed, the canary ran, the volume kept its file, the job ran on time, `pctl backup run` took all
+   of it (the volumes too), the drills of PostgreSQL and Valkey passed.
+   The drill of the plane does not run in this lab: cgroup v1 there gives every container the host's cgroup namespace, and the
+   Docker guard refuses to join such a one. Preflight asks for cgroup v2; the release gate drills a plane in its VMs.
+3. `./install.sh --rollback` to 0.25.0: 25 s, about 1,900 requests, 0 failed. 0.25.0 read what 0.27.0 had written, deployed a
+   change to every app, took a backup and planned a rollback.
+4. Upgrade to 0.27.0 again: the same. Two faults of the new code showed here (R14-142):
+   - `pctl doctor` ended in a stack trace (KeyError: 'text'). Two findings named a field of theirs otherwise than the printer
+     and Bridge read it: "a setting does nothing" and "serves on data a failed release may have changed".
+   - The second of them was wrong: the release 0.27.0 had deployed, and 0.25.0 had replaced, was taken for one that failed,
+     because 0.25.0 does not write the record it is looked up in.
+   Both came with 0.26 and were in no release. After the fix: the doctor's list is the one of step 1, and a misspelt setting is
+   reported with what was meant.
+
+5. An account with a password and an authenticator app, its open session, and an AI client signed in over remote MCP, all made
+   with 0.25.0: after the upgrade the session goes on, the AI client's token works and can be renewed, the account signs in.
+6. The server started again (its container stopped and started): the same apps, services, timers and sign-ins, no failed unit.
+7. Removed with `host/uninstall.sh` (8 s; the nine volumes, /etc/paas and /var/lib/paas stay) and installed again over the data:
+   `systemctl start paas-boot` made every data service, the plane and the six environments again in 85 s, with their data.
+   Direct HTTPS stayed off, because the removal closes both ports, and neither the installer nor the doctor said so (R14-143).
+   After the fix the installer ends with the lines this server needs, `sudo pctl ingress --apply` among them, and the doctor has
+   "[high] Direct HTTPS is set up here and switched off" until that is run.
+8. Removed with `--purge-data --confirm NAME`: refused without the server's name, then everything went, but the script ended with an
+   error at /var/lib/docker, which is a disk of its own there, and without its summary; /usr/local/lib/paas stayed, and the backup
+   repository at /srv/backups was not named (R14-144). After the fix the same directory with files in it: emptied, summary, exit 0,
+   and a second run ends the same.
+9. The hourly check that ran while the server came up reported two data services as missing that were there: it read an answer from
+   before the restart (R14-145). After the fix it asks again first.
+10. Then on the server that had just been emptied, Docker's packages and data included: `./install.sh --trial --yes` serves a first app
+    over HTTPS after 30 s, a domain of its own follows in one commit, and a second `--purge-data` ends with exit 0.

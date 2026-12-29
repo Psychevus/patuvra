@@ -6,14 +6,18 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import time
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import releasespec  # noqa: E402
 import pctl  # noqa: E402
 import envclone as ec  # noqa: E402
+import knownkeys  # noqa: E402
 import services as svc  # noqa: E402
 
 PAAS = """name = "shop"
@@ -68,6 +72,39 @@ class CloneText(unittest.TestCase):
         self.assertEqual(d["env"]["production"], tomllib.loads(PAAS)["env"]["production"])
         self.assertNotIn("# previews", out[len(PAAS):])                      # the next table's comment stays there
 
+    def test_a_variable_goes_along_only_with_its_secret(self):
+        """secrets_env that names a secret the clone's file does not have stops every deploy of the clone."""
+        given = 'secrets_env = { STRIPE_KEY = "STRIPE_SECRET_KEY", DB = "DATABASE_URL" }'
+        text = PAAS.replace('secrets = "secrets.production.env.age"\n', f'secrets = "secrets.production.env.age"\n{given}\n')
+        clone = lambda *a, **k: tomllib.loads(ec.clone_text(text, "production", "qa", [], True, *a, **k))["env"]                    # noqa: E731
+        self.assertNotIn("secrets_env", clone("none", False)["qa"])
+        self.assertEqual(clone("copy", False)["qa"]["secrets_env"], {"STRIPE_KEY": "STRIPE_SECRET_KEY", "DB": "DATABASE_URL"})
+        some = clone("copy", False, keys=["DATABASE_URL", "NOTE"])
+        self.assertEqual(some["qa"]["secrets_env"], {"DB": "DATABASE_URL"})
+        self.assertEqual(len(some["production"]["secrets_env"]), 2, "the source changed")
+        self.assertNotIn("secrets_env", clone("copy", False, keys=["NOTE"])["qa"])
+
+    def test_nor_does_one_of_the_defaults(self):
+        """An imported app has secrets_env in [defaults]: without a word about it the clone got those of [defaults], and every deploy of it stopped."""
+        for given in ('secrets_env = { STRIPE_KEY = "STRIPE_SECRET_KEY", DB = "DATABASE_URL" }', 'secrets_env.STRIPE_KEY = "STRIPE_SECRET_KEY"\nsecrets_env.DB = "DATABASE_URL"'):
+            text = PAAS.replace('[defaults]\n', f'[defaults]\n{given}\n')
+            clone = lambda *a, **k: tomllib.loads(ec.clone_text(text, "production", "qa", [], True, *a, **k))["env"]["qa"]      # noqa: B023, E731
+            self.assertEqual(clone("none", False)["secrets_env"], {})
+            self.assertNotIn("secrets_env", clone("copy", False), "all of them are there: as [defaults] says")
+            self.assertEqual(clone("copy", False, keys=["DATABASE_URL"])["secrets_env"], {"DB": "DATABASE_URL"})
+            self.assertEqual(clone("copy", False, keys=["NOTE"])["secrets_env"], {})
+
+    def test_one_for_a_single_service_stays_so(self):
+        for given in ('secrets_env = { "web.KEY" = "A", DB = "B" }', 'secrets_env.web.KEY = "A"\nsecrets_env.DB = "B"'):
+            text = PAAS.replace('replicas = 2\n', f'replicas = 2\n{given}\n')
+            clone = lambda *a, **k: tomllib.loads(ec.clone_text(text, "production", "qa", [], True, *a, **k))["env"]["qa"]      # noqa: B023, E731
+            self.assertEqual(knownkeys.variables_of(clone("copy", False)["secrets_env"]), {"web.KEY": "A", "DB": "B"})
+            if "{" in given:
+                self.assertEqual(clone("copy", False, keys=["A"])["secrets_env"], {"web.KEY": "A"})
+            else:                                             # one line for each: refused, never guessed
+                with self.assertRaisesRegex(ec.CloneError, "in the state repository"):
+                    clone("copy", False, keys=["A"])
+
     def test_secrets_and_data_only_when_asked(self):
         d = tomllib.loads(ec.clone_text(PAAS, "production", "qa", [], False, "copy", True))
         self.assertEqual(d["env"]["qa"]["secrets"], "secrets.qa.env.age")
@@ -92,14 +129,14 @@ class Seed(unittest.TestCase):
     def test_seed_names_another_environment_of_the_app(self):
         paas = tomllib.loads(PAAS)
         paas["env"]["staging"] = {}
-        self.assertEqual(pctl.seed_source(paas, {"seed": "production"}, "staging", False), ("production", []))
+        self.assertEqual(releasespec.seed_source(pctl, paas, {"seed": "production"}, "staging", False), ("production", []))
         for bad in ("staging", "nope", "preview", "Prod", 3):
-            self.assertTrue(pctl.seed_source(paas, {"seed": bad}, "staging", False)[1], bad)
-        self.assertTrue(pctl.seed_source(paas, {"seed": "production"}, "pr-1", True)[1])
+            self.assertTrue(releasespec.seed_source(pctl, paas, {"seed": bad}, "staging", False)[1], bad)
+        self.assertTrue(releasespec.seed_source(pctl, paas, {"seed": "production"}, "pr-1", True)[1])
         envc = {"seed": "production", "memory": "1g"}
-        pctl.seed_source(paas, envc, "staging", False)
+        releasespec.seed_source(pctl, paas, envc, "staging", False)
         self.assertNotIn("seed", envc)                       # taken out: the release id moves only through meta
-        self.assertEqual(pctl.seed_source(paas, {}, "staging", False), (None, []))
+        self.assertEqual(releasespec.seed_source(pctl, paas, {}, "staging", False), (None, []))
 
     def test_bindings_of_a_seeded_environment_start_from_the_same_database_of_the_source(self):
         raw = {"DATABASE_URL": {"service": "main", "kind": "postgres"}, "CACHE_URL": {"service": "cache", "kind": "valkey"},
@@ -133,6 +170,30 @@ class Seed(unittest.TestCase):
             svc.seed_copy(None, {"name": "db", "container": "c"}, "shop_production", "shop_staging", "shop_staging", fresh=True)
         with self.assertRaisesRegex(svc.ServiceError, "into itself"):
             svc.seed_copy(None, {"name": "db", "container": "c"}, "shop_staging", "shop_staging", "shop_staging", fresh=True)
+
+    def copied(self, dump, load):
+        """seed_copy between two stand-ins for `docker exec`: the shell lines of pg_dump and of psql."""
+        with tempfile.TemporaryDirectory() as t:
+            docker = Path(t) / "docker"
+            docker.write_text(f'#!/bin/sh\ncase "$*" in *" -i "*) {load};; *) {dump};; esac\n')
+            docker.chmod(0o755)
+            with mock.patch.object(svc, "_exec", side_effect=["0", "1", ""]), mock.patch.dict(os.environ, {"PATH": f"{t}:/usr/bin:/bin"}):
+                got = svc.seed_copy(None, {"name": "db", "container": "db"}, "shop_production", "shop_pr_7", "shop_pr_7")
+            return got, (Path(t) / "docker.in").read_text()
+
+    def test_a_copy_belongs_to_the_role_it_is_made_for(self):
+        got, given = self.copied("printf 'SET x = 1;\\nCREATE SCHEMA app;\\nCREATE TABLE app.t ();\\n'", 'cat > "$0.in"')
+        self.assertEqual(given, 'SET x = 1;\nCREATE SCHEMA IF NOT EXISTS app AUTHORIZATION "shop_pr_7";\nSET ROLE "shop_pr_7";\nCREATE TABLE app.t ();\n')
+        self.assertEqual(got["bytes"], len(given))
+
+    def test_a_copy_that_fails_says_which_side_and_ends(self):
+        """With psql stopped at an error nobody read pg_dump any more, and the copy waited half an hour for it."""
+        t0 = time.monotonic()
+        with self.assertRaisesRegex(svc.ServiceError, "copying shop_production into shop_pr_7 failed: .*rc=3: ERROR: no such type"):
+            self.copied("yes 'INSERT INTO app.t VALUES (1);'", "head -c 100000 >/dev/null; echo 'ERROR: no such type' >&2; exit 3")
+        with self.assertRaisesRegex(svc.ServiceError, "rc=1: pg_dump: error: the table is damaged"):
+            self.copied("echo 'CREATE TABLE t ();'; echo 'pg_dump: error: the table is damaged' >&2; exit 1", "cat >/dev/null")
+        self.assertLess(time.monotonic() - t0, 30)
 
 
 class ProposeAndApply(unittest.TestCase):
@@ -185,7 +246,7 @@ class ProposeAndApply(unittest.TestCase):
             paas = pctl.load_paas(repo, app)
             envc = pctl.env_config(ctx, paas, env)
             envc["_env"] = env
-            seed, bad = pctl.seed_source(paas, envc, env, False)
+            seed, bad = releasespec.seed_source(pctl, paas, envc, env, False)
             if envc.get("secrets") and not (repo / "apps" / app / envc["secrets"]).is_file():
                 raise pctl.PctlError(f"{app}/{env}: secrets file {envc['secrets']} missing")
             compose = {"services": {"web": {"image": "127.0.0.1:5000/shop@sha256:" + "a" * 64, "user": "1000:1000",
@@ -212,6 +273,21 @@ class ProposeAndApply(unittest.TestCase):
             ec.propose(pctl, self.ctx, "shop", "production", "qa", hosts=["not a host"])
         bad = ec.propose(pctl, self.ctx, "shop", "production", "qa", hosts=["qa.elsewhere.org"])
         self.assertFalse(bad["validation"]["ok"])
+
+    def test_an_address_of_the_source_is_named(self):
+        """An app that is told its own address sends its visitors there: those of the clone to production (up to 0.26 without a word)."""
+        said = [r["text"] for r in ec.propose(pctl, self.ctx, "shop", "production", "staging")["risks"]]
+        self.assertFalse([t for t in said if "an address of production" in t], said)
+        web = {"environment": {"APP_URL": "https://SHOP.example.net/x", "LIKE_IT": "https://myshop.example.net https://shop.example.network", "N": None}}
+        spec = {"env_config": {"variables": {"HOME_PAGE": "shop.example.net"}}, "compose": {"services": {"web": web, "job": {"environment": ["CALLS=http://shop.example.net:80", "B"]}, "db": {}}}}
+        self.assertEqual(ec._still_the_source(spec, ["shop.example.net"]), ["APP_URL", "CALLS", "HOME_PAGE"])
+        self.assertEqual(ec._still_the_source(spec, []), [])
+        spec["env_config"]["variables"]["APP_URL"] = "https://staging.example.net"             # its own, over the one in compose.yaml
+        self.assertEqual(ec._still_the_source(spec, ["shop.example.net"]), ["CALLS", "HOME_PAGE"])
+        p = self.ctx.repo / "apps/shop/paas.toml"
+        p.write_text(p.read_text().replace('APP_ENV = "production"', 'APP_ENV = "production"\nAPP_URL = "https://' + tomllib.loads(PAAS)["env"]["production"]["hosts"][0] + '"'))
+        said = [r["text"] for r in ec.propose(pctl, self.ctx, "shop", "production", "staging")["risks"]]
+        self.assertTrue([t for t in said if t.startswith("APP_URL names an address of production") and "[env.staging.variables]" in t], said)
 
     def test_apply_commits_the_clone_with_its_secrets_and_seed_signed(self):
         pr = ec.propose(pctl, self.ctx, "shop", "production", "staging", secrets="copy", data=True)
@@ -258,6 +334,7 @@ class ProposeAndApply(unittest.TestCase):
         self.assertEqual(pr["secret_keys"], ["DATABASE_URL", "NOTE", "STRIPE_SECRET_KEY"])
         pr = ec.propose(pctl, self.ctx, "shop", "production", "staging", secrets="copy", drop=["STRIPE_SECRET_KEY"])
         self.assertEqual((pr["secret_keys"], pr["dropped_secrets"]), (["DATABASE_URL", "NOTE"], ["STRIPE_SECRET_KEY"]))
+        self.assertIn("2 keys, sealed to", pr["risks"][0]["text"])
         self.assertFalse([r for r in pr["risks"] if r["level"] == "high"])
         got = pctl.decrypt_secrets(self.ctx, pr["_files"]["apps/shop/secrets.staging.env.age"], "shop/staging")
         self.assertNotIn("STRIPE_SECRET_KEY", got)

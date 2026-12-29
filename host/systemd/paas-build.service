@@ -9,6 +9,8 @@ Type=oneshot
 # started on demand by autodeploy (systemctl start --no-block); builds every queued request, then exits
 ExecStart=/usr/local/sbin/pctl build work
 TimeoutStartSec=4h
+# what takes longer by a limit of its own asks for more (pctl/unittime.py)
+NotifyAccess=main
 Nice=10
 UMask=0077
 NoNewPrivileges=yes
@@ -24,7 +26,7 @@ RestrictSUIDSGID=yes
 Environment=DOCKER_CONFIG=/etc/paas/docker
 # root's own home, which the console broker cannot write: tools root runs read their settings from
 # $HOME (curl's .curlrc, rsync's .popt, git's config, a Python program's user site-packages), and up to
-# 0.22.0 it was the state tree (R11-14)
+# 0.22.0 it was the state tree
 Environment=HOME=/var/lib/paas-home PYTHONNOUSERSITE=1
 StateDirectory=paas-home
 StateDirectoryMode=0700

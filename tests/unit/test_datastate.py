@@ -11,6 +11,7 @@ import sys
 import tempfile
 import time
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 from pathlib import Path
 
@@ -166,6 +167,21 @@ class LedgerEdges(unittest.TestCase):
         self.assertIn("the Knex migration ledger is gone (it had 3 entries)", r["changes"][0])
 
 
+class Recorded(unittest.TestCase):
+    def test_the_last_time_it_was_active_counts(self):                                                                # DS20
+        run = lambda n, **kw: {"release": "a", "result": "active", "data": {"db": {"schema": n}}, **kw}  # noqa: E731
+        hist = [run("first"), run("last"), run("never served", result="failed"), {"release": "a", "result": "active"},
+                run("another", release="b")]
+        self.assertEqual(datastate.recorded(hist, "a"), {"db": {"schema": "last"}})
+
+    def test_a_database_that_does_not_answer_is_unknown_not_absent(self):                                             # DS22
+        spec = {"meta": {"bindings": {"db": {"service": "pg", "database": "shop_production"}}}}
+        with mock.patch.object(services, "load", return_value={"name": "pg", "kind": "postgres"}), \
+                mock.patch.object(services, "_exec", side_effect=services.ServiceError("the engine does not answer")):
+            got = datastate.measure(None, None, spec)
+        self.assertEqual(got, {"db": {"service": "pg", "database": "shop_production", "unknown": "the engine does not answer"}})
+
+
 class RollbackDecisions(unittest.TestCase):
     """rollback(): same schema goes ahead, a changed one needs a person, the watchdog holds."""
 
@@ -224,11 +240,134 @@ class RollbackDecisions(unittest.TestCase):
         self.assertIn("not rolled back", str(e.exception))
         self.assertEqual(self.deployed, [])
 
-    def test_no_database_goes_ahead(self):
-        hist = self.ctx.env_dir("shop", "production") / "history.jsonl"
-        hist.write_text(pctl.json.dumps({"release": self.old, "result": "active"}) + "\n")
-        self.now_is(None)                                    # no PostgreSQL binding, then or now
-        self.assertEqual(pctl.rollback(self.ctx, "shop", "production", reason="watchdog"), "deployed")
+    def shape(self, *, old: dict | None = None, new: dict | None = None, **env_config):
+        """Neither release has a PostgreSQL binding; `old` and `new` are what else their specs say."""
+        (self.ctx.env_dir("shop", "production") / "history.jsonl").write_text("".join(
+            pctl.json.dumps({"release": r, "result": "active"}) + "\n" for r in (self.old, self.new)))
+        self.now_is(None)
+        rdir = self.ctx.release_dir("shop", "production", self.new)
+        rdir.mkdir(parents=True, exist_ok=True)
+        (rdir / "spec.json").write_text(pctl.json.dumps({"release": self.new, "meta": {}, "env_config": env_config, **(new or {})}))
+        pctl.load_release = lambda ctx, app, env, rid: {"release": rid, "violations": [], "meta": {}, **(old or {})}
+
+    def by_watchdog(self):
+        return pctl.rollback(self.ctx, "shop", "production", reason="watchdog")
+
+    SQLITE = {"compose": {"services": {"web": {"volumes": [{"type": "volume", "source": "data", "target": "/data"}]}}}}
+
+    def test_an_app_without_data_goes_ahead(self):
+        self.shape()
+        self.assertEqual(self.by_watchdog(), "deployed")
+
+    def test_data_the_platform_cannot_see_waits_for_a_person(self):
+        """LEAD-1: SQLite in a volume, media in a host directory, a database outside this server that the release
+        command migrated. Each was "no database", and the watchdog put the older code back on it."""
+        ro = {"compose": {"services": {"web": {"volumes": [{**self.SQLITE["compose"]["services"]["web"]["volumes"][0],
+                                                            "read_only": True}]}}}}
+        held = {"a volume": ({"new": self.SQLITE}, "volume data"),
+                "a volume only the older one had": ({"old": self.SQLITE}, "volume data"),
+                "a host directory": ({"new": {"meta": {"host_dirs": [{"source": "/srv/media", "read_only": False}]}}},
+                                     "host directory /srv/media"),
+                "a release command": ({"new": {"meta": {"release_step": {"command": ["migrate"]}}}}, "ran a release command")}
+        for name, (kw, said) in held.items():
+            with self.subTest(name):
+                self.shape(**kw)
+                self.deployed.clear()
+                with self.assertRaises(pctl.RollbackHeld) as e:
+                    self.by_watchdog()
+                self.assertIn(said, str(e.exception))
+                self.assertIn('recovery = "availability" in [env.production]', e.exception.hint)
+                self.assertEqual(self.deployed, [])
+                self.assertEqual(pctl.rollback(self.ctx, "shop", "production"), "deployed")     # a person decides
+        for name, kw in {"a read-only volume": {"new": ro},
+                         "a release command of the older one": {"old": {"meta": {"release_step": {"command": ["x"]}}}}}.items():
+            with self.subTest(name):
+                self.shape(**kw)
+                self.assertEqual(self.by_watchdog(), "deployed")
+
+    def test_the_owner_can_let_the_watchdog_go_back(self):
+        for name, kw in {"availability": {"new": self.SQLITE, "recovery": "availability"},
+                         "declared": {"new": {**self.SQLITE, "meta": {"migration": {"kind": "none"}}}}}.items():
+            with self.subTest(name):
+                self.shape(**kw)
+                self.assertEqual(self.by_watchdog(), "deployed")
+        self.shape(new={**self.SQLITE, "meta": {"migration": {"kind": "expand"}}})      # data did change, and unseen
+        with self.assertRaises(pctl.RollbackHeld):
+            self.by_watchdog()
+
+    def test_a_release_in_between_whose_specification_is_gone(self):
+        self.shape()
+        (self.ctx.release_dir("shop", "production", self.new) / "spec.json").unlink()
+        with self.assertRaisesRegex(pctl.RollbackHeld, "missing or refused"):
+            self.by_watchdog()
+
+    def test_a_measured_database_decides_for_an_app_with_a_volume(self):
+        self.shape(new=self.SQLITE)
+        (self.ctx.env_dir("shop", "production") / "history.jsonl").write_text(
+            pctl.json.dumps({"release": self.old, "result": "active", "data": self.then}) + "\n")
+        self.now_is(self.then)
+        self.assertEqual(self.by_watchdog(), "deployed")
+
+    def test_a_database_that_cannot_be_read_now_needs_the_explicit_yes(self):
+        """CMP-6: docs/rollback.md promised this refusal; the code let a person through without a word."""
+        self.now_is({"db": {"service": "pg", "database": "shop_production", "unknown": "connection refused"}})
+        with self.assertRaises(pctl.RollbackHeld) as e:
+            pctl.rollback(self.ctx, "shop", "production")
+        self.assertIn("cannot be read now", str(e.exception))
+        self.assertIn("--schema-changed-ok", e.exception.hint)
+        self.assertEqual(pctl.rollback(self.ctx, "shop", "production", schema_changed_ok=True), "deployed")
+
+    def test_the_dry_run_says_the_same(self):
+        for check, said in (({"state": "same"}, "unchanged"), ({"state": "changed"}, "--schema-changed-ok"),
+                            ({"state": "none"}, ""), ({"state": "unknown", "unseen": True}, "the watchdog does not go back"),
+                            ({"state": "unknown", "unreadable": True}, "--schema-changed-ok"),
+                            ({"state": "unknown"}, "not recorded when that release ran")):
+            with self.subTest(check):
+                self.assertIn(said, datastate.said(check))
+
+    def test_the_dry_run_asks_for_the_word_exactly_when_the_rollback_does(self):
+        """R14-236: it looked at the database alone. Past a destructive release that left the schema as it was it said "unchanged", and
+        past an expansion, which a person may leave without a word, it asked for one."""
+        epoch = {"epoch": 2, "by": "b" * 64, "reads": "1", "said": "the data is at epoch 2"}
+        checks = {"same": {"state": "same", "changes": []}, "none": {"state": "none", "changes": []},
+                  "changed": {"state": "changed", "changes": ["x"], "expand_ok": False},
+                  "an expansion": {"state": "changed", "changes": ["x"], "expand_ok": True},
+                  "rehearsed": {"state": "changed", "changes": ["x"], "rehearsed": True, "expand_ok": False},
+                  "above what it reads": {"state": "changed", "changes": ["x"], "expand_ok": False, "epoch": {**epoch, "ok": False}},
+                  "an epoch it reads": {"state": "none", "changes": [], "epoch": {**epoch, "ok": True}},
+                  "an epoch it reads, and an expansion": {"state": "changed", "changes": ["x"], "expand_ok": True, "epoch": {**epoch, "ok": True}},
+                  "not recorded": {"state": "unknown", "changes": ["x"]}, "unseen": {"state": "unknown", "changes": ["x"], "unseen": True},
+                  "unreadable": {"state": "unknown", "changes": ["x"], "unreadable": True}}
+        asked = {}
+        for name, check in checks.items():
+            for kind in datastate.KINDS:
+                p = SimpleNamespace(schema_check=lambda *a, c=check: dict(c), kinds_left=lambda *a, k=kind: [k], RollbackHeld=pctl.RollbackHeld,
+                                    active_spec_env=lambda *a: {}, step=lambda *a: None)
+                ctx, spec = SimpleNamespace(event=lambda *a, **kw: None), {"release": self.old}
+                found, _ = datastate.foreseen(p, ctx, "shop", "production", spec)
+                with self.subTest(name, kind=kind):
+                    try:
+                        datastate.admit_rollback(p, ctx, "shop", "production", spec, automatic=False)
+                        held = None
+                    except pctl.RollbackHeld as e:
+                        held = e
+                    self.assertEqual("--schema-changed-ok" in datastate.said(found), held is not None, datastate.said(found))
+                    self.assertEqual(found["why"] is not None, held is not None)
+                    if held:
+                        self.assertIn(found["why"].split(":")[0], held.check["why"])
+                        asked.setdefault(name, set()).add(kind)
+        hard = set(datastate.HARD)
+        self.assertEqual(asked, {**dict.fromkeys(checks, hard), **dict.fromkeys(("changed", "rehearsed", "above what it reads", "unreadable"), set(datastate.KINDS)),
+                                 "an expansion": set(datastate.KINDS) - {"expand"}, "an epoch it reads, and an expansion": set(datastate.KINDS) - {"expand"}})
+
+    def test_what_the_dry_run_says_of_a_declared_migration(self):
+        for kind, state, said in (("destructive", "same", "data: a release that ran since then declared a destructive migration"),
+                                  ("irreversible", "none", "data: a release that ran since then declared an irreversible migration"),
+                                  ("expand", "changed", "every item it ran with is still there"), ("none", "same", "unchanged since")):
+            with self.subTest(kind):
+                p = SimpleNamespace(schema_check=lambda *a, s=state: {"state": s, "changes": [], "expand_ok": True}, kinds_left=lambda *a, k=kind: ["none", k],
+                                    active_spec_env=lambda *a: {})
+                self.assertIn(said, datastate.said(datastate.foreseen(p, None, "shop", "production", {"release": self.old})[0]))
 
     def test_a_database_that_vanished_is_not_no_database(self):
         """R8-5: 0.20 measured nothing for a binding whose service was gone and called that "no database"."""

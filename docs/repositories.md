@@ -1,5 +1,8 @@
 # Repositories on any Git host
 
+This page is about the repositories your **apps** are built from. The one repository that says what runs, the state
+repository, is in [the last section](#the-state-repository-on-a-host-of-your-own).
+
 An app's `[autodeploy] repo` can live on GitHub, GitLab, Gitea, Forgejo, Codeberg, Bitbucket or any other Git
 server. Public repositories are read over https. Private ones are read over SSH with a deploy key that belongs to
 that one app and can only read.
@@ -9,6 +12,7 @@ that one app and can only read.
 | `https://gitlab.com/acme/shop.git` | a public repository, read anonymously over https (no user or password in the address) |
 | `git@gitlab.com:acme/shop.git` | a private repository, read over SSH with the app's deploy key |
 | `ssh://git@git.example.com:2222/team/shop.git` | the same on another port |
+| `git@git.example.com:/srv/git/shop.git` or `ssh://git@git.example.com/srv/git/shop.git` | a directory on a server with nothing but git and SSH; without the slash before it (`git@git.example.com:shop.git`) it is in the user's home |
 | `github-shop:Acme/shop.git` | the older form: an alias in root's `~/.ssh/config` (GitHub only, still accepted) |
 
 Nested groups (`gitlab.com/acme/web/shop`) work. Bitbucket serves SSH only on `ssh.bitbucket.org` since
@@ -61,3 +65,46 @@ interactive prompt. One app's key cannot read another app's repository unless th
 | `pctl repo trust HOST [--port N] [--fingerprint SHA256:...]` | admin | pins a host's SSH key |
 
 Each change is recorded in the audit trail (`repo.key_made`, `repo.key_removed`, `repo.host_trusted`).
+
+## The state repository on a host of your own
+
+After `pctl setup` the state repository and the key that signs it are on the server. For production, keep both somewhere
+else: then root on the server cannot approve its own changes, and what should run survives the server. It takes about ten
+minutes and no reinstallation. You need an empty **private** repository on any Git host (`git@git.example.com:me/state.git`
+below) and Git 2.34 or later on your computer.
+
+**1. On the server: a key that can only read.**
+```bash
+sudo ssh-keygen -q -t ed25519 -N '' -C state-repository -f /etc/paas/keys/deploy_key
+sudo cat /etc/paas/keys/deploy_key.pub                # add it to the repository as a deploy key WITHOUT write access
+ssh-keyscan -t ed25519 git.example.com | sudo tee /etc/paas/ssh_known_hosts
+ssh-keygen -lf /etc/paas/ssh_known_hosts              # compare with the fingerprint your Git host publishes
+```
+
+**2. On your computer: the history, and a key that signs.**
+```bash
+git clone root@SERVER:/srv/git/state.git && cd state
+git remote set-url origin git@git.example.com:me/state.git && git push origin main
+ssh-keygen -t ed25519 -C you@example.com -f ~/.ssh/state-signing      # use a passphrase
+git config gpg.format ssh; git config user.signingkey ~/.ssh/state-signing; git config commit.gpgsign true
+```
+Push the history as it is: the server applies only what continues the commit it applied last, and refuses an empty or
+rewritten one.
+
+**3. On the server: follow it.**
+```bash
+echo 'you@example.com namespaces="git" ssh-ed25519 AAAA…' | sudo tee -a /etc/paas/allowed_signers    # state-signing.pub
+sudoedit /etc/paas/platform.toml       # repo_url = "git@git.example.com:me/state.git", onboarding_local_commit = false
+sudo pctl reconcile                    # must end without an error and change nothing
+```
+
+**4. Try it, then retire the server's own key.** Change something small in an `apps/…/paas.toml`, commit, push, and watch
+`pctl status`. When that deployed, delete the `platform-host` line from `/etc/paas/allowed_signers`: from now on the
+server cannot sign for itself. `pctl readiness` shows "Desired state is signed off this host", and you need a new
+[recovery kit](runbooks/backup-restore.md#the-keys-a-restore-needs-never-in-a-backup-recovery-kit).
+
+What changes in daily use: Bridge can no longer commit for you. Its Launch and Settings pages show the files instead, and you
+commit them yourself.
+
+To move it once more, to another host or another name, repeat steps 2 and 3 without the signing key. A `repo_url` whose
+repository lacks this server's history is refused, and what runs stays as it is.

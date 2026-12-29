@@ -167,7 +167,7 @@ def file_events(state: Path) -> list[dict]:
         if p.is_symlink() or not p.is_file():
             continue
         try:
-            raw = safefs.read_tail(p, 8 << 20, {state})     # root moves the file aside at 5 MB (R11-13)
+            raw = safefs.read_tail(p, 8 << 20, {state})     # root moves the file aside at 5 MB
         except (OSError, safefs.Unreadable):
             continue
         for line in (b.decode("utf-8", "replace") for b in safefs.last_lines(raw, 100_000)):

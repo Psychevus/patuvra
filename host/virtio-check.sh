@@ -4,10 +4,13 @@
 #   host/virtio-check.sh post    after the switch: did everything come back, and how fast is the disk now?
 # Exit 0 = ready / healthy, 1 = a blocking problem (printed as FAIL). WARN lines are advisory.
 set -uo pipefail
+export LC_ALL=C.UTF-8 PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"; unset LANGUAGE CDPATH; umask 022      # the same for whoever calls (host/os.sh)
+for v in ${!DOCKER_@} ${!COMPOSE_@}; do [[ $v == DOCKER_CONFIG ]] || unset "$v"; done; export DOCKER_CONTEXT=default
 mode=${1:-pre}; fails=0
 ok()   { printf '  ok    %s\n' "$*"; }
 warn() { printf '  WARN  %s\n' "$*"; }
 fail() { printf '  FAIL  %s\n' "$*"; fails=$((fails + 1)); }
+json() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {"d": d}))' "$1"; }     # a fresh Debian has no jq
 root_src=$(findmnt -no SOURCE /); root_dev=/dev/$(lsblk -no PKNAME "$root_src" 2>/dev/null | head -1)
 echo "Disk-bus check ($mode) - $(date -u +%FT%TZ)"
 echo "  root filesystem $root_src on $root_dev ($(lsblk -dno MODEL,TRAN "$root_dev" 2>/dev/null | xargs), driver $(basename "$(readlink -f /sys/block/${root_dev#/dev/}/device/driver 2>/dev/null)" 2>/dev/null))"
@@ -21,7 +24,7 @@ grep -qE 'root=(UUID|LABEL|PARTUUID)=' /proc/cmdline && ok "kernel finds root by
 grep -qE 'root=(UUID|LABEL|PARTUUID)=' /boot/grub/grub.cfg 2>/dev/null && ok "grub.cfg uses root=UUID/LABEL" || warn "grub.cfg root= not UUID/LABEL (check before rebooting)"
 cfg=/boot/config-$(uname -r)
 if grep -q '^CONFIG_VIRTIO_BLK=y' "$cfg"; then ok "virtio_blk built into the running kernel"
-elif lsinitramfs "/boot/initrd.img-$(uname -r)" 2>/dev/null | grep -q 'virtio_blk'; then ok "virtio_blk in the initramfs"
+elif [[ $(lsinitramfs "/boot/initrd.img-$(uname -r)" 2>/dev/null) == *virtio_blk* ]]; then ok "virtio_blk in the initramfs"
 else fail "virtio_blk neither built in nor in the initramfs"; fi
 for k in /boot/config-*; do v=${k#/boot/config-}; grep -q '^CONFIG_VIRTIO_BLK=y' "$k" || warn "kernel $v: virtio_blk not built in"; done
 if [[ -d /sys/firmware/efi ]]; then ok "UEFI boot (no MBR device to update)"
@@ -51,13 +54,13 @@ if [[ $mode == post ]]; then
   systemctl is-system-running --quiet && ok "systemd: running" || warn "systemd: $(systemctl is-system-running) ($(systemctl --failed --no-legend | awk '{print $2}' | xargs))"
   dmesg --level=err,crit,alert,emerg 2>/dev/null | grep -iE 'blk|virtio|ata|ext4|I/O' | head -3 | while read -r l; do warn "dmesg: $l"; done
   pctl drift >/dev/null 2>&1 && ok "pctl drift: clean" || fail "pctl drift reports issues"
-  n=$(pctl --json status 2>/dev/null | jq '[.apps[].containers[] | select(.health=="healthy")] | length'); ok "healthy app containers: $n"
+  n=$(pctl --json status 2>/dev/null | json 'sum(c.get("health") == "healthy" for a in d["apps"] for c in a["containers"])'); ok "healthy app containers: $n"
   pctl status 2>/dev/null | sed -n 2p | sed 's/^/  info  /'
 fi
 if command -v fio >/dev/null; then
   f=/var/tmp/.virtio-check.fio
-  r=$(fio --name=r --filename=$f --size=256M --rw=randread --bs=4k --iodepth=32 --ioengine=libaio --direct=1 --runtime=10 --time_based --output-format=json 2>/dev/null | jq '.jobs[0].read.iops|floor')
-  s=$(fio --name=s --filename=$f --size=256M --rw=randwrite --bs=4k --iodepth=1 --ioengine=libaio --direct=1 --fsync=1 --runtime=10 --time_based --output-format=json 2>/dev/null | jq '.jobs[0].sync.lat_ns.mean/1e6*100|floor/100')
+  r=$(fio --name=r --filename=$f --size=256M --rw=randread --bs=4k --iodepth=32 --ioengine=libaio --direct=1 --runtime=10 --time_based --output-format=json 2>/dev/null | json 'int(d["jobs"][0]["read"]["iops"])')
+  s=$(fio --name=s --filename=$f --size=256M --rw=randwrite --bs=4k --iodepth=1 --ioengine=libaio --direct=1 --fsync=1 --runtime=10 --time_based --output-format=json 2>/dev/null | json 'round(d["jobs"][0]["sync"]["lat_ns"]["mean"] / 1e6, 2)')
   rm -f "$f"; echo "[disk] 4k random read QD32: ${r} IOPS   fsync latency: ${s} ms   (IDE baseline on this host: ~7300 IOPS, ~3.1 ms)"
 else echo "[disk] fio not installed: skipping the benchmark"; fi
 echo "result: $([[ $fails == 0 ]] && echo "READY/HEALTHY" || echo "$fails blocking problem(s)")"

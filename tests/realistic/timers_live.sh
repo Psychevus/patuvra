@@ -57,7 +57,9 @@ before_failed=$(failed_paas | tr '\n' ' ')
 t_ops=$(date +%s)
 errs=0; said=""
 op() { local out; out=$("$@" 2>&1) || { errs=$((errs+1)); [[ -n $said ]] || said="$* -> $(tail -1 <<<"$out" | tr '\n"' ' ' | cut -c1-200)"; }; }
-for i in 1 2 3; do op pctl rollback hello production; sleep 7; op pctl reconcile; done
+# a rollback by a person stands until they end it (0.26): without the resume the second one has nowhere to go.
+# `other`, whose releases are the two of this suite: the browser's leaves `hello` on one that says it cannot be undone
+for i in 1 2 3; do op pctl rollback other production; sleep 7; op pctl resume other production; op pctl reconcile; done
 new_failed=""
 for u in $(failed_paas); do
   since=$(systemctl show -p InactiveEnterTimestampMonotonic --value "$u" 2>/dev/null)

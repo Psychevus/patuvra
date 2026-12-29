@@ -53,6 +53,12 @@ class TheManifest(unittest.TestCase):
             if f.name != "run_gate.py":
                 self.assertIn(f.name, names)
 
+    def test_none_takes_the_first_name_of_an_image(self):
+        """An import copies an image into the server's own registry, and that name of it comes first: a test that ran later on the same server
+        was then refused by its own policy, which allows the registry it had asked for."""
+        for f in REAL.glob("*.py"):
+            self.assertNotRegex(f.read_text(), r"index \.RepoDigests 0|RepoDigests.\]\[0\]", f.name)
+
     def test_a_test_run_by_another_script_is_run_by_it(self):
         for e in rg.manifest():
             if "via" in e:
@@ -64,10 +70,32 @@ class TheManifest(unittest.TestCase):
         self.assertEqual(set(ev.REALISTIC_RUNS), {p for p in rg.PLACES if p != "none"})
 
 
+    def test_every_test_of_the_gate_says_how_many_checks_it_makes(self):
+        """TST-07: one that returned early with a single good line passed."""
+        for e in rg.manifest():
+            if e["where"] != "none" and e.get("kind") != "measurement":
+                self.assertGreater(e["checks"], 0, e["name"])
+        bad = [{k: v for k, v in e.items() if k != "checks"} if e["name"] == "jobs_e2e.py" else e for e in rg.manifest()]
+        self.assertEqual(rg.problems(bad), ["jobs_e2e.py: checks must say how many verdicts it gives at least"])
+
+
 class Judge(unittest.TestCase):
+    def test_fewer_checks_than_the_manifest_asks_is_a_failure(self):
+        out = '{"check": "a", "ok": true}\n{"check": "b", "ok": true}\n'
+        self.assertTrue(rg.judge(0, out, 2)["ok"])
+        got = rg.judge(0, out, 3)
+        self.assertEqual((got["ok"], got["why"]), (False, "2 of at least 3 checks"))
+
     def test_a_clean_run(self):
         out = '{"check": "a", "ok": true}\nnoise\n{"check": "b", "ok": true}\n'
         self.assertEqual(rg.judge(0, out)["ok"], True)
+
+    def test_the_platforms_own_log_lines_are_not_verdicts(self):
+        """`service.restored` carries an "ok" of its own: six of them counted as checks of service_restore_e2e.py."""
+        event = '{"ts": "2026-12-22T09:47:16Z", "level": "info", "msg": "service.restored", "ok": true}\n'
+        got = rg.judge(0, event + '{"check": "a", "ok": true}\n' + event)
+        self.assertEqual((got["ok"], got["checks"], got["lines"]), (True, 1, 1))
+        self.assertFalse(rg.judge(0, event)["ok"])
 
     def test_ok_false_with_exit_0_is_a_failure(self):            # switch_test.py's convention, unjudged before 0.23
         r = rg.judge(0, '{"ok": false, "switch_s": 3.1}\n')
@@ -110,6 +138,11 @@ class Run(unittest.TestCase):
     def script(self, name: str, body: str) -> dict:
         (self.d / name).write_text(body)
         return {"name": name, "where": "host"}
+
+    def test_the_number_of_checks_comes_from_the_manifest(self):
+        e = {**self.script("t.sh", "echo '{\"check\": \"a\", \"ok\": true}'\n"), "checks": 2}
+        rec, _ = rg.run(e)
+        self.assertEqual((rec["ok"], rec["checks"], rec["why"]), (False, 1, "1 of at least 2 checks"))
 
     def test_args_reach_the_test_and_the_record_is_appended(self):
         e = {**self.script("t.py", "import json, sys\nprint(json.dumps({'check': 'argv', 'ok': sys.argv[1:] == "
@@ -158,6 +191,13 @@ class TheGateRunsThem(unittest.TestCase):
         self.assertNotIn("tests/realistic/docker_guard_e2e.py", g)     # one way to run them, not two
         self.assertLess(g.index('step "realistic: $t"'), g.index('step "unit tests on the installed host"'))
 
+    def test_the_gates_list_names_every_host_test(self):
+        """Two were in the manifest and in no suite's list: only one of the two judges asked for them."""
+        suites = json.loads((ROOT / "release" / "gate-suites.json").read_text())["suites"]
+        for name in ("install-ubuntu", "install-debian"):
+            listed = {x.removeprefix("realistic: ") for x in suites[name]["steps"] if x.startswith("realistic: ")}
+            self.assertEqual(set(rg.listed("host")) - listed, set(), name)
+
     def test_the_acceptance_vm_runs_the_poc_tests(self):
         it = (ROOT / "poc" / "install-test.sh").read_text()
         self.assertIn("--realistic) ACCEPT=1 REALISTIC=1", it)
@@ -168,6 +208,24 @@ class TheGateRunsThem(unittest.TestCase):
         self.assertIn("D=${PAAS_POC_DIR:-/var/lib/paas-poc}", rs)
         for t in ("switch_test.py", "timers_live.sh"):
             self.assertRegex(rs, rf"\$RG --one {re.escape(t)}")
+
+    def test_what_runs_on_debian_asks_for_nothing_a_fresh_debian_lacks(self):
+        """Ubuntu's image has jq, rsync and others; Debian's has not, and a round of four hours is a dear way to find out. The
+        restore drill of the guide told every Debian server that it had no backup target. A script that looks for the tool
+        itself (command -v) may use it, and a test what the manifest installs for it."""
+        there_not = re.compile(r"(?:^|[|(;&\"'`]|\$\(|\b(?:sudo|then|do|else)\b)\s*(jq|sqlite3|strace|lsof|xxd|bc|unzip|dig|socat|nc|fio)(?: [^=]|[)|])", re.M)
+        for used in ('x="$(jq -r .a f)"', "cat f | jq .", "  jq . f", 'y=$(echo "1/3" | bc)'):
+            self.assertTrue(there_not.search(used), used)
+        needs = {t["name"]: set(t.get("needs") or ()) for t in rg.manifest()}
+        placed = [ROOT / "tests" / "realistic" / t for t in rg.listed("host")]
+        shipped = [f for d, kinds in (("host", ("*.sh", "*.py")), ("guest", ("*.sh",)), ("poc", ("*.sh", "*.py")), ("poc/vm", ("*.sh",)),
+                                      ("tests/reliability", ("*.py",)), ("tests/acceptance", ("*.sh",))) for k in kinds for f in (ROOT / d).glob(k)]
+        self.assertGreater(len(shipped), 40)
+        for f in [ROOT / "install.sh", *shipped, *placed]:
+            text = f.read_text()
+            code = "\n".join(x.split("  # ")[0] for x in text.splitlines() if not x.lstrip().startswith("#"))
+            looked_for = set(re.findall(r"command -v (\w+)", text)) | {c for x in re.findall(r'for c in ([\w ]+); do command -v "\$c"', text) for c in x.split()}
+            self.assertEqual(set(there_not.findall(code)) - looked_for - needs.get(f.name, set()), set(), f.relative_to(ROOT))
 
     def test_the_gate_seals_the_results(self):
         g = (ROOT / "poc" / "release-gate.sh").read_text()
@@ -185,10 +243,27 @@ class TheGateRunsThem(unittest.TestCase):
                 self.assertEqual(os_, "ubuntu")              # only the ubuntu group runs --realistic
 
 
+class WhatTheDoctorFoundBeforeAndAfter(unittest.TestCase):
+    """hostile_install_e2e.py asks whether the traps left anything the doctor finds. In a round of the 0.27 gate an idle app beside ten
+    minutes of installers reached 5 % at its CPU limit in between, and that was taken for a trace."""
+
+    def test_time_and_load_are_no_trace(self):
+        with mock.patch.object(sys, "path", [str(REAL), *sys.path]):
+            hi = load("hostile_install", REAL / "hostile_install_e2e.py")
+        row = lambda title, sev="low", subject="hello/production": {"severity": sev, "title": title, "subject": subject}  # noqa: E731
+        before = [row("3 of 10 backups are old")]
+        after = [row("4 of 11 backups are old"), row("hello/production keeps hitting its CPU limit: stalled 5 % of the last 21 min"),
+                 row("Storage flushes are much slower than this host's profile", "medium", "platform")]
+        self.assertEqual(hi.findings(after) - hi.findings(before), set())
+        for new in (row("3 of 10 backups are old", "high"), row("3 of 10 backups are old", subject="shop/production"), row("Bridge cannot read 2 files")):
+            self.assertEqual(len(hi.findings([*after, new]) - hi.findings(before)), 1, new)
+        self.assertEqual(hi.findings([]), set())
+
+
 class TheEvidence(unittest.TestCase):
     def passed(self) -> dict:
         tests = rg.manifest()
-        return {run: [{"test": t["name"], "ok": True, "rc": 0, "lines": 3, "checks": 2, "failed": [], "skipped": []}
+        return {run: [{"test": t["name"], "ok": True, "rc": 0, "lines": 3, "checks": t.get("checks", 0), "failed": [], "skipped": []}
                       for t in tests if t["where"] == place]
                 for place, runs in ev.REALISTIC_RUNS.items() for run in runs}
 
@@ -207,6 +282,13 @@ class TheEvidence(unittest.TestCase):
         bad = ev.realistic_problems({"realistic": got}, ROOT)
         self.assertTrue(any("made no check" in b for b in bad))
         self.assertFalse(any("pq_tls_e2e.py made no check" in b for b in bad))     # a measurement, by the manifest
+
+    def test_a_test_that_made_fewer_checks_than_asked_is_refused(self):
+        got = self.passed()
+        rec = next(r for r in got["host-debian"] if r["test"] == "docker_guard_e2e.py")
+        rec["checks"] = 1
+        self.assertEqual(len(bad := ev.realistic_problems({"realistic": got}, ROOT)), 1)
+        self.assertRegex(bad[0], r"^realistic host-debian: docker_guard_e2e\.py made 1 of the \d\d checks")
 
     def test_every_placed_test_passed_everywhere(self):
         self.assertEqual(ev.realistic_problems({"realistic": self.passed()}, ROOT), [])

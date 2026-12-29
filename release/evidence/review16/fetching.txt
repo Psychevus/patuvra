@@ -1,0 +1,41 @@
+Images fetched while others may have the platform's lock (R14-158), 2026-12-23, an installed lab server (upg-s1) with seven apps.
+A registry on 127.0.0.1:5999 answers everything but the layer: it sends 1,000 of 50,000,000 bytes and then nothing more.
+An app asks for an image from there; then a change of another app ("hello") is pushed.
+
+## Before (0.27.0 up to commit fcaace7; the same in every release)
+
+    15:32:54  reconcile begins, takes the lock, and fetches the image with it
+    15:33:05  the watchdog waits for the lock ("held_by": "pctl reconcile")
+    15:33:35  the change of hello is pushed
+    15:34:35  `pctl reconcile` and `pctl deploy hello production` by hand: "waiting for lock", nothing else
+    15:37:55  the image is given up, 300 s after it was asked for. The message:
+              failed at pull (will retry): ... '-p', 'astall-production-d901bde0d0de', '--project-directory', '/run/paas-exec/...
+    15:38:02  hello is live: 4 min 27 s after the push
+    and again after a minute, 5, 15 and 30 minutes, for as long as the registry stalls
+
+## After
+
+    15:44:16  reconcile begins; the image is asked for; the lock is free
+              pctl status: astall/production  its images are on their way
+    15:44:28  the change of hello is pushed
+    15:45:23  hello is live: 55 s after the push (the pass that comes every minute)
+    15:45:58  pctl rollback hello production: done in 6.1 s, while the image still stalls
+              the watchdog ran every 30 s, with nobody to wait for
+    15:59:16  the image is given up, 900 s after it was asked for: "failed at pull (will retry): 127.0.0.1:5999/x@sha256:3ca9...: it did not
+              arrive within 15 minutes"; the job fails once, the next try is a minute later, and again nobody waits for it
+
+# A rehearsal before a deploy, without the platform's lock (R14-162), the same server, the same day
+
+App "vol": a volume, a release command that takes 150 s, `[rehearsal] before_deploy = true`. Until this change the rehearsal ran inside
+the deploy, with the lock in its hand: nothing else was deployed, rolled back or healed for as long as it took.
+
+    16:26:13  the change of vol is pushed
+    16:27:00  its rehearsal runs; pctl explain: "vol/production: it is tried on a copy of the data first"; the change of hello is pushed
+    16:28:04  hello is live: 64 s after the push (the pass that comes every minute), the rehearsal still runs
+    16:28:12  pctl rollback hello production: done in 7.2 s, the rehearsal still runs
+
+A rehearsal that is over within a minute saves nobody a wait: with a release command of 40 s hello was live 63 to 66 s after its push,
+seven seconds after the end of the rehearsal.
+
+Still true: the deploy itself has the lock from its first step to its last. With the release command of 40 s running for real, the
+rollback of hello waited 45 s (51.8 s in all). A migration of ten minutes holds the others for ten minutes.

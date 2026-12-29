@@ -25,8 +25,13 @@ from __future__ import annotations
 
 import contextlib
 import json
+import os
 import secrets
 import time
+from pathlib import Path
+
+import routing
+import safefs
 
 STATE = "canary.json"
 DEFAULTS = {"canary_steps": [10, 50], "canary_step_seconds": 300, "canary_min_requests": 50,
@@ -92,22 +97,59 @@ def path(ctx, app, env):
     return ctx.env_dir(app, env) / STATE
 
 
+def _copy(ctx, app, env) -> Path:
+    """The record a second time, in root's ledger: damaged, it was "no canary", and one held because its migration changed
+    the database went away without a word, back to the release that does not read it."""
+    import jobs
+    return jobs.mirror_dir(ctx) / app / f"{env}.{STATE}"
+
+
+def _read(f: Path) -> dict | None:
+    with contextlib.suppress(OSError, ValueError):
+        st = safefs.load_json(f)
+        if isinstance(st, dict) and isinstance(st.get("release"), str):
+            return st
+    return None
+
+
 def load(p, ctx, app, env) -> dict | None:
-    return p.read_json(path(ctx, app, env)) or None
+    f = path(ctx, app, env)
+    return _read(f) or (_read(_copy(ctx, app, env)) if os.path.lexists(f) else None)
 
 
 def save(p, ctx, app, env, st: dict) -> None:
     p.write_atomic(path(ctx, app, env), json.dumps(st, indent=1))
+    if os.geteuid() == 0 and os.environ.get("PAAS_SANDBOXED") != "1":
+        import jobs
+        jobs.make_ledger(ctx, app)
+        p.write_atomic(_copy(ctx, app, env), json.dumps(st))
+
+
+def forget(ctx, app, env) -> None:
+    for f in (path(ctx, app, env), _copy(ctx, app, env)):          # the record first: alone, the copy counts for nothing
+        with contextlib.suppress(OSError):
+            f.unlink()
+
+
+def _records(ctx) -> list[tuple[str, str, Path]]:
+    base = ctx.state / "apps"
+    return [(f.parent.parent.name, f.parent.name, f) for f in sorted(base.glob(f"*/*/{STATE}"))] if base.is_dir() else []
 
 
 def all_running(p, ctx) -> list[tuple[str, str, dict]]:
-    base = ctx.state / "apps"
-    out = []
-    for f in sorted(base.glob(f"*/*/{STATE}")) if base.is_dir() else []:
-        st = p.read_json(f) or {}
-        if st.get("release"):
-            out.append((f.parent.parent.name, f.parent.name, st))
-    return out
+    return [(app, env, st) for app, env, _ in _records(ctx) if (st := load(p, ctx, app, env))]
+
+
+def settle(p, ctx) -> None:
+    """A damaged record is written again from the copy. Without one there is no canary any more: the release that was there
+    before serves alone, and the doctor says so."""
+    import setaside
+    for app, env, f in _records(ctx):
+        st = load(p, ctx, app, env)
+        if st and (_read(f) is None or not _copy(ctx, app, env).exists()):
+            save(p, ctx, app, env, st)
+        elif not st:
+            setaside.away(p, ctx, f, f"{app}/{env}: neither the record of its canary nor the copy can be read")
 
 
 def overlay(p, ctx, routes: dict) -> dict:
@@ -131,34 +173,40 @@ def caddy_routes(r: dict, hosts: list[str], headers: dict) -> list[dict]:
     The split is sticky (a cookie names the upstream; a new browser is placed by weight), and the release label of
     each answer is the release that really served it."""
     c = r["canary"]
-    stable, canary = p_upstreams(r["upstream"]), p_upstreams(c["upstream"])
+    stable, canary = (list(dict.fromkeys(p_upstreams(x["upstream"]))) for x in (r, c))      # one that stands in for another is named twice
     w = max(1, min(99, int(c["weight"])))
     # replicas: the weights spread over each side's copies so the split between the releases stays w %
     weights = [(100 - w) * len(canary)] * len(stable) + [w * len(stable)] * len(canary)
 
-    def proxy(upstreams, label, lb):
+    def proxy(upstreams, label, balance=None):          # no memory of a failed one here: it would hide what the canary is there to show
         h = json.loads(json.dumps(headers))
         h["response"]["set"]["X-Paas-Release"] = [label]
-        out = {"handler": "reverse_proxy", "upstreams": [{"dial": u} for u in upstreams],
-               "load_balancing": {"try_duration": "5s", "try_interval": "250ms", **lb},
-               "stream_close_delay": "5m", "headers": h}
-        return out
+        return routing.to_app(upstreams, h, balance)
 
+    who = {"handler": "map", "source": "{http.reverse_proxy.upstream.hostport}", "destinations": ["{paas_served}"],
+           "mappings": [{"input": u, "outputs": [r["release"]]} for u in stable]
+                       + [{"input": u, "outputs": [c["release"]]} for u in canary],
+           "defaults": [r["release"]]}
     forced = {"match": [{"host": hosts, "header": {"Cookie": [f"*{FORCE_COOKIE}=always*"]}}],
-              "handle": [proxy(canary, c["release"], {})], "terminal": True}
+              "handle": [who, proxy(canary, c["release"])], "terminal": True}
     split = {"match": [{"host": hosts}], "handle": [
-        {"handler": "map", "source": "{http.reverse_proxy.upstream.hostport}", "destinations": ["{paas_served}"],
-         "mappings": [{"input": u, "outputs": [r["release"]]} for u in stable]
-                     + [{"input": u, "outputs": [c["release"]]} for u in canary],
-         "defaults": [r["release"]]},
-        proxy(stable + canary, "{paas_served}",
-              {"selection_policy": {"policy": "cookie", "name": STICKY_COOKIE, "secret": c["secret"],
-                                    "fallback": {"policy": "weighted_round_robin", "weights": weights}}})],
+        who,
+        proxy(stable + canary, "{paas_served}", {"policy": "cookie", "name": STICKY_COOKIE, "secret": c["secret"],
+                                                 "fallback": {"policy": "weighted_round_robin", "weights": weights}})],
         "terminal": True}
     return [forced, split]
 
 
 # --------------------------------------------------------------------------- lifecycle
+def name_to_split(p, ctx, spec: dict) -> str | None:
+    """A name of the new release on which the live one answers everybody now: a canary takes a share of its requests. The names
+    that the release adds answer when it is promoted. Up to 0.26 the new release's first name was asked, and one that was new was
+    not there yet: a canary environment could not be given another name in front, nor its first one (R14-225). One that was
+    private has no visitors to share: the release that opens it goes live at once (until 0.26 it failed three times, R14-232)."""
+    now = p.routes_from_state(ctx).get(f"{spec['app']}/{spec['env']}") or {}
+    return next((h for h in spec["env_config"].get("hosts") or [] if h in (now.get("hosts") or []) and not now.get("gate")), None)
+
+
 def start(p, ctx, spec: dict, active: dict, *, source: str, reason: str, risk: str, t0: float,
           secrets_n: int) -> str:
     app, env, rid = spec["app"], spec["env"], spec["release"]
@@ -172,19 +220,11 @@ def start(p, ctx, spec: dict, active: dict, *, source: str, reason: str, risk: s
     save(p, ctx, app, env, st)
     try:
         p.apply_routes(ctx, p.routes_from_state(ctx))
-        host = spec["env_config"]["hosts"][0]
-        ok, status = False, 0
-        for _ in range(20):
-            status, served = p.probe_canary(ctx, host, spec["meta"]["health_path"])
-            if status == 200 and served == rid:
-                ok = True
-                break
-            time.sleep(0.5)
-        if not ok:
-            raise CanaryError(f"the edge does not reach the canary (status={status})")
+        host = name_to_split(p, ctx, spec)
+        if bad := routing.proven(p, ctx, spec, lambda: p.probe_canary(ctx, host, spec["meta"]["health_path"])):
+            raise CanaryError(f"the edge does not reach the canary ({bad})")
     except Exception:
-        with contextlib.suppress(FileNotFoundError):
-            path(ctx, app, env).unlink()
+        forget(ctx, app, env)
         p.restore_routes(ctx, app, env, "canary start failed")     # reported by itself; the start's error stands
         raise
     p.record(ctx, spec, "canary", source=source, reason=reason, weight=st["weight"], steps=st["steps"])
@@ -213,18 +253,19 @@ def evidence(p, ctx, app: str, env: str, st: dict) -> dict:
     return {"canary": strip(new), "stable": strip(old), **v}
 
 
-def tick(p, ctx) -> list[str]:
-    """Watchdog: judge every running canary; retreat, wait, step up or promote."""
+def tick(p, ctx, server=None) -> list[str]:
+    """Watchdog: judge every running canary; retreat, wait, step up or promote. `server`: what the pass knows of this one (overload.Look)."""
     out = []
+    settle(p, ctx)
     for app, env, st in all_running(p, ctx):
         try:
-            out.append(judge(p, ctx, app, env, st))
+            out.append(judge(p, ctx, app, env, st, server))
         except Exception as e:  # noqa: BLE001 - one canary must not stop the others
             p.log("error", "canary check failed", app=app, env=env, error=str(e)[:200])
     return [x for x in out if x]
 
 
-def judge(p, ctx, app: str, env: str, st: dict) -> str | None:
+def judge(p, ctx, app: str, env: str, st: dict, server=None) -> str | None:
     spec = p.stored_spec(ctx, app, env, st["release"]) or {}
     envc = spec.get("env_config") or {}
     copies = envc.get("replicas", 1) if isinstance(envc.get("replicas", 1), int) else 1
@@ -232,6 +273,8 @@ def judge(p, ctx, app: str, env: str, st: dict) -> str | None:
     if st.get("held"):                       # waits for a person: no step, no second retreat (see hold)
         return None
     if not p.release_healthy(app, env, st["release"], n):
+        if server and server.leaves_all(p.containers([f"paas.app={app}", f"paas.env={env}", f"paas.release={st['release']}"]), n):
+            return None                      # neither a step nor a retreat
         try:
             abort(p, ctx, app, env, "the canary's containers are not healthy", by="watchdog")
         except p.RollbackHeld:
@@ -240,7 +283,8 @@ def judge(p, ctx, app: str, env: str, st: dict) -> str | None:
     ev = evidence(p, ctx, app, env, st)
     if ev["verdict"] == "regression":
         try:
-            abort(p, ctx, app, env, f"regression against the previous release: {ev['reason']}", by="watchdog", ev=ev)
+            own = ev["reason"].startswith("objective broken")       # the release before may have been as bad: that is not compared
+            abort(p, ctx, app, env, ev["reason"] if own else f"regression against the previous release: {ev['reason']}", by="watchdog", ev=ev)
         except p.RollbackHeld:
             return (f"{app}/{env}: canary {st['release'][:12]} regressed ({ev['reason']}), HELD: the database does not "
                     "allow a retreat")
@@ -276,12 +320,11 @@ def advance(p, ctx, app, env, st, ev, *, by: str, thin: bool = False, forced: bo
 
 def promote(p, ctx, app, env, st, *, by: str) -> None:
     spec = p.load_release(ctx, app, env, st["release"])
-    edir = ctx.env_dir(app, env)
-    p.write_atomic(edir / "active.json", json.dumps({"release": st["release"], "project": st["project"],
-                                                     "since": p.iso(), "source": st["source"],
-                                                     "previous": st["previous"]}))
-    with contextlib.suppress(FileNotFoundError):
-        path(ctx, app, env).unlink()
+    import failures
+    import hostclaims
+    failures.clear(ctx, app, env, st["release"])
+    hostclaims.goes_live(p, ctx, spec, st["source"], st["previous"], *hostclaims.settled(p, ctx, f"{app}/{env}", spec["env_config"].get("hosts"))[:2])
+    forget(ctx, app, env)
     p.apply_routes(ctx, p.routes_from_state(ctx))
     time.sleep(float(spec["env_config"].get("drain_seconds", 3)))
     p.stop_release(ctx, app, env, st["previous"])
@@ -301,12 +344,17 @@ def schema_vs_previous(p, ctx, app: str, env: str, st: dict) -> dict:
     import datastate
     try:
         prev = p.stored_spec(ctx, app, env, st["previous"])
-        if prev is None:           # missing or refused is not "it used no database" (R11-61, C9)
+        if prev is None:           # missing or refused is not "it used no database" (C9)
             return {"state": "unknown", "changes": [f"the previous release {str(st['previous'])[:12]}'s stored "
                                                     "specification is missing or refused: what it ran on is not known"]}
-        if not prev.get("meta", {}).get("bindings"):
-            return {"state": "none", "changes": []}
-        return datastate.compare(datastate.recorded_for(p, ctx, app, env, st["previous"]), _measure(p, ctx, prev))
+        cmp = {"state": "none", "changes": []}
+        if prev.get("meta", {}).get("bindings"):
+            cmp = datastate.compare(datastate.recorded_for(p, ctx, app, env, st["previous"]), _measure(p, ctx, prev))
+        # volumes do not count here: the previous release has served on them beside the canary all along, and holding
+        # the canary would keep a failing release writing to them. A release command is a step of its own (0.26)
+        import epochs
+        new = p.stored_spec(ctx, app, env, st["release"]) or {}
+        return epochs.completed(datastate.with_unseen(cmp, prev, [new], volumes=False), epochs.compare({}, prev, [new]))
     except Exception as e:  # noqa: BLE001 - not measurable is unknown
         return {"state": "unknown", "changes": [f"the database could not be compared ({type(e).__name__})"]}
 
@@ -336,8 +384,7 @@ def abort(p, ctx, app, env, why: str, *, by: str, ev: dict | None = None, mark_f
 
     `superseded`: a newer release replaces the canary (reconcile, pctl.supersede_canary). Until 0.24 that skipped the
     rule ("a step forward, not a rollback"), but the step back to the previous release happens first and the newer
-    release may never come (it waits for approval, its build or its health check fails): it obeys the same rule now
-    (R11-61)."""
+    release may never come (it waits for approval, its build or its health check fails): it obeys the same rule now."""
     st = load(p, ctx, app, env)
     if not st:
         raise CanaryError(f"{app}/{env}: no canary is running")
@@ -348,7 +395,7 @@ def abort(p, ctx, app, env, why: str, *, by: str, ev: dict | None = None, mark_f
     decision = datastate.retreat_decision(cmp, automatic=automatic, accepted=schema_changed_ok,
                                           recovery=envc.get("recovery", "integrity"),
                                           kind=datastate.declared(p.stored_spec(ctx, app, env, st["release"])))
-    if not decision["go"]:              # superseded too (R11-61): a newer release is no reason to skip the rule
+    if not decision["go"]:              # superseded too: a newer release is no reason to skip the rule
         held = hold(p, ctx, app, env, st, why, cmp, by=by)
         hint = (f"the canary keeps serving its {st['weight']}%. Decide: pctl canary promote {app} {env} (forward), "
                 f"pctl canary abort {app} {env} --schema-changed-ok (back, if the older code reads this schema), or "
@@ -356,9 +403,9 @@ def abort(p, ctx, app, env, why: str, *, by: str, ev: dict | None = None, mark_f
         raise p.RollbackHeld(f"{app}/{env}: canary {st['release'][:12]} not retreated: {decision['why']}" +
                              (f" ({'; '.join(held['changes'][:3])})" if held["changes"] else ""), cmp, hint=hint)
     if mark_failed:                         # the decision first: a crash below retreats again, never deploys it again
-        p.write_atomic(ctx.env_dir(app, env) / "failed" / st["release"], p.iso())
-    with contextlib.suppress(FileNotFoundError):
-        path(ctx, app, env).unlink()
+        import failures
+        failures.mark(p, ctx, app, env, st["release"], "canary", final="its canary was taken back")
+    forget(ctx, app, env)
     p.apply_routes(ctx, p.routes_from_state(ctx))
     spec = p.stored_spec(ctx, app, env, st["release"]) or \
         {"app": app, "env": env, "release": st["release"], "project": st["project"]}

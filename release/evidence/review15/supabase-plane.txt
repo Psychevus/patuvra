@@ -1,0 +1,40 @@
+# A whole Supabase plane: made, used, imported, backed up, lost, cut off, put back (tests/realistic/supabase_plane_e2e.py)
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-22, tree 5cf94e0f6028 of 0.26.0 (--quick) and tree 0e6069251945 of 0.26.0 (more moments)
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+#
+# The images are Supabase's own, restic is real. An earlier run lost two requests after a restore that was cut off: the gateway had
+# been killed for its memory (R14-74).
+
+== --quick
+{"check": "created", "ok": true, "seconds": 57, "health": "{\"version\":\"v2.199.0\",\"name\":\"GoTrue\",\"description\":\"GoTrue is a user registration and authentication API\"}"}
+{"check": "used", "ok": true, "wrote": [{"id": 1, "owner": "dc384c2b-a601-486b-a77b-eb82d9831697", "body": "first", "stars": 1, "status": "new"}], "upload": 200, "seen": {"mine": [{"id": 1, "body": "first"}], "other": [], "visitor
+{"check": "imported", "ok": true, "seconds": 38.0, "differs": {}, "report": null}
+{"check": "backup", "ok": true, "tables": 41}
+{"check": "drill", "ok": true, "result": null, "seconds": 31.6}
+{"check": "refuses", "ok": true, "said": "restsb: its volume paas-svc-restsb-data exists, and a restore never writes over data. To see an older state beside it: pctl service pitr restsb restore, or pctl"}
+{"check": "lost", "ok": true, "seconds": 79.0, "again": true, "next": [{"id": 2, "owner": "dc384c2b-a601-486b-a77b-eb82d9831697", "body": "after the loss", "stars": 1, "status": "new"}], "new_person_has_a_profile": "1", "to_know":
+{"check": "lost-data", "ok": true, "said": "restsb: its data volume paas-svc-restsb-data is not there. Its data comes back from its backup: pctl service restore restsb", "differs": {}}
+{"check": "cut-off", "ok": true, "after": 10.0, "killed": true, "note": false, "said": "restsb: its restore was cut off, so its volume holds half of its data: pctl service restore restsb", "differs": {}}
+{"check": "cut-off", "ok": true, "after": 30.0, "killed": true, "note": true, "said": "cut off", "differs": {}}
+{"check": "files-gone", "ok": true, "said": "2 file(s) of restsb's Storage are not on this server", "restored": 2, "differs": {}}
+{"check": "parts-gone", "ok": true, "parts": ["config"], "said": "restsb: the root key of its Vault is gone (no volume paas-svc-restsb-config). To bring back what is gone, with the database as it is: pctl service restore restsb", 
+{"check": "parts-gone", "ok": true, "parts": ["storage"], "said": "restsb: the files of its Storage are gone (no volume paas-svc-restsb-storage). To bring back what is gone, with the database as it is: pctl service restore restsb"
+{"check": "parts-gone", "ok": true, "parts": ["functions", "tls"], "said": "restsb: the code of its functions and its certificate are gone (no volume paas-svc-restsb-functions, paas-svc-restsb-tls). To bring back what is gone, wit
+{"check": "parts-gone", "ok": true, "parts": ["config", "storage", "functions", "tls"], "said": "restsb: the root key of its Vault, the files of its Storage, the code of its functions and its certificate are gone (no volume paas-s
+{"check": "parts-cut-off", "ok": true, "at": "storage", "killed": true, "half": true, "said": "restsb: the root key of its Vault, the files of its Storage, the code of its functions and its certificate are gone (no volume paas-svc
+{"check": "parts-cut-off", "ok": true, "at": "functions", "killed": true, "half": true, "said": "restsb: the root key of its Vault, the files of its Storage, the code of its functions and its certificate are gone (no volume paas-s
+{"check": "parts-cut-off", "ok": true, "at": "start", "killed": true, "differs": {}}
+{"check": "kept", "ok": true, "volume": "paas-svc-restsb-data", "differs": {}}
+{"check": "key-lost", "ok": true, "said": "restsb: no backup has the root key of its Vault, so no secret in the Vault can be read again. To go on without: pctl service restore restsb --accept-differences", "secret": "a later secre
+{"check": "half-made", "ok": true, "after": 13.9, "killed": true, "a_plane": true, "left": 7}
+{"check": "half-made", "ok": true, "after": 41.7, "killed": true, "a_plane": true, "left": 12}
+{"passed": 22, "failed": []}
+
+== a restore killed at seven more moments
+{"check": "cut-off", "ok": true, "after": 24.0, "killed": true, "note": false, "said": "restsb: its restore was cut off, so its volume holds half of its data: pctl service restore restsb", "differs": 
+{"check": "cut-off", "ok": true, "after": 28.0, "killed": true, "note": false, "said": "restsb: its restore was cut off, so its volume holds half of its data: pctl service restore restsb", "differs": 
+{"check": "cut-off", "ok": true, "after": 30.0, "killed": true, "note": false, "said": "restsb: its restore was cut off, so its volume holds half of its data: pctl service restore restsb", "differs": 
+{"check": "cut-off", "ok": true, "after": 32.0, "killed": true, "note": false, "said": "restsb: its restore was cut off, so its volume holds half of its data: pctl service restore restsb", "differs": 
+{"check": "cut-off", "ok": true, "after": 34.0, "killed": true, "note": true, "said": "cut off", "differs": {}}
+{"check": "cut-off", "ok": true, "after": 36.0, "killed": true, "note": false, "said": "restsb: its restore was cut off, so its volume holds half of its data: pctl service restore restsb", "differs": 
+{"check": "cut-off", "ok": true, "after": 38.0, "killed": true, "note": true, "said": "cut off", "differs": {}}

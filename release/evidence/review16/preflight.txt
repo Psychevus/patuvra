@@ -1,0 +1,18 @@
+# The check before every installation and upgrade (host/preflight.sh), 2026-12-23: two faults of 0.25.0 and before
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd). This is not the VM release gate (docs/release-gate.md).
+# Found when the release gate's install suite ran in a container where switching container builds off had failed.
+
+1. A server that builds in containers (R14-140). Its build network's bridge has a name of its own, paasbuild0:
+   172.30.0.0/24 dev docker0        172.30.1.0/24 dev br-b41333778fe9
+   172.30.3.0/24 dev paasbuild0     172.30.4.0/24 dev br-d0ce5373253f
+   0.25.0:  FAIL  172.30/16 or 172.17/16 already routed      result: 1 failed      (./install.sh --upgrade stops here)
+   now:     ok    container address pools held by this installation   result: 0 failed
+
+2. A program that is cut off by its reader (R14-141). `set -o pipefail; PROGRAM | grep -q X`, X being there:
+   ip route | grep -qE '^172\.(30|17)\.'              28 of 300 said that there is no such route
+   ss -Htln | awk '{print $4}' | grep -qE '[:.]22$'    0 of 300 wrong
+   journalctl -n 3000 | grep -q ''                   100 of 100 wrong
+   ufw status | grep -q 'Status: active', 1,500 rules  0 of 20 wrong (ufw passes over a reader that left)
+   ssh-access.sh confirm, with a key login of root and 200,000 lines after it:
+     before: error: no key login as root since key-only mode started     exit 1
+     now:    confirmed: key-only SSH is permanent                         exit 0

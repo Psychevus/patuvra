@@ -55,7 +55,7 @@
    {
     "from": "local repository, included in the backups",
     "id": "repository",
-    "missing": "an off-server copy: GitHub state repository (A5) or off-server backups",
+    "missing": "an off-server copy: a state repository at a Git host, or off-server backups",
     "name": "Desired state (GitOps repository)",
     "ok": true,
     "proven": false,
@@ -64,7 +64,7 @@
    {
     "from": "restic snapshots + SHA-256 manifest",
     "id": "data",
-    "missing": "off-server copies (R2)",
+    "missing": "backups that leave this server",
     "name": "Application data",
     "ok": true,
     "proven": false,
@@ -73,7 +73,7 @@
    {
     "from": "platform bundle + recovery kit + off-server backups",
     "id": "full",
-    "missing": "off-server backups + recovery kit + a timed drill on a second machine",
+    "missing": "off-server backups + recovery kit + a drill on a second machine (docs/runbooks/disaster-recovery.md)",
     "name": "Complete infrastructure",
     "ok": false,
     "proven": false,

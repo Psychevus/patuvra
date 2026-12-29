@@ -33,6 +33,7 @@ Records: /var/lib/paas-build/records/<app>.json (newest first), logs in /var/lib
 from __future__ import annotations
 
 import contextlib
+import datetime
 import fcntl
 import hashlib
 import io
@@ -50,10 +51,16 @@ import tarfile
 import time
 from pathlib import Path
 from words import plural
+import brokeraccess
+import buildcache
+import buildwhy
+import clock
+import leftout
 import safefs
+import unittime
 
-# R8-12: the build tree is written by others (the build VM's user owns run/ and cache/; the console broker wrote all of
-# it up to 0.23): every write of the worker below it goes through safefs, and its tools' outputs through _fresh (R11-3)
+# the build tree is written by others (the build VM's user owns run/ and cache/; the console broker wrote all of
+# it up to 0.23): every write of the worker below it goes through safefs, and its tools' outputs through _fresh
 _TREES: set[Path] = set()
 
 ROOT = "/var/lib/paas-build"
@@ -80,7 +87,8 @@ RECORDS_KEPT = 20
 LOG_MAX = 20 * 1024 * 1024
 DEFAULTS = {"build_vm_memory_mb": 4096, "build_vm_cpus": 4, "build_vm_ssh_port": 2223, "build_cache_gb": 40,
             "build_cache_keep_gb": 12, "build_memory_reserve_mb": 1024, "build_base_max_days": 30,
-            "build_timeout_min": 30, "build_container_memory_mb": 3072, "build_container_cpus": 2}
+            "build_timeout_min": 30, "build_container_memory_mb": 3072, "build_container_cpus": 2,
+            "build_disk_reserve_gb": 5}
 
 # The container alternative (build_isolation = "container"), for hosts without /dev/kvm. Rootless BuildKit, pinned by
 # digest (the same on Docker Hub and its mirrors); a newer one comes with an upgrade of this software, never by itself.
@@ -143,6 +151,14 @@ class Paths:
         self.ctr, self.ctr_meta = r / "container", r / "container.json"
         self.subid = self.ctr / "subid"
 
+    def make(self) -> None:
+        """The directories Bridge reads, when they are not there yet, with what its own user needs to read them."""
+        new = [d for d in (self.root, self.queue, self.records, self.logs) if not d.is_dir()]
+        for d in new:
+            d.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if new:
+            brokeraccess.share_build(self.root, new)
+
 
 def isolation(ctx) -> str:
     """How builds are isolated: "vm" (the default, a KVM guest) or "container" (an explicit opt-in)."""
@@ -193,8 +209,8 @@ def validate(app: str, raw: dict, paas: dict | None = None) -> dict:
 
     builder = "auto" (the default) builds the repository's own Dockerfile when the commit has one at the context and a
     recipe when it has none; "dockerfile" and "recipe" pick one. An explicit dockerfile key means "dockerfile". The
-    recipe listens on the app's port (paas.toml `port`); [autodeploy.recipe] may set start, build_command, output
-    and main (recipes.OVERRIDES)."""
+    recipe listens on the app's port (paas.toml `port`); [autodeploy.recipe] may set start, build_command, output,
+    main and compiler (recipes.OVERRIDES)."""
     import recipes
     context = str(raw.get("context", "."))
     builder = str(raw.get("builder", "dockerfile" if "dockerfile" in raw else "auto"))
@@ -279,8 +295,17 @@ def records(ctx, app: str) -> list[dict]:
     return _read(Paths(ctx).records / f"{app}.json", [])
 
 
+def forget_failures(ctx, apps: set[str]) -> None:
+    """A build that failed answers for its commit until the next push. Launched again under the name of an app that was removed, with other settings, the
+    same commit is tried once more (R14-363); images that are there are used again."""
+    P = Paths(ctx)
+    for f in sorted(P.records.glob("*.json")) if P.records.is_dir() else ():
+        if f.stem not in apps and (recs := _read(f, [])) and len(good := [r for r in recs if r.get("state") == "ok"]) < len(recs):
+            _write(f, good)
+
+
 def _save_record(P: Paths, app: str, rec: dict) -> None:
-    P.records.mkdir(parents=True, exist_ok=True)
+    P.make()
     recs = [rec, *[r for r in _read(P.records / f"{app}.json", []) if r.get("id") != rec.get("id")]][:RECORDS_KEPT]
     _write(P.records / f"{app}.json", recs)
     keep = {r.get("log") for r in recs}
@@ -307,7 +332,7 @@ def request(ctx, app: str, cfg: dict, commit: str, tree: str, *, subject: str = 
     """Queue a build of one commit. One request per app (and per preview): a newer head replaces an older one still
     waiting. A preview names its queue (app--pr-N) and the ref to fetch (refs/pull/N/head)."""
     P = Paths(ctx)
-    P.queue.mkdir(parents=True, exist_ok=True)
+    P.make()
     key = queue or app
     if key != app:                                       # a preview: app--pr-N, built from refs/pull/N/head
         m = re.fullmatch(re.escape(app) + r"--pr-([0-9]{1,6})", key)
@@ -330,11 +355,40 @@ def request(ctx, app: str, cfg: dict, commit: str, tree: str, *, subject: str = 
 
 
 JOB_KEYS = ("repo", "git", "repo_name", "branch", "github", "source_url", "builder", "dockerfile", "context", "check_target", "recipe",
-            "build_timeout", "build_env", "envs")
+            "build_timeout", "build_env", "envs", "runs")
 
 
 def job_cfg(cfg: dict) -> dict:
     return {k: cfg.get(k) for k in JOB_KEYS}
+
+
+def with_runs(pctl, ctx, app: str, cfg: dict) -> dict:
+    """The settings of a build with `runs`: what the app's files have this image run beside its own start, which is its release command, jobs, and
+    the command of a service of compose.yaml. A recipe keeps in the image what they need (recipes.plan); a Dockerfile says itself what is there.
+    Files that cannot be read are named where they are deployed, and stop no build."""
+    if cfg.get("builder") == "dockerfile":
+        return cfg
+    try:
+        paas, services = pctl.load_paas(ctx.repo, app), pctl.normalize_compose(ctx.repo / "apps" / app).get("services") or {}
+    except (pctl.PctlError, OSError):
+        return cfg
+    ad, routed = paas.get("autodeploy") or {}, str(paas.get("route_service"))
+    here = [str(ad.get("service") or routed), *(str(x) for x in ad.get("also") or [])]
+    tables = [t for t in (paas.get("release"), *(paas.get("jobs") or {}).values()) if isinstance(t, dict)]
+    runs = [t.get("command") for t in tables if str(t.get("service") or routed) in here] + [(services.get(name) or {}).get("command") for name in here]
+    return {**cfg, "runs": [c for c in runs if c]}
+
+
+def lacks(rec: dict, cfg: dict) -> bool:
+    """Was this image made by a recipe before the app's files had it run one of these commands? It is built anew then: what the command needs may be
+    missing in it. An image that 0.26 built says nothing about that, and stays."""
+    return bool(rec.get("recipe")) and rec.get("runs") is not None and any(c not in rec["runs"] for c in cfg.get("runs") or [])
+
+
+def outgrown(ctx, app: str, cfg: dict, commit: str) -> bool:
+    """The same of the newest build of a commit that was brought in already."""
+    last = next((r for r in records(ctx, app) if r.get("sha") == commit and not r.get("preview")), None) if cfg.get("runs") else None
+    return bool(last) and lacks(last, cfg)
 
 
 def kick_worker() -> None:
@@ -359,7 +413,7 @@ def lookup(ctx, app: str, cfg: dict, commit: str, tree: str, *, subject: str = "
     recs = records(ctx, app)
     reg = registry
     for r in [x for x in recs if x.get("sha") == commit] + [x for x in recs if x.get("tree") == tree]:
-        if r.get("state") != "ok":
+        if r.get("state") != "ok" or lacks(r, cfg):
             continue
         with contextlib.suppress(Exception):
             if reg is None:
@@ -368,7 +422,7 @@ def lookup(ctx, app: str, cfg: dict, commit: str, tree: str, *, subject: str = "
             reg.get_manifest(app, r["digest"])              # still in the registry
             return r, "", ""
     last = next((r for r in recs if r.get("sha") == commit), None)
-    if last and last.get("state") == "failed" and not retry:
+    if last and last.get("state") == "failed" and not retry and not lacks(last, cfg):
         return None, "build-failed", (f"the build of {commit[:12]} failed: {last.get('detail')}. Log: pctl build log "
                                       f"{app}. Push a fix, or build it again: pctl autodeploy run {app} --retry")
     if dry_run:
@@ -630,7 +684,7 @@ def _fresh(P: Paths):
     file then moves into place by rename, which replaces whatever entry has that name, a link included, and follows
     none. Root's tools wrote their outputs (keys, downloads, disks) by name in directories others write: the build
     VM's user owns run/ and cache/, and up to 0.23 the console broker wrote the whole tree, so a link left at the name
-    made root create or truncate another file and hand it to the build user (R11-3, a residual of R8-12)."""
+    made root create or truncate another file and hand it to the build user (a residual of R8-12)."""
     import tempfile
     d = Path(tempfile.mkdtemp(prefix=".make-", dir=P.root))
     try:
@@ -656,12 +710,12 @@ def _place(src: Path, dest: Path, mode: int, uid: int | None = None, gid: int | 
 def _layout(P: Paths) -> None:
     uid = _ensure_user()
     gid = pwd.getpwnam(USER).pw_gid
-    P.root.mkdir(parents=True, exist_ok=True)
+    P.make()
     os.chmod(P.root, 0o711)
     for d in (P.images, P.ssh, P.queue, P.records, P.logs, P.tmp):
         d.mkdir(exist_ok=True)
         # the records and logs keep the broker's read (as in setup_container): a plain 0700 set their ACL's mask to
-        # nothing, so Bridge lost its build history until `pctl broker-access apply` (R11-49)
+        # nothing, so Bridge lost its build history until `pctl broker-access apply`
         os.chmod(d, safefs.shared_mode(d, 0o700, is_dir=True))
     for d in (P.run, P.cache):
         d.mkdir(exist_ok=True)
@@ -1146,9 +1200,9 @@ def ctr_command(job: dict, *, target: str | None = None, keep_mb: int | None = N
                  "--opt", f"label:org.opencontainers.image.revision={job['commit']}",
                  "--output", "type=oci,dest=-,compression=zstd,compression-level=3,force-compression=true"]
     out = f"set -eu; cd {w}; tar -xf -; " + shlex.join(args) + (" >&2" if target else "")
-    if keep_mb:
-        out += "; " + shlex.join(["buildctl-daemonless.sh", "prune", "--keep-storage", str(int(keep_mb))]) + \
-            " >&2 || true"
+    if keep_mb:                                  # pruned after a failed build too: failing builds only ever added to it
+        out += " || rc=$?; " + shlex.join(["buildctl-daemonless.sh", "prune", "--keep-storage", str(int(keep_mb))]) + \
+            " >&2 || true; exit ${rc:-0}"
     return out
 
 
@@ -1187,6 +1241,7 @@ def _ctr_run(ctx, P: Paths, app: str | None, image: str, aa: str, script: str, *
 def setup_container(ctx, P: Paths, *, log=print, locked: bool = False) -> dict:
     """Everything container builds need, checked by one tiny build (setup is not done until a build can pull and
     run)."""
+    P.make()
     for d in (P.root, P.queue, P.records, P.logs, P.tmp):
         d.mkdir(parents=True, exist_ok=True)       # records, logs and the queue stay readable to the broker's user
         os.chmod(d, 0o711 if d == P.root else safefs.shared_mode(d, 0o700, is_dir=True))
@@ -1222,7 +1277,7 @@ def setup_container(ctx, P: Paths, *, log=print, locked: bool = False) -> dict:
 
 
 # ------------------------------------------------------------------------------------------- the image
-# what the build VM's archive may hold, so that importing it costs root what an image costs (R11-15): buildkit writes
+# what the build VM's archive may hold, so that importing it costs root what an image costs: buildkit writes
 # one index of a few hundred bytes, an index or two below it, and a few entries per layer
 ARCHIVE_MEMBERS_MAX, INDEX_MAX, MANIFESTS_MAX = 100_000, 1 << 20, 256
 QMP_LINE_MAX = 1 << 20                  # QEMU's monitor answers in lines of a few hundred bytes
@@ -1334,31 +1389,29 @@ def source_tar(ctx, app: str, job: dict, dest: Path) -> dict | None:
     """The commit's files as a tar under src/, from the host's own fetch (the deploy key never leaves the host). With
     no Dockerfile to build (builder auto or recipe), a recipe's files go in under recipe/ and its plan comes back."""
     import autodeploy as ad
+    return ad.whole(ctx, app, lambda: _source_tar(ctx, app, job, dest))
+
+
+def _source_tar(ctx, app: str, job: dict, dest: Path) -> dict | None:
+    import autodeploy as ad
     import recipes
     cache = ad.src_cache(ctx, app)
-    if not (cache / "HEAD").exists():
-        cache.mkdir(parents=True, exist_ok=True)
-        ad._git(ctx, "init", "--quiet", "--bare", str(cache))
     have = subprocess.run(["git", "-C", str(cache), "cat-file", "-e", f"{job['commit']}^{{commit}}"],
                           capture_output=True, env=ad._git_env(ctx), timeout=30).returncode == 0
-    if not have and job.get("fetch_ref"):                # a preview: the pull request's head, as GitHub keeps it
-        if not FETCH_REF_RE.match(str(job["fetch_ref"])) or not QUEUE_RE.match(str(job.get("queue") or "")):
-            raise BuildError(f"invalid preview request {job.get('queue')!r} {job.get('fetch_ref')!r}")
-        ad._git(ctx, "-C", str(cache), "fetch", "--quiet", "--depth=1", "--no-tags", "--", job["cfg"]["repo"],
-                f"+{job['fetch_ref']}:refs/build/{job['queue']}", timeout=300, remote=job["cfg"].get("git"))
-    elif not have:
-        ref = job.get("ref") or job["cfg"]["branch"]
-        ad._git(ctx, "-C", str(cache), "fetch", "--quiet", "--depth=1", "--no-tags", "--", job["cfg"]["repo"],
-                f"+refs/heads/{ref}:refs/build/{ref}", timeout=300, remote=job["cfg"].get("git"))
+    if not have:
+        theirs, ours = (f"refs/heads/{job.get('ref') or job['cfg']['branch']}", job.get("ref") or job["cfg"]["branch"])
+        if job.get("fetch_ref"):                         # a preview: the pull request's head, as GitHub keeps it
+            theirs, ours = str(job["fetch_ref"]), str(job.get("queue") or "")
+            if not FETCH_REF_RE.match(theirs) or not QUEUE_RE.match(ours):
+                raise BuildError(f"invalid preview request {job.get('queue')!r} {job.get('fetch_ref')!r}")
+        ad.cache_of(ctx, app).fetch(job["cfg"]["repo"], f"+{theirs}:refs/build/{ours}", job["cfg"].get("git"))
     got = ad._git(ctx, "-C", str(cache), "rev-parse", f"{job['commit']}^{{tree}}").strip()
     if got != job["tree"]:
         raise BuildError(f"commit {job['commit'][:12]} has tree {got[:12]}, expected {job['tree'][:12]}")
     c = job["cfg"]
     builder = c.get("builder") or "dockerfile"            # a job queued before recipes existed named a Dockerfile
     df = c["dockerfile"]
-    own = builder != "recipe" and subprocess.run(
-        ["git", "-C", str(cache), "cat-file", "-e", f"{job['commit']}:{df}"], capture_output=True,
-        env=ad._git_env(ctx), timeout=30).returncode == 0
+    own = builder != "recipe" and bool(ad._git(ctx, "-C", str(cache), "ls-tree", "--full-tree", "--name-only", job["commit"], "--", df))
     if builder == "dockerfile" and not own:
         raise BuildError(f"there is no {df} in {job['commit'][:12]}: add it, set dockerfile in [autodeploy], or "
                          f"drop both to let a recipe build it (builder = \"auto\")")
@@ -1369,10 +1422,13 @@ def source_tar(ctx, app: str, job: dict, dest: Path) -> dict | None:
                              f"have; a recipe has no such stage")
         try:
             plan = recipes.plan(recipes.GitTree(cache, job["commit"], ad._git_env(ctx)), c["context"],
-                                c.get("recipe") or {})
+                                c.get("recipe") or {}, c.get("runs") or ())
         except recipes.RecipeError as e:
             raise BuildError(f"no Dockerfile at {df}, and {e}") from e
-    with safefs.fopen(dest, "wb", _TREES) as out:     # git's own -o would follow a link the broker left (R8-12)
+    rules = cache / "info" / "attributes"             # they count for more than the commit's own: export-ignore is for who downloads an archive, and
+    rules.parent.mkdir(exist_ok=True)                 # up to 0.26 those files were missing here, the Dockerfile and the tests of the check stage too
+    safefs.write_atomic(rules, "* -export-ignore\n", safefs.UNTRUSTED)
+    with safefs.fopen(dest, "wb", _TREES) as out:     # git's own -o would follow a link the broker left
         ad._git(ctx, "-C", str(cache), "archive", "--format=tar", "--prefix=src/", job["commit"], timeout=300,
                 out=out)
     if plan:
@@ -1457,7 +1513,7 @@ def _container_build(ctx, P: Paths, job: dict, src: Path, img: Path, log, timeou
     t = time.time()
     with os.fdopen(safefs.open_file(src, os.O_RDONLY, 0, _TREES), "rb") as f, safefs.fopen(img, "wb", _TREES) as out:
         os.chmod(img, 0o600)
-        _ctr_run(ctx, P, app, image, aa, ctr_command(job, keep_mb=opt(ctx, "build_cache_keep_gb") * 1024),
+        _ctr_run(ctx, P, app, image, aa, ctr_command(job, keep_mb=cache_keep(ctx) // 10 ** 6),
                  stdin=f, stdout=out, log=log, timeout=timeout)
     step("build", t, "bringing the image in")
 
@@ -1474,6 +1530,7 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
         with contextlib.suppress(OSError):
             if time.time() - old.lstat().st_mtime > 3600:
                 shutil.rmtree(old) if old.is_dir() and not old.is_symlink() else old.unlink()
+    P.make()
     (P.logs / app).mkdir(parents=True, exist_ok=True)
     logf = P.logs / app / f"{rid}.log"
     mode = isolation(ctx)
@@ -1487,6 +1544,7 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
     src = P.tmp / f"{rid}.src.tar"
     img = P.tmp / f"{rid}.oci.tar"
     timeout = int(job["cfg"].get("build_timeout") or opt(ctx, "build_timeout_min")) * 60
+    unittime.allow(2 * timeout)        # the check stage and the build have it each, and so has the next in the queue: four hours for all of them cut one off
 
     phase = "fetching the source"
 
@@ -1500,16 +1558,19 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
     with safefs.fopen(logf, "ab", _TREES) as log:
         # 0600 with the read the logs' tree gives the broker's user (an ACL's mask is these group bits): up to 0.23.0 a
         # plain chmod 0600 here set the mask to nothing, so Bridge could not show any build log made after an upgrade
-        # had set its entries (found on the live server, R11-49)
+        # had set its entries (found on the live server)
         os.fchmod(log.fileno(), safefs.shared_mode(logf, 0o600, acl_of=log.fileno()))
         log.write(f"build of {app} {commit} (tree {job['tree']}) from {job['cfg'].get('repo_name') or job['cfg']['github']}, {rec['at']}"
                   f"{' in a container (build_isolation)' if mode == 'container' else ''}\n".encode())
         try:
             t = time.time()
             plan = source_tar(ctx, app, job, src)
+            if gone := leftout.of(["git", "-C", str(ad.src_cache(ctx, app))], ad._git_env(ctx), commit):
+                rec["left_out"] = gone
+                log.write(("".join(f"Note: {x} (docs/autodeploy.md)\n" for x in gone) + "\n").encode())
             if plan:
                 job = {**job, "recipe": recipe_summary(plan)}
-                rec["recipe"] = job["recipe"]
+                rec.update(recipe=job["recipe"], runs=job["cfg"].get("runs") or [])
                 log.write(("\n" + recipes.describe(plan) + "\n\n--- the Dockerfile it wrote ---\n"
                            + plan["files"]["Dockerfile"] + "--- end ---\n\n").encode())
             step("source", t, "starting the build container" if mode == "container" else "starting the build VM")
@@ -1532,10 +1593,6 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
                 shutil.rmtree(work, ignore_errors=True)
             check_config(config, job)
             step("import", t, "tidying the build cache")
-            if mode == "vm":                          # the container pruned its cache before it ended
-                with contextlib.suppress(Exception):
-                    guest(ctx, P, f"docker buildx prune -f --keep-storage {opt(ctx, 'build_cache_keep_gb')}gb "
-                                  ">/dev/null; df -h /cache 2>/dev/null | tail -1", timeout=300, log=log)
             rec.update(state="ok", digest=digest, image=f"{LOCAL_REGISTRY}/{app}@{digest}", size=size,
                        detail=f"built in {round(time.time() - t0)}s")
             log.write(f"\n==> image {digest} ({size / 1e6:.0f} MB), {rec['detail']}\n".encode())
@@ -1548,10 +1605,17 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
         finally:
             if rec["state"] == "failed":
                 if phase in ("the check stage", "the Dockerfile build"):     # BuildKit's own words say more
-                    rec["detail"] = _detail_from_log(logf) or rec["detail"]
-                rec["detail"] = f"{phase}: {rec['detail']}"[:300]
+                    rec["detail"] = _detail_from_log(logf, bool(rec.get("recipe"))) or rec["detail"]
+                note = f" ({'; '.join(rec['left_out'])[:200]})" if rec.get("left_out") and phase.startswith("the ") else ""
+                rec["detail"] = f"{phase}: {rec['detail']}"[:300 - len(note)] + note
                 rec["phase"] = phase
                 log.write(f"\n==> failed: {rec['detail']}\n".encode())
+            if mode == "vm" and vm_active():          # a container pruned its cache before it ended
+                # A failed build leaves its layers too: up to 0.25 only a build that worked was followed by this, so an
+                # app that failed again and again filled its whole cache disk.
+                with contextlib.suppress(Exception):
+                    guest(ctx, P, f"docker buildx prune -f --keep-storage {round(cache_keep(ctx) / 1e6)}mb "
+                                  ">/dev/null; df -h /cache 2>/dev/null | tail -1", timeout=300, log=log)
             with contextlib.suppress(Exception):
                 ctr_stop() if mode == "container" else vm_stop(ctx, P)
             src.unlink(missing_ok=True)
@@ -1566,12 +1630,12 @@ def _short(s: str) -> str:
     return " ".join(s.split())[:300]
 
 
-def _detail_from_log(logf: Path) -> str:
-    """The first BuildKit error line, if the log has one: more useful than 'exit 1'."""
+def _detail_from_log(logf: Path, recipe: bool) -> str:
+    """What the log says of the end: the reason and what to do about it where it is a known one, else BuildKit's first error line."""
     with contextlib.suppress(OSError):
-        for ln in safefs.read_text(logf, errors="replace").splitlines():
-            if ln.startswith("ERROR: ") or ln.startswith("error: "):
-                return _short(ln)
+        text = safefs.read_text(logf, errors="replace")
+        line = next((ln for ln in text.splitlines() if ln.startswith(("ERROR: ", "error: "))), "")
+        return _short(buildwhy.says(text, recipe) or line)
     return ""
 
 
@@ -1588,7 +1652,7 @@ def _truncate(logf: Path) -> None:
 # ----------------------------------------------------------------------------------------------- the worker
 @contextlib.contextmanager
 def worker_lock(P: Paths, wait: bool):
-    P.root.mkdir(parents=True, exist_ok=True)
+    P.make()
     with safefs.fopen(P.root / "worker.lock", "w", _TREES) as lk:
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | (0 if wait else fcntl.LOCK_NB))
@@ -1605,6 +1669,42 @@ def pending(P: Paths) -> list[tuple[Path, dict]]:
     return sorted(((f, j) for f, j in jobs if j), key=lambda fj: (bool(fj[1].get("preview")), fj[1].get("t") or 0))
 
 
+HELD = "build-waiting.json"      # in the state tree: why nothing is built here now, and since when (attention.held_builds)
+SETUP_RETRY = 600                # seconds until a setup that failed is tried again by itself
+
+
+def _held(pctl, ctx, why: str | None, **kv) -> None:
+    f = ctx.state / HELD
+    if not why:
+        f.unlink(missing_ok=True)
+        return
+    was = pctl.read_json(f, None) or {}
+    pctl.write_atomic(f, json.dumps({"since": was.get("since") or _now(), "why": why, **kv}))
+
+
+def _prepared(pctl, ctx, P: Paths, log) -> str:
+    """"" when this server can build; else why it cannot. That was told in the journal alone, every minute, while each push read
+    "queued" (up to 0.26): it stands with every waiting request now, is one event, and is tried again after ten minutes."""
+    container = isolation(ctx) == "container"
+    if (P.ctr_meta if container else P.base).exists():
+        return ""
+    was = pctl.read_json(ctx.state / HELD, None) or {}
+    why = str(was.get("why") or "") if was.get("setup") and clock.within(was.get("tried") or 0, SETUP_RETRY) else ""
+    if not why:
+        try:
+            setup(pctl, ctx, log=log, locked=True)
+            return ""
+        except BuildError as e:
+            why = _short(str(e))
+            if why != was.get("why"):
+                ctx.event("build.setup_failed", reason=why[:200])
+            _held(pctl, ctx, why, setup=True, tried=time.time())
+    for qf, job in pending(P):
+        if job.get("note") != why[:200]:
+            _write(qf, {**job, "note": why[:200]})
+    return why
+
+
 def work(pctl, ctx, log=None) -> dict:
     """Build every queued request one at a time, the apps' branches before previews, oldest first; then hand over to
     autodeploy."""
@@ -1614,19 +1714,10 @@ def work(pctl, ctx, log=None) -> dict:
         if not got:
             return {"skipped": "a build is already running"}
         try:
-            meta = _read(P.base_meta, {})
-            if isolation(ctx) == "container":
-                if not P.ctr_meta.exists():
-                    try:
-                        setup_container(ctx, P, log=log or (lambda s: None), locked=True)
-                    except BuildError as e:              # waits, visibly, until an admin runs pctl build setup
-                        for qf, job in pending(P):
-                            _write(qf, {**job, "note": _short(str(e))[:200]})
-                        ctx.event("build.setup_failed", reason=_short(str(e))[:200])
-                        return {**out, "waiting": _short(str(e))}
-            elif not P.base.exists():
-                setup(pctl, ctx, log=log or (lambda s: None), locked=True)
-            elif time.time() - float(meta.get("t") or 0) > opt(ctx, "build_base_max_days") * 86400:
+            was_ready = isolation(ctx) == "vm" and P.base.exists()
+            if why := _prepared(pctl, ctx, P, log or (lambda s: None)):
+                return {**out, "waiting": why}
+            if was_ready and not clock.within(_read(P.base_meta, {}).get("t") or 0, opt(ctx, "build_base_max_days") * 86400):
                 try:
                     setup(pctl, ctx, refresh=True, log=log or (lambda s: None), locked=True)
                 except Exception as e:  # noqa: BLE001 - the old base still builds; say so and go on
@@ -1634,17 +1725,30 @@ def work(pctl, ctx, log=None) -> dict:
             while True:
                 jobs = pending(P)
                 if not jobs:
+                    _held(pctl, ctx, None)
                     break
                 qf, job = jobs[0]
                 need = memory_needed(ctx)
                 if mem_available_mb() < need:
                     _write(qf, {**job, "note": f"waiting for {need} MiB of free memory"})
                     out["waiting"] = f"memory: {mem_available_mb()} MiB available, {need} MiB needed"
+                    _held(pctl, ctx, f"a build needs {need} MiB of free memory, and this server does not have that now")
                     break                                       # the next autodeploy run starts the worker again
+                if shutil.disk_usage(P.root).free < disk_reserve(ctx):
+                    tidy_caches(pctl, ctx, locked=True)                      # what the caches hold is the first thing to give back
+                    free = shutil.disk_usage(P.root).free
+                    if free < disk_reserve(ctx):
+                        note = f"{free / 1e9:.1f} GB of the disk free, {disk_reserve(ctx) / 1e9:.0f} GB needed"
+                        _write(qf, {**job, "note": f"waiting for free disk space: {note}"})
+                        out["waiting"] = f"disk: {note}"
+                        _held(pctl, ctx, f"a build needs free disk space: {note}")
+                        break
+                _held(pctl, ctx, None)
                 _write(qf, {**job, "started": time.time(), "started_at": _now(), "note": None})
                 ctx.event("build.started", app=job["app"], commit=job["commit"][:12],
                           **({"preview": job["preview"]} if job.get("preview") else {}))
                 rec = build(pctl, ctx, job, log_print=log)
+                tidy_caches(pctl, ctx, locked=True)
                 ctx.event("build.finished" if rec["state"] == "ok" else "build.failed", app=job["app"],
                           commit=job["commit"][:12], seconds=rec.get("seconds"), reason=rec.get("detail", "")[:200],
                           **({"preview": job["preview"]} if job.get("preview") else {}))
@@ -1671,14 +1775,8 @@ def run_once(pctl, ctx, app: str, cfg: dict, ref: str, log=print) -> dict:
     commit = out.split()[0] if out.strip() else ""
     if not HEX40.match(commit):
         raise BuildError(f"branch {ref} not found in {cfg.get('repo_name') or cfg['github']}")
-    cache = ad.src_cache(ctx, app)
-    if not (cache / "HEAD").exists():
-        cache.mkdir(parents=True, exist_ok=True)
-        ad._git(ctx, "init", "--quiet", "--bare", str(cache))
-    ad._git(ctx, "-C", str(cache), "fetch", "--quiet", "--depth=1", "--no-tags", "--", cfg["repo"],
-            f"+refs/heads/{ref}:refs/build/{ref}", timeout=300, remote=cfg.get("git"))
-    tree = ad._git(ctx, "-C", str(cache), "rev-parse", f"{commit}^{{tree}}").strip()
-    subject = ad._git(ctx, "-C", str(cache), "log", "-1", "--format=%s", commit).strip()[:120]
+    ad.cache_of(ctx, app).at_once()
+    tree, subject, _ = ad.head_of(ctx, app, cfg, f"refs/heads/{ref}", f"refs/build/{ref}", commit, f"branch {ref}")
     job = {"app": app, "commit": commit, "tree": tree, "subject": subject, "ref": ref, "t": time.time(), "at": _now(),
            "cfg": job_cfg(cfg)}
     P = Paths(ctx)
@@ -1687,6 +1785,7 @@ def run_once(pctl, ctx, app: str, cfg: dict, ref: str, log=print) -> dict:
         if not (P.ctr_meta if isolation(ctx) == "container" else P.base).exists():
             setup(pctl, ctx, log=log, locked=True)
         rec = build(pctl, ctx, job, log_print=log)
+        tidy_caches(pctl, ctx, locked=True)
     log(f"{rec['state']}: {rec.get('detail')}  (log: pctl build log {app} {commit[:12]})")
     return rec
 
@@ -1695,7 +1794,6 @@ def recipe_for(ctx, app: str, cfg: dict, ref: str | None = None) -> dict:
     """What a server build of a branch head would build, without building it: the repository's own Dockerfile, or
     the recipe and the files it writes (`pctl build recipe`, Bridge). Reads files; runs nothing from the repository."""
     import autodeploy as ad
-    import recipes
     ref = ref or cfg["branch"]
     if not ad.BRANCH_RE.match(ref) or ".." in ref:
         raise BuildError(f"invalid branch {ref!r}")
@@ -1703,12 +1801,14 @@ def recipe_for(ctx, app: str, cfg: dict, ref: str | None = None) -> dict:
     commit = out.split()[0] if out.strip() else ""
     if not HEX40.match(commit):
         raise BuildError(f"branch {ref} not found in {cfg.get('repo_name') or cfg['github']}")
-    cache = ad.src_cache(ctx, app)
-    if not (cache / "HEAD").exists():
-        cache.mkdir(parents=True, exist_ok=True)
-        ad._git(ctx, "init", "--quiet", "--bare", str(cache))
-    ad._git(ctx, "-C", str(cache), "fetch", "--quiet", "--depth=1", "--no-tags", "--", cfg["repo"],
-            f"+refs/heads/{ref}:refs/build/{ref}", timeout=300, remote=cfg.get("git"))
+    ad.cache_of(ctx, app).at_once()
+    return ad.whole(ctx, app, lambda: _recipe_for(ctx, app, cfg, ref, commit))
+
+
+def _recipe_for(ctx, app: str, cfg: dict, ref: str, commit: str) -> dict:
+    import autodeploy as ad
+    import recipes
+    cache = ad.cache_of(ctx, app).fetch(cfg["repo"], f"+refs/heads/{ref}:refs/build/{ref}", cfg.get("git"))
     tree = recipes.GitTree(cache, commit, ad._git_env(ctx))
     builder = cfg.get("builder") or "dockerfile"
     base = {"app": app, "ref": ref, "commit": commit, "builder": builder}
@@ -1717,7 +1817,7 @@ def recipe_for(ctx, app: str, cfg: dict, ref: str | None = None) -> dict:
     if builder == "dockerfile":
         raise BuildError(f"there is no {cfg['dockerfile']} in {ref} ({commit[:12]})")
     try:
-        plan = recipes.plan(tree, cfg["context"], cfg.get("recipe") or {})
+        plan = recipes.plan(tree, cfg["context"], cfg.get("recipe") or {}, cfg.get("runs") or ())
     except recipes.RecipeError as e:
         raise BuildError(f"no Dockerfile at {cfg['dockerfile']}, and {e}") from e
     return {**base, "uses": "recipe", **recipe_summary(plan), "health_path": plan["health_path"],
@@ -1788,6 +1888,7 @@ def status(pctl, ctx, apps: list[str]) -> dict:
     return {"isolation": mode, "base": meta or None, "running": running,
             "vm_running": running if mode == "vm" else False, "memory_available_mb": mem_available_mb(),
             "memory_needed_mb": memory_needed(ctx), "vm_memory_mb": opt(ctx, "build_vm_memory_mb"),
+            "cache_cap_mb": round(buildcache.cap(ctx.p, shutil.disk_usage(_there(P.root)).total) / 1e6),
             "apps": rows}
 
 
@@ -1816,6 +1917,9 @@ def human(st: dict) -> str:
         if last:
             lines.append(f"  {'':<12} last build {last['sha'][:12]}: {last['state']} at {last['at']} "
                          f"({last.get('seconds')}s) {last.get('detail') or ''}")
+    if st.get("cache_cap_mb"):
+        lines.append(f"  build caches of these apps: {sum(r['cache_mb'] for r in st['apps'])} MB; all of them together "
+                     f"stay under {st['cache_cap_mb']} MB (pctl build cache)")
     return "\n".join(lines)
 
 
@@ -1827,6 +1931,132 @@ def read_log(ctx, app: str, sha: str | None = None) -> str:
     with contextlib.suppress(OSError):
         return safefs.read_text(Path(r["log"]), errors="replace")
     return f"(the log of {r['id']} is gone)"
+
+
+# --------------------------------------------------------------------------------- the build caches of all apps together
+def _there(p: Path) -> Path:
+    while not p.exists() and p != p.parent:
+        p = p.parent
+    return p
+
+
+def cache_keep(ctx) -> int:
+    """Bytes one app's cache is pruned to after its build (buildcache.keep_bytes)."""
+    return buildcache.keep_bytes(ctx.p, shutil.disk_usage(_there(Paths(ctx).root)).total, opt(ctx, "build_cache_keep_gb"))
+
+
+def disk_reserve(ctx) -> int:
+    """Bytes that must be free before a build starts: a disk a build fills is the one the databases write to."""
+    return max(0, opt(ctx, "build_disk_reserve_gb")) * buildcache.GB
+
+
+def _cache_volumes() -> list[dict]:
+    """The container builds' cache volumes with their sizes. Raises when Docker does not answer."""
+    r = _run(["docker", "volume", "ls", "-q", "--filter", f"name=^{CTR_VOLUME}"], timeout=60)
+    names = [n for n in r.stdout.split() if n.startswith(CTR_VOLUME)]
+    if not names:
+        return []
+    out = []
+    for v in json.loads(_run(["docker", "volume", "inspect", *names], timeout=60).stdout):
+        size = int(_run(["du", "-sk", v["Mountpoint"]], timeout=300).stdout.split()[0]) * 1024
+        out.append({"app": v["Name"][len(CTR_VOLUME):], "kind": "volume", "name": v["Name"], "bytes": size,
+                    "used": _epoch(v.get("CreatedAt"))})
+    return out
+
+
+def _epoch(s: str | None) -> float:
+    with contextlib.suppress(TypeError, ValueError):
+        return datetime.datetime.fromisoformat(str(s).replace("Z", "+00:00")).timestamp()
+    return 0.0
+
+
+def caches(ctx) -> dict:
+    """{"caches": [{app, kind, name, bytes, used}], "unread": why or None}. `used` is when the app was last built."""
+    P = Paths(ctx)
+    out, unread = [], None
+    for f in sorted(P.cache.glob("*.qcow2")) if P.cache.is_dir() else []:
+        with contextlib.suppress(OSError):
+            st = f.lstat()
+            out.append({"app": f.name[:-len(".qcow2")], "kind": "disk", "name": str(f), "bytes": st.st_blocks * 512,
+                        "used": st.st_mtime})
+    if isolation(ctx) == "container" or P.ctr_meta.exists():
+        try:
+            out += _cache_volumes()
+        except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError, BuildError) as e:
+            unread = f"the cache volumes could not be read: {str(e)[:160]}"
+    for c in out:
+        if QUEUE_RE.match(c["app"]):
+            c["used"] = max([c["used"], *(float(r.get("t") or 0) for r in records(ctx, c["app"])[:1])])
+    return {"caches": out, "unread": unread}
+
+
+def cache_plan(pctl, ctx, *, now: float | None = None) -> dict:
+    """What `pctl build cache` shows: every cache, the cap, and what would go."""
+    P = Paths(ctx)
+    got = caches(ctx)
+    du = shutil.disk_usage(_there(P.root))
+    apps, why = None, None
+    try:
+        apps = set(pctl.list_apps(ctx.repo))
+    except (pctl.PctlError, OSError) as e:
+        why = f"the apps could not be read, so none counts as gone: {str(e)[:160]}"
+    limit = buildcache.cap(ctx.p, du.total)
+    gone = buildcache.choose(got["caches"], apps=apps, cap=limit, now=now or time.time(), free=du.free,
+                             want_free=max(int(buildcache.FREE_SHARE * du.total), disk_reserve(ctx)),
+                             max_days=buildcache.number(ctx.p, "build_cache_max_days", buildcache.MAX_DAYS))
+    return {"caches": got["caches"], "total_bytes": sum(c["bytes"] for c in got["caches"]), "cap_bytes": limit,
+            "disk_free_bytes": du.free, "remove": gone, "unread": [w for w in (got["unread"], why) if w]}
+
+
+def _drop_cache(P, c: dict) -> str | None:
+    """Remove one cache; the reason when that did not work."""
+    try:
+        if c["kind"] == "disk":
+            f = Path(c["name"])
+            if f.parent != P.cache:
+                return "not in the cache folder"
+            f.unlink(missing_ok=True)
+        else:
+            r = _run(["docker", "volume", "rm", c["name"]], timeout=300, check=False)
+            if r.returncode:
+                return (r.stderr or r.stdout or "").strip()[:200] or "docker volume rm failed"
+    except (OSError, subprocess.SubprocessError, BuildError) as e:
+        return str(e)[:200]
+    return None
+
+
+def cache_enforce(pctl, ctx, *, locked: bool = False, now: float | None = None) -> dict:
+    """Apply the rules. Without the build lock (`locked`) it takes it, and leaves everything while a build runs."""
+    P = Paths(ctx)
+    if not P.root.is_dir():
+        return {"removed": [], "failed": [], "freed_bytes": 0}
+    with contextlib.nullcontext(True) if locked else worker_lock(P, wait=False) as got:
+        if not got:
+            return {"removed": [], "failed": [], "freed_bytes": 0, "skipped": "a build is running"}
+        p = cache_plan(pctl, ctx, now=now)
+        out: dict = {"removed": [], "failed": [], "freed_bytes": 0, "cap_bytes": p["cap_bytes"], "unread": p["unread"]}
+        for c in p["remove"]:
+            bad = _drop_cache(P, c)
+            row = {k: c[k] for k in ("app", "kind", "bytes", "rule", "why")}
+            if bad:
+                out["failed"].append({**row, "error": bad})
+                ctx.event("build.cache_not_removed", app=c["app"], reason=bad)
+            else:
+                out["removed"].append(row)
+                out["freed_bytes"] += c["bytes"]
+                ctx.event("build.cache_removed", app=c["app"], freed_mb=round(c["bytes"] / 1e6), reason=c["why"])
+        return out
+
+
+def tidy_caches(pctl, ctx, locked: bool = False) -> dict:
+    """The rules after a build (`locked`: under its lock) and in the daily image-gc, neither of which fails because
+    of them."""
+    try:
+        return cache_enforce(pctl, ctx, locked=locked)
+    except Exception as e:  # noqa: BLE001 - said, and tried again after the next build and the next day
+        why = _short(f"{type(e).__name__}: {e}")[:200]
+        ctx.event("build.cache_not_removed", reason=why)
+        return {"removed": [], "failed": [], "freed_bytes": 0, "error": why}
 
 
 def reset_cache(ctx, app: str) -> dict:

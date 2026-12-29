@@ -1,0 +1,39 @@
+[bootstrap] done: mode=poc docker=29.10.2 changed=9
+== build the Next.js test app (v1, v2) in the VM
+v1=127.0.0.1:5000/nextjs-realistic@sha256:f325d0048bc68697328d7172dfb6fd3b024a389b23c7e64d2616d15817d4a499
+v2=127.0.0.1:5000/nextjs-realistic@sha256:6cf0b01ee052564e010c45866a46eaf49056a1b08c6f5063d850b8f18608ae20
+== clean earlier test launches (the VM budget fits one Next.js app during a switch)
+Stopping 'paas-console.service', but its triggering units are still active:
+paas-console.socket, paas-console-public.socket
+== browser: integration center + launch through the wizard
+PASS integration center lists the capability map and seven providers - 11 features, 7 providers
+PASS a11y integrations: no serious/critical axe violations - 0 minor
+PASS a11y launch-understand: no serious/critical axe violations - 0 minor
+PASS launch goes live with a verified HTTP probe - Serving release 2472f604 on shop835.poc.test · rollback is one click from the app page
+PASS launch offers the ready-made apps - Uptime Kuma | Gitea
+PASS a11y launch-ready-made: no serious/critical axe violations - 0 minor
+PASS a private launch goes live (the probe carries the pass)
+PASS the ready-made app is taken off again (room for the next launch)
+PASS a11y launch-compose: no serious/critical axe violations - 0 minor
+PASS layout integrations mobile: no horizontal overflow - scrollWidth=390 viewport=390
+PASS layout launch mobile: no horizontal overflow - scrollWidth=390 viewport=390
+=== 107/107 UI checks passed ===
+ok    realistic: launch through Bridge's wizard in a browser
+== release switch under live traffic
+proxy: up (live switches)  memory committed 1 GB/1.5 GB  available 2.9 GB
+app launched by the browser: shop835
+{"test": "switch_test.py", "ok": true, "rc": 0, "checks": 1, "seconds": 88.6, "why": null}
+ok    realistic: switch_test.py (88s)
+== background timers against live workloads
+{"scenario":"watchdog-heals-unhealthy","ok":true,"detail":"healthy again after 65 s; watchdog runs acting on hello: 1 (no manual pctl call)"}
+{"scenario":"reconcile-timer-applies-commit","ok":true,"detail":"new release live 30 s after the push (timer period 60 s)"}
+/opt/platform/tests/realistic/timers_live.sh: line 40: 33051 Killed                  pctl reconcile > /dev/null 2>&1
+{"scenario":"interrupted-deploy-recovered-by-timer","ok":true,"detail":"journal after kill: present; consistent again in 1 s; serving 200"}
+{"scenario":"manual-ops-during-timers","ok":true,"detail":"manual errors=0, units failed meanwhile=0 "}
+{"summary":"ALL PASSED"}
+{"test": "timers_live.sh", "ok": true, "rc": 0, "checks": 4, "seconds": 150.1, "why": null}
+ok    realistic: timers_live.sh (150s)
+ok     1  realistic: vault.sh (147s)
+ok     2  realistic: private_access.sh (39s)
+logs kept in /var/log/paas-release-gate/0.27.0-51634832b499/vm-logs
+removed paas-install-test-vm and /var/lib/paas-install-test

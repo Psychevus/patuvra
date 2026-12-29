@@ -17,7 +17,14 @@ Two small services sit between the platform and the two root-equivalent interfac
 broker's own user; the guard checks every request whoever asks). Once it exists, every `pctl`
 process points `DOCKER_HOST` at it, so reconcile, deploys, rollbacks, scheduled jobs, backups, services and the
 edge all go through it. The Bridge broker cannot reach dockerd at all: its unit mounts the guard's socket over
-`/run/docker.sock`.
+`/run/docker.sock`. Another Docker that the caller's shell names (`DOCKER_HOST`, a `docker context`) does not count for `pctl`
+and the platform's scripts: they always mean this server's (0.27).
+
+After an update of the system that replaced a library it uses, the guard starts anew by itself in a quiet second. When it ends in
+the middle of something all the same (a crash, `systemctl restart`), a release command or a job goes on in its container and is
+waited for ([jobs.md](jobs.md)). A command inside a running container (`docker exec`: the dumps of the backups) is not: Docker's client
+took the cut for the command's end, with exit code 0, and half a dump was kept as a whole one. So the guard says how such a command
+ended only when the command went through this same process of its own; the backup has failed otherwise, and says why (0.27).
 
 Every request is parsed, checked, and relayed one per connection (`Connection: close`), so nothing can ride behind
 a checked request. The head must be strict HTTP/1.x: GET, HEAD, POST, PUT or DELETE, a printable target, no
@@ -83,8 +90,7 @@ A refusal answers `403` with the reason. The guard logs it to `journalctl -u paa
 something asked Docker for more than the policy allows. `pctl docker-guard status` lists the latest refusals.
 
 `pctl docker-guard check` lists the containers on this server that the guard would refuse to start or enter. Run
-it before upgrading a server to a release with a stricter guard; 0.18.0 is the reason: it refused to re-create
-stopped Supabase-compatible stacks whose files lived under `/run/paas/svc`.
+it when the CHANGELOG says that a release's guard is stricter: a container it refuses runs on, but cannot be made again.
 
 Proof: `tests/unit/test_dockerguard.py` covers the floor, request framing and smuggling, chunked bodies, and
 upgraded streams. `tests/realistic/docker_guard_e2e.py` runs against a real dockerd and checks two things for every
@@ -124,7 +130,8 @@ session).
 ## The broker's sandbox
 
 Besides the two sockets, `paas-console-broker.service` runs with `ProtectSystem=strict`. It can write only the
-platform's own state (`/var/lib/paas`, `/run/paas`, the build queue) and the few `/etc/paas` paths Bridge edits.
+files that are Bridge's own below `/var/lib/paas` and `/run/paas` (the list is `WRITES` in `pctl/brokeraccess.py`) and the
+few `/etc/paas` paths Bridge edits; everything else there it can only read, or not at all.
 containerd, `/var/lib/containerd` and `/run/docker` are hidden. This removes the classic indirect paths to root that
 a writable `/var` offers: cron spools, dockerd's container configs, and other services' state.
 

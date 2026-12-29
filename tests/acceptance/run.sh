@@ -49,13 +49,15 @@ py_probe='import socket,sys
 try:
     socket.create_connection((sys.argv[1], int(sys.argv[2])), timeout=2).close(); print("REACHABLE")
 except Exception as e: print("BLOCKED", type(e).__name__)'
+# a person's rollback holds until a person ends it (0.26): what `pctl reconcile` alone did up to 0.25
+forward() { pctl resume "$1" "$2" >/dev/null 2>&1; pctl reconcile >/dev/null 2>&1; }
 probe(){ docker exec "$(cname "$1" "$2")" python -c "$py_probe" "$3" "$4" 2>&1 | tail -1; }
 
 SEL=("$@")
 run() { local t=$1; if ((${#SEL[@]} == 0)) || [[ " ${SEL[*]} " == *" $t "* ]]; then echo "--- $t"; "$t"; fi; }
 
 # ------------------------------------------------------------------------------ tests
-T01() { local o
+T01() { local o; local -x PAAS_TIMERS_HELD=1         # this suite holds the timers: the bootstrap would start them again (0.26)
   if [[ $PROFILE == production ]]; then o=$(cd $P && PAAS_MODE=production PAAS_MANAGE_UFW=0 PAAS_ENABLE_TIMERS=0 host/bootstrap.sh 2>&1)
   else o=$(cd $P && PAAS_MODE=poc PAAS_MANAGE_UFW=1 host/bootstrap.sh 2>&1); fi
   grep '^\[bootstrap\] changed:' <<<"$o" || true      # what changed, in the log (gate 0.23.0 r1 kept only the last line)
@@ -83,16 +85,19 @@ T04() { $LG "$PROXY/" hello.poc.test 25 8 "$OUT/t04.json" >/dev/null & local lg=
 T05() { $LG "$PROXY/" hello.poc.test 20 8 "$OUT/t05.json" >/dev/null & local lg=$!
   sleep 3; commit "hello -> v3 (fails health)" set_image hello "$V3"
   local t0 rc t1; t0=$(ms); pctl reconcile >/dev/null 2>&1; rc=$?; t1=$(ms); wait $lg
-  local again; again=$(pctl reconcile 2>/dev/null | jq -r '.failed[]' | grep -c "skipped: failed before")
-  check T05 "unhealthy v3 rejected in $((t1 - t0)) ms (rc=$rc), v2 kept serving: $(jq -c '{requests,errors}' "$OUT/t05.json"); retry suppressed=$again" \
-    test "$rc" != 0 -a "$(jq .errors "$OUT/t05.json")" = 0 -a "$(ver hello.poc.test)" = v2 -a "$again" -ge 1; }
+  # hello keeps files in a volume the release that serves uses too: such a release is not tried again by itself
+  local again; again=$(pctl reconcile 2>/dev/null | jq -r '.waiting[]' | grep -c "failed at health: it is not tried again by itself (it writes to a volume")
+  local class; class=$(pctl --json explain hello production | jq -r '.state + ":" + (.failure.class // "none")')
+  check T05 "unhealthy v3 rejected in $((t1 - t0)) ms (rc=$rc), v2 kept serving: $(jq -c '{requests,errors}' "$OUT/t05.json"); retry suppressed=$again; explain=$class" \
+    test "$rc" != 0 -a "$(jq .errors "$OUT/t05.json")" = 0 -a "$(ver hello.poc.test)" = v2 -a "$again" -ge 1 -a "${class%%:*}" = rejected -a "${class#*:}" != none -a "${class#*:}" != unknown; }
 
 T06() { $LG "$PROXY/" hello.poc.test 15 8 "$OUT/t06.json" >/dev/null & local lg=$!
   sleep 2; local t0 t1; t0=$(ms); pctl rollback hello production >/dev/null; t1=$(ms); wait $lg
   local v; v=$(ver hello.poc.test)
-  commit "hello -> v2 (fix forward)" set_image hello "$V2"; pctl reconcile >/dev/null 2>&1
-  check T06 "rollback to previous immutable release ($v) in $((t1 - t0)) ms with $(jq .errors "$OUT/t06.json") errors; fix-forward back to $(ver hello.poc.test)" \
-    test "$v" = v1 -a "$(jq .errors "$OUT/t06.json")" = 0 -a "$(ver hello.poc.test)" = v2; }
+  commit "hello -> v2 (the release that was left)" set_image hello "$V2"; pctl reconcile >/dev/null 2>&1; pctl reconcile >/dev/null 2>&1
+  local held; held=$(ver hello.poc.test); forward hello production
+  check T06 "rollback to previous immutable release ($v) in $((t1 - t0)) ms with $(jq .errors "$OUT/t06.json") errors; it holds over two reconciles ($held); after pctl resume: $(ver hello.poc.test)" \
+    test "$v" = v1 -a "$(jq .errors "$OUT/t06.json")" = 0 -a "$held" = v1 -a "$(ver hello.poc.test)" = v2; }
 
 T07() { (cd "$STATE" && set_image hello "$V1" && git add -A && git -c commit.gpgsign=false commit -q -m "UNSIGNED change" && git push -q origin main)
   pctl reconcile >/dev/null 2>&1
@@ -140,6 +145,8 @@ try:
         threading.Thread(target=time.sleep, args=(3,), daemon=True).start(); n+=1
 except RuntimeError: pass
 print(n)' | tail -1)
+  # what the watchdog has counted of it (R14-76): it compares with its last look, so it looks once before and once after
+  local ooms='[._mem.past["hello/production (web)"].kills[]?[1]] | add // 0' told0; pctl watchdog >/dev/null 2>&1; told0=$(jq "$ooms" /var/lib/paas/watchdog.json)
   $LG "$PROXY/" other.poc.test 20 4 "$OUT/t10.json" >/dev/null & local lg=$!
   sleep 2; local rc0; rc0=$(docker inspect -f '{{.RestartCount}}' "$(cname hello production)")
   get hello.poc.test "/mem?mb=100" >/dev/null; get hello.poc.test "/mem?mb=100" >/dev/null
@@ -147,8 +154,13 @@ print(n)' | tail -1)
   until_ok 30 '[ "$(code hello.poc.test /healthz)" = 200 ]'; local t1; t1=$(ms); wait $lg
   local rc1 oom; rc1=$(docker inspect -f '{{.RestartCount}}' "$(cname hello production)")
   oom=$(journalctl -k --since "-2 min" --no-pager | grep -c "Memory cgroup out of memory")
-  check T10 "limits mem=$mem cpu='$cpu' pids=$pids, threads capped at $threads; 200MB alloc OOM-killed (kernel oom=$oom, restarts $rc0->$rc1), recovered in $((t1 - t0)) ms; neighbour 'other' $(jq -c '{requests,errors,p95_ms}' "$OUT/t10.json")" \
-    bash -c "[[ $mem == 134217728 && '$cpu' == '50000 100000' && $pids == 128 && $threads -lt 128 && $oom -ge 1 && $rc1 -gt $rc0 && $(jq .errors "$OUT/t10.json") == 0 ]]"; }
+  pctl watchdog >/dev/null 2>&1; local told; told=$(( $(jq "$ooms" /var/lib/paas/watchdog.json) - told0 ))
+  grep -q '"container.out_of_memory".*"hello"' /var/lib/paas/events.jsonl || told=0
+  # and a unit of the server that is no container, as the platform's own are
+  systemd-run -q --wait --collect --unit=t10-memory -p MemoryMax=30M -p MemorySwapMax=0 python3 -c 'b"x" * (200 << 20)' >/dev/null 2>&1
+  journalctl --sync; pctl watchdog >/dev/null 2>&1; local unit; unit=$(jq '[._mem.past["t10-memory.service"].kills[]?[1]] | add // 0' /var/lib/paas/watchdog.json)
+  check T10 "limits mem=$mem cpu='$cpu' pids=$pids, threads capped at $threads; 200MB alloc OOM-killed (kernel oom=$oom, restarts $rc0->$rc1, told=$told, a unit=$unit), recovered in $((t1 - t0)) ms; neighbour 'other' $(jq -c '{requests,errors,p95_ms}' "$OUT/t10.json")" \
+    bash -c "[[ $mem == 134217728 && '$cpu' == '50000 100000' && $pids == 128 && $threads -lt 128 && $oom -ge 1 && $rc1 -gt $rc0 && $told -ge 1 && $unit -ge 1 && $(jq .errors "$OUT/t10.json") == 0 ]]"; }
 
 T11() { local rc0; rc0=$(docker inspect -f '{{.RestartCount}}' "$(cname hello production)")
   get hello.poc.test /crash >/dev/null; local t0; t0=$(ms); sleep 0.3
@@ -228,7 +240,7 @@ T17() { # registry outage: rollback still works (images local); new image fails 
   docker image rm -f 127.0.0.1:5000/testapp:v4 "$V4" >/dev/null 2>&1
   docker stop poc-registry >/dev/null
   local rb; pctl rollback hello production >/dev/null 2>&1; rb=$(ver hello.poc.test)
-  pctl reconcile >/dev/null 2>&1   # desired v2 again: images local -> works without registry
+  forward hello production         # desired v2 again: images local -> works without registry
   commit "hello -> v4 (registry down)" set_image hello "$V4"
   # --retry-failed: on a host that ran the suite before, this same release is already marked failed and
   # would be skipped; the test must exercise the pull failure every time
@@ -275,8 +287,9 @@ T20() { local out; out=$(printf '%s\n' \
   ctxt=$(sed -n 2p <<<"$out" | jq -r '[.result.tools[].name] | (index("platform_context") != null and index("readiness") != null and index("recovery_posture") != null and index("situation") != null)')
   rb=$(sed -n 4p <<<"$out" | jq -r '.result.content[0].text' | jq -r .error | cut -c1-40)
   leak=$(grep -cF -f /run/poc/canaries <<<"$out")
-  check T20 "MCP: $n tools (context tools present: $ctxt), status isError=$st, mutation without operator flag refused ('$rb'), canary leaks=$leak" \
-    bash -c "[[ $n == 17 && $ctxt == true && $st == false && '$rb' == mutations* && $leak == 0 ]]"; }
+  local plan; plan=$(sed -n 5p <<<"$out" | jq -r '.result | if .isError then "error" else (.content[0].text | fromjson | .items | length) end')
+  check T20 "MCP: $n tools (context tools present: $ctxt), status isError=$st, deploy plan of $plan environments, mutation without operator flag refused ('$rb'), canary leaks=$leak" \
+    bash -c "[[ $n == 17 && $ctxt == true && $st == false && '$plan' =~ ^[1-9][0-9]*$ && '$rb' == mutations* && $leak == 0 ]]"; }
 
 T21() { pctl dashboard >/dev/null; pctl edge up >/dev/null 2>&1
   local lo; lo=$(get ops.poc.test / | grep -c "Platform status")
@@ -301,7 +314,7 @@ T24() { # regression tests for every finding of the independent security review
   local A=/root/attack; rm -rf "$A"; mkdir -p "$A/apps"
   local ok=0 total=0 failed=""
   local HC='    healthcheck: {test: ["CMD", "true"]}'
-  mk() { # mk NAME EXPECT COMPOSE_EXTRA_SERVICE_LINES [PAAS_EXTRA] [TOP_EXTRA]
+  mk() { # mk NAME EXPECT COMPOSE_EXTRA_SERVICE_LINES [TOML_EXTRA] [TOP_EXTRA]
     local n=$1 expect=$2 svc=$3 paas=${4:-} top=${5:-}
     mkdir -p "$A/apps/$n"
     printf 'services:\n  web:\n    image: %s\n    user: "%s"\n%s\n%s\n%s\n' "$V1" "${MKUSER:-10001:10001}" "$HC" "$svc" "$top" > "$A/apps/$n/compose.yaml"
@@ -313,13 +326,14 @@ T24() { # regression tests for every finding of the independent security review
   mk envfile   "'env_file' is not allowed"          '    env_file: /etc/paas/backup.env'
   mk interp    "variable interpolation"             '    environment: {X: $HOME}'
   mk apparmor  "'security_opt' is not allowed"      '    security_opt: ["apparmor=runc"]'
-  mk ulimits   "'ulimits' is not allowed"           '    ulimits: {rtprio: 99}'
+  mk ulimits   "ulimits.rtprio is not allowed"      '    ulimits: {rtprio: 99}'
   mk hook      "'post_start' is not allowed"        '    post_start: [{command: ["id"], privileged: true}]'
   mk secpath   "secrets file must be named"         ''  $'[defaults]\nsecrets = "../hello/secrets.production.env.age"'
   mk spoof     "label 'paas.managed' is reserved"   '    labels: {paas.managed: "true"}'
   mk zeromem   "outside allowed range"              ''  $'[defaults]\nmemory = "0m"'
   mk drvopts   "are not allowed (plain named"       '    volumes: [data:/data]' '' $'volumes:\n  data:\n    driver_opts: {type: none, o: bind, device: /}'
-  mk alias     "network attachment options"         $'    networks:\n      default:\n        aliases: ["hello-production-x-web-1"]'
+  mk alias     "aliases in 'paas_app' are not"      $'    networks:\n      paas_app:\n        aliases: ["hello-production-x-web-1"]' '' $'networks:\n  paas_app: {}'
+  mk fixedip   "network attachment options"         $'    networks:\n      default:\n        ipv4_address: 172.30.0.5'
   MKUSER=0 mk rootuid "uid 0 is reserved"            ''
   mk evilhost  "outside the allowed domains"        ''  $'[env.staging]\nhosts = ["login.bank.com"]'
   mk flowext   "'extends' is not allowed"           '    extends: {file: /dev/zero, service: web}'
@@ -417,7 +431,7 @@ T29() { # concurrency: mutations serialise on the lock; reads stay available; tr
   pctl watchdog >/dev/null 2>&1 & local c=$!
   local st; st=$(pctl --json status >/dev/null 2>&1; echo $?)
   wait $a $b $c; wait $lg
-  pctl reconcile >/dev/null 2>&1
+  forward hello production
   local n dr; n=$(docker ps --filter label=paas.app=hello --filter label=paas.env=production -q | wc -l); dr=$(pctl drift | jq -r .ok)
   check T29 "rollback+reconcile+watchdog in parallel under load: $(jq -c '{requests,errors,resets}' "$OUT/t29.json"), status during=$st, containers after=$n, drift=$dr" \
     bash -c "[[ $(jq .errors "$OUT/t29.json") == 0 && $st == 0 && $n == 1 && $dr == true ]]"; }
@@ -449,7 +463,7 @@ T31() { # console API security (loopback server on a test port)
   r+=("leaks=$leak")
   local rb; rb=$(curl -s -X POST -H "Authorization: Bearer $W" -H 'Content-Type: application/json' -H "Origin: $U" -d '{"app":"hello","env":"production","confirm":"hello/production"}' $U/api/rollback | jq -r '.result // .error')
   r+=("rollback=$rb")
-  kill $srv 2>/dev/null; pctl reconcile >/dev/null 2>&1
+  kill $srv 2>/dev/null; forward hello production
   check T31 "${r[*]}" bash -c "[[ '${r[*]}' == 'static=200 csp=1 noauth=401 read=200 rebind=421 tunnelport=200 readpost=403 csrf=403 formpost=415 badtarget=400 leaks=0 rollback=deployed' ]]"; }
 
 T35() { # privilege-separated console (review BR-07): the real socket, the front's identity and limits
@@ -491,7 +505,7 @@ T35() { # privilege-separated console (review BR-07): the real socket, the front
   rb=$(curl -s -X POST -H "Authorization: Bearer $W" -H 'Content-Type: application/json' -H 'Origin: http://127.0.0.1:7070' \
        -d '{"app":"hello","env":"production","confirm":"hello/production"}' http://127.0.0.1:7070/api/rollback | jq -r '.result // .error')
   bu=$(journalctl -q --no-pager --since "-10 min" -u 'paas-bridge-rollback-*' 2>/dev/null | grep -c . || true)
-  pctl reconcile >/dev/null 2>&1
+  forward hello production
   # so does a backup check (restic reads the repository as root, not in the broker)
   local A bv bvu
   A=$(pctl console --role admin | grep -o 'k=[A-Za-z0-9_-]*' | cut -c3-)
@@ -610,7 +624,7 @@ T32() { # AI agents request, humans confirm (out-of-band)
   listed=$(pctl --json actions | jq length)
   pctl confirm "$id" >/dev/null 2>&1; after=$(active_rel hello production)
   again=$(pctl confirm "$id" >/dev/null 2>&1; echo $?)
-  pctl reconcile >/dev/null 2>&1
+  forward hello production
   check T32 "MCP rollback -> $status (unchanged until confirmed: $([[ $mid == "$before" ]] && echo yes)), pending listed=$listed, human confirm -> changed=$([[ $after != "$before" ]] && echo yes), replay rc=$again" \
     bash -c "[[ $status == awaiting-human-confirmation && $mid == $before && $after != $before && $listed -ge 1 && $again != 0 ]]"; }
 
@@ -619,7 +633,7 @@ T33() { # CLI reliability + intelligence
   h=$(pctl --help >/dev/null 2>&1; echo $?); u=$(pctl frobnicate >/dev/null 2>&1; echo $?)
   j=$(pctl --json status | jq -e .apps >/dev/null && echo ok); local dout drc; dout=$(pctl --json doctor 2>/dev/null); drc=$?   # exit != 0 exactly when high/critical findings exist
   d=$(jq -e --argjson rc "$drc" 'type=="array" and (([.[] | select(.severity=="high" or .severity=="critical")] | length > 0) == ($rc != 0))' <<<"$dout" >/dev/null && echo ok)
-  e=$(pctl --json explain hello production | jq -r '.failure.class // "none"')
+  e=$(pctl --json explain hello production | jq -r '.state + ":" + (.failure.class // "none")')      # of now: a failure only while it stands (T05)
   local st1; st1=$(active_rel hello production); pctl rollback hello production --dry-run >/dev/null 2>&1
   dr=$([[ $(active_rel hello production) == "$st1" ]] && echo yes)
   df=$(pctl --json diff hello production | jq -r '.changes|length')
@@ -631,7 +645,7 @@ T33() { # CLI reliability + intelligence
   iv=$(pctl validate demo --repo "$tmp/patuvra" >/dev/null 2>&1; echo $?)
   rm -rf "$tmp"
   check T33 "help=$h unknown=$u json=$j doctor=$d explain=$e dryrun-unchanged=$dr diff-changes=$df signals-releases=$sg init=$it generated-manifest-valid=$iv" \
-    bash -c "[[ $h == 0 && $u == 2 && $j == ok && $d == ok && $e != none && $e != unknown && $dr == yes && $sg -ge 1 && $it == nextjs:5 && $iv == 0 ]]"; }
+    bash -c "[[ '$e' =~ ^(serving|held|deploying|order|approval):none$ || '$e' =~ ^(rejected|retrying|blocked):[a-z_]+$ ]] && [[ $e != *:unknown && $h == 0 && $u == 2 && $j == ok && $d == ok && $dr == yes && $sg -ge 1 && $it == nextjs:5 && $iv == 0 ]]"; }
 
 T34() { # zero-reload release switches: a rollback and a roll-forward swap per-route files, never reload
   # the proxy; keep-alive clients (like cloudflared) and new connections see no resets and no 502s
@@ -640,7 +654,7 @@ T34() { # zero-reload release switches: a rollback and a roll-forward swap per-r
   KEEPALIVE=1 $LG "$PROXY/" hello.poc.test 20 8 "$OUT/t34k.json" >/dev/null & local lk=$!
   $LG "$PROXY/" hello.poc.test 20 4 "$OUT/t34n.json" >/dev/null & local ln=$!
   sleep 2; r1=$(curl -s -o /dev/null -w '%{http_code}' -H 'Host: hello.poc.test' "$PROXY/")
-  pctl rollback hello production >/dev/null 2>&1; sleep 3; pctl reconcile >/dev/null 2>&1; wait $lk $ln
+  pctl rollback hello production >/dev/null 2>&1; sleep 3; forward hello production; wait $lk $ln
   n=$(journalctl -o cat CONTAINER_TAG=paas/edge/caddy --since "$since" | grep -c '"server running"')
   check T34 "live routing=$lv; 2 release switches under load -> proxy reloads=$n; keep-alive $(jq -c '{requests,errors,resets}' "$OUT/t34k.json"); new connections $(jq -c '{requests,errors,resets}' "$OUT/t34n.json")" \
     bash -c "[[ $lv == 1 && $n == 0 && $(jq '.errors + (.resets // 0)' "$OUT/t34k.json") == 0 && $(jq '.errors + (.resets // 0)' "$OUT/t34n.json") == 0 ]]"; }
@@ -701,7 +715,7 @@ PAUSED=$(systemctl list-units 'paas-*.timer' --state=active --plain --no-legend 
 resume_timers() { [[ -n $PAUSED ]] && systemctl start $PAUSED && echo "timers resumed: $PAUSED"; }
 if [[ -n $PAUSED ]]; then
   systemctl stop $PAUSED; echo "timers paused for the run: $PAUSED"
-  for _ in $(seq 120); do systemctl is-active -q paas-reconcile.service paas-watchdog.service paas-metrics.service paas-backup.service paas-audit.service paas-image-gc.service || break; sleep 1; done
+  for _ in $(seq 120); do systemctl show -p ActiveState --value paas-reconcile.service paas-watchdog.service paas-metrics.service paas-backup.service paas-audit.service paas-image-gc.service paas-proof.service | grep -q activating || break; sleep 1; done
   trap resume_timers EXIT; trap 'exit 130' INT TERM
 fi
 
@@ -770,20 +784,29 @@ s.sendto(("CONTAINER_TAG=paas/hello/production/web\nMESSAGE=t40 token=" + sys.ar
   r+=("edgelog=$(setpriv --reuid=paas-broker --regid=paas-broker --init-groups sh -c 'head -c 1 /var/log/paas-edge/access.log >/dev/null 2>&1 && echo read || echo no')")
   check T40 "${r[*]}" bash -c "[[ '${r[*]}' == 'api=200 user=paas-broker capeff=0000000000000000 capbnd=0000000000000000 hostctl=root:paas-broker:660 guard=root:paas-broker:660 other=0 logline=1 leak=0 edgelog=read' ]]"; }
 
-T41() { # root's units have a home of their own: settings the console broker leaves in the state tree, which was
-  # their HOME up to 0.22.0, are read by no tool root runs (R11-14: ufw, a Python program, loaded a .pth from it as root)
-  local r=() mark=/run/poc/t41
+T41() { # root's units have a home of their own: settings left in the state tree, which was their HOME up to 0.22.0, are
+  # read by no tool root runs (R11-14: ufw, a Python program, loaded a .pth from it as root). The console broker, who
+  # could write there up to 0.25, cannot any more (R14-39); what it left before that is still there.
+  local r=() mark=/run/poc/t41 plant
   install -d -m 0700 "$mark"
-  # planted as the broker would: as its own user, through the entries pctl broker-access gives it on the state tree
-  setpriv --reuid=paas-broker --regid=paas-broker --init-groups python3 -I -c 'import os, sys
+  plant='import os, sys
 m, s = sys.argv[1], "/var/lib/paas"
 target = m + "/pth"
+for d in ("/.curlrc", "/.popt", "/.local"):
+    try:
+        os.mkdir(s + d + ".try"); os.rmdir(s + d + ".try"); print("wrote", end="")
+    except PermissionError:
+        print("refused", end=" ")
+if os.geteuid():
+    sys.exit()
 for minor in range(8, 16):
     d = f"{s}/.local/lib/python3.{minor}/site-packages"
     os.makedirs(d, exist_ok=True)
     open(f"{d}/zz-t41.pth", "w").write(f"import os; open({target!r}, \"w\").close()\n")
 open(f"{s}/.curlrc", "w").write(f"trace-ascii = \"{m}/curlrc\"\n")
-open(f"{s}/.popt", "w").write(f"rsync alias --numeric-ids --numeric-ids --log-file={m}/popt\n")' "$mark" 2>/dev/null
+open(f"{s}/.popt", "w").write(f"rsync alias --numeric-ids --numeric-ids --log-file={m}/popt\n")'
+  r+=("broker=$(setpriv --reuid=paas-broker --regid=paas-broker --init-groups python3 -I -c "$plant" "$mark" 2>&1 | xargs -n1 | sort -u | xargs)")
+  python3 -I -c "$plant" "$mark" >/dev/null 2>&1; chown -R paas-broker:paas-broker /var/lib/paas/.local /var/lib/paas/.curlrc /var/lib/paas/.popt
   r+=("planted=$(stat -c %U /var/lib/paas/.local /var/lib/paas/.curlrc /var/lib/paas/.popt 2>/dev/null | sort -u | xargs)")
   systemctl start paas-audit.service 2>/dev/null       # oneshot: returns when `pctl audit` (it runs ufw status) is done
   r+=("ran=$(ls "$mark" | xargs)")
@@ -791,14 +814,17 @@ open(f"{s}/.popt", "w").write(f"rsync alias --numeric-ids --numeric-ids --log-fi
   r+=("$(systemctl show -p Environment --value paas-audit.service | grep -o 'HOME=[^ ]*')")
   r+=("doctor=$(pctl --json doctor 2>/dev/null | jq '[.[] | select(.subject == "root-home")] | length')")
   rm -rf /var/lib/paas/.local /var/lib/paas/.curlrc /var/lib/paas/.popt "$mark"
-  check T41 "${r[*]}" bash -c "[[ '${r[*]}' == 'planted=paas-broker ran= home=root:700 HOME=/var/lib/paas-home doctor=1' ]]"; }
+  check T41 "${r[*]}" bash -c "[[ '${r[*]}' == 'broker=refused planted=paas-broker ran= home=root:700 HOME=/var/lib/paas-home doctor=1' ]]"; }
 
-T42() { # root's minutely samples are in its own directory: a link the console broker leaves at the state tree's old
-  # name is not followed (R11-23: sqlite opened state/metrics.db by name and made a database wherever a link pointed)
+T42() { # root's minutely samples are in its own directory: a link at the state tree's old name is not followed (R11-23:
+  # sqlite opened state/metrics.db by name and made a database wherever a link pointed). The broker cannot leave one any
+  # more (R14-39); one it left on an earlier version is as harmless.
   local r=() mark=/run/poc/t42
   install -d -m 0700 "$mark"
   rm -f /var/lib/paas/metrics.db
-  setpriv --reuid=paas-broker --regid=paas-broker --init-groups ln -s "$mark/made.db" /var/lib/paas/metrics.db 2>/dev/null
+  r+=("broker=$(setpriv --reuid=paas-broker --regid=paas-broker --init-groups ln -s "$mark/made.db" /var/lib/paas/metrics.db 2>/dev/null \
+      && echo wrote || echo refused)")
+  ln -sf "$mark/made.db" /var/lib/paas/metrics.db; chown -h paas-broker:paas-broker /var/lib/paas/metrics.db
   r+=("linked=$(stat -c %U /var/lib/paas/metrics.db 2>/dev/null)")
   systemctl start paas-metrics.service 2>/dev/null     # oneshot: returns when the collection is done
   r+=("made=$([[ -e $mark/made.db ]] && echo yes || echo no)")
@@ -809,7 +835,7 @@ print("ok" if c.execute("SELECT count(*) FROM samples").fetchone()[0] > 0 else "
   r+=("write=$( (setpriv --reuid=paas-broker --regid=paas-broker --init-groups touch /var/lib/paas-metrics/t42) 2>/dev/null \
       && echo allowed || echo refused)")
   rm -f /var/lib/paas/metrics.db /var/lib/paas-metrics/t42; rm -rf "$mark"
-  check T42 "${r[*]}" bash -c "[[ '${r[*]}' == 'linked=paas-broker made=no dir=root:750 db=root:640 read=ok write=refused' ]]"; }
+  check T42 "${r[*]}" bash -c "[[ '${r[*]}' == 'broker=refused linked=paas-broker made=no dir=root:750 db=root:640 read=ok write=refused' ]]"; }
 
 T43() { # images no release needs leave the registry; what the running releases use stays (B-GC, pctl image-gc);
   # the registry's API refuses deletes (R11-27).
@@ -843,6 +869,116 @@ T43() { # images no release needs leave the registry; what the running releases 
   docker image rm "$t:a" "$t:b" >/dev/null 2>&1
   check T43 "${r[*]}" bash -c "[[ '${r[*]}' == 'timer=installed api_delete=405 plan=t43 rc=0 removed=404 kept=2/2 record=0' ]]"; }
 
-for t in T01 T02 T03 T04 T05 T06 T07 T08 T09 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21 T22 T23 T24 T25 T26 T27 T28 T29 T30 T31 T32 T33 T34 T35 T36 T37 T38 T39 T40 T41 T42 T43; do run "$t"; done
+# answers everybody at once: small ones at /, 1 MB at /big, written as it is read; what is sent to /sink nobody takes
+CROWD_APP='import asyncio,socket
+B=b"x"*16384
+async def serve(r,w):
+    for b in (socket.SO_SNDBUF,socket.SO_RCVBUF): w.get_extra_info("socket").setsockopt(socket.SOL_SOCKET,b,65536)
+    w.transport.set_write_buffer_limits(0)
+    try:
+        while True:
+            q=(await r.readuntil(b"\r\n\r\n")).split(b"\r\n")[0]; n=64 if b" /big" in q else 0
+            if b" /sink" in q: await asyncio.sleep(30)
+            w.write(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: %d\r\n\r\n"%(n*len(B) or 2)+(b"" if n else b"ok"))
+            for _ in range(n):
+                w.write(B); await w.drain()
+            await w.drain()
+    except Exception: pass
+    finally: w.close()
+async def main():
+    async with await asyncio.start_server(serve,"0.0.0.0",8080,backlog=4096,limit=8192) as s: await s.serve_forever()
+asyncio.run(main())'
+
+most() { cat "/sys/fs/cgroup/system.slice/$1/memory.peak" 2>/dev/null | awk '{printf "%dM", $1 / 1048576}'; }     # what the kernel counted for it at most, sockets too
+T44() { # the relay and the proxy hold the connections they let in: 2,500 clients that ask all the time, then 2,500 that do not read a
+  # large answer, then 2,500 that send one which the app does not take (R14-75: up to 0.25 a thousand clients had the proxy killed
+  # for its memory, and every app was gone with it; R14-93: the relay in front of it, and the ingress of direct HTTPS)
+  local r=() c=paas-edge-caddy-1 rc0 nr0 ni0 a b d e="" app
+  app=$(CROWD_APP=$CROWD_APP python3 - "$STATE/apps/other/compose.yaml" <<'PY'
+import os, re, sys
+text = open(sys.argv[1]).read()
+image = re.search(r"image: (\S+)", text).group(1)
+code = "".join("        " + line + "\n" for line in os.environ["CROWD_APP"].splitlines())
+print(re.sub(r"(?m)^( *)image: .*$", lambda m: f"{m[1]}image: {image}\n{m[1]}command:\n{m[1]}  - python3\n{m[1]}  - -c\n{m[1]}  - |\n" + code.rstrip("\n"), text, count=1)
+      .replace("APP_NAME: other", "APP_NAME: t44"))
+PY
+)
+  commit "t44: an app many can ask at once" bash -c "mkdir -p apps/t44 && printf '%s\n' \"\$1\" > apps/t44/compose.yaml && printf 'name = \"t44\"\nroute_service = \"web\"\nport = 8080\nhealth_path = \"/healthz\"\n[env.production]\nhosts = [\"t44.poc.test\"]\nmemory = \"512m\"\n' > apps/t44/paas.toml" - "$app"
+  pctl reconcile >/dev/null 2>&1; r+=("up=$(code t44.poc.test /)")
+  rc0=$(docker inspect -f '{{.RestartCount}}' $c); nr0=$(systemctl show paas-edge-relay.service -p NRestarts --value)
+  a=$(ulimit -n 8192; python3 "$P/tests/tools/crowd.py" 20 2500 t44.poc.test 8080 /)
+  r+=("busy=$(jq -r 'if .most > 1500 and .answers["200"] > 1000 then "held" else (. | tojson) end' <<<"$a")")
+  b=$(ulimit -n 8192; python3 "$P/tests/tools/crowd.py" 20 2500 t44.poc.test 8080 /big slow)
+  r+=("slow=$(jq -r 'if .most > 1500 then "held" else (. | tojson) end' <<<"$b")")
+  d=$(ulimit -n 8192; python3 "$P/tests/tools/crowd.py" 20 2500 t44.poc.test 8080 /sink upload)
+  r+=("upload=$(jq -r 'if .most > 1500 then "held" else (. | tojson) end' <<<"$d")")
+  if [[ $PROFILE != production ]]; then                    # it opens ports 80 and 443
+    pctl ingress --apply --ca internal >/dev/null 2>&1; ni0=$(systemctl show paas-ingress.service -p NRestarts --value)
+    until_ok 30 '[ "$(curl -sk -m 5 -o /dev/null -w "%{http_code}" --resolve t44.poc.test:443:127.0.0.1 https://t44.poc.test/)" = 200 ]'
+    e=$(ulimit -n 8192; python3 "$P/tests/tools/crowd.py" 25 2500 t44.poc.test 443 /big slow tls)
+    r+=("https=$(jq -r 'if .most > 1500 then "held" else (. | tojson) end' <<<"$e")/$(( $(systemctl show paas-ingress.service -p NRestarts --value) - ni0 ))")
+  fi
+  r+=("restarts=$(( $(docker inspect -f '{{.RestartCount}}' $c) - rc0 ))/$(( $(systemctl show paas-edge-relay.service -p NRestarts --value) - nr0 ))")
+  r+=("after=$(until_ok 5 '[ "$(code hello.poc.test /healthz)" = 200 ]' && echo served || echo gone)")
+  local peaks="at most: relay $(most paas-edge-relay.service), proxy $(most "docker-$(docker inspect -f '{{.Id}}' $c).scope"), ingress $(most paas-ingress.service)"
+  [[ $PROFILE == production ]] || pctl ingress --off >/dev/null 2>&1
+  commit "remove t44" git rm -rq apps/t44; pctl reconcile >/dev/null 2>&1; pctl destroy t44 production --yes >/dev/null 2>&1
+  check T44 "${r[*]} (${a:-no answer}; slow: ${b:-no answer}; upload: ${d:-no answer}; https: ${e:-not tried}; $peaks)" \
+    bash -c "[[ '${r[*]}' == 'up=200 busy=held slow=held upload=held'?(' https=held/0')' restarts=0/0 after=served' ]]"; }
+
+T45() { # the proxy comes back with every app behind it: removed, out of an app's network, there but silent (up to 0.25
+  # the first two left every app down with a proxy that `pctl status` said runs, and the third was nobody's business)
+  local r=() c=paas-edge-caddy-1 n0; n0=$(wc -l < /var/lib/paas/events.jsonl)
+  docker rm -f $c >/dev/null 2>&1; pctl watchdog >/dev/null 2>&1
+  r+=("removed=$(until_ok 10 '[ "$(code hello.poc.test /healthz)" = 200 ]' && echo served || echo gone)")
+  docker network disconnect "$(docker inspect -f '{{range $k,$v := .NetworkSettings.Networks}}{{println $k}}{{end}}' $c | grep '^paas\.hello\.production' | head -1)" $c
+  pctl watchdog >/dev/null 2>&1
+  r+=("cut_off=$(until_ok 10 '[ "$(code hello.poc.test /healthz)" = 200 ]' && echo served || echo gone)")
+  kill -STOP "$(docker inspect -f '{{.State.Pid}}' $c)"
+  until_ok 90 '[ "$(docker inspect -f "{{.State.Health.Status}}" paas-edge-caddy-1)" = unhealthy ]'; r+=("silent=$(pctl --json status | jq -r .proxy)")
+  pctl watchdog >/dev/null 2>&1; pctl watchdog >/dev/null 2>&1
+  r+=("again=$(until_ok 15 '[ "$(code hello.poc.test /healthz)" = 200 ]' && echo served || echo gone)")
+  r+=("said=$(tail -n +$((n0 + 1)) /var/lib/paas/events.jsonl | jq -rs '[.[] | select(.event | startswith("edge.")) | .event[5:]] | join(",")')")
+  check T45 "${r[*]}" bash -c "[[ '${r[*]}' == 'removed=served cut_off=served silent=false again=served said=started,joined,started' ]]"; }
+
+T46() { # one commit gives a public name to another app (R14-224): somebody answers on it all the time. Up to 0.26 it was 404 until the
+  # next pass where the new owner comes first by its own name, as here, with "deploy failed" to every channel; and a swap was refused.
+  # The proxy reads its configuration anew for each move, which can cost a new connection its first request (docs/architecture.md): as in T29,
+  # a client asks again once, and how often it had to is in the answer
+  local r=() n0 out who='jq -r ".app // empty"' lg
+  hosts_of() { sed -i -E "0,/^hosts = .*/s//hosts = [$2]/" "$STATE/apps/$1/paas.toml"; }       # production comes first in both files
+  moves() { n0=$(wc -l < /var/lib/paas/events.jsonl); commit "$1" bash -c true || true; out=$(pctl reconcile 2>/dev/null)
+    r+=("$2=$(jq -r '[(.deployed | join("+")), (.failed + .standing | length)] | join("/")' <<<"$out" | sed 's#/production##g')"
+        "told=$(tail -n +$((n0 + 1)) /var/lib/paas/events.jsonl | jq -rs '[.[] | select(.event == "deploy.failed")] | length')"); }
+  hosts_of other '"other.poc.test", "moves.poc.test"'; moves "other answers on a second name" two
+  RETRY_RESETS=1 $LG "$PROXY/" moves.poc.test 25 4 "$OUT/t46.json" >/dev/null & lg=$!
+  sleep 1; hosts_of hello '"hello.poc.test", "moves.poc.test"'; hosts_of other '"other.poc.test"'; moves "the name goes to hello" given
+  r+=("by=$(get moves.poc.test / | eval "$who")"); wait $lg; r+=("lost=$(jq -r .errors "$OUT/t46.json")" "releases=$(jq -r '.releases | length' "$OUT/t46.json")")
+  # its new owner goes back to a release from before it had the name, and answers on it all the same: up to 0.26 that was 404 (R14-230)
+  pctl rollback hello production >/dev/null 2>&1; r+=("back=$?/$(get moves.poc.test / | eval "$who"),$(get hello.poc.test / | eval "$who")"); forward hello production
+  # the app that gave it away goes back to its release from before: it answers on what it has left, and the name stays (R14-226)
+  pctl rollback other production >/dev/null 2>&1; r+=("undone=$?/$(get moves.poc.test / | eval "$who"),$(get other.poc.test / | eval "$who")"); forward other production
+  # hello goes first, and answers on the name it gives away until other is live (R14-229)
+  RETRY_RESETS=1 $LG "$PROXY/" moves.poc.test 25 4 "$OUT/t46m.json" >/dev/null & lg=$!; RETRY_RESETS=1 $LG "$PROXY/" other.poc.test 25 4 "$OUT/t46o.json" >/dev/null & lg="$lg $!"
+  sleep 1; hosts_of hello '"hello.poc.test", "other.poc.test"'; hosts_of other '"moves.poc.test"'; moves "they swap" swapped
+  # shellcheck disable=SC2086 # two numbers
+  r+=("by=$(get other.poc.test / | eval "$who"),$(get moves.poc.test / | eval "$who")"); wait $lg; r+=("lost=$(jq -rs 'map(.errors) | join("+")' "$OUT"/t46[mo].json)")
+  hosts_of hello '"hello.poc.test"'; hosts_of other '"other.poc.test"'; moves "as before" back; r+=("by=$(get other.poc.test / | eval "$who")")
+  check T46 "${r[*]} asked-again=$(jq -s 'map(.resets) | add' "$OUT"/t46.json "$OUT"/t46[mo].json)" test "${r[*]}" = "two=other/0 told=0 given=hello+other/0 told=0 by=hello lost=0 releases=2 back=0/hello,hello undone=0/hello,other swapped=hello+other/0 told=0 by=hello,other lost=0+0 back=other+hello/0 told=0 by=other"; }
+
+T47() { # who may open an app belongs to the environment, as Git says (R14-232): up to 0.26 going back to a release from before an app was
+  # closed opened it to everybody, until the next deploy
+  local r=() w pass on=$OUT/t47.on toml=$STATE/apps/hello/paas.toml
+  ask() { curl -s -m 5 -o /dev/null -w '%{http_code}\n' -H 'Host: hello.poc.test' ${1:+-H "Cookie: paas_preview=$1"} "$PROXY/healthz"; }
+  asks() { while [[ -e $on ]]; do ask; sleep 0.05; done > "$OUT/t47.codes"; }
+  door() { sed -i '/^private = true$/d' "$toml"; [[ $1 == open ]] || sed -i '0,/^\[env.production\]$/s//[env.production]\nprivate = true/' "$toml"; }
+  door shut; commit "hello is for who has its pass" true; forward hello production; pass=$(< /var/lib/paas/apps/hello/production/preview-pass)
+  r+=("shut=$(ask)/$(ask "$pass")"); touch "$on"; asks & w=$!
+  pctl rollback hello production >/dev/null 2>&1; r+=("back=$?/$(ask "$pass")"); pctl watchdog >/dev/null 2>&1; pctl reconcile >/dev/null 2>&1; sleep 1
+  rm -f "$on"; wait $w; r+=("strangers=$(sort -u "$OUT/t47.codes" | paste -sd,)" "said=$(pctl --json status | jq -r '.apps[] | select(.app == "hello" and .env == "production") | .private')")
+  door open; commit "everybody opens hello again" true; pctl reconcile >/dev/null 2>&1; r+=("open=$(ask)")
+  check T47 "${r[*]}" test "${r[*]}" = "shut=401/200 back=0/200 strangers=401 said=true open=200"; }
+
+for t in T01 T02 T03 T04 T05 T06 T07 T08 T09 T10 T11 T12 T13 T14 T15 T16 T17 T18 T19 T20 T21 T22 T23 T24 T25 T26 T27 T28 T29 T30 T31 T32 T33 T34 T35 T36 T37 T38 T39 T40 T41 T42 T43 T44 T45 T46 T47; do run "$t"; done
 echo "=== $( [[ $FAILS == 0 ]] && echo ALL PASSED || echo "$FAILS FAILED") ==="
 exit $((FAILS > 0))

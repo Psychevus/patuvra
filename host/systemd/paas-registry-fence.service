@@ -1,5 +1,5 @@
 [Unit]
-Description=PaaS: the image registry answers root and the intake only (nftables, loaded before Docker)
+Description=PaaS: the image registry answers root only (nftables, loaded before Docker)
 Documentation=file:///opt/platform/docs/threat-model.md
 # Before Docker starts the registry container (restart policy), so its port is never open to other accounts.
 # Wanted by docker.service as well as multi-user.target: Before= orders the two whenever Docker starts.
@@ -24,7 +24,7 @@ RestrictSUIDSGID=yes
 Environment=DOCKER_CONFIG=/etc/paas/docker
 # root's own home, which the console broker cannot write: tools root runs read their settings from
 # $HOME (curl's .curlrc, rsync's .popt, git's config, a Python program's user site-packages), and up to
-# 0.22.0 it was the state tree (R11-14)
+# 0.22.0 it was the state tree
 Environment=HOME=/var/lib/paas-home PYTHONNOUSERSITE=1
 StateDirectory=paas-home
 StateDirectoryMode=0700

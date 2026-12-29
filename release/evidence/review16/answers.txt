@@ -1,0 +1,90 @@
+Every command a person uses, run on an installed server, and its answer read (2026-12-23, branch 0.27, a lab host with four
+apps, services, backups and jobs). About sixty commands. What was wrong and what the same command says now:
+
+R14-123  A Bridge account limited to one app ("mine"), read role, against the page of the scheduled jobs:
+  before  GET /api/jobs?app=mine&env=../other/production&job=tidy   200, the history of other/production's job, with its output
+          pctl jobs history hello staging ../../../../events        the events of the whole server
+  now     400, invalid target; "invalid job name '../../../../events'"
+  The test (tests/unit/test_console_broker.py) asks every page a limited account may open with paths for names. It fails on the
+  code before the change.
+
+R14-124  A weekly proof on a server without room for a restore (everything skipped):
+  before  Is the data safe?  restored as a test: today, ok
+  now     the date of the last run that restored something
+
+R14-125  With no route out of the server:
+  before  pctl net            "no findings", and network.recovered in the events, while nothing outside could be reached
+  now     the last probe's findings, "(probed at ...; now: pctl net --probe)", and no event
+
+R14-126  At a terminal:
+  before  pctl plan           70 lines of JSON
+  now     hello/production  as it is  serves 56c3b4239bdd
+  before  pctl plan --json    "unrecognized arguments: --json"
+  now     the JSON
+  before  pctl events --since 1h   the last fifty events, whatever their time
+  now     --since, --until and --out are for the whole trail: pctl events export --since '2 hours ago' [--out FILE]
+  before  pctl jobs history hello staging nope   nothing, exit 0
+  now     hello/staging has no job 'nope', and none of that name ever ran there; exit 1
+  before  2026-12-23T09:35:41Z  network.degraded
+  now     2026-12-23T09:35:41Z  network.degraded  egress_broken: Outbound HTTPS over IPv4 fails
+
+R14-127  A name that is not there:
+  before  pctl destroy hello nosuch --yes      {"destroyed": "hello/nosuch"}
+          pctl resume hello stagin             hello/stagin: nothing was held back
+          pctl plan nosuch                     no app in the state repository
+          MCP app_releases hello/nosuch        {"active": null, "history": []}
+  now     hello has no environment 'stagin': it has pr-7, preview, production, staging
+          no app 'nosuch', neither on this server nor in Git
+  before  pctl service pitr                    pctl service pitr: missing argument
+  now     usage: pctl service pitr NAME [status|on|off|base|restore|drop COPY|resume]
+  before  pctl destroy hello staging, input ends    a traceback (EOFError)
+  now     no answer: the command ended at its question; exit 1, nothing destroyed
+
+R14-128  On an installed server, the signing key taken away and `pctl setup --apply` run again:
+  before  pctl broker-access check             /etc/paas/keys: needs x (0 where 1 is needed)
+  now     broker-access: the broker reaches everything it is given
+
+R14-129  A name another environment has:
+  before  pctl env clone hello staging qa2 --host qa.poc.test           "next: add --apply"; committed; the deploy was refused
+          pctl explain hello qa2                                        "next: pctl validate hello"; pctl validate hello: "valid"
+          pctl access web host --host hello.poc.test                    accepted
+  now     refused: host 'qa.poc.test' already belongs to hello/qa: a name has one owner
+          qa2: NOT valid, with the same words
+          hello.poc.test already belongs to hello/production: the sign-in needs a name of its own
+
+R14-131  What a script sees:
+  before  echo '{"api_token":"x"}' | pctl integrations connect cloudflare     "saved": false; exit status 0
+          pctl secrets encrypt --recipients /root/none ...                    a traceback of 20 lines
+  now     exit status 1
+          /root/none: no such file or directory
+          pctl ingress --apply --ca internal, --check: seven names ok, exit status 0; --off
+
+R14-132  The address of `pctl notify` away while an app keeps failing, then back; two passes of the watchdog:
+  before  arrived: nothing; the doctor and `pctl notify` say nothing about it
+  now     Notifications: on, to http://127.0.0.1:9977/... (json)
+            NOT ARRIVING since 2026-12-23T10:10:34Z (Connection refused): 1 wait, and are sent when the address answers
+          arrived: {"ts": "2026-12-23T10:10:34Z", "event": "watchdog.giveup", ..., "late": true}
+          with the edge proxy stopped and the hourly audit (the gate's new step, on the installed server): 61 s, ok
+
+R14-133  pctl notify --alive http://127.0.0.1:47380/still-here
+          Sign of life: every 5 minutes to http://127.0.0.1:47380/...here (HTTP 200); the receiver: "called /still-here"
+          without one: "Sign of life: off. When this whole server is down, nobody is told."
+
+R14-134  As Bridge's own user on the installed server: a new passkey, and the attempt that closed the web sign-in
+  before  two lines in the event log
+  now     /var/lib/paas/notices: two files; nothing sent by Bridge itself
+          the next pass of the watchdog: both arrive ("a...@example.com"), the directory is empty again
+
+R14-135  Over HTTP on an installed server, twenty wrong passwords from five addresses, then the owner from an address of their own:
+  before  passkey: 429 "web sign-in is closed for an hour after too many failures; SSH and WireGuard still work"
+          password: 429, the same
+  now     passkey: 200, signed in
+          password from an address nobody has signed in from: 429 "signing in with a password is closed for an hour ..."
+
+R14-136  The same server's MCP address, a stranger beside the owner:
+  before  the owner's sign-in after sixty of a stranger's: error=temporarily_unavailable, "too many sign-ins are waiting"
+          a new client after the stranger's registrations: 429
+          a connected client's call while a stranger's document takes 6 s: answered after 5.7 s
+          a document that comes a byte a second: read to its end, a second for each of its 135 bytes; nothing would have ended a longer one
+  now     the sign-in goes on to Bridge's question; the new client: 201; the call: after 0.0 s
+          a byte a second: "its metadata document took longer than 10 seconds" after 10.0 s; a whole one is read, over TLS

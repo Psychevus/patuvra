@@ -4,7 +4,7 @@
     sudo python3 tests/realistic/build_tree_links_probe.py REPO_ROOT
 
 One line of JSON; ok when nothing was written outside the tree."""
-import json, os, sys, tempfile, types
+import json, sys, tempfile, types
 from pathlib import Path
 sys.path.insert(0, sys.argv[1] + "/pctl")
 import builder

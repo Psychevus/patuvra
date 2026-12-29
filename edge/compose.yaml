@@ -30,13 +30,21 @@ services:
     # ~0.6 s on every dockerd restart. The proxy listens on no Docker network at all.
     networks: [edge]
     labels: { paas.platform: "true" }
-    mem_limit: 128m
-    memswap_limit: 128m
+    # an open connection costs it 60 to 140 KB, and one whose client reads a large answer slowly 400 KB more, in the kernel.
+    # The relay in front lets 2,000 in (paas-edge-relay.service). With 128 MiB it was killed at 1,000, and every app with it
+    # (R14-75). At rest it uses about 25 MB. What waits in its sockets is counted too, so each has a bound (tcp_rmem, tcp_wmem
+    # below): with Linux's own, 2,000 clients that read slowly took all but 5 MB of this limit
+    mem_limit: 1280m
+    memswap_limit: 1280m
     pids_limit: 256
     # (local health listener) Caddy binds a new SO_REUSEPORT listener on every config load and closes the old one; this
     # (per-netns) sysctl hands connections still queued on the old socket to the new listener
     # instead of resetting them (rare resets seen once during switches under concurrent load).
-    sysctls: { net.ipv4.tcp_migrate_req: 1 }
+    # The two buffers are between this server's own containers, where 128 KB are as fast as 32 MB.
+    sysctls:
+      net.ipv4.tcp_migrate_req: 1
+      net.ipv4.tcp_rmem: "4096 65536 131072"
+      net.ipv4.tcp_wmem: "4096 16384 131072"
     logging: { driver: journald, options: { tag: paas/edge/caddy } }
     healthcheck:
       test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/__paas/health"]
@@ -44,6 +52,7 @@ services:
       timeout: 3s
       retries: 3
       start_period: 5s
+      start_interval: 1s                         # a starting server waits for this before it starts anything else
 
 networks:
   edge:

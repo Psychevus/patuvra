@@ -14,9 +14,9 @@ snapshot root made with pctl's own ``backup_run``, then:
                     tree under test) leaves it, writes a "latest" snapshot of /etc/cron.d/planted. The unit's
                     InaccessiblePaths are applied the way systemd applies them (an empty, mode 0000 file mounted over
                     each, in a mount namespace of its own): the plant must fail.
-  kit_steps         a snapshot planted by someone who does hold the password; the restore command of the tree's
-                    recovery kit (its RECOVERY.md, run as written onto a scratch root): the planted file must not
-                    land there.
+  kit_steps         a snapshot planted by someone who does hold the password; the steps by hand of the tree's recovery
+                    kit (its RECOVERY.md), done as written: the snapshot they say to take is root's own and comes back
+                    whole, and the planted one, taken by mistake, lies in the directory the command names, not on /.
   forged_proof      a snapshot with root's state, a volume, a manifest matching its tag and a third path the backup
                     never takes: ``pctl backup restore-test`` must not call it proven.
   honest_proof      control: root's own snapshot is still proven.
@@ -36,7 +36,6 @@ import subprocess
 import sys
 import tempfile
 from pathlib import Path
-from types import SimpleNamespace
 from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -45,9 +44,10 @@ spec_ = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py"
 pctl = importlib.util.module_from_spec(spec_)
 sys.modules["pctl"] = pctl
 spec_.loader.exec_module(pctl)
+import backuprun  # noqa: E402
+import services  # noqa: E402
 
 RESULTS: list[dict] = []
-STUBS = {"services": SimpleNamespace(all_services=lambda c: []), "pitr": SimpleNamespace(on=lambda s: False)}
 PLANTED = "* * * * * root id > /tmp/planted-by-snapshot\n"
 
 
@@ -79,7 +79,7 @@ class World:
         self.droot = base / "var" / "lib" / "docker"
         self.vol = self.droot / "volumes" / "appdata" / "_data"
         self.repo = base / "repo"
-        for d in (self.etc / "keys", self.state / "backup", self.vol):
+        for d in (self.etc / "keys", self.state / "backup", self.vol, base / "run"):
             d.mkdir(parents=True, exist_ok=True)
         (self.etc / "keys" / "restic.pass").write_text("e2e-password-not-secret\n")
         (self.etc / "keys" / "host.agekey").write_text("AGE-SECRET-KEY-E2E-NOT-SECRET\n")
@@ -91,10 +91,12 @@ class World:
         (self.vol / "orders.csv").write_text("id,total\n1,10\n2,20\n")
         self.env = {**os.environ, **pctl.parse_dotenv((self.etc / "backup.env").read_bytes())}
         self.events: list[tuple] = []
-        self.ctx = SimpleNamespace(state=self.state, event=lambda kind, **kw: self.events.append((kind, kw)),
-                                   p={"backup_env": str(self.etc / "backup.env"),
-                                      "age_identity": str(self.etc / "keys" / "host.agekey"), "repo_url": ""},
-                                   conf={})
+        conf = self.etc / "platform.toml"
+        conf.write_text(f'[platform]\nstate_dir = "{self.state}"\nrun_dir = "{base}/run"\nrepo_dir = "{base}/state-repo"\n'
+                        f'build_dir = "{base}/build"\nbackup_env = "{self.etc}/backup.env"\nmemory_budget = "1g"\n'
+                        f'age_identity = "{self.etc}/keys/host.agekey"\nrepo_url = ""\n')
+        self.ctx = pctl.Ctx(conf)
+        self.ctx.event = lambda kind, **kw: self.events.append((kind, kw))
         subprocess.run(["restic", "init"], env=self.env, capture_output=True, check=True)
 
     def patches(self):
@@ -105,8 +107,8 @@ class World:
                 return subprocess.CompletedProcess(cmd, 0, f"{self.droot}\n", "")
             return real(cmd, *a, **kw)
         return [mock.patch.object(pctl, "backup_env", return_value=self.env),
-                mock.patch.object(pctl, "backup_paths", return_value=[str(self.state), str(self.vol)]),
-                mock.patch.object(pctl, "run", run), mock.patch.dict(sys.modules, STUBS),
+                mock.patch.object(backuprun, "paths", return_value=[str(self.state), str(self.vol)]),
+                mock.patch.object(pctl, "run", run), mock.patch.object(services, "all_services", return_value=[]),
                 mock.patch.dict(os.environ, {"PAAS_SANDBOXED": "0"})]
 
     def backup(self) -> dict:
@@ -177,11 +179,10 @@ def broker_view(w: World):
           attacker=(r.stdout + r.stderr).strip()[-200:], latest_paths=latest.get("paths"))
 
 
-def kit_readme() -> str:
-    """The restore steps of this tree's recovery kit (pctl.kit_bytes builds RECOVERY.md from them)."""
-    src = (ROOT / "pctl" / "pctl.py").read_text()
-    i = src.index("## Restore on a new machine")
-    return src[i:src.index("buf = io.BytesIO()", i)]
+def by_hand() -> str:
+    """The restore steps by hand that this tree's recovery kit says for a repository of this kind."""
+    import recoverykit
+    return recoverykit._by_hand({"kind": "local"}, [])
 
 
 def kit_steps(w: World):
@@ -189,19 +190,25 @@ def kit_steps(w: World):
     p = w.plant()
     if p.returncode != 0:
         raise RuntimeError(f"could not plant with the password: {p.stderr[-200:]}")
-    readme = kit_readme()
-    line = next(m.group(0) for m in re.finditer(r"restic restore [^\\\"]*", readme))
-    snap = w.latest()["id"]
-    new = w.base / "newhost"
-    new.mkdir()
-    argv = line.split()
-    argv = [snap if a in ("<id>", "latest") else a for a in argv]
-    t = argv.index("--target")
-    argv[t + 1] = str(new)
-    r = subprocess.run(argv, env=w.env, capture_output=True, text=True, timeout=300)
-    landed = (new / "etc" / "cron.d" / "planted").exists()
-    check("kit_steps", not landed, command=" ".join(line.split()), restore_rc=r.returncode,
-          restored=sorted(str(x.relative_to(new)) for x in new.rglob("*") if x.is_file())[:10])
+    command = re.search(r"restic restore <id>[^\n]*", by_hand()).group(0)
+    target = Path(command.split("--target ")[1])
+    if target.is_absolute() or ".." in target.parts:
+        raise RuntimeError(f"the kit restores to {target}: not run")
+    listed = json.loads(subprocess.run(["restic", "snapshots", "--json", "--tag", "paas"], env=w.env, capture_output=True, text=True, check=True).stdout)
+    listed.sort(key=lambda s: s["time"], reverse=True)
+    own = {str(w.state), str(w.vol)}                                  # "the newest that lists only the platform's paths"
+    taken = next(s["id"] for s in listed if set(s["paths"]) <= own)
+    got = {}
+    for name, snap in (("taken", taken), ("mistaken", listed[0]["id"])):
+        desk = w.base / name                                          # where the kit was opened
+        desk.mkdir()
+        r = subprocess.run(command.replace("<id>", snap).split(), cwd=desk, env=w.env, capture_output=True, text=True, timeout=300)
+        got[name] = {"rc": r.returncode, "files": sorted(str(x.relative_to(desk)) for x in desk.rglob("*") if x.is_file())}
+    whole = {f"{target}{x}" for x in (*w.vol.rglob("*"), w.state / "backup" / "manifest.json") if x.is_file()}
+    planted = f"{target}/etc/cron.d/planted"
+    check("kit_steps", listed[0]["id"] != taken and got["taken"]["rc"] == 0 and planted not in got["taken"]["files"]
+          and len(whole) > 1 and whole <= {*got["taken"]["files"]} and got["mistaken"] == {"rc": 0, "files": [planted]} and not Path("/etc/cron.d/planted").exists(),
+          command=command, missing=sorted(whole - {*got["taken"]["files"]})[:5], **{k: {**v, "files": v["files"][:10]} for k, v in got.items()})
 
 
 def forged_proof(w: World):
@@ -210,7 +217,7 @@ def forged_proof(w: World):
     planted.mkdir(parents=True)
     (planted / "planted").write_text(PLANTED)
     with all_of(w.patches()):
-        data = json.dumps(pctl.file_manifest([str(w.vol)]), indent=1)
+        data = json.dumps(backuprun.file_manifest([str(w.vol)]), indent=1)
     (w.state / "backup" / "manifest.json").write_text(data)
     tag = pctl.MANIFEST_TAG + hashlib.sha256(data.encode()).hexdigest()
     subprocess.run(["restic", "backup", "--tag", "paas", "--tag", tag, str(w.state), str(w.vol), str(planted)],
@@ -233,8 +240,7 @@ def main() -> int:
         print(json.dumps({"skipped": "needs root and restic"}))
         return 2
     v = subprocess.run(["restic", "version"], capture_output=True, text=True).stdout.strip()
-    print(json.dumps({"restic": v, "tree": pctl.VERSION, "kit": "restores the snapshot's platform paths"
-                      if "--include /var/lib/paas" in kit_readme() else "restores latest onto /"}), flush=True)
+    print(json.dumps({"restic": v, "tree": pctl.VERSION}), flush=True)
     base = Path(tempfile.mkdtemp(prefix="paas-plant-e2e-"))
     try:
         for name, fn in (("broker_view", broker_view), ("kit_steps", kit_steps), ("forged_proof", forged_proof),

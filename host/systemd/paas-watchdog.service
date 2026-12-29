@@ -1,6 +1,7 @@
 [Unit]
 Description=PaaS: policy-driven self-healing
-Requires=docker.service
+# Wants: with Docker down this run is what tells the owner; Requires would not start it
+Wants=docker.service
 After=docker.service paas-boot.service
 
 [Service]
@@ -8,6 +9,8 @@ Type=oneshot
 ExecStart=/usr/local/sbin/pctl watchdog
 
 TimeoutStartSec=30min
+# what takes longer by a limit of its own asks for more (pctl/unittime.py)
+NotifyAccess=main
 Nice=5
 UMask=0077
 NoNewPrivileges=yes
@@ -15,12 +18,14 @@ ProtectSystem=full
 ProtectHome=yes
 PrivateTmp=yes
 ProtectKernelTunables=yes
+# all of the kernel's settings but these: the apps' way out is switched on again (pctl/forwarding.py)
+ReadWritePaths=/proc/sys/net/ipv4
 ProtectKernelModules=yes
 RestrictSUIDSGID=yes
 Environment=DOCKER_CONFIG=/etc/paas/docker
 # root's own home, which the console broker cannot write: tools root runs read their settings from
 # $HOME (curl's .curlrc, rsync's .popt, git's config, a Python program's user site-packages), and up to
-# 0.22.0 it was the state tree (R11-14)
+# 0.22.0 it was the state tree
 Environment=HOME=/var/lib/paas-home PYTHONNOUSERSITE=1
 StateDirectory=paas-home
 StateDirectoryMode=0700

@@ -26,6 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pctl as P_  # noqa: E402
+import seeding  # noqa: E402
 import services as S  # noqa: E402
 from svcrec import full  # noqa: E402
 
@@ -34,7 +35,7 @@ class Catalogue:
     """What root asks PostgreSQL, answered from a list of databases and their owners."""
 
     def __init__(self, dbs: dict):
-        self.dbs, self.roles, self.sql, self.seeds = dict(dbs), set(dbs.values()), [], []
+        self.dbs, self.roles, self.sql, self.seeds, self.cut = dict(dbs), set(dbs.values()), [], [], None
 
     def exec(self, p, svc, sql, db="postgres", timeout=60):
         self.sql.append(sql)
@@ -47,6 +48,12 @@ class Catalogue:
         m = re.search(r'CREATE DATABASE "([^"]+)" OWNER "([^"]+)"', sql)
         if m:
             self.dbs[m.group(1)] = m.group(2)
+        m = re.search(r'ALTER DATABASE "([^"]+)" RENAME TO "([^"]+)"', sql)
+        if m:
+            self.dbs[m.group(2)] = self.dbs.pop(m.group(1))
+        m = re.search(r'DROP DATABASE IF EXISTS "([^"]+)"', sql)
+        if m:
+            self.dbs.pop(m.group(1), None)
         m = re.search(r'CREATE ROLE "([^"]+)"', sql)
         if m:
             self.roles.add(m.group(1))
@@ -54,6 +61,8 @@ class Catalogue:
 
     def seed(self, p, svc, src, dst, role, timeout=1800, fresh=False):
         self.seeds.append((src, dst, role))
+        if self.cut:
+            raise self.cut
         return {"from": src, "bytes": 1, "seconds": 0}
 
     def granted(self, db, role):
@@ -102,16 +111,48 @@ class AnotherAppsDatabase(Base):
         b = self.binding("blog", "staging", {"service": "pg"})
         self.bind(b, "blog", "staging")
         self.assertEqual(self.cat.dbs["blog_staging"], "blog_staging")
+        since = S.databases_since(self.ctx, {"A": b})["A"]
+        self.assertRegex(str(since), r"^20\d\d-", "what a release command did before is not in it (R14-364)")
+        with mock.patch.object(P_, "iso", lambda *a: "2099-01-01T00:00:00Z"):
+            self.bind(b, "blog", "staging")
+            self.bind(self.binding("shop", "production", {"service": "pg"}), "shop", "production")
+        self.assertEqual(S.databases_since(self.ctx, {"A": b, "B": {"service": "pg", "database": "shop_production"}}), {"A": since, "B": None}, "one that was there is not new")
 
     def test_control_a_preview_starts_as_a_copy_of_its_own_apps_production(self):
         b = self.binding("shop", "pr-8", {"service": "pg", "kind": "postgres", "seed": "production"}, preview=True)
         self.bind(b, "shop", "pr-8")
-        self.assertEqual(self.cat.seeds, [("shop_production", "shop_pr_8", "shop_pr_8")])
+        self.assertEqual(self.cat.seeds, [("shop_production", seeding.filling("shop_pr_8"), "shop_pr_8")])
+        self.assertEqual((self.cat.dbs["shop_pr_8"], seeding.filling("shop_pr_8") in self.cat.dbs), ("shop_pr_8", False))
+        self.assertTrue(self.cat.granted("shop_pr_8", "shop_pr_8"))
 
     def test_control_a_new_environment_seeded_from_its_own_apps_production(self):
         b = self.binding("shop", "staging", {"service": "pg", "kind": "postgres"}, env_seed="production")
         self.bind(b, "shop", "staging")
-        self.assertEqual(self.cat.seeds, [("shop_production", "shop_staging", "shop_staging")])
+        self.assertEqual(self.cat.seeds, [("shop_production", seeding.filling("shop_staging"), "shop_staging")])
+
+    def test_half_a_copy_never_has_the_databases_name(self):
+        """R14-52: a kill in the middle left the database there, and the next deploy took it for the environment's own."""
+        b = self.binding("shop", "staging", {"service": "pg", "kind": "postgres"}, env_seed="production")
+
+        class Killed(BaseException):
+            pass
+        self.cat.cut = Killed()
+        with mock.patch.object(S, "_exec", side_effect=lambda p, svc, sql, **k: self.cat.exec(p, svc, sql) if not self.cat.seeds else None), \
+                self.assertRaises(Killed):
+            self.bind(b, "shop", "staging")
+        self.assertIn(seeding.filling("shop_staging"), self.cat.dbs)
+        self.assertNotIn("shop_staging", self.cat.dbs)
+        self.cat.cut = None
+        self.bind(b, "shop", "staging")
+        self.assertEqual(len(self.cat.seeds), 2, "the next deploy starts the copy again")
+        self.assertEqual([d for d in self.cat.dbs if "staging" in d or "seeding" in d], ["shop_staging"])
+
+    def test_a_copy_that_failed_is_dropped_at_once(self):
+        b = self.binding("shop", "staging", {"service": "pg", "kind": "postgres"}, env_seed="production")
+        self.cat.cut = S.ServiceError("seed: copying failed")
+        with self.assertRaises(S.ServiceError):
+            self.bind(b, "shop", "staging")
+        self.assertFalse([d for d in self.cat.dbs if "staging" in d or "seeding" in d])
 
     def test_VULN_naming_another_apps_database_does_not_connect_to_it(self):
         b = self.binding("blog", "production", {"service": "pg", "database": "shop"})

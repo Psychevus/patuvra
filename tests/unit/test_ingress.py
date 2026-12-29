@@ -18,12 +18,16 @@ import time
 import tomllib
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
+import routing  # noqa: E402
+import hostboot  # noqa: E402
+import exposure  # noqa: E402
 import ingress  # noqa: E402
 
 CADDY = os.environ.get("PAAS_TEST_CADDY") or shutil.which("caddy")
@@ -221,7 +225,7 @@ class TestFrontDoor(Ctx):
         self.assertEqual(edge[0]["match"], [{"path": ["/__paas/health"]}])
         self.assertEqual(edge[1]["match"], [{"path": [ingress.ASK_PATH], "query": {"domain": ["a.example.com"]}}])
         self.assertEqual(edge[2]["match"], [{"path": [ingress.ASK_PATH]}])
-        self.assertEqual(edge[3], pctl.CLIENT_IP_ROUTE)          # the tunnel's header still works beside the ingress
+        self.assertEqual(edge[3], routing.CLIENT_IP_ROUTE)          # the tunnel's header still works beside the ingress
 
     def test_the_status_page_gets_a_certificate_only_when_it_exists(self):
         names = lambda: pctl.render_caddy(self.ctx, {})["apps"]["http"]["servers"]["edge"]["routes"][1]["match"][0].get("query")   # noqa: E731
@@ -233,8 +237,8 @@ class TestFrontDoor(Ctx):
 
     def test_the_audit_knows_both_ports_are_open_on_purpose(self):
         self.assertTrue({("tcp", 80), ("tcp", 443)} <= pctl.managed_public(self.ctx))
-        find = lambda port: pctl.socket_finding("tcp", f"0.0.0.0:{port}", allowed={22}, managed=pctl.managed_public(self.ctx),   # noqa: E731
-                                                private=set(), ufw_deny=True, ufw_open={22, 80, 443, 8443}, fw_known=True)
+        find = lambda port: exposure.socket_finding("tcp", f"0.0.0.0:{port}", allowed={22}, managed=pctl.managed_public(self.ctx),   # noqa: E731
+                                                private=set(), firewalled=False, fw_known=True)
         self.assertIsNone(find(443))
         self.assertEqual(find(8443)["severity"], "high")
 
@@ -244,8 +248,8 @@ class TestTunnelOnly(Ctx):
         edge = pctl.render_caddy(self.ctx, {"a/production": ROUTE})["apps"]["http"]["servers"]["edge"]["routes"]
         self.assertNotIn(ingress.ASK_PATH, json.dumps(edge))
         self.assertEqual(pctl.managed_public(self.ctx) & {("tcp", 80), ("tcp", 443)}, set())
-        self.assertEqual(pctl.socket_finding("tcp", "0.0.0.0:443", allowed={22}, managed=pctl.managed_public(self.ctx), private=set(),
-                                             ufw_deny=True, ufw_open={22, 443}, fw_known=True)["severity"], "high")
+        self.assertEqual(exposure.socket_finding("tcp", "0.0.0.0:443", allowed={22}, managed=pctl.managed_public(self.ctx), private=set(),
+                                             firewalled=False, fw_known=True)["severity"], "high")
 
 
 class TestPlan(Ctx):
@@ -334,6 +338,8 @@ class TestApply(Ctx):
         self.host = {"ufw": {22}, "unit": "inactive", "enabled": False}
         self.ran, self.pushed = [], []
         self.saved = (pctl.apply_routes, pctl.ingress_binary)
+        self.answers = mock.patch.object(ingress, "answers", return_value=True).start()
+        self.addCleanup(mock.patch.stopall)
         pctl.apply_routes = lambda ctx, routes: self.pushed.append(bool(ctx.p.get("direct_https")))
         pctl.ingress_binary = lambda ctx: {"binary": "/proxy"}
 
@@ -341,7 +347,7 @@ class TestApply(Ctx):
             out = ""
             if cmd[0] == "ss":
                 out = TestPlan.SS_OURS if self.host["unit"] == "active" else TestPlan.SS_FREE
-            elif cmd == ["ufw", "status"]:
+            elif cmd[:2] == ["ufw", "status"]:
                 out = "Status: active\n" + "".join(f"{p}/tcp ALLOW Anywhere\n" for p in sorted(self.host["ufw"]))
             elif cmd[:2] == ["systemctl", "is-active"]:
                 out = self.host["unit"] if cmd[2] == ingress.UNIT else "inactive"
@@ -388,6 +394,24 @@ class TestApply(Ctx):
         self.assertEqual(self.pushed[-1], False)                     # and forgot it again
         events = [e for e in pctl.read_events(self.ctx, 50) if e.get("event") == "ingress.direct"]
         self.assertEqual([(e["state"], e["by"]) for e in events], [("on", "tester"), ("on", "tester"), ("off", "tester")])
+
+    def test_a_proxy_that_ended_at_once_is_not_called_on(self):
+        """Found on a bare server in the 0.26 lab: systemd said "active" for the moment the process lived, all four lines had
+        their mark, and nothing listened."""
+        self.answers.return_value = False
+        with self.assertRaises(ingress.IngressError) as e:
+            ingress.apply(pctl, self.ctx, self.conf, "tester", conf_path=self.cfg)
+        self.assertIn("does not take connections on port 443", str(e.exception))
+        self.assertEqual([x for x in pctl.read_events(self.ctx, 50) if x.get("event") == "ingress.direct"], [])
+
+    def test_answers_waits_for_the_listener(self):
+        mock.patch.stopall()
+        with socket.socket() as s:
+            s.bind(("127.0.0.1", 0))
+            port = s.getsockname()[1]
+            self.assertFalse(ingress.answers(None, 0.3, port))
+            threading.Timer(0.3, s.listen).start()
+            self.assertTrue(ingress.answers(["127.0.0.1"], 5, port))
 
     def test_a_changed_setting_restarts_the_service(self):
         ingress.apply(pctl, self.ctx, self.conf, "tester", conf_path=self.cfg)
@@ -463,10 +487,10 @@ class TestApply(Ctx):
 
 class TestHostFiles(unittest.TestCase):
     def test_the_binary_comes_from_the_pinned_proxy_image(self):
-        image = pctl.proxy_image((ROOT / "edge" / "compose.yaml").read_text())
+        image = hostboot.proxy_image(pctl, (ROOT / "edge" / "compose.yaml").read_text())
         self.assertRegex(image, r"^docker\.io/library/caddy:\S+@sha256:[0-9a-f]{64}$")
         with self.assertRaises(pctl.PctlError):
-            pctl.proxy_image("services:\n  caddy:\n    image: caddy:latest\n")
+            hostboot.proxy_image(pctl, "services:\n  caddy:\n    image: caddy:latest\n")
 
     def test_the_service_has_one_privilege(self):
         unit = (ROOT / "host" / "systemd" / "paas-ingress.service").read_text()
@@ -565,7 +589,7 @@ class TestRealProxies(Ctx):
                                intake_host="deploy.example.com", intake_sock=self.intake_sock,
                                front=f"127.0.0.1:{self.front}", http_port=self.http, https_port=self.https,
                                store=f"{d}/store", console_sock=self.console_sock)
-        env = {**os.environ, "HOME": d, "XDG_DATA_HOME": f"{d}/xdg", "XDG_CONFIG_HOME": f"{d}/xdg"}
+        env = {**{k: v for k, v in os.environ.items() if not k.lower().endswith("_proxy")}, "HOME": d, "XDG_DATA_HOME": f"{d}/xdg", "XDG_CONFIG_HOME": f"{d}/xdg"}
         self.procs = []
         for name, cfg in (("inner", inner), ("outer", outer)):
             Path(d, f"{name}.json").write_text(json.dumps(cfg))
@@ -708,6 +732,20 @@ class TestRealProxies(Ctx):
         bad = ingress.check_host("evil.example.net", set(), port=self.https, timeout=1, context=trust)
         self.assertFalse(bad["tls"])
         self.assertIn("no valid certificate", bad["detail"])
+
+    def test_the_proxys_own_ca_is_trusted_where_it_is_the_one_configured(self):
+        """`pctl ingress --check` on a private network said "NO" about every name after a minute and a half each."""
+        self.get("a.example.com")
+        real = ingress.check_host
+        facts = {"service": "active", "hosts": ["a.example.com"], "skipped": [], "ca": "internal"}
+        with mock.patch.object(ingress, "STORE", str(Path(self.tmp.name, "store"))), \
+                mock.patch.object(ingress, "facts", lambda p, ctx: facts), \
+                mock.patch.object(pctl, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, "[]", "")), \
+                mock.patch.object(ingress, "check_host", lambda h, mine, **kw: real(h, mine, port=self.https, **kw)):
+            r = ingress.check(pctl, self.ctx, timeout=5)
+            self.assertTrue(r["ok"], r)
+            facts["ca"] = "Let's Encrypt"
+            self.assertFalse(ingress.check(pctl, self.ctx, timeout=0.1)["ok"])
 
 
 if __name__ == "__main__":

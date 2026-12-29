@@ -10,7 +10,7 @@ from unittest import mock
 
 import test_jobs  # noqa: F401,I001 - first: it puts pctl/ on the path
 import test_release_step
-import test_review_024_evidence as rev
+import test_lost_notes as rev
 
 rpctl = test_release_step.pctl
 import attention  # noqa: E402
@@ -29,6 +29,7 @@ class EvidenceKept(unittest.TestCase):
         self.d.setUp()
         self.addCleanup(self.d.tearDown)
         self.ctx = self.d.ctx
+        (self.ctx.state / "apps/shop/production").mkdir(parents=True, exist_ok=True)      # an environment of this server
 
     def retire(self, where: str, note_fails: bool):
         c, calls = job_container(), []

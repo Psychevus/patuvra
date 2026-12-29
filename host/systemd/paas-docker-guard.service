@@ -8,6 +8,8 @@ After=paas-docker-guard.socket docker.socket
 # It needs dockerd's socket (root-owned) and a state file for its refusals, nothing else.
 Type=simple
 ExecStart=/usr/local/sbin/pctl docker-guard serve --idle 900
+# stopped with SIGTERM pctl ends as a shell would say it, with 143: for a unit that serves that is a clean end, not a failure
+SuccessExitStatus=143
 UMask=0077
 NoNewPrivileges=yes
 CapabilityBoundingSet=

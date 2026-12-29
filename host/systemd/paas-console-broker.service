@@ -7,8 +7,11 @@ After=docker.service paas-docker-guard.socket paas-hostctl.socket
 # Receives framed JSON requests from the unprivileged front only (peer uid checked); never parses HTTP.
 Type=simple
 ExecStart=/usr/local/sbin/pctl broker --idle 600
-# Its own user since 0.23 (A-BROKER-UID step 3b), not root: what it reaches of root's files is what `pctl
-# broker-access` gives the group paas-broker by ACLs (the state and run trees, the build records, its parts of
+# stopped with SIGTERM pctl ends as a shell would say it, with 143: for a unit that serves that is a clean end, not a failure
+SuccessExitStatus=143
+# Its own user since 0.23, not root: what it reaches of root's files is what `pctl
+# broker-access` gives the group paas-broker by ACLs (the state tree to read, and its own
+# directories in it to write since 0.26; the run tree, the build records, its parts of
 # /etc/paas, the proxy's access log), its own sockets to the Docker guard and host control are opened by that group,
 # and an app's logs reach it redacted by root (host control). No capability at all.
 User=paas-broker
@@ -24,7 +27,7 @@ Environment=PAAS_SANDBOXED=1
 # the only /etc paths the console may write: encrypted integration credentials, the tunnel token, deploy keys,
 # accounts of people who sign in on the web (users/) and service definitions (the three under keys/ are bound below)
 ReadWritePaths=/etc/paas/integrations /etc/paas/services
-# What the broker sees of /etc/paas/keys is a list (A-BROKER-UID step 2): an empty directory with only the entries
+# What the broker sees of /etc/paas/keys is a list: an empty directory with only the entries
 # Bridge uses bound into it, so a key added later stays out of its reach unless it is named here. Writable: the tunnel
 # token, the deploy keys and their known_hosts, the accounts. Read-only: the public halves Bridge shows, the integration
 # store's own identity (it decrypts only that store) and the web sign-in's settings. Not there: the host's age
@@ -38,34 +41,34 @@ BindReadOnlyPaths=-/etc/paas/keys/weblogin.json
 ReadWritePaths=/var/lib/paas /run/paas
 # Its own directory for parsing an untrusted repository (as nobody, in a unit PID 1 starts). Root parses in
 # /run/paas-parse, which nothing of the broker's reaches: up to 0.22 both used /run/paas-sandbox, so a broker taken
-# over could swap the Compose file root's parser read on a deploy (R11-10).
+# over could swap the Compose file root's parser read on a deploy.
 RuntimeDirectory=paas-sandbox
 RuntimeDirectoryMode=0711
 # The build tree (/var/lib/paas-build) is read-only here since 0.23: Bridge only reads its records and logs (builds are
-# queued by root), and root's tools write there by name (R11-3)
+# queued by root), and root's tools write there by name
 # The Docker API is root-equivalent: the broker reaches it only through the guard (docs/docker-guard.md), mounted
 # where the docker CLI looks for dockerd. containerd and systemd's bus (a root process there can start anything as
 # root) are hidden; systemctl and systemd-run go through paas-hostctl, which allows a short list.
 BindPaths=/run/paas-guard/docker.sock:/run/docker.sock
 InaccessiblePaths=-/run/containerd -/run/docker -/var/lib/containerd -/run/dbus/system_bus_socket -/run/systemd/private
 # The backups' password and the repository's credentials let a process write snapshots, among them a "latest" one that
-# a restore puts onto a new machine as root (R10-5): hidden, with root's copies of /etc/paas that hold them and the
+# a restore puts onto a new machine as root: hidden, with root's copies of /etc/paas that hold them and the
 # core files of root's processes. Backups run in root's units (rootcall.py); Bridge shows root's record of them.
 InaccessiblePaths=-/etc/paas/backup.env -/etc/paas/keys/restic.pass -/var/lib/paas-upgrades -/var/lib/systemd/coredump
 # The vault's manifest signing key: a manifest it signs is what a vault restore takes as the server's, with the kit inside
-# (the restic password, the keys, the restore steps), so whoever holds it can hand the next machine a vault of its own
-# (R10-8). The vault's push runs in root's unit; Bridge shows the public half (vault_sign.pub stays readable).
+# (the restic password, the keys, the restore steps), so whoever holds it can hand the next machine a vault of its own.
+# The vault's push runs in root's unit; Bridge shows the public half (vault_sign.pub stays readable).
 InaccessiblePaths=-/etc/paas/keys/vault_sign
 # The state repository's signing key: reconcile deploys what it signs, so whoever holds it can give an app that already
-# has its secrets an image of their own, on this server or, with a copy of the key, long after (A-CONSOLIDATE step 3).
+# has its secrets an image of their own, on this server or, with a copy of the key, long after.
 # Bridge's commits and their reviews run in root's units (rootcall.py); the public half stays readable.
 InaccessiblePaths=-/etc/paas/keys/state-signing
 # The host's age identity: it opens every app's secrets file and every service's sealed passwords, now and whenever the
 # state repository is read again. Bridge decrypts only the integration store, which has its own identity
-# (integrations.agekey), takes log redactions from the running releases' files and Valkey's numbers from root's reading
-# (A-BROKER-UID). The values an app runs with stay within reach of what Bridge does through Docker; the key does not.
+# (integrations.agekey), takes log redactions from the running releases' files and Valkey's numbers from root's reading.
+# The values an app runs with stay within reach of what Bridge does through Docker; the key does not.
 InaccessiblePaths=-/etc/paas/keys/host.agekey
-# Secrets of the host outside the platform's keys that nothing in Bridge reads (R11-7): the accounts' password hashes
+# Secrets of the host outside the platform's keys that nothing in Bridge reads: the accounts' password hashes
 # (an offline guess at a password SSH accepts), the SSH host keys (whoever holds them can pose as this server), the
 # private keys of the Bridge certificate and of the direct-HTTPS proxy with its ACME account, the registry login, and
 # the build VM's SSH key and QEMU monitor: whoever holds either runs the builds, and root deploys what they build.

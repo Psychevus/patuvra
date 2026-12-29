@@ -6,7 +6,7 @@ garbage for an hour.
 
 ```
 pctl service pitr main on [--keep-days 7]      # restarts the engine once (a clean shutdown, seconds)
-pctl service pitr main                         # status: the window a restore can reach, base backups, archiver
+pctl service pitr main                         # status: the window a restore can reach, base backups, archiver, size, growth
 pctl service pitr main base                    # a base backup now (the nightly backup takes one anyway)
 pctl service pitr main restore --to 2026-12-11T20:15:00Z                          # recover and prove, change nothing
 pctl service pitr main restore --to 2026-12-11T23:45:00+03:30 --database shop_production      # beside the live one
@@ -15,7 +15,8 @@ pctl service pitr main drop shop_production_before_20261211t2016 --confirm shop_
 pctl service pitr main off                     # stops archiving; the archive volume is kept
 ```
 
-Bridge shows the window on the Data page ("Any second recoverable").
+Bridge shows the window on the Data page ("Any second recoverable"). Its own user may not open the archive, so the server reads
+it every ten minutes and Bridge shows that reading. (Up to 0.26 the page called it off for every database.)
 
 ## How it works
 
@@ -23,7 +24,10 @@ Bridge shows the window on the Data page ("Any second recoverable").
   at `/wal`. While anything is written, a segment is closed at least once a minute (`archive_timeout = 60`), so the
   archive is at most about a minute behind. A segment is synced to disk before it appears under its name; an
   already archived segment with the same bytes counts as archived, a different one is a failure Postgres retries
-  and reports, never an overwrite. Failures show in `pctl service pitr NAME`, the service's health and Doctor (high).
+  and reports, never an overwrite. Segments are stored compressed since 0.26: one closed after a minute is 16 MiB of
+  mostly zeros, and an almost idle database used to write 22 GiB of them a day (measured: 16 MiB become 17 KiB). Segments
+  an earlier version stored plain stay readable, and the nightly run compresses them where they are. The engine itself
+  archives compressed after its next start; `pctl service pitr NAME on` does that now (one short restart). Failures show in `pctl service pitr NAME`, the service's health and Doctor (high).
 * **Base backups.** `pg_basebackup` (tar, compressed) into the same volume: one when PITR is turned
   on, then nightly before the platform backup. The WAL written during the backup is streamed beside it
   (`pg_wal.tar.gz`, `-X stream`) through a temporary replication slot, so a database that keeps writing cannot
@@ -91,10 +95,40 @@ journal is created exclusively (`O_EXCL`, fsynced with its folder), so one repla
 journal. On 0.20 a second restore over an unsettled journal replaced the live database and lost the first
 journal (measured on PostgreSQL 17: `tests/realistic/pitr_e2e.py`, check `unsettled-holds`).
 
+## The whole engine from its archive (`pctl service restore NAME --to`)
+
+The restore above copies **one database** back into a running engine. When the engine itself is gone or its files are
+damaged, [`pctl service restore NAME`](services.md#putting-a-service-back-pctl-service-restore-name) rebuilds the whole
+cluster. With point-in-time recovery on, that is not limited to last night's backup:
+
+* `--to latest` replays to the **last write that can be read**. Where the damaged engine's volume is still there, it also takes
+  the segments that this engine had written and not archived yet; with the volume gone, the archive's end is the end (a
+  segment is archived at least once a minute while anything is written). It then reads every row of every database (each page's checksum has to pass) and tries each
+  bound app's own login before it lets the service start.
+* `--to TIME` (an ISO time with its zone) rebuilds the engine as it was at that moment.
+* Where the live volume is lost or damaged **and** the archive holds more than the last backup, a plain `restore` names
+  both ways (the backup, or the archive to its end) and does nothing until you choose; `--replace` is needed only when
+  the service still holds data of its own (see services.md).
+* A base backup that cannot be read is skipped for the one before it (a longer replay, the same result); only when none
+  can be read does the restore stop, and it says which. Databases younger than the moment restored to are named and left
+  out (an app's next deploy makes its own, empty).
+
+**Archives that a restore set aside stay reachable.** When a `--to` restore puts the damaged engine's files aside, their
+archive goes with them (a restore begins a new timeline, so the old line is kept, not overwritten). `pctl service pitr
+NAME` lists those spans under the live window, and `restore --to TIME` reads them for as long as `keep_days`, so a moment
+from before the restore is still reachable afterwards. They are pruned by age like everything else.
+
 ## Limits
 
 * PostgreSQL services only. A Supabase plane is restored from its nightly backups.
+* A recovery needs at least the memory the engine had when it wrote the archive (PostgreSQL refuses to start recovery
+  with fewer connection or worker slots than the WAL was written with). A service made **smaller** could not be restored
+  to a moment before that change until 0.26; now the recovering engine always gets as many connection slots as the largest
+  service here has, so a point in the past is reachable whatever the service's memory is today.
 * The window is limited by disk: a busy database writes many segments. `pctl service pitr NAME` shows the archive's
-  size; lower `keep_days` (turn off, then on with the new value) when it grows too large.
+  size and what a day adds; `pctl service pitr NAME on --keep-days N` changes how long it is kept, without a restart.
+* **The window can have holes.** A segment that is missing (archiving was off for an hour, a file was lost) ends what
+  can be reached from the base before it. The status then lists every unbroken span, the
+  doctor reports the hole, and a restore to a time inside it is refused with the times that work. Until 0.25 it promised the whole width.
 * Proven on real PostgreSQL 17 in `tests/realistic/pitr_e2e.py` (archive, restore to a second between two writes,
   beside, replace, a replace killed midway and undone, refusals, pruning, dropping a copy).

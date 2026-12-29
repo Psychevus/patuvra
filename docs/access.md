@@ -121,6 +121,18 @@ Without a device-generated key, `pctl access add phone --role read` writes a com
 `/root/paas-access/phone.conf` (mode 0600). Import it, then delete the file. This is less private: the
 server saw the device's private key.
 
+### Switch it on, change it, switch it off
+```bash
+pctl access enable --host bridge.<domain>       # says which address and port devices connect to
+pctl access enable --endpoint-v4 198.51.100.7   # behind NAT: the address your router has, with UDP 51820 forwarded
+pctl access enable --port 51821                 # another port: the firewall rule moves with it
+pctl access disable                             # interface, listener and firewall rules go; the devices stay registered
+```
+If WireGuard does not start (a kernel without it, a port that another program holds), `enable` fails with the reason and
+leaves nothing open; a change that does not work leaves the settings that did. After another address or port, change
+the `Endpoint` line on every device. While it is off, `pctl access remove` still removes a device, and nothing
+switches it on again but `pctl access enable`.
+
 ### Optional: a preshared key (post-quantum layer)
 WireGuard's key exchange (Curve25519) is classical. A per-device preshared key mixes a 256-bit
 symmetric secret into every handshake, so recorded traffic stays confidential even if Curve25519
@@ -175,6 +187,13 @@ SSH stays the recovery path, independent of WireGuard, TLS and DNS:
 ssh -L 17070:127.0.0.1:7070 root@<host>      # any free local port; 7070 is reserved on some Windows builds
 pctl console --role admin --local-port 17070  # on the server: prints a one-time link for that port
 ```
+A guide for hardened servers usually says `AllowTcpForwarding no`. SSH then refuses the first line ("administratively prohibited"), and the
+installer says so. Allow it for the account you come with, in a file of its own such as `/etc/ssh/sshd_config.d/50-console.conf`, and
+`systemctl reload ssh`:
+```
+Match User root
+    AllowTcpForwarding local
+```
 If WireGuard itself breaks, `pctl access disable` removes the interface, its listener and its
 firewall rules. Nothing else depends on it.
 
@@ -204,7 +223,11 @@ connection, so the origin's limits below work per address; Cloudflare's own rate
 - **Limits:**
   - Cloudflare blocks more than 5 sign-in requests per 10 s from one address (a zone rate-limiting rule).
   - The origin blocks an address for an hour after 5 failures in 15 minutes.
-  - After 20 failures in an hour from anywhere, web sign-in closes for an hour.
+    An IPv6 network of one line (/64) counts as one address.
+  - After 20 wrong passwords in an hour from anywhere, signing in with a password closes for an hour, and the owner
+    is told (docs/notifications.md). Anybody on the internet can cause that, so it does not keep you out: passkeys,
+    single sign-on and invitations stay open, and so does a password from an address somebody signed in from in
+    the last 30 days.
   - SSH and WireGuard are never affected, and `pctl access web unlock` reopens.
 - **No open port.** The tunnel connector dials out. The origin's address is not in DNS (a proxied CNAME
   to the tunnel), and the listener is a unix socket.

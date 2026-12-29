@@ -1,4 +1,4 @@
-"""tools/model/admission_model.py: the admission rule for code and data, enumerated (D1..D7), and a model that can
+"""tools/model/admission_model.py: the admission rule for code and data, enumerated (D1..D11), and a model that can
 fail: each mutation of the rule below is a violation it must report."""
 from __future__ import annotations
 
@@ -46,6 +46,14 @@ class AdmissionModel(unittest.TestCase):
             ("pctl.py", '        need_approval = True\n', '        need_approval = False\n', "D7"),
             ("datastate.py", '    if automatic and recovery == "integrity":\n        return {**out, "go": False',
              '    if False:\n        return {**out, "go": False', "D4"),
+            ("datastate.py", "    if unseen and kind == \"none\":", "    if unseen:", "D4"),
+            ("datastate.py", "and not m.get(\"read_only\") and m.get(\"source\"):", "and False:", "D8"),
+            ("datastate.py", '    if not automatic and (check or {}).get("unreadable"):', "    if False:", "D9"),
+            ("epochs.py", "    ok = lo <= epoch <= hi\n", "    ok = epoch <= hi + 1\n", "D10"),
+            ("epochs.py", "    if check.get(\"unseen\"):\n", "    if check.get(\"unseen\") and False:\n", "D10"),
+            ("epochs.py", "    if check.get(\"unseen\"):\n", "    if True:\n", "D11"),
+            ("epochs.py", 'not left or rec.get("unreadable")', 'not left', "D11"),
+            ("epochs.py", "    if epoch <= hi and (None in", "    if (None in", "D10"),
         ]
         for path, old, new, inv in cases:
             with self.subTest(invariant=inv):

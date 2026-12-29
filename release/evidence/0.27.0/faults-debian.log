@@ -1,0 +1,13 @@
+ok    baseline                 lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    dockerd-restart          lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.1 s
+ok    containerd-restart       lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    net-reconnect            lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    switch                   lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    switch-during-restart    lossless  errors {'edge': 0, 'app': 0, 'app_ka': 0} serving after 0.0 s
+ok    dockerd-stop-20s         edge      errors {'edge': 0, 'app': 12, 'app_ka': 12} serving after 0.0 s
+ok    proxy-restart            recovers  errors {'edge': 448, 'app': 649, 'app_ka': 650} serving after 0.0 s
+ok    app-restart              recovers  errors {'edge': 0, 'app': 1, 'app_ka': 1} serving after 0.0 s
+ok    app-crash                recovers  errors {'edge': 0, 'app': 4, 'app_ka': 4} serving after 0.0 s
+ok    app-stop                 recovers  errors {'edge': 0, 'app': 12, 'app_ka': 12} serving after 0.0 s
+ok    app-renumber             recovers  errors {'edge': 0, 'app': 2, 'app_ka': 2} serving after 0.0 s
+fault matrix: 12 of 12 as promised

@@ -20,6 +20,11 @@ is json-file here (no journald in a container). One line of JSON per check, exit
   refusals    a time in the future, a time before the first base backup, a time without a zone, --replace without
               the typed name
   status      the window runs from the base backup to the newest segment; no findings
+  compressed  (0.26) segments are stored compressed, and an archive with plain segments of an earlier version restores
+  quiet       (0.26) a time after the last commit but inside the window brings back the state of that commit
+  schedules   (0.26) scheduled jobs (cron.job rows) are off in the copy beside the live database, on in the live one
+  keep-days   (0.26) changing how many days are kept restarts nothing and takes no new base
+  hole        (0.26) one lost segment splits the window, is a finding, and a time in the hole is refused at once
   prune       a nightly maintain keeps the newest base and removes nothing it needs
   drop        a copy a restore made can be dropped by name, a bound database cannot
 """
@@ -28,6 +33,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -82,9 +88,12 @@ def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", default="mirror.gcr.io/library/postgres:17-alpine")
     a = ap.parse_args()
-    digest = sh("docker", "image", "inspect", a.image, "--format", "{{index .RepoDigests 0}}").stdout.strip()
+    if sh("docker", "image", "inspect", a.image).returncode:
+        sh("docker", "pull", "-q", a.image, check=True)
+    names = json.loads(sh("docker", "image", "inspect", a.image, "--format", "{{json .RepoDigests}}", check=True).stdout)
+    digest = next(n for n in names if n.startswith(re.split("[:@]", a.image)[0] + "@"))       # not the name that an import gave it in the server's own registry
     # a record must be pinned (0.20, R7-3); pulled through a mirror here, so the record names the mirror's repository
-    # (fixture only: the docker.io rule itself is unit-tested in test_review7)
+    # (fixture only: the docker.io rule itself is unit-tested in test_broker_planted)
     svc.IMAGE_REPOS["postgres"] = digest.split("@")[0]
     image = a.image if "@" in a.image else f"{a.image}@{digest.split('@')[1]}"
     tmp = Path(tempfile.mkdtemp(prefix="paas-pitr-e2e-"))
@@ -136,12 +145,12 @@ def main() -> int:
         time.sleep(1.5)
         X('SET ROLE "shop_production"; DELETE FROM orders;', db="shop_production")       # the accident
         X("SELECT pg_switch_wal();")
-        for _ in range(30):
-            ar = json.loads(X(pitr.ARCHIVER_SQL).strip())
-            if ar["archived"] >= 3:
+        root = pitr._mount(pctl, rec)
+        for _ in range(30):                              # the segments themselves: PostgreSQL's own count has the base's .backup file in it
+            if len(pitr.segments(root)) >= 3:
                 break
             time.sleep(1)
-        root = pitr._mount(pctl, rec)
+        ar = json.loads(X(pitr.ARCHIVER_SQL).strip())
         vol_labels = json.loads(sh("docker", "volume", "inspect", pitr.volume(NAME)).stdout)[0]["Labels"]
         check("archiving", ar["failed"] == 0 and len(pitr.segments(root)) >= 3 and vol_labels.get("paas.backup") == "true",
               archiver=ar, segments=len(pitr.segments(root)))
@@ -156,10 +165,35 @@ def main() -> int:
               insp["HostConfig"]["NetworkMode"] == "none" and mounts.get("/wal") is False and insp["HostConfig"]["ReadonlyRootfs"],
               recovered=r["databases"], replayed=r.get("replayed_until"), seconds=r["seconds_to_recover"], live_rows=live_rows)
 
+        names = [n for n, _, _ in pitr.segments(root)]
+        plain = Path(root, "archive", names[0][:24])         # one segment as 0.25 and earlier stored them
+        whole = sh("docker", "exec", rec["container"], "sh", "-c", f"gzip -dc /wal/archive/{names[0]} > /wal/archive/{plain.name}"
+                   f" && rm /wal/archive/{names[0]} && stat -c %s /wal/archive/{plain.name}")
+        check("compressed", all(n.endswith(".gz") for n in names) and whole.stdout.strip() == "16777216" and
+              sum(b for _, _, b in pitr.segments(root) if b < 16 << 20) < 8 << 20, segments=len(names), one=whole.stdout.strip())
+
+        X('SET ROLE "shop_production"; CREATE SCHEMA cron; CREATE TABLE cron.job (jobid int, command text, active bool);'
+          "INSERT INTO cron.job VALUES (1, 'SELECT send_mail()', true);", db="shop_production")
+        time.sleep(1.5)
+        t_q = dt.datetime.now(dt.timezone.utc)               # nothing is committed after this
+        X("SELECT pg_logical_emit_message(false, 'e2e', 'no commit'); SELECT pg_switch_wal();")   # WAL, but no commit
+        for _ in range(30):
+            if pitr.spans(root)[-1]["to_epoch"] >= t_q.timestamp():
+                break
+            time.sleep(1)
+        r = pitr.restore(svc, pctl, ctx, NAME, pitr.iso(t_q), database="shop_production", who="e2e")
+        into = r["copy"]["into"]
+        check("quiet", r["databases"]["shop_production"]["rows"] == 1 and "nothing was committed" in (r.get("note") or ""),
+              note=r.get("note"), replayed=r["replayed_until"])
+        jobs_on = [X("SELECT active FROM cron.job", db=d).strip() for d in ("shop_production", into)]
+        check("schedules", jobs_on == ["t", "f"], live_and_copy=jobs_on)
+        pitr.drop(svc, pctl, ctx, NAME, into, into)
+        X("DROP SCHEMA cron CASCADE", db="shop_production")
+
         r = pitr.restore(svc, pctl, ctx, NAME, pitr.iso(t_b), database="shop_production", who="e2e")
         into = r["copy"]["into"]
         side = X("SELECT count(*), sum(total) FROM orders", db=into).strip()
-        owner = X(f"SELECT tableowner FROM pg_tables WHERE tablename = 'orders'", db=into).strip()
+        owner = X("SELECT tableowner FROM pg_tables WHERE tablename = 'orders'", db=into).strip()
         check("beside", side == "250\t31375" and owner == "shop_production" and
               X("SELECT count(*) FROM orders", db="shop_production").strip() == "0", into=into, rows=side)
 
@@ -240,6 +274,27 @@ def main() -> int:
         before = len(pitr.segments(root))
         m = pitr.maintain(svc, pctl, ctx, NAME)
         check("prune", m.get("base") is None and m["bases_removed"] == [] and len(pitr.segments(root)) == before, maintain=m)
+
+        up = sh("docker", "inspect", "-f", "{{.State.StartedAt}}", rec["container"]).stdout
+        r = pitr.enable(svc, pctl, ctx, NAME, keep_days=3, who="e2e")
+        check("keep-days", not r["restarted"] and r["base"].get("kept") and svc.load(ctx, NAME)["pitr"]["keep_days"] == 3 and
+              up == sh("docker", "inspect", "-f", "{{.State.StartedAt}}", rec["container"]).stdout, got=r)
+
+        segs = sorted(pitr.segments(root), key=lambda x: pitr.seg_number(x[0]))
+        lost = segs[len(segs) // 2]
+        after_loss = dt.datetime.fromtimestamp(segs[-1][1], dt.timezone.utc)
+        Path(root, "archive", lost[0]).unlink()
+        t0 = time.time()
+        try:
+            pitr.restore(svc, pctl, ctx, NAME, pitr.iso(after_loss), who="e2e")
+            said = None
+        except pitr.PitrError as e:
+            said = str(e)
+        took = time.time() - t0
+        pitr.base_backup(svc, pctl, ctx, NAME)
+        st = pitr.status(svc, pctl, ctx, NAME)
+        check("hole", bool(said) and took < 60 and len(st["window"].get("spans") or []) == 2 and
+              any("hole" in f["title"] for f in st["findings"]), said=said, seconds=round(took, 1), spans=st["window"].get("spans"))
 
         try:
             pitr.drop(svc, pctl, ctx, NAME, "shop_production", "shop_production")

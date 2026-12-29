@@ -1,0 +1,128 @@
+Projects without a Dockerfile (R14-346 to R14-364), 604052f, 2026-12-28
+
+1. From an address in Bridge to the push that changes the database, on an installed lab host (Ubuntu 24.04, builds in containers)
+tests/realistic/no_dockerfile_e2e.py. The first run in full found 11 of 12. `second` was red for the test's own reason: its visitor read
+the state repository at each request, also while a push wrote it, and stopped. The part of that app was run again with the visitor mended.
+
+run in full (331 s)
+  ok   site
+  ok   asks
+  ok   site_next
+  ok   offered
+  ok   bound
+  RED  second
+  ok   bad_migration
+  ok   mended
+  ok   again
+  ok   before
+  ok   later
+  ok   beside
+
+the Flask app again (77 s)
+  ok   offered
+  ok   bound
+  ok   second
+  ok   bad_migration
+  ok   mended
+  ok   again
+
+2. An app on a Git server of one's own, on the same host (tests/realistic/forge_e2e.py, 173 s)
+  ok   unknown_host
+  ok   wrong_host
+  ok   key_to_add
+  ok   readable
+  ok   in_bridge
+  ok   first_push
+  ok   next_push
+  ok   cut_off
+  ok   broken_build
+  ok   unhealthy
+  ok   mended
+  ok   rewritten
+  ok   key_gone
+  ok   new_key
+  ok   other_host_key
+  ok   away
+  ok   forgotten
+  ok   source_gone
+
+3. Samples: each is built with the recipe of this version and today's base images, started without root, and asked for its pages
+(tests/realistic/recipe_builds.py; those with PostgreSQL ran their release command twice against a real server, then answered)
+71 samples, 71 good
+  ok   alembic                            FastAPI (uvicorn), built in 11s, 185 MB; 1 page(s), 1 command(s) before it
+  ok   astro                              Astro (static, served by Caddy), built in 10s, 65 MB
+  ok   bun                                Node.js (bun start), built in 5s, 251 MB; 1 page(s)
+  ok   client-and-server                  Node.js (npm start), built in 8s, 256 MB; 1 page(s)
+  ok   compiled                           Flask (gunicorn), built in 30s, 140 MB; 1 page(s)
+  ok   cross-env                          Node.js (npm start), built in 6s, 237 MB; 1 page(s)
+  ok   django                             Django (gunicorn), built in 14s, 162 MB
+  ok   django-postgres                    Django (gunicorn), built in 12s, 176 MB; 1 page(s), 1 command(s) before it
+  ok   django-tailwind                    Django (gunicorn), built in 13s, 162 MB; 2 page(s)
+  ok   eleventy                           Eleventy (static, served by Caddy), built in 5s, 65 MB; 2 page(s)
+  ok   express                            Node.js (yarn start), built in 9s, 237 MB
+  ok   fastapi                            FastAPI (uvicorn), built in 10s, 134 MB
+  ok   fastapi-factory                    FastAPI (uvicorn), built in 17s, 163 MB
+  ok   file-dependency                    Node.js (npm start), built in 2s, 237 MB; 1 page(s)
+  ok   flask                              Flask (gunicorn), built in 24s, 136 MB
+  ok   flask-migrate                      Flask (gunicorn), built in 16s, 175 MB; 1 page(s), 1 command(s) before it
+  ok   flask-procfile                     Python, built in 6s, 135 MB; 2 page(s)
+  ok   flask-tutorial                     Flask (gunicorn), built in 6s, 136 MB; 1 page(s)
+  ok   git-npm                            Node.js (npm start), built in 3s, 237 MB; 1 page(s)
+  ok   git-pnpm                           Node.js (pnpm start), built in 6s, 237 MB; 1 page(s)
+  ok   git-yarn                           Node.js (yarn start), built in 31s, 237 MB; 1 page(s)
+  ok   go                                 Go, built in 50s, 14 MB
+  ok   go-tailwind                        Go, built in 39s, 14 MB; 2 page(s)
+  ok   go-templates                       Go, built in 21s, 17 MB; 2 page(s)
+  ok   gradio                             Python, built in 32s, 582 MB; 1 page(s)
+  ok   husky                              Node.js (npm start), built in 7s, 237 MB; 1 page(s)
+  ok   husky-yarn                         Node.js (yarn start), built in 3s, 237 MB; 1 page(s)
+  ok   knex                               Node.js (yarn start), built in 7s, 253 MB; 1 page(s), 2 command(s) before it
+  ok   links-to-libpq                     Node.js (yarn start), built in 22s, 241 MB; 1 page(s)
+  ok   native-yarn                        Node.js (yarn start), built in 5s, 250 MB; 1 page(s)
+  ok   next                               Next.js (standalone server), built in 40s, 300 MB
+  ok   next-15-config-ts                  Next.js, built in 40s, 778 MB; 1 page(s)
+  ok   next-config-ts                     Next.js, built in 43s, 723 MB; 1 page(s)
+  ok   next-drizzle                       Next.js, built in 24s, 810 MB; 1 page(s), 1 command(s) before it
+  ok   next-own-script                    Next.js (standalone server), built in 26s, 863 MB; 1 page(s), 1 command(s) before it
+  ok   next-prisma                        Next.js (standalone server), built in 31s, 1096 MB; 1 page(s), 1 command(s) before it
+  ok   no-ready-binary                    Node.js (npm start), built in 18s, 238 MB; 1 page(s)
+  ok   nodemon                            Node.js (npm start), built in 2s, 237 MB; 1 page(s)
+  ok   npm-workspaces                     Node.js (npm start), built in 2s, 237 MB; 1 page(s)
+  ok   nuxt                               Nuxt (Nitro server), built in 15s, 236 MB
+  ok   old-pins                           Flask (gunicorn), built in 18s, 291 MB; 1 page(s)
+  ok   own-script-dotenv                  Next.js (standalone server), release command: tsx lib/migrate, built in 38s, 863 MB
+  ok   page-with-programs                 Static site (served by Caddy), built in 0s, 65 MB; 3 page(s)
+  ok   page-with-tailwind                 Built site (static, served by Caddy), built in 2s, 65 MB; 2 page(s)
+  ok   patched                            Node.js (npm start), built in 3s, 237 MB; 1 page(s)
+  ok   patched-pnpm                       Node.js (pnpm start), built in 5s, 237 MB; 1 page(s)
+  ok   patched-yarn                       Node.js (yarn start), built in 4s, 240 MB; 1 page(s)
+  ok   pnpm-8                             Node.js (pnpm start), built in 5s, 237 MB; 1 page(s)
+  ok   pnpm-native                        Node.js (pnpm start), built in 7s, 250 MB; 1 page(s)
+  ok   pnpm-workspaces                    Node.js (pnpm start), built in 5s, 257 MB; 1 page(s)
+  ok   poetry-old-pins                    Flask (gunicorn), built in 21s, 145 MB; 1 page(s)
+  ok   prisma-7                           Node.js (npm start), built in 15s, 570 MB; 1 page(s), 1 command(s) before it
+  ok   prisma-8                           Node.js (npm start), release command: prisma db migrate, built in 32s, 597 MB
+  ok   prisma-build                       Node.js (pnpm start), built in 14s, 476 MB; 1 page(s)
+  ok   prisma-postinstall                 Node.js (npm start), built in 12s, 476 MB; 1 page(s)
+  ok   rust                               Rust, built in 14s, 32 MB
+  ok   rust-templates                     Rust, built in 13s, 32 MB; 1 page(s)
+  ok   scripts-in-scripts                 Node.js (npm start), built in 3s, 237 MB; 1 page(s)
+  ok   sequelize                          Node.js (npm start), built in 3s, 261 MB; 1 page(s), 1 command(s) before it
+  ok   static                             Static site (served by Caddy), built in 0s, 65 MB
+  ok   streamlit                          Streamlit, built in 34s, 600 MB
+  ok   sveltekit                          SvelteKit (Node adapter), built in 5s, 236 MB
+  ok   tsc-and-node                       Node.js (yarn start), built in 9s, 237 MB; 1 page(s)
+  ok   tsx                                Node.js (npm start), built in 3s, 248 MB; 1 page(s)
+  ok   uv-run                             Python, built in 2s, 125 MB
+  ok   vite                               Vite (static, served by Caddy), built in 6s, 65 MB
+  ok   vitepress                          VitePress (static, served by Caddy), built in 6s, 66 MB; 2 page(s)
+  ok   webpack                            webpack (static, served by Caddy), built in 5s, 65 MB; 2 page(s)
+  ok   yarn-4                             Node.js (yarn start), built in 4s, 237 MB; 1 page(s)
+  ok   yarn-4-pnp                         Node.js (yarn start), built in 3s, 237 MB; 1 page(s)
+  ok   yarn-workspaces                    Node.js (yarn start), built in 3s, 237 MB; 1 page(s)
+
+4. 29 public repositories of GitHub were built and started by hand on 25 December, to find faults and not as a test that passes or fails:
+10 answered 200 at once. The others need settings, a database, a compiler of their day or a build of their own first; what the platform
+says of each was read, and where it said nothing useful that became R14-357.
+
+Not among the samples: Parcel. Version 2.16.4 with nothing but itself ends with "Undefined dialect json specified", wherever it is built.

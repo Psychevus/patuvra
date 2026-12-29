@@ -1,0 +1,22 @@
+# Eighty clients that send a request one byte at a time, at Bridge's front (R14-78)
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-22, tree f599ae29c39b of 0.26.0
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+#
+# Each sends the headers of a sign-in and then one byte of its body every five seconds. Meanwhile a visitor asks for the page.
+
+== before (tree 5cf94e0f6028)
+5 s  visitor: no answer, the connection was closed
+10 s  visitor: no answer, the connection was closed
+15 s  visitor: no answer, the connection was closed
+20 s  visitor: no answer, the connection was closed
+25 s  visitor: no answer, the connection was closed
+30 s  visitor: no answer, the connection was closed
+35 s  visitor: no answer, the connection was closed
+40 s  visitor: no answer, the connection was closed
+
+== after
+5 s  visitor: HTTP/1.0 200 OK in 0.0 s
+10 s  visitor: HTTP/1.0 200 OK in 0.0 s
+15 s  visitor: HTTP/1.0 200 OK in 0.0 s
+20 s  visitor: HTTP/1.0 200 OK in 0.0 s
+25 s  visitor: HTTP/1.0 200 OK in 0.0 s

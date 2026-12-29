@@ -1,4 +1,4 @@
-"""The image registry answers root and the intake only (R3-3, B-REGISTRY; docs/threat-model.md).
+"""The image registry answers root only (docs/threat-model.md).
 
 The registry on this server (Distribution, published on 127.0.0.1:5000 from Docker's default bridge) has no
 accounts: whoever opens a TCP connection to it can list every app's repositories, pull every image (the source
@@ -14,7 +14,7 @@ The fence is an nftables table of its own, loaded before Docker starts (paas-reg
 by `pctl boot` and `pctl setup --apply`:
 
   output   a new connection to port 5000 on a loopback address, or out through the default bridge, from any user
-           but root and the intake's, is refused with a TCP reset. Docker here runs with "userland-proxy": false,
+           but root is refused with a TCP reset. Docker here runs with "userland-proxy": false,
            so 127.0.0.1:5000 is rewritten to the container's address (DNAT) before this hook sees it, and the
            hook still names the loopback interface as the way out: the loopback rules match on the connection's
            original destination (conntrack), the bridge rule on a connection made to the container's address;
@@ -23,22 +23,21 @@ by `pctl boot` and `pctl setup --apply`:
            br_netfilter for it, so this hook sees those frames too.
 
 Root keeps the registry: dockerd's pulls, the docker-proxy, the builder's, importers' and catalog's pushes all run
-as uid 0. The intake keeps it for its uploads. What stays (docs/threat-model.md): the intake can still read every
-app's images, because the registry has no per-repository accounts (it cannot delete them: the registry refuses
-deletes, R11-27, standalone.REGISTRY_ENV); and between Docker starting the registry and
-the fence unit, nothing is open, because the unit runs before docker.service.
+as uid 0. Up to 0.26 the image intake had a door of its own, for CI's uploads, and the registry has no accounts per
+repository: a taken-over intake could read every app's images. It leaves its uploads to root now (outbox.py). Nobody
+deletes over the network, root neither: the registry refuses it (R11-27, standalone.REGISTRY_ENV). Between Docker
+starting the registry and the fence unit nothing is open, because the unit runs before docker.service.
 """
 from __future__ import annotations
 
 import json
-import pwd
 import subprocess
 from pathlib import Path
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 TABLE = "paas_registry"
 PORT = 5000
-INTAKE_USER = "paas-intake"
+ALLOWED = (0,)
 DAEMON_JSON = Path("/etc/docker/daemon.json")
 
 
@@ -55,15 +54,6 @@ def bridge_name(daemon_json: Path = DAEMON_JSON) -> str:
     if name and name != "none" and all(c.isalnum() or c in "-_." for c in name) and len(name) <= 15:
         return name
     return "docker0"
-
-
-def allowed_uids(intake_user: str = INTAKE_USER) -> list[int]:
-    uids = [0]
-    try:
-        uids.append(pwd.getpwnam(intake_user).pw_uid)
-    except KeyError:
-        pass
-    return sorted(set(uids))
 
 
 def rules(uids: list[int], bridge: str, port: int = PORT) -> str:
@@ -96,7 +86,7 @@ def _nft(*args: str, script: str | None = None) -> subprocess.CompletedProcess:
 
 def apply(uids: list[int] | None = None, bridge: str | None = None) -> dict:
     """Load the fence (idempotent: the same script replaces what is there). Raises FenceError when nft fails."""
-    uids = allowed_uids() if uids is None else uids
+    uids = list(ALLOWED) if uids is None else uids
     bridge = bridge or bridge_name()
     p = _nft("-f", "-", script=rules(uids, bridge))
     if p.returncode != 0:
@@ -110,7 +100,7 @@ def remove() -> list[str]:
 
 def status(uids: list[int] | None = None, bridge: str | None = None) -> dict:
     """Whether the table is loaded and holds this host's rules (the users and bridge as they are now)."""
-    uids = allowed_uids() if uids is None else uids
+    uids = list(ALLOWED) if uids is None else uids
     bridge = bridge or bridge_name()
     out = {"loaded": False, "current": False, "uids": uids, "bridge": bridge}
     p = _nft("-j", "list", "table", "inet", TABLE)
@@ -196,4 +186,4 @@ def finding(ctx=None, registry_present: bool | None = None) -> dict | None:
     return {"severity": "high", "kind": "registry_open",
             "detail": f"{st.get('why') or 'the registry fence is not loaded'}: every account and the default "
                       f"bridge's containers can read every app's images and push blobs (R3-3). "
-                      f"Fix: systemctl enable --now paas-registry-fence.service"}
+                      f"Fix: pctl registry-fence apply (paas-registry-fence.service does it at each start)"}

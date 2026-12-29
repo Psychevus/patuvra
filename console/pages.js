@@ -33,6 +33,7 @@ function providerCard(p) {
     ? [p.meta && p.meta.bucket ? act("Verify deletion protection", () => igAction(p, "verify-lock"), "btn primary")
          : h("small", { class: "muted" }, "Set in /etc/paas/backup.env on the server (see the steps)"),
        p.legacy_key ? act("Remove the old key", () => igDisconnect(p), "btn ghost danger") : null]
+    : p.setup === "retired" ? [act("Disconnect", () => igDisconnect(p), "btn ghost danger")]
     : p.connected
     ? [act("Check now", () => igAction(p, "check")), act("Disconnect", () => igDisconnect(p), "btn ghost danger")]
     : [act(p.setup === "manifest" ? "Create GitHub App" : "Connect", () => (p.setup === "manifest" ? githubStart() : connectFlow(p)), "btn primary")];
@@ -45,7 +46,7 @@ function providerCard(p) {
     (st.notes || []).length ? h("div", { class: "notes muted" }, st.notes.map((n) => h("div", null, n))) : null,
     p.setup === "root" && (p.steps || []).length ? h("details", { class: "never" }, h("summary", null, "How to set it up"),
       h("ol", { class: "steps" }, p.steps.map((n) => h("li", null, n)))) : null,
-    h("details", { class: "never" }, h("summary", null, `What ${PN()} can never do with it`), h("ul", null, p.never.map((n) => h("li", null, n)))),
+    p.never.length ? h("details", { class: "never" }, h("summary", null, `What ${PN()} can never do with it`), h("ul", null, p.never.map((n) => h("li", null, n)))) : null,
     h("footer", null, actions, isAdmin() ? null : h("small", { class: "muted" }, "Admin session needed")));
 }
 async function igAction(p, what) {
@@ -108,8 +109,8 @@ function connectFlow(p) {
 async function githubStart() {
   const org = h("input", { class: "input", placeholder: "leave empty for your personal account", "aria-label": "GitHub organization", autocomplete: "off" });
   const goBtn = h("button", { class: "btn primary" }, "Continue on GitHub");
-  const close = overlay(h("div", { class: "modal", role: "dialog", "aria-label": "Create GitHub App" }, h("h3", null, "Create a read-only GitHub App"),
-    h("p", null, "GitHub shows you the app with these permissions: Contents read, Actions read, Metadata. You click Create, then pick the repositories. The platform receives the app key once, encrypts it, and can never push, merge or read secrets."),
+  const close = overlay(h("div", { class: "modal", role: "dialog", "aria-label": "Create GitHub App" }, h("h3", null, "Create a GitHub App for deploy statuses"),
+    h("p", null, "GitHub shows you the app with one permission, Deployments. You click Create, then pick the repositories. The platform receives the app key once and encrypts it. With it, it can say on GitHub what is deployed, and it can never read your code or your secrets, push or merge."),
     h("div", { class: "field" }, h("label", null, "Organization (optional)"), org),
     h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => close() }, "Cancel"), goBtn)));
   goBtn.addEventListener("click", async () => {
@@ -130,7 +131,7 @@ async function githubCallback() {  // GitHub redirects the browser here after "C
       toast(res.saved ? "ok" : "bad", res.saved ? "GitHub App created" : "GitHub connection failed", res.identity || res.error);
     } else if (q.get("installation_id")) {
       const res = await api("/api/integrations/check", { method: "POST", body: JSON.stringify({ provider: "github" }) });
-      toast("ok", "GitHub installation updated", (res.caps && res.caps["repo.read"] && res.caps["repo.read"].detail) || res.status);
+      toast("ok", "GitHub installation updated", (res.caps && res.caps["deployments.write"] && res.caps["deployments.write"].detail) || res.status);
     }
   } catch (e) { toast("bad", "GitHub", e.hint || e.message); }
   IG.data = null;
@@ -307,7 +308,7 @@ function connectPanel(c, go) {
   return null;
 }
 const suggestName = (url, sub) => ((sub || "").split("/").filter(Boolean).pop() || (url.split("/").pop() || "app").replace(/\.git$/, "")).toLowerCase().replace(/[^a-z0-9-]/g, "-").replace(/^[^a-z]+/, "").slice(0, 31) || "app";
-const KIND = { secret: ["Secrets", "bad", "Encrypted, delivered as files in /run/secrets"], config: ["Configuration", "", "Plain values"],
+const KIND = { secret: ["Secrets", "bad", "Encrypted; the app gets each as its variable, and as a file in /run/secrets"], config: ["Configuration", "", "Plain values"],
   "build-public": ["Build-time public", "warn", "Inlined into the bundle at build time"], platform: ["Provided by the platform", "ok", "Set automatically"] };
 function stageUnderstand() {
   const a = W.analysis;
@@ -339,6 +340,10 @@ function stageConfigure() {
   const hp = h("input", { class: "input", value: o.health_path || a.health_path, "aria-label": "Health path" });
   const owner = h("input", { class: "input", value: o.owner || "", placeholder: "your GitHub user or org (for ghcr.io)", "aria-label": "Image owner" });
   const image = h("input", { class: "input", value: o.image || "", placeholder: "filled in by CI (registry/name@sha256:…)", "aria-label": "Container image", spellcheck: "false" });
+  const migrates = (a.migrations || []).find((m) => !m.itself);
+  // what the server writes by itself where a recipe builds the app here; an owner's own words, also none at all, are sent as they are
+  const ownRelease = () => ((a.imported && a.imported.release) || (o.build === "server" && a.build_source && a.build_source.builder === "recipe") ? a.release || "" : "");
+  const release = h("input", { class: "input", value: o.release != null ? o.release : ownRelease(), placeholder: "nothing", "aria-label": "Release command", spellcheck: "false" });
   const cfgVars = a.env.filter((e) => e.kind === "config");
   o.env = o.env || {};
   const envInputs = cfgVars.map((e) => { const el = h("input", { class: "input", value: o.env[e.name] != null ? o.env[e.name] : e.default || "", placeholder: e.default == null ? "not set" : "", "aria-label": e.name, spellcheck: "false" });
@@ -349,7 +354,8 @@ function stageConfigure() {
   const next = h("button", { class: "btn primary" }, "Review");
   next.addEventListener("click", async () => {
     Object.assign(o, { name: name.value.trim(), memory: mem.value });
-    if (!cat) Object.assign(o, { port: parseInt(port.value, 10) || a.port, health_path: hp.value.trim() || a.health_path, owner: owner.value.trim(), image: image.value.trim() || undefined });
+    if (!cat) Object.assign(o, { port: parseInt(port.value, 10) || a.port, health_path: hp.value.trim() || a.health_path, owner: owner.value.trim(), image: image.value.trim() || undefined,
+      release: release.value.trim() === ownRelease() ? undefined : release.value.trim() });
     next.disabled = true; next.textContent = "Validating…"; W.error = null;
     try { W.proposal = await api("/api/onboarding/propose", { method: "POST", body: JSON.stringify({ id: a.id, options: o }) }); W.step = 3; }
     catch (e) { W.error = e.hint || e.message; }
@@ -382,9 +388,11 @@ function stageConfigure() {
     how,
     h("div", { class: "field" }, h("label", null, "Environments"), h("div", { class: "checks" }, envBoxes)),
     h("div", { class: "field" }, h("label", null, "Memory per instance"), mem, h("small", { class: "why" }, a.sizing.why.join(" · "))),
-    envInputs.length ? h("div", { class: "field" }, h("label", null, `Configuration · ${envInputs.length} `, h("small", null, "plain values; secrets are set at launch")), h("div", { class: "envrows" }, envInputs)) : null,
-    h("details", { class: "adv", open: o.image ? true : null }, h("summary", null, "Advanced"), h("div", { class: "row2" }, h("div", { class: "field" }, h("label", null, "Port"), port), h("div", { class: "field" }, h("label", null, "Health path"), hp)),
-      h("div", { class: "field" }, h("label", null, "Container image ", h("small", null, "an already built image, pinned by digest")), image))),
+    envInputs.length ? h("div", { class: "field" }, h("label", null, `Configuration · ${envInputs.length} `, h("small", null, "visible in Git; secrets are set at launch")), h("div", { class: "envrows" }, envInputs)) : null,
+    h("details", { class: "adv", open: o.image || o.release != null ? true : null }, h("summary", null, "Advanced"), h("div", { class: "row2" }, h("div", { class: "field" }, h("label", null, "Port"), port), h("div", { class: "field" }, h("label", null, "Health path"), hp)),
+      h("div", { class: "field" }, h("label", null, "Container image ", h("small", null, "an already built image, pinned by digest")), image),
+      h("div", { class: "field" }, h("label", null, "Release command ", h("small", null, "runs once for each new release, before it starts: database migrations")), release,
+        migrates && migrates.command && !ownRelease() ? h("small", { class: "why" }, `This project uses \`${migrates.command}\`; the image has to bring that program.`) : null))),
     h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => { W.step = 1; render(); } }, "Back"), next)];
 }
 function capacityBar(c) {
@@ -393,17 +401,17 @@ function capacityBar(c) {
     h("div", { class: "bar" }, h("i", { class: "used", style: `width:${pct(used)}` }), h("i", { class: `need ${c.fits ? "" : "over"}`, style: `left:${pct(used)};width:${pct(Math.min(c.need, c.budget - used + c.need))}` })),
     h("div", { class: "legend" }, h("span", null, h("i", { class: "used" }), `in use ${fmtBytes(used)}`), h("span", null, h("i", { class: `need ${c.fits ? "" : "over"}` }), `this app ${fmtBytes(c.need)}${c.copies === 1 ? " (one copy: stopped, then started)" : " (old + new during a switch)"}`), h("span", null, `budget ${fmtBytes(c.budget)}`)));
 }
+const proposedFiles = (p) => Object.entries(p.files).map(([f, c]) => h("details", { class: "file" }, h("summary", null, h("code", null, f),
+  h("button", { class: "btn ghost", onclick: (e) => { e.preventDefault(); navigator.clipboard && navigator.clipboard.writeText(c).then(() => toast("ok", "Copied", f)); } }, icon("copy"), "Copy")), h("pre", null, c)));
 function stageReview() {
   const p = W.proposal;
   const v = p.validation.ok ? h("div", { class: "okline" }, icon("check"), "Passes the platform policy (the same validator reconcile uses)")
     : h("div", { class: "igerr" }, icon("alert"), h("div", null, h("b", null, "Policy findings"), h("ul", null, p.validation.errors.map((e) => h("li", null, e)))));
   const risk = h("div", { class: `lrisk ${p.risk.level}` }, h("div", { class: "rh" }, h("b", null, `Launch risk: ${p.risk.level}`)),
     h("ul", null, p.risk.items.map((r) => h("li", { class: r.level }, r.text))));
-  const files = Object.entries(p.files).map(([f, c]) => h("details", { class: "file" }, h("summary", null, h("code", null, f),
-    h("button", { class: "btn ghost", onclick: (e) => { e.preventDefault(); navigator.clipboard && navigator.clipboard.writeText(c).then(() => toast("ok", "Copied", f)); } }, icon("copy"), "Copy")), h("pre", null, c)));
   return [h("div", { class: "split2" }, h("div", null, h("h2", null, "Checks"), v, h("h2", null, "Capacity"), capacityBar(p.capacity), h("h2", null, "Risk"), risk),
     h("div", null, h("h2", null, "Hosts"), h("dl", { class: "kv tight" }, Object.entries(p.hosts).flatMap(([e, hs]) => [h("dt", null, e), h("dd", null, hs.length ? hs.join(", ") : "pr-<n>--" + p.name + " (per pull request)")])),
-      h("h2", null, "Files"), files)),
+      h("h2", null, "Files"), proposedFiles(p))),
     h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => { W.step = 2; render(); } }, "Back"), h("button", { class: "btn primary", onclick: () => { W.step = 4; render(); } }, "Continue"))];
 }
 function stageLaunch() {
@@ -412,31 +420,83 @@ function stageLaunch() {
   if (p.path.mode === "local-commit") return launchNow(p);
   return [h("div", { class: "panel pad" }, h("h2", { style: "margin-top:0" }, "The path to production"),
     h("ol", { class: "flight" }, p.path.steps.map((s) => h("li", null, s))),
-    p.secrets_required.length ? h("div", { class: "aside", style: "margin-top:14px" }, icon("shield"), h("div", null, h("b", null, `${plural(p.secrets_required.length, "secret")} to set`),
-      h("p", null, "Encrypt them for this app and environment; plaintext never touches Git or the browser storage."),
-      h("pre", null, `pctl secrets encrypt --scope ${p.name}/production --recipients keys/recipients.txt \\\n  --out apps/${p.name}/secrets.production.env.age < secrets.env    # ${p.secrets_required.join(", ")}`))) : null,
-    h("p", { class: "muted" }, p.workflow_hint)),
+    secretsToCommit(p), h("h2", null, "Files"), proposedFiles(p), h("p", { class: "muted" }, p.workflow_hint)),
     h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => { W.step = 3; render(); } }, "Back"),
       h("button", { class: "btn", onclick: () => { resetLaunch(); render(); } }, "Launch another"))];
+}
+// What is chosen on the last page changes the two files, so they are asked for again. What was typed there stays.
+async function proposeAgain(change) {
+  const options = { ...W.opts, ...change };
+  W.error = null;
+  try { W.proposal = await api("/api/onboarding/propose", { method: "POST", body: JSON.stringify({ id: W.analysis.id, options }) }); W.opts = options; }
+  catch (e) { W.error = e.hint || e.message; }
+  const secrets = () => document.querySelectorAll("#app main input[type=password]"), typed = new Map([...secrets()].map((el) => [el.ariaLabel, el.value]));
+  render();
+  for (const el of secrets()) el.value = typed.get(el.ariaLabel) || "";
+}
+/* The address of a database or a cache that this server can run: one that is there already is chosen here, and paas.toml binds the app to it. */
+function databasesHere(p) {
+  const bind = W.opts.bind || {}, all = p.can_run_here || [];
+  if (!all.length) return null;
+  return [h("h2", null, "Databases"), all.map((v) => {
+    if (!v.services.length) return h("div", { class: "field" }, h("label", null, h("code", null, v.name)),
+      h("small", { class: "why" }, `This server can run ${v.label} for it. Create it under `, h("a", { href: "#/data" }, "Data"), " and come back."),
+      h("div", null, h("button", { class: "btn", onclick: (e) => { e.target.disabled = true; proposeAgain({}); } }, "Look again")));
+    const sel = h("select", { class: "input", "aria-label": `Where ${v.name} leads` }, h("option", { value: "", selected: !v.chosen || null }, "somewhere else: an address of my own, or none yet"),
+      v.services.map((s) => h("option", { value: s, selected: s === v.chosen || null }, `${s}, ${v.label} on this server`)));
+    sel.addEventListener("change", () => { sel.disabled = true; proposeAgain({ bind: { ...bind, [v.name]: sel.value } }); });
+    return h("div", { class: "field" }, h("label", null, h("code", null, v.name)), sel,
+      v.chosen ? h("small", { class: "why" }, "The app gets an account of its own there, and nobody has to know the address.") : null);
+  })];
+}
+/* Where the owner commits: an environment's secrets file is made on the server and committed beside the two files. A name that
+   the app does without is left out of paas.toml too. */
+function secretsToCommit(p) {
+  const bound = (p.can_run_here || []).filter((v) => v.chosen).map((v) => v.name);
+  const without = (W.opts.without || []).filter((k) => !bound.includes(k)), need = p.secrets_required, all = [...need, ...without].sort();
+  if (!all.length) return databasesHere(p);
+  const boxes = all.map((k) => { const cb = h("input", { type: "checkbox", checked: need.includes(k) || null, "aria-label": k });
+    cb.addEventListener("change", () => { cb.disabled = true; proposeAgain({ without: cb.checked ? without.filter((x) => x !== k) : [...without, k] }); });
+    return h("label", { class: "check" }, cb, h("code", null, k)); });
+  const envs = p.environments.filter((e) => e !== "preview");
+  return [databasesHere(p), h("h2", null, `Secrets · ${need.length}`), h("div", { class: "checks" }, boxes),
+    h("p", { class: "muted" }, "Untick what the app starts without: the files below follow."),
+    need.length ? h("div", { class: "aside" }, icon("shield"), h("div", null, h("b", null, "On the server, in a terminal"),
+      h("p", null, `It asks for each value without showing it and writes ${envs.length > 1 ? "the encrypted files. Put them" : "an encrypted file. Put it"} beside the two files below: apps/${p.name}/ in your state repository.`),
+      h("pre", null, envs.map((e) => `sudo pctl secrets encrypt ${need.join(" ")} \\\n  --scope ${p.name}/${e} --out secrets.${e}.env.age`).join("\n")))) : null];
 }
 
 function launchNow(p) {
   const fields = {};
+  const ready = () => [icon("rocket"), `Launch ${p.name}`];
+  const note = h("div", { class: "aside warn", role: "status", hidden: true });
   const secretInputs = p.secrets_required.map((k) => { const el = h("input", { class: "input", type: "password", autocomplete: "new-password", "aria-label": k, spellcheck: "false" }); fields[k] = el;
+    el.addEventListener("input", () => { if (!note.hidden) { note.hidden = true; go_.replaceChildren(...ready()); } });
     return h("div", { class: "field" }, h("label", null, h("code", null, k), h("small", null, " · encrypted for this app, never stored in the browser")), el); });
-  const go_ = h("button", { class: "btn primary", disabled: !isAdmin() || !p.validation.ok, title: !p.validation.ok ? "Fix the policy findings first" : isAdmin() ? null : needAdmin }, icon("rocket"), `Launch ${p.name}`);
+  const go_ = h("button", { class: "btn primary", disabled: !isAdmin() || !p.validation.ok, title: !p.validation.ok ? "Fix the policy findings first" : isAdmin() ? null : needAdmin }, ...ready());
   go_.addEventListener("click", async () => {
+    const without = Object.keys(fields).filter((k) => !fields[k].value.trim());
+    if (without.length && note.hidden) {         // code often reads more than one server needs: a person says which
+      const needs = p.release_needs || [], db = needs.length && needs.every((k) => without.includes(k)) ? needs[0] : null;
+      const here = without.filter((k) => (p.can_run_here || []).some((v) => v.name === k));
+      note.replaceChildren(icon("alert"), h("div", null, h("b", null, `${without.join(", ")}: empty`),
+        h("p", null, `The app starts without ${without.length === 1 ? "it" : "them"}. Set ${without.length === 1 ? "it" : "them"} later with `, h("code", null, `pctl secrets set ${p.name} production ${without[0]}`), ".",
+          here.length ? ` This server can run what is behind ${here.join(" and ")} itself (Data): the lines for it are in apps/${p.name}/paas.toml, to be switched on when it is there${db ? ", with those that run the migrations" : ""}.`
+            : db ? ` Without ${db} nothing runs its migrations: switch on [release] in apps/${p.name}/paas.toml when it has its database.` : null)));
+      note.hidden = false; go_.replaceChildren(icon("rocket"), `Launch without ${without.length === 1 ? without[0] : plural(without.length, "secret")}`);
+      return;
+    }
     go_.disabled = true; go_.textContent = "Committing…"; W.error = null;
-    const secrets = Object.fromEntries(Object.entries(fields).map(([k, el]) => [k, el.value]));
+    const secrets = Object.fromEntries(Object.entries(fields).filter(([k]) => !without.includes(k)).map(([k, el]) => [k, el.value]));
     try {
-      W.launch = await api("/api/onboarding/apply", { method: "POST", body: JSON.stringify({ id: W.analysis.id, options: W.opts, secrets }) });
+      W.launch = await api("/api/onboarding/apply", { method: "POST", body: JSON.stringify({ id: W.analysis.id, options: { ...W.opts, without }, secrets }) });
       for (const el of Object.values(fields)) el.value = "";
       W.progress = null; render(); pollLaunch();
     } catch (e) { W.error = e.hint || e.message; render(); }
   });
   return [h("div", { class: "panel pad" }, h("h2", { style: "margin-top:0" }, "Ready to launch"),
     h("ol", { class: "flight" }, p.path.steps.map((s) => h("li", null, s))),
-    secretInputs.length ? [h("h2", null, `Secrets · ${secretInputs.length}`), secretInputs] : null),
+    databasesHere(p), secretInputs.length ? [h("h2", null, `Secrets · ${secretInputs.length}`), secretInputs, note] : null),
     h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => { W.step = 3; render(); } }, "Back"), go_)];
 }
 async function pollLaunch() {
@@ -473,20 +533,22 @@ function launchProgress() {
 // Paste or upload a compose file. The server reads it with `docker compose config` in its sandbox, shows what it would
 // change, then copies each image into this server's registry (pinned by digest, a non-root user), encrypts the
 // secrets, commits the app signed, and reconcile deploys it. The same five steps as a repository launch.
-const IM = { text: "", file: "", proposal: null, opts: null, job: null, timer: null };
+const IM = { text: "", file: "", env: "", envFile: "", proposal: null, opts: null, job: null, timer: null };
+const CX_MAX = 65536, CX_BODY = 140000;          // one file, and both together as the request carries them (console.py)
+const cxBody = (options) => JSON.stringify({ text: IM.text, ...(IM.env.trim() ? { env: IM.env } : {}), options });
 const CX_SAMPLE = "services:\n  web:\n    image: ghost:5-alpine\n    ports: [\"2368:2368\"]\n    environment:\n      database__client: mysql\n      database__connection__host: db\n      database__connection__password: ${DB_PASSWORD}\n    depends_on: [db]\n  db:\n    image: mysql:8.0\n    environment:\n      MYSQL_ROOT_PASSWORD: ${DB_PASSWORD}\n    volumes: [\"db:/var/lib/mysql\"]\nvolumes:\n  db: {}\n";
 const LEVEL = { block: ["Must be resolved", "bad", "alert"], warn: ["Worth knowing", "warn", "info"], info: ["Changed for you", "", "check"] };
 function resetLaunch() {
   clearTimeout(IM.timer);
   Object.assign(W, { step: 0, analysis: null, proposal: null, launch: null, progress: null, error: null, busy: false });
-  Object.assign(IM, { proposal: null, opts: null, job: null });
+  Object.assign(IM, { env: "", envFile: "", proposal: null, opts: null, job: null });
   CAT.at = 0;
 }
 async function cxPropose(btn, label, next) {
   if (btn) { btn.disabled = true; btn.textContent = label; }
   W.error = null;
   try {
-    const p = await api("/api/import/propose", { method: "POST", body: JSON.stringify({ text: IM.text, options: cxOptions() }) });
+    const p = await api("/api/import/propose", { method: "POST", body: cxBody(cxOptions()) });
     IM.proposal = p;
     const o = IM.opts || {};
     IM.opts = { values: {}, kinds: {}, set: {}, ...o, name: p.name, environments: p.environments, hosts: p.hosts, route: p.route, port: p.port,
@@ -508,27 +570,43 @@ function cxSource() {
   const ta = h("textarea", { class: "input cx-text", id: "cx-text", rows: "16", spellcheck: "false", autocomplete: "off",
     placeholder: "Paste a compose.yaml here, or upload the file" });
   ta.value = IM.text;
-  const count = h("small", { class: "cx-count" });
+  const env = h("textarea", { class: "input cx-text cx-env", id: "cx-env", rows: "5", spellcheck: "false", autocomplete: "off", placeholder: "DB_PASSWORD=…\nAPP_URL=https://app.example.com" });
+  env.value = IM.env;
+  const count = h("small", { class: "cx-count" }), envCount = h("small", { class: "cx-count" });
   const sample = h("button", { class: "btn ghost", type: "button", onclick: () => { ta.value = CX_SAMPLE; IM.file = ""; sync(); ta.focus(); } }, "Show an example");
   const name = h("input", { class: "input", value: IM.name || "", placeholder: "from the file name or the first service", "aria-label": "App name", spellcheck: "false", autocomplete: "off" });
   const run = h("button", { class: W.conn ? "btn" : "btn primary", disabled: !isAdmin() || !IM.text.trim() || null, title: isAdmin() ? null : needAdmin }, "Read the file");
-  const sync = () => { IM.text = ta.value; const n = new Blob([IM.text]).size; count.textContent = n ? `${fmtBytes(n)} of 64 KB` : "";
-    count.className = `cx-count ${n > 65536 ? "over" : ""}`; run.disabled = !isAdmin() || !IM.text.trim() || n > 65536; sample.hidden = !!IM.text; };
-  ta.addEventListener("input", sync);
+  const sync = () => {
+    IM.text = ta.value; IM.env = env.value;
+    const size = (s) => new Blob([s]).size, both = IM.env.trim() ? size(cxBody({})) : 0;
+    const said = (el, n, more) => { el.textContent = n ? `${fmtBytes(n)} of 64 KB${more || ""}` : ""; el.className = `cx-count ${n > CX_MAX || more ? "over" : ""}`; return n > CX_MAX || !!more; };
+    const over = [said(count, size(IM.text)), said(envCount, size(IM.env), both > CX_BODY ? " · too much together: leave out comments, or import on the server with pctl import compose" : "")];
+    run.disabled = !isAdmin() || !IM.text.trim() || over.includes(true); sample.hidden = !!IM.text;
+  };
+  ta.addEventListener("input", sync); env.addEventListener("input", sync);
   name.addEventListener("input", () => { IM.name = name.value.trim().toLowerCase(); });
-  const file = h("input", { type: "file", accept: ".yml,.yaml,text/yaml,application/yaml", class: "sr-only", tabindex: "-1", "aria-hidden": "true" });
-  file.addEventListener("change", async () => {
-    const f = file.files && file.files[0]; if (!f) return;
-    if (f.size > 65536) { toast("bad", "That file is too large", "A Compose file can be up to 64 KB."); return; }
-    ta.value = await f.text(); IM.file = f.name; sync();
-    const stem = f.name.replace(/\.(ya?ml)$/i, "").replace(/^(docker-)?compose[._-]?/i, "");
+  const picked = (accept, what, done) => {
+    const el = h("input", { type: "file", ...(accept ? { accept } : {}), class: "sr-only", tabindex: "-1", "aria-hidden": "true" });
+    el.addEventListener("change", async () => {
+      const f = el.files && el.files[0]; if (!f) return;
+      if (f.size > CX_MAX) toast("bad", "That file is too large", `${what} can be up to 64 KB.`); else { done(await f.text(), f.name); sync(); }
+      el.value = "";                                            // the same file again, after a change
+    });
+    return el;
+  };
+  const file = picked(".yml,.yaml,text/yaml,application/yaml", "A Compose file", (text, called) => {
+    ta.value = text; IM.file = called;
+    const stem = called.replace(/\.(ya?ml)$/i, "").replace(/^(docker-)?compose[._-]?/i, "");
     if (!IM.name && stem) { IM.name = suggestName(stem, ""); name.value = IM.name; }
   });
+  const envFile = picked("", "The file with the values", (text, called) => { env.value = text; IM.envFile = called; });      // `.env` has no type a browser knows
   run.addEventListener("click", () => { IM.opts = null; cxPropose(run, "Reading the file…", 1); });
   setTimeout(() => { sync(); if (!IM.text) ta.focus(); }, 0);
   return [h("div", { class: "panel pad" },
     h("div", { class: "field" }, h("div", { class: "cx-bar" }, h("label", { for: "cx-text" }, "Docker Compose file", IM.file ? h("small", null, ` · ${IM.file}`) : null),
       h("span", { class: "cx-tools" }, count, h("button", { class: "btn ghost", type: "button", onclick: () => file.click() }, icon("upload"), "Upload a file"), sample)), file, ta),
+    h("div", { class: "field" }, h("div", { class: "cx-bar" }, h("label", { for: "cx-env" }, "Its .env file ", h("small", null, "optional: the values of its variables")),
+      h("span", { class: "cx-tools" }, envCount, h("button", { class: "btn ghost", type: "button", "aria-label": "Upload the .env file", onclick: () => envFile.click() }, icon("upload"), "Upload"))), envFile, env),
     h("div", { class: "row2" }, h("div", { class: "field" }, h("label", null, "App name ", h("small", null, "optional")), name), h("div")),
     h("div", { class: "actions" }, run)),
     h("div", { class: "aside" }, icon("shield"), h("div", null, h("b", null, "Nothing runs until you agree"),
@@ -558,10 +636,16 @@ function cxUnderstand() {
       h("div", null, h("h2", null, "What changes"), p.findings.length ? cxFindings(p) : h("p", { class: "muted" }, "Nothing: the file runs as it is."))),
     h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => { W.step = 0; render(); } }, "Back"), h("button", { class: "btn primary", onclick: () => { W.step = 2; render(); } }, "Configure"))];
 }
+function cxEmptyMeans(v, secret) {   // what happens with a variable that nobody types a value for
+  if (v.origin === "given" && !(v.name in IM.opts.values)) return "set in the .env file";
+  if (v.required) return secret && v.origin === "made" ? "required: a strong random value is made when empty" : "required";
+  if (v.origin === "made") return "leave empty: a strong random value is made";
+  return v.default ? `leave empty: the file's own value${secret ? "" : ` ${v.default}`}` : "empty: only you know this value";
+}
 function cxVarRow(v) {
   const o = IM.opts, kind = o.kinds[v.name] || v.kind, secret = kind === "secret";
   const el = h("input", { class: "input", type: secret ? "password" : "text", autocomplete: secret ? "new-password" : "off", spellcheck: "false", "aria-label": v.name,
-    placeholder: secret ? "leave empty: a strong random value is generated" : v.required ? "required" : v.default != null ? `file default: ${v.default}` : "empty" });
+    placeholder: cxEmptyMeans(v, secret) });
   el.value = o.values[v.name] != null ? o.values[v.name] : (!secret && v.value != null ? v.value : "");
   el.addEventListener("input", () => { o.values[v.name] = el.value; });
   const tog = h("input", { type: "checkbox", checked: secret || null, "aria-label": `${v.name} is a secret` });
@@ -614,15 +698,13 @@ function cxReview() {
   const v = p.validation.ok ? h("div", { class: "okline" }, icon("check"), "Passes the platform policy (the same validator reconcile uses)")
     : h("div", { class: "igerr" }, icon("alert"), h("div", null, h("b", null, "Policy findings"), h("ul", null, p.validation.errors.map((e) => h("li", null, e)))));
   const secrets = p.secrets.length ? h("ul", { class: "cx-secrets" }, p.secrets.map((s) => h("li", null, icon("lock"), h("code", null, s.key),
-    h("small", null, s.generated ? `generated now${s.vars.length ? ` for ${s.unset.join(", ")}` : ""}` : `from ${s.vars.join(", ") || "the file"}`, s.env.length ? ` · as ${s.env.join(", ")}` : " · as a file")))) : h("p", { class: "muted" }, "None.");
-  const files = Object.entries(p.files).map(([f, c]) => h("details", { class: "file" }, h("summary", null, h("code", null, f),
-    h("button", { class: "btn ghost", onclick: (e) => { e.preventDefault(); navigator.clipboard && navigator.clipboard.writeText(c).then(() => toast("ok", "Copied", f)); } }, icon("copy"), "Copy")), h("pre", null, c)));
+    h("small", null, s.generated ? `made now${s.vars.length ? ` for ${s.unset.join(", ")}` : ""}` : `from ${s.vars.join(", ") || "the file"}`, s.env.length ? ` · as ${s.env.join(", ")}` : " · as a file")))) : h("p", { class: "muted" }, "None.");
   const ok = !p.blocked && p.validation.ok;
   return [blocks.length ? h("div", { class: "igerr" }, icon("alert"), h("div", null, h("b", null, "Resolve these first"), h("ul", null, blocks.map((f) => h("li", null, f.service ? `${f.service}: ` : "", f.text))))) : null,
     h("div", { class: "split2" }, h("div", null, h("h2", null, "Checks"), v, h("h2", null, "Capacity"), capacityBar(p.capacity),
       h("h2", null, `Secrets · ${p.secrets.length}`), secrets),
     h("div", null, h("h2", null, "Hosts"), h("dl", { class: "kv tight" }, Object.entries(p.hosts).flatMap(([e, hs]) => [h("dt", null, e), h("dd", null, hs.join(", "))])),
-      h("h2", null, "Files"), files)),
+      h("h2", null, "Files"), proposedFiles(p))),
     h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => { W.step = 2; render(); } }, "Back"),
       h("button", { class: "btn primary", disabled: !ok || null, title: ok ? null : "Resolve the findings first", onclick: () => { W.step = 4; render(); } }, "Continue"))];
 }
@@ -639,7 +721,8 @@ async function cxPoll() {
   const j = IM.job; if (!j) return;
   try { IM.job = { ...j, ...(await api(`/api/import/status?${new URLSearchParams({ app: j.app })}`)) }; } catch (e) { if (e.message === "unauthorized") return; }
   const s = IM.job;
-  if (s.state === "deploying" && s.commit && !W.launch) {
+  if (["deploying", "live", "not-live"].includes(s.state) && s.commit && !W.launch) {
+    IM.env = ""; if (IM.opts) IM.opts.values = {};       // secret values leave the page here: until now an import that failed is started again with them
     W.launch = { app: s.app, env: s.env, commit: s.commit, unit: s.unit, since: s.since }; W.progress = null; pollLaunch();
   }
   if (S.route[0] === "launch") render();
@@ -653,11 +736,11 @@ function cxLaunch() {
     return [h("div", { class: "panel pad" }, h("div", { class: "lp-h" }, h("h3", { class: "lp-t" }, failed ? `Importing ${j.app} failed` : j.state === "committing" ? `Committing ${j.app}…` : `Copying images for ${j.app}…`),
         h("span", { class: "muted mono" }, `${Math.max(0, Math.round((Date.now() - Date.parse(j.since)) / 1000))}\u00a0s`)),
       cxImages(j),
-      failed ? h("div", { class: "igerr", style: "margin-top:12px" }, icon("alert"), h("div", null, h("b", null, "Nothing was committed"), h("p", null, j.error || "the import stopped"))) : null),
+      failed ? h("div", { class: "igerr", style: "margin-top:12px" }, icon("alert"), h("div", null, h("b", null, j.commit ? "Committed, but not deployed" : "Nothing was committed"), h("p", null, j.error || "the import stopped"))) : null),
       h("div", { class: "actions" }, failed ? h("button", { class: "btn", onclick: () => { IM.job = null; W.step = 3; render(); } }, "Back to the review") : null)];
   }
   if (p.mode !== "local-commit") {
-    const cmd = `sudo pctl import compose compose.yaml --name ${p.name} --out ./import-${p.name}`;
+    const cmd = `sudo pctl import compose compose.yaml${IM.env.trim() ? " --env-file .env" : ""} --name ${p.name} --out ./import-${p.name}`;
     return [h("div", { class: "panel pad" }, h("h2", { style: "margin-top:0" }, "Import from the command line"),
       h("p", null, p.mode === "pull-request" ? "This server's desired state lives in a remote repository, so the files go there through a pull request you review." : "This server has no signer for Bridge commits, so the files are written for you to commit."),
       h("div", { class: "cmd" }, h("code", null, cmd), h("button", { class: "btn ghost", "aria-label": "Copy the command", onclick: () => navigator.clipboard && navigator.clipboard.writeText(cmd).then(() => toast("ok", "Copied")) }, icon("copy"))), h("p", { class: "muted" }, "It writes compose.yaml, paas.toml and the encrypted secrets file. Commit the folder to apps/" + p.name + "/ in the state repository; reconcile deploys it.")),
@@ -667,8 +750,7 @@ function cxLaunch() {
   go_.addEventListener("click", async () => {
     go_.disabled = true; go_.textContent = "Starting…"; W.error = null;
     try {
-      IM.job = await api("/api/import/apply", { method: "POST", body: JSON.stringify({ text: IM.text, options: cxOptions() }) });
-      IM.opts.values = {};   // secret values leave the browser here; the server keeps them only encrypted
+      IM.job = await api("/api/import/apply", { method: "POST", body: cxBody(cxOptions()) });
       render(); IM.timer = setTimeout(cxPoll, 800);
     } catch (e) { W.error = e.hint || e.message; render(); }
   });
@@ -713,11 +795,13 @@ function domainPanel(cf) {
     h("button", { class: "btn", disabled: !admin || !st.domain || DM.busy, onclick: () => act("verify") }, DM.busy === "verify" ? "Checking from outside…" : "Verify"));
   const plan = pl ? h("div", { class: "dm-plan" },
     !pl.ready ? h("div", { class: "igerr" }, icon("alert"), h("div", null, h("b", null, `Zone status: ${pl.zone.status}`), h("p", null, "Change the nameservers at your registrar to: ", h("code", null, (pl.zone.name_servers || []).join("  "))))) : null,
-    pl.collisions.length ? h("div", { class: "igerr" }, icon("alert"), h("div", null, h("b", null, `Existing records ${PN()} will not touch`), h("ul", null, pl.collisions.map((c) => h("li", null, `${c.name} ${c.type} ${c.content}`))))) : null,
+    pl.collisions.length ? h("div", { class: "igerr" }, icon("alert"), h("div", null, h("b", null, `Existing records ${PN()} will not touch`), h("ul", null, pl.collisions.map((c) => h("li", null, `${c.name} ${c.type} ${c.content}: ${c.why}`))))) : null,
+    pl.loses_sign_in?.length ? h("div", { class: "igerr" }, icon("alert"), h("div", null, h("b", null, "These can no longer log in after it"), h("p", null, pl.loses_sign_in.join(", ")))) : null,
     h("table", { class: "table" }, h("thead", null, h("tr", null, ["Host", "Goes to", "Login", "DNS"].map((t) => h("th", null, t)))),
       h("tbody", null, pl.ingress.map((r) => { const d = pl.dns.find((x) => x.name === r.hostname) || {};
-        return h("tr", null, h("td", null, h("code", null, r.hostname)), h("td", null, r.service.includes(":7070") ? "Bridge console" : "platform proxy (apps)"),
+        return h("tr", null, h("td", null, h("code", null, r.hostname)), h("td", null, /:7070|paas-console-public/.test(r.service) ? "Bridge console" : "platform proxy (apps)"),
           h("td", null, r.access ? h("span", { class: "pill ok" }, "Access") : h("span", { class: "pill" }, "app decides")), h("td", null, d.action || "collision")); }))),
+    pl.kept?.length ? h("p", { class: "muted" }, `Already in this tunnel, and kept: ${pl.kept.map((r) => r.hostname || r.path).join(", ")}.`) : null,
     h("p", { class: "muted" }, `Tunnel ${pl.tunnel.name}: ${pl.tunnel.action}. ${pl.cost}. Reserved, not routed: ${pl.reserved.join(", ")}.`)) : null;
   const checks = ver ? h("ul", { class: "caps" }, ver.checks.map((c) => capRow(`${c.host}: ${c.want}`, { state: c.ok ? "granted" : "missing", detail: c.seen }))) : null;
   return h("article", { class: "panel pad domainpanel", id: "ig-domain" }, head, form, buttons, plan, checks);
@@ -759,13 +843,13 @@ function viewSituation() {
   const affected = d.affected.length ? [h("h2", null, "What is affected, and why"), h("div", { class: "list" }, d.affected.map((a) => h("div", { class: "item affected" },
     h("i", { class: `dot ${a.state === "down" ? "bad" : "warn"}` }),
     h("div", null, h("div", { class: "title" }, `${a.label} is ${a.state}`, a.since ? h("span", { class: "muted" }, ` (began ${ago(a.since)})`) : null),
-      a.kind !== "site" && a.detail && a.state === "degraded" ? h("div", { class: "sub" }, a.detail) : null,
+      a.kind !== "site" && a.detail && a.state !== "down" ? h("div", { class: "sub" }, a.detail) : null,
       a.takes_down.length ? h("div", { class: "sub" }, `Takes down: ${a.takes_down.join(", ")}`) : null,
       a.blocks_later.length ? h("div", { class: "sub" }, `Blocks later: ${a.blocks_later.join(", ")}`) : null,
       (a.at_risk || []).length ? h("div", { class: "sub" }, `Still working; if it fails: ${a.at_risk.join(", ")}`) : null,
-      h("div", { class: "sub" }, a.kind === "site" ? (a.detail || "not answering")
-        : a.suspects.length ? `${a.suspects[0].confidence === "low" ? "Possible" : "Most likely"} (${a.suspects[0].confidence} confidence): ${a.suspects[0].title}, ${a.suspects[0].before} before${a.onset_known === false ? " (onset unknown: measured from now)" : ""}` : "No recorded change upstream: look outside (provider, network, dependency)"),
-      a.cleared && a.cleared.count ? h("div", { class: "sub" }, `Cleared: ${plural(a.cleared.count, "other change")}, not upstream of it`) : null))))] : [];
+      a.state === "not live" ? null : h("div", { class: "sub" }, a.kind === "site" ? (a.detail || "not answering")
+        : a.suspects.length ? `${a.suspects[0].confidence === "high" ? "Changed just before, look there first" : "Nearest change before it"} (${a.suspects[0].confidence} confidence): ${a.suspects[0].title}, ${a.suspects[0].before} before${a.onset_known === false ? " (onset unknown: measured from now)" : ""}` : "No recorded change upstream: look outside (provider, network, dependency)"),
+      a.state !== "not live" && a.cleared && a.cleared.count ? h("div", { class: "sub" }, `Cleared: ${plural(a.cleared.count, "other change")}, not upstream of it`) : null))))] : [];
   const changed = h("ol", { class: "ledger" }, d.changed.length ? d.changed.map((c) => h("li", null, timeTag(c.ts), h("span", { class: `kind k-${c.kind}` }, c.kind.replace(/_/g, " ")), h("span", { class: "t" }, c.title)))
     : h("li", { class: "muted" }, "Nothing recorded in the last 24 hours."));
   const trips = d.next.length ? h("ol", { class: "trips" }, d.next.map((t) => h("li", { class: `trip ${t.severity}` },
@@ -796,6 +880,7 @@ function loadRecovery(force) {
   RC.at = Date.now();
   api("/api/recovery").then((d) => { RC.data = d; remember("recovery", d); if (S.route[0] === "recovery") render(); }).catch((e) => toast("bad", "Recovery", e.message));
 }
+const known = (...parts) => parts.filter(Boolean).join(" · ");
 function viewRecovery() {
   loadRecovery();
   const d = RC.data;
@@ -806,12 +891,12 @@ function viewRecovery() {
   const gaps = (tgt.does_not_protect_against || []).filter((x) => !(copy && /disk failure|loss of this host/.test(x)));
   const verdict = h("div", { class: `verdict ${d.survives_host_loss ? "ok" : "warn"}` }, icon(d.survives_host_loss ? "check" : "alert"),
     h("div", null, h("b", null, said), why.length ? h("p", null, why.join(": ").replace(/^./, (c) => c.toUpperCase())) : null,
-      h("p", { class: "muted" }, `Snapshots go to ${tgt.provider || "?"} at ${tgt.endpoint || "?"} (${tgt.where || "unknown"}). ` +
+      h("p", { class: "muted" }, (tgt.provider ? `Snapshots go to ${tgt.provider} at ${tgt.endpoint || "?"} (${tgt.where || "unknown"}). ` : "") +
         (copy ? `A ${fmtBytes(copy.bytes)} encrypted copy went to ${copy.where} ${ago(copy.at)}. ` : "") +
         gaps.map((x) => `Not protected against ${x}.`).join(" "))));
   const levels = h("ol", { class: "levels" }, d.levels.map((l, i) => h("li", { class: l.ok ? (l.proven ? "proven" : l.missing ? "partial" : "ok") : "gap" },
     h("span", { class: "lv" }, String(i + 1)),
-    h("div", null, h("b", null, l.name), h("small", null, (l.what || "").replace(/ -> /g, " → ")), h("small", null, `From: ${l.from}`), l.missing ? h("small", { class: "next" }, `${l.ok ? "Still needed for a lost server" : "Missing"}: ${l.missing}`) : null),
+    h("div", null, h("b", null, l.name), h("small", null, (l.what || "").replace(/ -> /g, " → ")), l.from ? h("small", null, `From: ${l.from}`) : null, l.missing ? h("small", { class: "next" }, `${l.ok ? "Still needed for a lost server" : "Missing"}: ${l.missing}`) : null),
     // covered with something still missing is recoverable only while this server lives: say that, not "covered"
     h("span", { class: `pill ${l.ok ? (l.proven ? "ok" : l.missing ? "warn" : "accent") : "warn"}` },
       l.ok ? (l.proven ? "Proven by drill" : l.missing ? "This server only" : "Covered") : "Gap"))));
@@ -823,14 +908,18 @@ function viewRecovery() {
     catch (e) { toast("bad", label, e.hint || e.message); }
     RC.busy = null; loadRecovery(true); } }, RC.busy === action ? `${label}…` : label);
   const facts = h("dl", { class: "kv" },
-    h("dt", null, "Last backup"), h("dd", null, bk.last_run ? `${ago(bk.last_run.ts)} · ${fmtBytes(bk.last_run.bytes)} · ${secs(bk.last_run.seconds)}` : "never"),
+    h("dt", null, "Last backup"), h("dd", null, bk.last_run ? known(ago(bk.last_run.ts), bk.last_run.bytes && fmtBytes(bk.last_run.bytes), bk.last_run.seconds && secs(bk.last_run.seconds)) : "never",
+      bk.last_run && bk.last_run.ok === false ? h("span", { class: "pill bad", style: "margin-left:8px", title: (bk.last_run.failed || []).map((f) => `${f.part}: ${f.error}`).join("\n") }, bk.last_run.status === "partial" ? `incomplete: ${(bk.last_run.failed || []).map((f) => f.part).join(", ")}` : "failed") : null),
     h("dt", null, "Protection"), h("dd", { title: bk.protection ? bk.protection.levels.map((l) => `${l.label}: ${l.met === true ? "yes" : l.met === false ? "no" : "not verified"}, ${l.evidence}`).join("\n") : null },
       bk.protection ? `${bk.protection.label} · ${bk.protection.restore.verified ? "restore proven" : "no restore proven in 35 days"}` : "unknown"),
     h("dt", null, "Last verify"), h("dd", null, bk.last_verify ? `${ago(bk.last_verify.ts)} · ${bk.last_verify.ok ? "ok" : "failed"}` : "never"),
-    h("dt", null, "Clean-machine drill"), h("dd", null, drill ? `${ago(drill.ts)} · ${drill.ok ? "restored and checked" : "failed"} · ${drill.restored_files} files, ${drill.state_repo_commits} state commits` : "never"),
-    h("dt", null, "Recovery kit"), h("dd", null, kit ? `${ago(kit.ts)} · encrypted to ${kit.encrypted_to}` : "none", bk.keys_changed_since_kit ? h("span", { class: "pill bad", style: "margin-left:8px" }, "keys changed since") : bk.keys_escrowed ? h("span", { class: "pill ok", style: "margin-left:8px" }, "current") : null));
+    h("dt", null, "Clean-machine drill"), h("dd", null, drill ? known(ago(drill.ts), drill.ok ? "restored and checked" : "failed", drill.restored_files && `${drill.restored_files} files`,
+      drill.state_repo_commits && `${drill.state_repo_commits} state commits`, drill.seconds && `in ${secs(drill.seconds)}`) : "never"),
+    h("dt", null, "Recovery kit"), h("dd", null, kit ? known(ago(kit.made || kit.ts), kit.encrypted_to && `encrypted to ${kit.encrypted_to}`, kit.restored_with && "this server was restored with it") : "none", bk.keys_changed_since_kit ? h("span", { class: "pill bad", style: "margin-left:8px" }, "keys changed since") : bk.keys_escrowed ? h("span", { class: "pill ok", style: "margin-left:8px" }, "current") : bk.kit_unconfirmed ?
+      h("span", { class: "pill warn", style: "margin-left:8px", title: "Open it where you keep it, and type the code inside on the server: sudo pctl recovery-kit --confirm CODE" }, "not confirmed") : null));
   return [...head, verdict, h("h2", null, `${d.levels.length} levels of recovery`), levels,
-    h("h2", null, `Snapshots · ${(d.snapshots || []).length} recent`), h("div", { class: "panel pad" }, ticks, h("div", { class: "actions-row", style: "margin-top:12px" }, act("Back up now", "run"), act("Verify", "verify"))),
+    h("h2", null, d.snapshots ? `Snapshots · ${d.snapshots.length} recent` : "Snapshots"), h("div", { class: "panel pad" },
+      d.snapshots ? ticks : h("p", { class: "muted" }, bk.configured ? "The backup repository did not answer when it was asked for its snapshots. Verify asks again." : "No backups are configured yet."), h("div", { class: "actions-row", style: "margin-top:12px" }, act("Back up now", "run"), act("Verify", "verify"))),
     h("h2", null, "Evidence"), h("div", { class: "panel" }, facts),
     ...vaultCard(d.vault),
     h("p", { class: "muted" }, "Restore steps for each level: docs/runbooks/backup-restore.md and disaster-recovery.md (installed with the platform documentation).")];
@@ -949,7 +1038,9 @@ function serviceCard(s) {
         : b ? "not yet: a backup that was never restored is a hope" : "needs a backup first", b ? btn("drill", "Prove restore") : null),
     s.kind === "postgres" ? proofStep(hl.pitr?.window?.from ? "done" : "open", "Any second recoverable",
       hl.pitr?.window?.from ? `${hl.pitr.window.from.slice(0, 16).replace("T", " ")} → ${hl.pitr.window.to ? hl.pitr.window.to.slice(0, 16).replace("T", " ") : "now"} UTC · ${hl.pitr.keep_days} days kept · restore: pctl service pitr ${s.name} restore --to TIME`
-        : `off: nightly backups only · pctl service pitr ${s.name} on (restarts the engine once)`) : null);
+        : !s.archives ? `off: nightly backups only · pctl service pitr ${s.name} on (restarts the engine once)`
+          : hl.pitr && !hl.pitr.unread ? `on, but no base backup is finished yet · pctl service pitr ${s.name} base`
+            : `on · what it reaches is not known now · pctl service pitr ${s.name}`) : null);
   const c = hl.connections || {}, memLimit = hl.memory_limit || 0;
   const vit = h("div", { class: "svc-vitals" },
     h("div", null, h("small", null, "Memory"), h("b", null, Number.isFinite(parseSize(hl.memory_used)) ? fmtBytes(parseSize(hl.memory_used)) : (hl.memory_used || "–")), h("span", { class: "muted" }, ` of ${fmtBytes(memLimit)}`)),
@@ -1038,7 +1129,7 @@ function contractPanel(c) {
     h("ul", { class: "port-caps" }, c.advice.map((a) => h("li", null, a))),
     c.production_gates.length ? h("p", null, h("small", null, c.production_gates.join("  "))) : null,
     c.signals.length ? h("ul", { class: "port-caps" }, c.signals.map((x) => h("li", null, h("b", null, x.signal), h("small", null, x.evidence.join("  "))))) : null,
-    h("p", { class: "muted" }, `${c.scanned_files} files read; tests are not counted; nothing was executed.`));
+    h("p", { class: "muted" }, `${plural(c.scanned_files, "file")} read; tests are not counted; nothing was executed.`));
 }
 
 /* where the data can live: evidence-based, so "move the database too?" is a decision, not a guess */
@@ -1052,7 +1143,25 @@ function portabilityPanel(p) {
     h("h2", null, "Where can the data live?"), h("div", { class: `proof-strip ${tone}` }, h("span", null, h("b", null, label), " · ", p.explanation)),
     p.capabilities.length ? h("ul", { class: "port-caps" }, p.capabilities.map((c) => h("li", null, h("b", null, c.capability), ": ", c.why,
       h("small", null, c.evidence.join("  "))))) : null,
-    h("p", { class: "muted" }, `${p.scanned_files} files read; nothing was executed.`));
+    h("p", { class: "muted" }, `${plural(p.scanned_files, "file")} read; nothing was executed.`));
+}
+
+// ------------------------------------------------------------------ a server that waits to take over from another one
+// In place of the pages about apps, data and backups: it has none of its own, and what is made on it would be replaced (docs/standby.md).
+function viewStandby(title) {
+  const d = S.data, s = d.standby, first = !S.route.length;
+  const cmd = (c, what) => h("li", null, icon("info"), h("div", null, h("span", null, what), h("div", { class: "cmd" }, h("code", null, c), copyCommand(c))));
+  return [h("div", { class: "ov" }, h("div", { class: "ov-main" },
+    h("header", { class: "ov-head" }, h("div", null, h("h1", null, title), h("p", { class: "ov-sub" }, s.headline))),
+    first ? needsYou(d) : null,
+    h("section", { class: "ready guide", "aria-label": "Standby" },
+      s.ended ? null : h("p", { class: "muted pad-x" }, "Apps, databases, backups and settings are made on the other server and come here by themselves. Nothing is set up on this one."),
+      h("ol", { class: "guide-l" }, s.steps.map((x) => h("li", { class: x.done ? "ok" : "now" }, icon(x.done ? "check" : "box"),
+        h("div", null, h("span", null, x.title), h("small", null, x.detail), x.done ? null : guideNext(x)))),
+        s.not_covered.length ? h("li", null, icon("alert"), h("div", null, h("span", null, "What stays behind"), s.not_covered.map((x) => h("small", null, x)))) : null,
+        cmd("pctl standby status", "Everything about the pair"), cmd("pctl standby promote --plan", "What a takeover would do, and what blocks it"),
+        cmd("sudo pctl standby unpair", "Use this server for itself"))),
+    first ? healthTiles(d) : null), first ? activityPanel(d) : null)];
 }
 
 // the last snapshots of these pages, from before a reload: shown at once while they refresh
@@ -1141,15 +1250,13 @@ function approvalBox(a, env, e) {
   const canApprove = S.role === "admin" || S.role === "deploy";
   const target = a.app + "/" + env;
   const release = e.pending.release;
-  const details = (e.pending.reasons || []).join(" · ") || "Held by the deployment risk gate.";
+  const details = cap((e.pending.reasons || []).join(", ")) || "Held by the deployment risk gate.";
   const approve = h("button", { class: "btn primary", onclick: () =>
     confirmTyped("Approve release", `Release ${short(release)} for ${target}. ${details}`, target, "Approve release", async () => {
-      const current = S.deploys?.apps.find((app) => app.app === a.app)?.envs?.[env]?.pending?.release;
-      if (current !== release) { toast("bad", "The pending release changed", "Refresh deployments and review the current release."); return; }
       approve.disabled = true;
       try {
         await api("/api/approve", { method: "POST", body: JSON.stringify({ app: a.app, env, release }) });
-        toast("ok", `Approved ${target}`, "The delivery job will continue on its next run.");
+        toast("ok", `Approved ${target}`, "It is deployed on the next pass, within a minute.");
         S.deploysAt = 0;
         refresh();
       } catch (error) {
@@ -1465,9 +1572,9 @@ function viewAccess() {
       w.on ? [h("dt", null, "Ways in"), h("dd", null, "A passkey (the device checks a PIN, fingerprint or face), or a password with a 6-digit code from an authenticator app, both on every sign-in, each code once",
         S.people?.sso?.enabled ? `, or ${S.people.sso.label} single sign-on` : "")] : null,
       w.on ? [h("dt", null, "Session length"), h("dd", null, `${w.session_minutes} minutes, then sign in again`)] : null,
-      w.on ? [h("dt", null, "Lockout"), h("dd", null, "5 failures from one address in 15 minutes block that address for an hour; 20 failures in an hour close web sign-in for an hour. SSH is never locked out.")] : null,
+      w.on ? [h("dt", null, "Lockout"), h("dd", null, "5 failures from one address in 15 minutes block that address for an hour. 20 wrong passwords in an hour close passwords for an hour, except from an address somebody signed in from before. Passkeys, single sign-on and SSH stay open.")] : null,
       w.on ? [h("dt", null, "Right now"), h("dd", null,
-        h("span", { class: `pill ${closed ? "bad" : w.failures_last_hour ? "warn" : "ok"}` }, closed ? `closed for ${Math.ceil(w.closed_for_seconds / 60)} min` : "open"),
+        h("span", { class: `pill ${closed ? "bad" : w.failures_last_hour ? "warn" : "ok"}` }, closed ? `passwords closed for ${Math.ceil(w.closed_for_seconds / 60)} min` : "open"),
         ` ${plural(w.failures_last_hour || 0, "failed sign-in")} in the last hour · ${w.blocked_addresses || 0} ${w.blocked_addresses === 1 ? "address" : "addresses"} blocked`)] : null,
       h("dt", null, "The server side"), h("dd", null, "Sessions live in server memory only and are checked on every request; the API answers nothing without one. Ending a session here takes effect at once.")));
   const recent = h("section", { class: "panel" }, h("div", { class: "row panel-head" }, h("b", null, "Recent sign-ins"),
@@ -1772,7 +1879,7 @@ function settingsPanel(a) {
     h("div", null, h("b", null, "Change these settings"),
       h("p", { class: "muted" }, "Memory, CPUs, host names, private and variables. Every change is a signed commit to ",
         h("code", null, `apps/${a.app}/paas.toml`), ", checked by the same validator as a deploy. Secrets stay in ",
-        h("code", null, `secrets.${a.env}.env.age`), ".")),
+        h("code", null, `secrets.${a.env}.env.age`), "; ", h("code", null, `sudo pctl secrets set ${a.app} ${a.env} KEY`), " changes one.")),
     h("div", { class: "row" },
       h("button", { class: "btn", disabled: !isAdmin() || null, title: isAdmin() ? null : needAdmin,
         onclick: () => cloneEditor(a) }, icon("copy"), "Clone environment"),
@@ -1782,6 +1889,22 @@ function settingsPanel(a) {
 }
 
 // ------------------------------------------------------------------ settings editor (paas.toml, via the validator)
+function diffView(text) {
+  const lines = text.split("\n").filter((l) => l && !l.startsWith("---") && !l.startsWith("+++"));
+  return h("pre", { class: "diffview", tabindex: "0", "aria-label": "Changes to paas.toml" }, lines.map((l) =>
+    h("span", { class: l.startsWith("+") ? "add" : l.startsWith("-") ? "del" : l.startsWith("@@") ? "hunk" : "" }, l + "\n")));
+}
+async function followSettings(r) {
+  const until = Date.now() + 10 * 60 * 1000;
+  while (Date.now() < until) {
+    await new Promise((ok) => setTimeout(ok, 2000));
+    let pr;
+    try { pr = await api(`/api/onboarding/progress?${new URLSearchParams({ app: r.app, env: r.env, commit: r.commit, unit: r.unit, since: r.since })}`); }
+    catch { continue; }
+    if (pr.pending) { toast("info", `${r.app} · ${r.env} waits for approval`, "Open the app page to approve the new release"); refresh(); return; }
+    if (pr.done) { toast(pr.diagnosis ? "bad" : "ok", pr.diagnosis ? "The change did not go live" : "Settings are live", pr.diagnosis ? pr.diagnosis.title : `${r.app} · ${r.env} serves the new release`); refresh(); return; }
+  }
+}
 const SIZES = ["64m", "96m", "128m", "192m", "256m", "384m", "512m", "768m", "1g", "1536m", "2g", "3g", "4g"];
 async function settingsEditor(a) {
   let cur;
@@ -1899,7 +2022,7 @@ async function cloneEditor(a) {
     } else {
       parts.push(h("div", { class: "aside" }, icon("shield"), h("div", null, h("b", null, "This server does not sign changes itself"),
         h("p", null, "Commit ", p.files.map((x, i) => [i ? ", " : "", h("code", null, x)]), " to your state repository and sign the commit. ",
-          h("code", null, `pctl env clone ${p.app} ${p.from} ${p.env}${p.data ? " --data" : ""}${p.secrets === "copy" ? " --secrets copy" : ""}`), " prints the same change."))));
+          h("code", null, `sudo pctl env clone ${p.app} ${p.from} ${p.env}${p.data ? " --data" : ""}${p.secrets === "copy" ? " --secrets copy" : ""}${p.private ? "" : " --public"} --out DIR`), " writes them."))));
     }
     out.replaceChildren(...parts);
     out.scrollIntoView({ block: "nearest", behavior: "smooth" });
@@ -1940,7 +2063,7 @@ function quickLook(key) {
           fig2("Slowest 5%", w.p95_ms != null ? Math.round(w.p95_ms) + " ms" : "–"), fig2("Server errors", w.requests ? countText(w.errors_5xx || 0) : "–"))),
       h("section", { "aria-labelledby": "ql-l" }, h("h3", { id: "ql-l" }, "Live release"),
         h("dl", { class: "kv" }, fig("Release", h("code", { title: e.release }, short(e.release))), fig("Deployed", timeTag(e.since)),
-          fig("Containers", cs.length ? `${up} of ${cs.length} running${restarts ? `, ${plural(restarts, "restart")}` : ""}` : "none"),
+          fig("Containers", cs.length ? `${up} of ${cs.length} running${restarts ? `, ${plural(restarts, "restart")}` : ""}` : e.unknown ? "not known" : "none"),
           fig("Memory", mem ? fmtBytes(mem) : "–"))),
       h("section", { "aria-labelledby": "ql-r" }, h("h3", { id: "ql-r" }, "Recent releases"), rels)),
     h("footer", { class: "ql-foot" }, h("a", { class: "btn primary", href: appHref(app, env), onclick: () => close() }, "Open the app page"),
@@ -1950,7 +2073,7 @@ function quickLook(key) {
   sheet.parentElement.classList.add("side");
   api(`/api/app?app=${encodeURIComponent(app)}&env=${encodeURIComponent(env)}`).then((d) => {
     const list = releaseList(d).reverse().slice(0, 5);
-    const word = { active: ["Live", "ok"], failed: ["Failed", "bad"], blocked: ["Blocked", "warn"], retired: ["Earlier", ""] };
+    const word = { active: ["Live", "ok"], failed: ["Failed", "bad"], blocked: ["Blocked", "warn"], retired: ["Earlier", ""], canary: ["Canary only", ""] };
     rels.replaceChildren(list.length ? h("ol", null, list.map((r) => h("li", { class: word[r.status][1] }, h("i", { "aria-hidden": "true" }),
       h("code", null, short(r.rid)), h("span", { class: "muted" }, r.rec?.ts ? ago(r.rec.ts) : ""), h("span", { class: `ql-st ${word[r.status][1]}` }, word[r.status][0]))))
       : h("p", { class: "muted" }, "No releases yet."),

@@ -8,6 +8,7 @@ Vocabulary (used by CLI, API, console and MCP):
 """
 from __future__ import annotations
 
+import collections
 import json
 import math
 import os
@@ -17,98 +18,16 @@ import statistics
 import subprocess
 from pathlib import Path
 
-from words import actor_text, rollback_how, stage_text
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import ownimage
+import repokind
+from words import actor_text, in_days, plural, recovered, rollback_how, stage_text
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 STANDALONE_KEY = "/etc/paas/keys/state-signing"   # = standalone.SIGN_KEY
 
-# --------------------------------------------------------------------------- failure classifier
-
-# (class, compiled pattern, title, explanation, actions)  - first match wins, ordered by specificity
-FAILURE_CLASSES = [
-    ("secrets_scope", r"secrets scope mismatch",
-     "Secrets file is bound to another app/environment",
-     "Each secrets file carries PAAS_SCOPE=<app>/<env>; the file in this app's directory was "
-     "encrypted for a different scope (often copied from another app).",
-     ["Re-encrypt: pctl secrets encrypt --scope {app}/{env} --recipients keys/recipients.txt --out apps/{app}/secrets.{env}.env.age"]),
-    ("signature", r"not signed by an allowed signer",
-     "Desired-state commit is not signed by a trusted key",
-     "pctl only applies commits signed by keys listed in allowed_signers.",
-     ["Sign the merge commit (git config commit.gpgsign true) or add the CI signing key to /etc/paas/allowed_signers"]),
-    ("history", r"does not descend from last applied",
-     "Branch history was rewritten",
-     "The new commit is not a descendant of the last applied commit (force-push). This protects "
-     "against rolling back to old, possibly vulnerable, configuration.",
-     ["Restore the branch to include the last applied commit, or set allow_non_fast_forward deliberately"]),
-    ("capacity", r"memory admission denied",
-     "Not enough memory budget for this release",
-     "Blue/green briefly runs old and new releases together; the peak exceeds memory_budget.",
-     ["pctl capacity", "Lower memory in paas.toml or use strategy = \"recreate\" for this app", "Remove idle previews"]),
-    ("policy", r"blocked:",
-     "Release blocked by policy",
-     "The manifest violates the platform policy (allow-list). Nothing was started.",
-     ["pctl validate {app}"]),
-    ("registry_auth", r"(unauthorized|authentication required|denied: requested access|pull access denied)",
-     "Registry refused the image pull",
-     "The host could not authenticate to the registry or lacks read access to this package.",
-     ["Check the read-only GHCR token in /etc/paas/docker/config.json", "Confirm the package grants read access to the token owner"]),
-    ("image_missing", r"(manifest unknown|not found: manifest|no such image|failed to resolve reference)",
-     "Image digest does not exist in the registry",
-     "The digest in compose.yaml was not pushed (or was garbage-collected).",
-     ["Re-run the CI build for this commit", "Check retention rules for the package"]),
-    ("registry_unreachable", r"(dial tcp .*(refused|timeout)|i/o timeout|TLS handshake timeout|no such host)",
-     "Registry unreachable",
-     "The image is not on the host and the registry could not be reached. Running releases are unaffected; "
-     "rollbacks to images already on the host still work.",
-     ["Retry later: pctl deploy {app} {env}", "Rollback works offline: pctl rollback {app} {env}"]),
-    ("oom", r"(OOMKilled|out of memory|exited \(137\))",
-     "Process was killed for exceeding its memory limit",
-     "The container hit its memory limit (memory = swap, no overcommit).",
-     ["Raise memory in paas.toml for {env}", "For Node.js set NODE_OPTIONS=--max-old-space-size to ~75% of the limit"]),
-    ("readonly_fs", r"(read-only file system|EROFS)",
-     "App writes to its read-only root filesystem",
-     "Containers run with a read-only root filesystem; only /tmp and declared volumes are writable.",
-     ["Write to /tmp (tmpfs) or declare a named volume for persistent paths",
-      "Next.js: .next/cache must be writable - mount it as a volume or point the cache to /tmp"]),
-    ("permission", r"(EACCES|permission denied)",
-     "Permission denied inside the container",
-     "The app runs as a non-root uid; files or directories in the image are owned by root.",
-     ["In the Dockerfile: chown the app directories to the runtime uid (e.g. 10001) before USER"]),
-    ("not_listening", r"(connection refused|ECONNREFUSED 127\.0\.0\.1|Connection reset by peer)",
-     "Health check could not reach the app",
-     "The app is not listening on the expected port/interface when the health check runs.",
-     ["Check paas.toml port matches the app's listen port", "Bind to 0.0.0.0 (Next.js: HOSTNAME=0.0.0.0)",
-      "If startup is slow, raise wait_timeout or start_period"]),
-    ("health_timeout", r"(is unhealthy|application not healthy after|health check)",
-     "Release did not become healthy in time",
-     "Docker's health check kept failing until the wait window ended.",
-     ["pctl logs {app} {env} -n 200", "Run the health command locally against the image"]),
-    ("crash", r"exited \(\d+\)",
-     "Process exited during startup",
-     "The main process terminated before becoming healthy.",
-     ["pctl logs {app} {env} -n 200"]),
-    # stage-only fallbacks (old history records carry the stage but no error text)
-    ("pull_failed", r"^\s*pull\b",
-     "Images could not be fetched",
-     "The release failed while fetching images (registry, network or credentials). This is treated as an "
-     "infrastructure problem: the release is retried with backoff and the running release keeps serving.",
-     ["Retry now: pctl deploy {app} {env}", "Rollback works offline: pctl rollback {app} {env}"]),
-]
-_COMPILED = [(c, re.compile(p, re.I), t, e, a) for c, p, t, e, a in FAILURE_CLASSES]
-
-
-def classify_failure(text: str, app: str = "", env: str = "") -> dict:
-    """Map raw failure text (error + logs) to an explained, actionable incident class."""
-    for cls, pat, title, expl, actions in _COMPILED:
-        m = pat.search(text or "")
-        if m:
-            start = max(0, m.start() - 160)
-            return {"class": cls, "title": title, "explanation": expl,
-                    "evidence": (text[start:m.end() + 160]).strip(),
-                    "actions": [a.format(app=app, env=env) for a in actions], "confidence": "high"}
-    return {"class": "unknown", "title": "Unclassified failure",
-            "explanation": "No known pattern matched; read the evidence below.",
-            "evidence": (text or "")[-600:], "actions": [f"pctl logs {app} {env} -n 200"], "confidence": "low"}
+from diagnose import classify_failure   # noqa: E402,F401 - moved in 0.26
+from issues import SEVERITIES, act, finding  # noqa: E402
+from product import host_script  # noqa: E402
 
 
 # ------------------------------------------------------------------------------ release signals
@@ -122,7 +41,8 @@ def iter_access_logs(lines):
             rec = json.loads(line)
         except json.JSONDecodeError:
             continue
-        rel = (rec.get("resp_headers") or {}).get("X-Paas-Release") or [""]
+        said = rec.get("resp_headers") or {}
+        rel = said.get("X-Paas-Release") or said.get("X-Paas-Unreached") or [""]        # the second: the proxy's own 502 (routing._unreached)
         yield {"host": (rec.get("request") or {}).get("host", ""), "release": rel[0],
                "status": int(rec.get("status", 0)), "ms": float(rec.get("duration", 0)) * 1000,
                "ts": rec.get("ts", 0)}
@@ -389,7 +309,7 @@ def regression_verdict(new: dict, old: dict, min_requests: int = 50) -> dict:
     return {"verdict": "ok", "reason": "error rate and p95 within thresholds"}
 
 
-# A release's own objective (docs/canary.md, D-PROGRESSIVE): an absolute 5xx rate and a p95 latency the canary must
+# A release's own objective (docs/canary.md): an absolute 5xx rate and a p95 latency the canary must
 # keep, whatever the previous release did. A breach needs evidence, as a regression does: an exact one-sided
 # binomial test that the objective explains what was seen. For latency the test is on the share of
 # requests slower than the objective: if the true p95 is within it, at most 5 % of requests are slower. The objective
@@ -424,12 +344,6 @@ def slo_verdict(new: dict, slo: dict, min_requests: int = 50) -> dict:
     return {"verdict": "ok", "reason": "within its objective"}
 
 
-def journal_lines(tag: str, since: str, limit: int = 200000) -> list[str]:
-    p = subprocess.run(["journalctl", "--no-pager", "-o", "cat", f"CONTAINER_TAG={tag}", "--since", since,
-                        "-n", str(limit)], capture_output=True, text=True, timeout=60)
-    return p.stdout.splitlines()
-
-
 # ------------------------------------------------------------------------------- doctor
 
 def _ts(v: str | None) -> float:
@@ -440,20 +354,10 @@ def _ts(v: str | None) -> float:
         return time.time()
 
 
-def finding(severity: str, title: str, observations: list[str], hypotheses: list[dict] | None = None,
-            actions: list[dict] | None = None, subject: str = "platform") -> dict:
-    return {"severity": severity, "title": title, "subject": subject, "observations": observations,
-            "hypotheses": hypotheses or [], "actions": actions or []}
-
-
 # where the backups go is backup.env's, root's file: connecting R2 in Bridge only checks a bucket, and until 0.24 both
-# backup findings said that alone would do (R11-37)
+# backup findings said that alone would do
 R2_TARGET = ("write /etc/paas/backup.env for an R2 bucket with monthly repositories (docs/runbooks/backup-restore.md), "
              "then sudo pctl backup run")
-
-
-def act(cmd: str, risk: str = "safe", why: str = "") -> dict:
-    return {"command": cmd, "risk": risk, "why": why}
 
 
 GIB = 1024 ** 3
@@ -473,6 +377,8 @@ def host_pressure(h: dict) -> list[dict]:
                                 "when it fills, builds, backups, logs and databases start failing"],
                                [{"text": "Old images and build cache, logs, or backups kept on the same disk", "confidence": "medium"}],
                                [act("pctl capacity"), act("docker system df"),
+                                act("pctl build cache --apply", "changes-state",
+                                    "removes the build caches the limits name; `pctl build cache` lists all of them"),
                                 act("docker builder prune --filter until=168h", "changes-state",
                                     "frees build cache only; release images stay so rollback keeps working"),
                                 act("journalctl --vacuum-size=500M", "changes-state", "trims the system journal")]))
@@ -492,12 +398,24 @@ def host_pressure(h: dict) -> list[dict]:
 
 def doctor(st: dict, audit: dict, drift: dict, cap: dict, history: dict[str, list], events: list[dict],
            backup_age_h: float | None, active_since: dict[str, str] | None = None,
-           automation: dict | None = None, backup: dict | None = None, gitops: dict | None = None) -> list[dict]:
+           automation: dict | None = None, backup: dict | None = None, gitops: dict | None = None,
+           ports: dict | None = None) -> list[dict]:
     """Pure function: platform facts -> prioritized findings. Unit-testable without Docker."""
+    waiting = drift.get("waiting") or {}              # differences the platform holds on purpose, by cause (holds.py)
+    failed, told = _failed_deploys(history, drift, waiting, active_since, ports)
+    au, bk = automation or {}, backup or {}
+    out = [*_edge_and_apps(st), *failed, *_audit(audit), *_drift(drift, told), *_waiting(waiting, told),
+           *host_pressure(st.get("host") or {}), *_capacity(cap), *_last_backup(backup, backup_age_h),
+           *_jobs(au), *_host_upkeep(au), *_automation_mode(au), *_desired_state(gitops or {}), *_backup_reach(bk), *_events(events)]
+    return sorted(out, key=lambda f: SEVERITIES.get(f["severity"], 9))
+
+
+def _edge_and_apps(st: dict) -> list[dict]:
+    """The proxy, and each app's containers and pending approval."""
     out: list[dict] = []
-    if not st.get("proxy"):
-        out.append(finding("critical", "Edge proxy is down", ["paas-edge-caddy-1 is not running"],
-                           [{"text": "Proxy crashed or was stopped manually", "confidence": "medium"}],
+    if not st.get("proxy") and st.get("docker") is not False:         # with Docker down nothing is known of it (doctor.py)
+        out.append(finding("critical", "Edge proxy is down", ["paas-edge-caddy-1 does not run, or does not answer its own health check"],
+                           [{"text": "Proxy crashed, hangs, or was stopped manually", "confidence": "medium"}],
                            [act("pctl edge up", "changes-state", "restart the proxy and re-apply routes")]))
     for a in st.get("apps", []):
         subj = f"{a['app']}/{a['env']}"
@@ -509,6 +427,13 @@ def doctor(st: dict, audit: dict, drift: dict, cap: dict, history: dict[str, lis
                                      "confidence": "medium"}],
                                    [act(f"pctl logs {a['app']} {a['env']} -n 200"),
                                     act("pctl watchdog", "changes-state", "restart it (rate-limited)")], subj))
+            elif c.get("state") == "restarting" and c.get("exit") == 0 and c.get("restarts", 0) >= 3:
+                out.append(finding("high", f"{subj}: a part of it ends by itself, and is started again each time",
+                                   [f"{c['name']} ended {c['restarts']} times without an error (exit code 0)"],
+                                   [{"text": "It has one thing to do, such as a migration. The service that needs it says so in compose.yaml, and it runs once at each "
+                                             "start of the app then: `depends_on`, with `condition: service_completed_successfully`", "confidence": "medium"}],
+                                   [act(f"pctl logs {a['app']} {a['env']} -n 200")], subj))
+                continue
             elif c.get("state") not in ("running", None):
                 out.append(finding("high", f"{subj} container not running", [f"{c['name']} state={c['state']}"],
                                    actions=[act("pctl watchdog", "changes-state")], subject=subj))
@@ -525,34 +450,115 @@ def doctor(st: dict, audit: dict, drift: dict, cap: dict, history: dict[str, lis
                                [f"release {p['release']} risk={p['risk']['level']} ({'; '.join(p['risk']['reasons'])})"],
                                actions=[act(f"pctl approve {a['app']} {a['env']} {p['release']}", "changes-state")],
                                subject=subj))
-    drift_keys = {i.split(":")[0] for i in drift.get("issues", [])}
+    return out
+
+
+def _failed_deploys(history: dict[str, list], drift: dict, waiting: dict, active_since: dict[str, str] | None, ports: dict | None) -> tuple[list[dict], set[str]]:
+    """(findings, the environments they explain). An environment told here is not told again as drift."""
+    import diagnose
+    out: list[dict] = []
+    drift_keys = {i.split(":")[0] for i in drift.get("issues", [])} | set(waiting)
     drift_known = "issues" in drift and not drift.get("pending")
+    told: set[str] = set()
     for key, recs in history.items():
-        last = recs[-1] if recs else None
-        if last and last.get("result") in ("failed", "blocked"):
-            # resolved = Git and the running release agree again (drift-free), or the live release is newer
-            if drift_known and key not in drift_keys:
-                continue
-            if (active_since or {}).get(key, "") > last.get("ts", ""):
-                continue
-            text = ("blocked: " if last["result"] == "blocked" else "") + \
-                " ".join(str(last.get(k, "")) for k in ("stage", "reasons", "logs", "error"))
-            app, env = key.split("/", 1)
-            cls = classify_failure(text, app, env)
-            out.append(finding("medium", f"{key}: last deploy {last['result']} - {cls['title']}",
-                               [f"release {last['release']} failed at stage '{last.get('stage', 'policy')}' ({last['ts']})",
-                                f"evidence: {cls['evidence'][:240]}"],
-                               [{"text": cls["explanation"], "confidence": cls["confidence"]}],
-                               [act(c) for c in cls["actions"]], key))
+        w = waiting.get(key) or {}
+        last = next((r for r in reversed(recs) if not w.get("release") or r.get("release") == w["release"]), None)
+        if not last or last.get("result") not in ("failed", "blocked") or w.get("kind") in ("held", "order", "handover"):
+            continue
+        # resolved = Git and the running release agree again (drift-free), or the live release is newer
+        since = (active_since or {}).get(key, "")
+        if since and drift_known and key not in drift_keys or since > last.get("ts", ""):
+            continue
+        app, env = key.split("/", 1)
+        why = diagnose.of_record(last, app, env, (ports or {}).get(key))
+        serves = next((str(r.get("release"))[:12] for r in reversed(recs) if r.get("result") == "active"), "the release before it")
+        then = str(w.get("why") or "").split(": ", 1)[-1] if w.get("kind") in ("failed", "backoff") else ""
+        told.add(key)
+        out.append(finding("medium", f"{key}: {'last' if since else 'its first'} deploy {last['result']} - {why['title']}",
+                           ([f"the app said: {why['own'][:300]}"] if why["own"] else [])
+                           + [f"release {str(last['release'])[:12]} failed at stage '{last.get('stage', 'policy')}' ({last['ts']}); "
+                              + (f"{serves} keeps serving" if since else "nothing serves: this environment was never live")]
+                           + ([then] if then else [])
+                           + ([f"evidence: {why['evidence'][:240]}"] if why["evidence"] and why["evidence"][:60] not in why["own"] else []),
+                           [{"text": why["explanation"], "confidence": why["confidence"]}],
+                           [act(c) for c in why["actions"]], key))
+    return out, told
+
+
+def _audit(audit: dict) -> list[dict]:
+    """What the security audit found."""
+    out: list[dict] = []
     for f in audit.get("findings", []):
         sev = {"critical": "critical", "high": "high"}.get(f["severity"], "low")
-        out.append(finding(sev, f"Security: {f['kind'].replace('_', ' ')}", [f["detail"]],
+        meant = ["if it is meant to be open, name its port in allowed_public_ports (/etc/paas/platform.toml); if not, close it in the firewall or stop what listens"]
+        out.append(finding(sev, f"Security: {f['kind'].replace('_', ' ')}", [f["detail"], *(meant if f["kind"] == "exposed_socket" and sev != "low" else [])],
                            actions=[act("pctl audit")]))
+    return out
+
+
+def _drift(drift: dict, told: set) -> list[dict]:
+    """Where Git and what runs differ, and nobody meant it."""
+    out: list[dict] = []
     for issue in drift.get("issues", []):
+        key = issue.split(":")[0]
+        target = key.replace("/", " ") if key.count("/") == 1 else ""
+        if key in told and ("desired but not deployed" in issue or " but desired " in issue):
+            continue
+        cause, conf, steps = "Manual change on the host, or reconcile disabled/failing", "medium", \
+            [act("pctl plan"), act("pctl reconcile", "changes-state")]
+        if "(orphan)" in issue or "switched off in Git" in issue:       # reconcile never removes an environment
+            cause, conf = "Removed or switched off in Git; environments are never removed automatically", "high"
+            steps = [act(f"pctl destroy {target}", "destructive", "stops it; its volumes stay unless --purge-volumes")]
+        elif "cannot render desired state" in issue:
+            cause, conf, steps = "The app's files in Git cannot be read as they are", "high", \
+                [act(f"pctl validate {target.split(' ')[0]}"), act("fix the app's files in Git and push", "changes-state")]
         out.append(finding("medium", "Drift between Git and running state", [issue],
-                           [{"text": "Manual change on the host, or reconcile disabled/failing", "confidence": "medium"}],
-                           [act("pctl plan"), act("pctl reconcile", "changes-state")]))
-    out += host_pressure(st.get("host") or {})
+                           [{"text": cause, "confidence": conf}], steps))
+    return out
+
+
+def _waiting(waiting: dict, told: set) -> list[dict]:
+    """Differences the platform keeps on purpose, by cause (holds.py). Approvals and canaries have their own findings."""
+    out: list[dict] = []
+    for key, w in sorted(waiting.items()):
+        if w.get("kind") not in ("held", "order", "handover", "failed") or key in told:    # approvals and canaries have their own findings
+            continue
+        app, env = key.split("/", 1)
+        asks = f"Git asks for release {str(w.get('release'))[:12]}" + \
+               (f"; {str(w['serving'])[:12]} serves" if w.get("serving") else "; nothing is deployed")
+        if w["kind"] == "held":
+            out.append(finding("low", f"{key} stays rolled back", [str(w["why"]), asks],
+                               [{"text": "A person rolled back; the platform never undoes that by itself", "confidence": "high"}],
+                               [act("merge a fix: the next change in Git deploys as usual", "changes-state"),
+                                act(f"pctl resume {app} {env}", "changes-state", "deploy that release again")], key))
+        elif w["kind"] == "handover":
+            out.append(finding("low", f"{key}: a name it gives away is not taken yet", [str(w["why"]), asks],
+                               [{"text": "Git gives the name to another app, and until that one answers on it the release that has it goes on",
+                                 "confidence": "high"}],
+                               [act(str(w.get("next") or "pctl plan")),
+                                act(f"pctl deploy {app} {env}", "changes-state", "to let go of the name now: it answers 404 until then")], key))
+        elif w["kind"] == "order":
+            out.append(finding("medium", f"{key}: a new image waits for the environment before it", [str(w["why"]), asks],
+                               [{"text": "[autodeploy] delivers an image to each environment in turn", "confidence": "high"}],
+                               [act(str(w.get("next") or "pctl plan")),
+                                act("fix it in Git and push: a new release deploys as usual", "changes-state")
+                                if " rejected this image" in str(w["why"]) else          # never one step to put it there
+                                act(f"pctl deploy {app} {env}", "changes-state", "to go ahead without it")], key))
+        else:
+            out.append(finding("medium", f"{key}: Git asks for a release that failed here",
+                               [asks, str(w["why"])],
+                               [{"text": "It failed its health check, its release command or in service", "confidence": "high"}],
+                               [act(f"pctl explain {app} {env}"),
+                                act("fix it in Git and push: a new release deploys as usual", "changes-state"),
+                                act("pctl reconcile --retry-failed", "changes-state", "only when the cause was outside the release")],
+                               key))
+    return out
+
+
+def _capacity(cap: dict) -> list[dict]:
+    """What is promised to the apps, and where memory and disk are going."""
+    import samples
+    out: list[dict] = []
     mem = cap.get("memory", {})
     if mem.get("budget"):
         used = mem["committed"] / mem["budget"]
@@ -561,36 +567,51 @@ def doctor(st: dict, audit: dict, drift: dict, cap: dict, history: dict[str, lis
                                [f"committed {used:.0%} of budget"],
                                actions=[act("pctl capacity"), act("lower memory limits or remove previews", "changes-state")]))
     for key, fc in (cap.get("forecast") or {}).items():
-        d, conf = fc.get("days_to_limit"), fc.get("confidence")
-        if d is not None and d < 14 and conf in ("medium", "high"):   # low-confidence trends stay quiet
-            label = {"mem_used": "Host memory", "disk_used": "Disk"}.get(key, key.replace("_", " "))
-            out.append(finding("high" if d < 3 and conf == "high" else "medium",
-                               f"{label} will reach its limit in ~{max(d, 0.5):.0f} days at the current growth",
-                               [f"robust (Theil-Sen) trend over {fc.get('hours_covered', '?')} h of hourly averages, "
+        if level := samples.pressing(fc):
+            conf = fc["confidence"]
+            label = {"mem_used": "Host memory", "disk_used": "The disk"}.get(key, key.replace("_", " "))
+            out.append(finding(level, f"{label} will be {fc.get('limit_pct', 90)}% full {in_days(fc['days_to_limit'])} at the current growth",
+                               [*([f"{fc['slope_per_day'] / 1e9:.1f} GB more every day; nothing is left {in_days(fc['days_to_full'])}"]
+                                  if fc.get("days_to_full") is not None and fc.get("slope_per_day") else []),
+                                f"robust (Theil-Sen) trend over {fc.get('hours_covered', '?')} h of hourly averages, "
                                 f"{fc.get('samples', '?')} samples; confidence {conf}"],
                                [{"text": "A trend is an extrapolation: a one-off import or log burst can look like growth",
                                  "confidence": conf}],
+                               [act("pctl image-gc"), act("pctl build cache"), act("du -xhd2 /var | sort -h | tail")] if key == "disk_used" else
                                [act("pctl capacity")]))
+    return out
+
+
+def _last_backup(backup: dict | None, backup_age_h: float | None) -> list[dict]:
+    """Is there a backup, how old is it, and who could delete it."""
+    import datasafety
+    out: list[dict] = []
     exposed = ((backup or {}).get("target") or {}).get("exposed")
-    if exposed:                       # a local repository the console broker can remove (B-BACKUP)
+    if exposed:                       # a local repository the console broker can remove
         out.append(finding("high", "Backups are kept where Bridge's console broker can delete them",
                            [exposed, "whoever takes the broker over can rename or remove the repository, and with it "
                             "every snapshot"],
                            actions=[act("move the repository to a directory only root writes (for example "
                                         "/var/backups/paas, 0700) and set RESTIC_REPOSITORY in /etc/paas/backup.env",
                                         "changes-state", "owner"), act(R2_TARGET, "changes-state", "owner")]))
-    if backup_age_h is None and (backup or {}).get("configured") is False:
-        out.append(finding("medium", "Backups are not configured",
+    safe = (backup or {}).get("safety") or datasafety.judge(backup or {"configured": True})
+    if backup_age_h is None and safe["level"] == "none":
+        out.append(finding(safe["severity"], safe["title"],
                            ["no backup target (backup_env, /etc/paas/backup.env by default): the nightly backup "
-                            "skips itself until one is set"],
+                            "skips itself until one is set", *safe["why"]],
                            actions=[act(R2_TARGET, "changes-state", "owner")]))
     elif backup_age_h is None:
-        out.append(finding("medium", "No successful backup recorded", ["no backup.succeeded event"],
+        out.append(finding("medium", "No successful backup recorded", ["no run stored everything yet", *safe["why"]],
                            actions=[act("pctl backup run", "changes-state")]))
     elif backup_age_h > 30:
         out.append(finding("high", f"Last backup is {backup_age_h:.0f} h old", ["backup timer may be failing or disabled"],
                            actions=[act("systemctl status paas-backup.timer"), act("pctl backup run", "changes-state")]))
-    au = automation or {}
+    return out
+
+
+def _jobs(au: dict) -> list[dict]:
+    """The background jobs: paused, failed or off."""
+    out: list[dict] = []
     names = {"reconcile": "Automatic reconcile", "watchdog": "Watchdog", "metrics": "Metrics",
              "backup": "Nightly backup", "audit": "Security audit"}
     for j in au.get("jobs", []):
@@ -613,6 +634,12 @@ def doctor(st: dict, audit: dict, drift: dict, cap: dict, history: dict[str, lis
                                [act(f"journalctl -u paas-{j['name']}.service -n 50"),
                                 act(f"pctl {j['name']}" if j["name"] != "backup" else "pctl backup run", "changes-state",
                                     "run it by hand to see the error")]))
+    return out
+
+
+def _host_upkeep(au: dict) -> list[dict]:
+    """A reboot that waits, and the last maintenance of Docker."""
+    out: list[dict] = []
     rr = au.get("reboot_required")
     if rr:
         days = (time.time() - _ts(rr.get("since"))) / 86400 if rr.get("since") else 0
@@ -625,85 +652,137 @@ def doctor(st: dict, audit: dict, drift: dict, cap: dict, history: dict[str, lis
     dk = (au.get("maintenance") or {}).get("docker")
     if dk and not dk.get("ok"):
         out.append(finding("high", "The last Docker maintenance window failed", [dk.get("detail", ""), f"at {dk.get('ts')}"],
-                           actions=[act("host/maintenance.sh status"), act("journalctl -u paas-maintenance.service -n 80")]))
-    if au.get("mode") == "partial":
-        off = [j["name"] for j in au["jobs"] if not j["active"] and not j.get("paused")]
+                           actions=[act(host_script("maintenance.sh status")), act("journalctl -u paas-maintenance.service -n 80")]))
+    return out
+
+
+def _automation_mode(au: dict) -> list[dict]:
+    """Some timers off, or all of them. Those of a server that was installed and never finished were not stopped by anybody."""
+    out: list[dict] = []
+    if au.get("mode") == "standby":            # they come with the takeover, or stopped with the fence (doctor.py)
+        return out
+    off = {j["name"]: j.get("enabled") for j in au.get("jobs") or [] if not j["active"] and not j.get("paused")}
+    if au.get("mode") == "off" or ("reconcile" in off and not any(off.values())):
+        out.append(finding("low", "Automatic reconcile and self-healing are off" if au["mode"] == "off" else "This server is installed, not set up yet",
+                           [f"never switched on, or switched off for good: {', '.join(off)}", "what they do happens only when somebody runs pctl by hand"],
+                           actions=[act("pctl guide", why="what is left to do, and the next command")]))
+    elif au.get("mode") == "partial":
         out.append(finding("medium", f"Some background jobs are off: {', '.join(off)}",
                            [f"paas-{n}.timer is not active" for n in off],
                            [{"text": "Stopped by hand, or paused by an acceptance run that did not finish", "confidence": "medium"}],
                            [act("systemctl start " + " ".join(f"paas-{n}.timer" for n in off), "changes-state")]))
-    elif au.get("mode") == "off":
-        out.append(finding("low", "Automatic reconcile and self-healing are off",
-                           ["no paas-*.timer is active: Git changes, crashes and backups need a manual pctl run"],
-                           actions=[act("PAAS_ENABLE_TIMERS=1 host/bootstrap.sh", "changes-state", "owner decision")]))
-    go = gitops or {}
+    return out
+
+
+def _desired_state(go: dict) -> list[dict]:
+    """Where the state repository is, and who can sign what reconcile accepts."""
+    out: list[dict] = []
     local = bool((go.get("repo") or {}).get("synthetic"))
     host_signers = [s for s in go.get("signers", []) if s.get("private_key_on_host")]
     standalone = [s for s in host_signers if local and s["private_key_on_host"] == STANDALONE_KEY]
     for s in host_signers:
         if s in standalone:
             continue
+        others = [x for x in go["signers"] if not x.get("private_key_on_host")]
         out.append(finding("medium", f"Desired state can be signed on this host ({s['principal']})",
                            [f"the private key of allowed signer {s['principal']} ({s['fingerprint'][:20]}...) is at {s['private_key_on_host']}",
                             "root on this host can therefore produce commits that reconcile accepts"],
                            [{"text": "A key from a test or an earlier setup: the standalone key lives at " + STANDALONE_KEY
-                                     if local else "Expected for a synthetic test signer; real signers keep their key off the host",
+                                     if local else "The server's own key, from before the state repository moved to a host of yours"
+                                     if s["private_key_on_host"] == STANDALONE_KEY else
+                                     "Left from a test: whoever signs for this server keeps the key somewhere else",
                              "confidence": "high"}],
                            [act("sudo pctl setup --move-signer", "changes-state",
                                 "one signed commit moves signing to this server's standard key; the old key stops being trusted")
-                            if local else act("replace allowed_signers with your own SSH signing key", "changes-state", "owner")]))
+                            if local else act(("once a commit that you signed was applied, " if others else "add your own SSH signing key to "
+                                               "/etc/paas/allowed_signers; once a commit that you signed with it was applied, ")
+                                              + f"take the line of {s['principal']} out of /etc/paas/allowed_signers", "changes-state",
+                                              "docs/repositories.md, step 4")]))
     if (go.get("last_reconcile") or {}).get("skipped"):
         out.append(finding("medium", "No state repository yet", [go["last_reconcile"]["skipped"]],
-                           actions=[act("connect GitHub in Bridge > Integrations, or set platform.repo_url", "changes-state")]))
+                           actions=[act("pctl guide", why="one on this server, or one of yours elsewhere")]))
     elif standalone and len(host_signers) == 1:
         out.append(finding("info", f"This server keeps and signs its own desired state ({standalone[0]['principal']})",
                            ["standalone setup: the state repository and its signing key are on this host",
                             "signatures catch a tampered repository, not a compromised host",
                             "the history of desired state is in the backups"],
-                           actions=[act("move the state repository and the signing key off the host (docs/runbooks/bootstrap.md)",
+                           actions=[act("move the state repository and the signing key off the host (docs/repositories.md)",
                                         "changes-state", "owner, when a compromised host must not be able to sign")]))
     elif local:
         out.append(finding("low", "Desired state comes from a local repository on this host",
                            ["platform.repo_url is a local path: a lost host loses the history of desired state (it is in the backups)"],
-                           actions=[act("move the state repository to GitHub", "changes-state", "owner")]))
-    bk = backup or {}
+                           actions=[act("move the state repository to a Git host (docs/repositories.md)", "changes-state", "owner")]))
+    return out
+
+
+def _backup_reach(bk: dict) -> list[dict]:
+    """What the backups do not protect against: this host's loss, lost keys, a restore nobody tried."""
+    out: list[dict] = []
     tgt = bk.get("target") or {}
     if tgt.get("where") == "this host" and not bk.get("offsite_copy"):
-        out.append(finding("medium", "Backups never leave this host",
+        out.append(finding("medium", "Backups never leave this host",          # datasafety: "local"
                            [f"repository: {tgt.get('provider')} at {tgt.get('endpoint')}"]
                            + [f"not protected against: {x}" for x in tgt.get("does_not_protect_against", [])],
-                           [{"text": "Fine for synthetic workloads; real data needs an off-server copy with deletion protection",
+                           [{"text": "Fine while you only try it out; data you cannot lose needs a copy off this server that nobody can delete",
                              "confidence": "high"}],
                            [act(R2_TARGET, "changes-state", "owner")]))
     if bk.get("configured") and not bk.get("keys_escrowed"):
-        changed = bk.get("keys_changed_since_kit")
+        changed, made = bk.get("keys_changed_since_kit"), bk.get("kit_unconfirmed")
         out.append(finding("high" if changed else "medium",
                            "Restore keys changed since the last recovery kit" if changed
+                           else "The recovery kit was made, but nobody has shown that it opens somewhere else" if made
                            else "The keys that unlock the backups exist only on this host",
                            ["the restic password and the host age identity are never part of a backup (by design)",
                             "if this host is lost, every backup is unreadable without an offline copy of them"],
-                           actions=[act("sudo pctl recovery-kit --passphrase", "safe", "owner: then copy the file off the host"),
+                           actions=[*([act("sudo pctl recovery-kit --confirm CODE", "safe", "owner: the code is in the RECOVERY.md of "
+                                           "the kit you opened off this host; a kit made before 0.26 has none, make a new one")] if made else []),
+                                    act("sudo pctl recovery-kit --passphrase", "safe", "owner: then copy the file off the host"),
                                     act("sudo pctl recovery-kit --to ~/.ssh/<your key>.pub", "safe", "encrypt to your SSH key instead")]))
     rt = bk.get("last_restore_test") or bk.get("last_drill")
     if bk.get("configured") and bk.get("last_run") and not rt:
         out.append(finding("low", "No restore has been tested yet", ["a backup is only as good as its last restore"],
                            actions=[act("pctl backup restore-test", "safe")]))
-    failed_recent = [e for e in events[-50:] if e.get("event") in ("deploy.failed", "backup.failed", "watchdog.giveup")]
+    return out
+
+
+def _events(events: list[dict]) -> list[dict]:
+    """Many failures of late."""
+    out: list[dict] = []
+    failed_recent = [e for e in events[-50:] if e.get("event") in ("deploy.failed", "boot.app_failed", "service.failed", "backup.failed", "watchdog.giveup",
+                                                                   "watchdog.revive_failed", "watchdog.revive_refused")]
     if len(failed_recent) >= 5:
         out.append(finding("low", f"{len(failed_recent)} failures among the last 50 events",
-                           [f"{e['event']} {e.get('app', '')}/{e.get('env', '')} {e['ts']}" for e in failed_recent[-5:]]))
-    order = {"critical": 0, "high": 1, "medium": 2, "low": 3}
-    return sorted(out, key=lambda f: order.get(f["severity"], 9))
+                           [" ".join((e["event"], "/".join(str(e[k]) for k in ("app", "env") if e.get(k)) or
+                                      (f"commit {e['commit']}" if e.get("commit") else str(e.get("stage") or "platform")), e["ts"]))
+                            for e in failed_recent[-5:]]))
+    return out
 
 
 # --------------------------------------------------------------------------- onboarding
 
+# What a new app of each kind may use of the server's memory.
+MEMORY = {"nextjs": "384m", "node": "192m", "mcp-node": "128m", "mcp-python": "128m", "python-fastapi": "256m", "python-flask": "256m", "python-django": "256m",
+          "python": "256m", "go": "96m", "rust": "96m", "static": "48m", "dockerfile": "256m", "unknown": "256m"}
+
+
+def by_recipe(det: dict, plan: dict | None) -> dict:
+    """What detect_framework said, corrected by the recipe that builds the project (`plan`), which reads its scripts too and knows whether a server
+    comes out or a folder of files. Up to 0.26 everything with Vite in it was a static site: a SvelteKit server got 64 MiB (R14-353)."""
+    if not plan or det["framework"].startswith("mcp"):
+        return det
+    own = f"{plan['stack']}-{plan['framework']}"
+    kind = "nextjs" if own == "node-nextjs" else own if own in MEMORY else plan["stack"]
+    return det if kind == det["framework"] else {**det, "framework": kind, "port": plan["port"], "memory": MEMORY[kind], "evidence": plan["evidence"], "warnings": []}
+
+
 def detect_framework(root: Path) -> dict:
-    """Inspect a source tree and propose how to run it on the platform (deterministic)."""
+    """Inspect a source tree and propose how to run it on the platform (deterministic). `health_path` is what is asked where the code has
+    no route of its own for it (repocode.health_route): the page every site has. An MCP server has none, and its template brings one."""
     ev, pkg = [], {}
     if (root / "package.json").is_file():
         pkg = json.loads(safefs.read_text(root / "package.json") or "{}")
-    deps = {**pkg.get("dependencies", {}), **pkg.get("devDependencies", {})}
+        pkg = pkg if isinstance(pkg, dict) else {}
+    deps = {**repokind.table(pkg.get("dependencies")), **repokind.table(pkg.get("devDependencies"))}
     pyproj = safefs.read_text(root / "pyproject.toml") if (root / "pyproject.toml").is_file() else ""
     reqs = safefs.read_text(root / "requirements.txt") if (root / "requirements.txt").is_file() else ""
     py = pyproj + "\n" + reqs
@@ -712,50 +791,64 @@ def detect_framework(root: Path) -> dict:
         ev.append(f"package.json depends on next {deps['next']}")
         standalone = bool(cfg and re.search(r"output\s*:\s*['\"]standalone['\"]", safefs.read_text(cfg)))
         ev.append(f"{cfg.name if cfg else 'next.config.*'}: output 'standalone' {'found' if standalone else 'MISSING'}")
-        return {"framework": "nextjs", "port": 3000, "memory": "384m", "health_path": "/", "evidence": ev,
+        return {"framework": "nextjs", "port": 3000, "memory": MEMORY["nextjs"], "health_path": "/", "evidence": ev,
                 "warnings": [] if standalone else ["Add `output: 'standalone'` to next.config to get a small runtime image"]}
     if "@modelcontextprotocol/sdk" in deps:
         ev.append("package.json depends on @modelcontextprotocol/sdk")
-        return {"framework": "mcp-node", "port": 8080, "memory": "128m", "health_path": "/healthz", "evidence": ev,
+        return {"framework": "mcp-node", "port": 8080, "memory": MEMORY["mcp-node"], "health_path": "/healthz", "evidence": ev,
                 "warnings": ["Expose the MCP server over streamable HTTP and add a /healthz route"]}
     for name in ("hono", "fastify", "express", "koa"):
         if name in deps:
             ev.append(f"package.json depends on {name}")
-            return {"framework": "node", "port": 3000, "memory": "192m", "health_path": "/healthz", "evidence": ev,
+            return {"framework": "node", "port": 3000, "memory": MEMORY["node"], "health_path": "/", "evidence": ev,
                     "warnings": []}
     if re.search(r"\bmcp\b", py):
         ev.append("python project depends on mcp")
-        return {"framework": "mcp-python", "port": 8080, "memory": "128m", "health_path": "/healthz", "evidence": ev,
+        return {"framework": "mcp-python", "port": 8080, "memory": MEMORY["mcp-python"], "health_path": "/healthz", "evidence": ev,
                 "warnings": ["Serve over streamable HTTP and add a /healthz route"]}
     for name, port in (("fastapi", 8000), ("flask", 8000), ("django", 8000)):
         if re.search(rf"\b{name}\b", py, re.I):
             ev.append(f"python project depends on {name}")
-            return {"framework": f"python-{name}", "port": port, "memory": "256m", "health_path": "/healthz",
+            return {"framework": f"python-{name}", "port": port, "memory": MEMORY[f"python-{name}"], "health_path": "/",
                     "evidence": ev, "warnings": []}
     if (root / "go.mod").is_file():
         ev.append("go.mod present")
-        return {"framework": "go", "port": 8080, "memory": "96m", "health_path": "/healthz", "evidence": ev, "warnings": []}
-    if (root / "index.html").is_file() or "vite" in deps:
+        return {"framework": "go", "port": 8080, "memory": MEMORY["go"], "health_path": "/", "evidence": ev, "warnings": []}
+    own = safefs.read_text(root / "Dockerfile", errors="replace") if (root / "Dockerfile").is_file() else ""
+    if ((root / "index.html").is_file() or "vite" in deps) and (not own or ownimage.serves_files(ownimage.last_stage(own))):
         ev.append("static site (index.html or vite)")
-        return {"framework": "static", "port": 8080, "memory": "48m", "health_path": "/", "evidence": ev,
+        return {"framework": "static", "port": 8080, "memory": MEMORY["static"], "health_path": "/", "evidence": ev,
                 "warnings": ["Consider Cloudflare Pages for purely static sites (no origin bandwidth)"]}
-    if (root / "Dockerfile").is_file():
+    if own:
         ev.append("existing Dockerfile")
-        return {"framework": "dockerfile", "port": 8080, "memory": "256m", "health_path": "/healthz", "evidence": ev,
+        return {"framework": "dockerfile", "port": 8080, "memory": MEMORY["dockerfile"], "health_path": "/", "evidence": ev,
                 "warnings": ["Check that the image runs as a non-root numeric uid and exposes a health endpoint"]}
-    return {"framework": "unknown", "port": 8080, "memory": "256m", "health_path": "/healthz", "evidence": ev or ["no known markers"],
+    return {"framework": "unknown", "port": 8080, "memory": MEMORY["unknown"], "health_path": "/", "evidence": ev or ["no known markers"],
             "warnings": ["Could not detect the framework; provide a Dockerfile"]}
 
 
 # ------------------------------------------------------------------------------ release diff
 
+RUNTIME = ("command", "entrypoint", "user", "healthcheck", "volumes", "tmpfs")
+RESOURCES = ("memory", "cpus", "pids", "strategy", "drain_seconds", "wait_timeout", "read_only")
+
+
 def release_diff(a: dict, b: dict) -> dict:
-    """Structured, human-oriented diff between two public release specs (a -> b)."""
+    """Structured, human-oriented diff between two public release specs (a -> b): of everything a release is made of. Up to 0.26
+    most of it was left out (who may open the app, a variable set in Bridge, replicas, egress, jobs, bindings, the port, the release
+    command), and two releases that differed in nothing else were "identical" (R14-233)."""
     changes: list[dict] = []
 
     def add(area, field, before, after, note=""):
         if before != after:
             changes.append({"area": area, "field": field, "before": before, "after": after, "note": note})
+
+    def each(area, field, before, after):
+        """A table by its entries, anything else whole."""
+        if not isinstance(before or after, dict) or not isinstance(after or before, dict):
+            return add(area, field, before, after)
+        for k in sorted({**(before or {}), **(after or {})}):
+            add(area, f"{field}.{k}" if field else k, (before or {}).get(k), (after or {}).get(k))
 
     sa, sb = a["compose"].get("services", {}), b["compose"].get("services", {})
     for name in sorted(set(sa) | set(sb)):
@@ -770,16 +863,24 @@ def release_diff(a: dict, b: dict) -> dict:
         ex, ey = x.get("environment") or {}, y.get("environment") or {}
         for k in sorted(set(ex) | set(ey)):
             add("environment", f"{name}.{k}", ex.get(k), ey.get(k))
-        for k in ("command", "entrypoint", "user", "healthcheck", "volumes", "tmpfs"):
+        for k in [*RUNTIME, *sorted({*x, *y} - {"image", "environment", *RUNTIME})]:
             add("runtime", f"{name}.{k}", x.get(k), y.get(k))
-    ea, eb = a["env_config"], b["env_config"]
-    for k in ("memory", "cpus", "pids", "strategy", "drain_seconds", "wait_timeout", "read_only"):
+    for k in sorted({*a["compose"], *b["compose"]} - {"services"}):
+        each("runtime", k, a["compose"].get(k), b["compose"].get(k))
+    ea, eb, ma, mb = a["env_config"], b["env_config"], a.get("meta") or {}, b.get("meta") or {}
+    each("environment", "variables", ea.get("variables"), eb.get("variables"))
+    for k in RESOURCES:
         add("resources", k, ea.get(k), eb.get(k))
-    add("routing", "hosts", sorted(ea.get("hosts", [])), sorted(eb.get("hosts", [])))
+    add("routing", "hosts", sorted(ea.get("hosts") or []), sorted(eb.get("hosts") or []))
+    add("routing", "private", ea.get("private") is True, eb.get("private") is True, "who may open it")
+    for k in sorted({*ea, *eb} - {*RESOURCES, *ma, *mb, "hosts", "private", "variables", "_env"}):       # what `meta` has too stands there as it works
+        each("settings", k, ea.get(k), eb.get(k))
+    for k in sorted({*ma, *mb}):
+        each(*(("jobs", "") if k == "jobs" else ("settings", k)), ma.get(k), mb.get(k))
     add("secrets", "ciphertext", a.get("secrets_sha256"), b.get("secrets_sha256"),
         "secret values changed (values are never shown)")
-    return {"from": a["release"], "to": b["release"], "changes": changes,
-            "summary": {area: sum(1 for c in changes if c["area"] == area) for area in dict.fromkeys(c["area"] for c in changes)}}
+    add("platform", "render", a.get("render"), b.get("render"), "made by another version of the platform")
+    return {"from": a["release"], "to": b["release"], "changes": changes, "summary": dict(collections.Counter(c["area"] for c in changes))}
 
 
 # ------------------------------------------------------------------------------ stories
@@ -812,6 +913,105 @@ def _story(e: dict, kind: str, tone: str, subject: str, title: str, text: str) -
             "evidence": [{"ts": e.get("ts", ""), "event": e.get("event", "")}], "count": 1}
 
 
+def _of_docker(e: dict, subj: str) -> dict:
+    """What somebody took away with Docker's own commands, or Docker lost (cutoff.py, dockerdown.renew)."""
+    if e.get("event") == "network.rejoined":
+        return _story(e, "heal", "warn", e.get("service") or subj, f"Put {e.get('service') or subj} back into its network",
+                      f"{e.get('container', 'Its container')} ran and could not be reached: it had been taken out of {e.get('network', 'its network')}. Nothing was restarted.")
+    if e.get("event") == "host.forwarding_off":
+        return _story(e, "heal", "warn", "platform", "The apps had no way out", f"{str(e.get('detail') or '')[:300]}." +
+                      (f" {', '.join(map(str, e['files']))} says so for each `sysctl --system`." if e.get("files") else ""))
+    if e.get("event") == "host.docker_rules_lost":
+        return _story(e, "heal", "warn" if e.get("ok") else "bad", "platform", "Docker's own rules were gone from the firewall",
+                      "Apps could not be reached, or were not kept apart. " + ("Docker was started again and wrote them; the containers went on." if e.get("ok") else
+                                                                              f"{str(e.get('error') or '')[:300]}. Next: {e.get('next', 'systemctl restart docker')}."))
+    if e.get("ok"):
+        return _story(e, "heal", "warn", "platform", "Docker had lost its networks",
+                      f"No app could be reached and nothing could be started. Docker and all {e.get('containers', '')} containers were started again.")
+    return _story(e, "heal", "bad", "platform", "Docker has lost its networks", f"{str(e.get('error') or '')[:300]}. Next: {e.get('next', 'reboot')}.")
+
+
+def _of_lost_data(e: dict, subj: str) -> dict:
+    """What was not on this server any more, and what brought it back (lostdata.py, filesback.py, imagesback.py)."""
+    ev, vol = e.get("event"), f"volume {e.get('volume', '?')}"
+    if ev == "host.docker_data_away":
+        return _story(e, "heal", "bad", "platform", "Docker's data is not on this server", f"{str(e.get('error') or '')[:300]}. Nothing is started or deployed until it is.")
+    if ev == "host.docker_data_back":
+        gone = e.get("missing") or 0
+        return _story(e, "heal", "warn" if gone else "ok", "platform", "Docker's data is on this server again",
+                      f"It was away since {e.get('since', 'some time before')}. " + (f"{plural(gone, 'volume')} of what serves did not come with it: pctl doctor." if gone else "All of it is here."))
+    if ev == "volume.lost":
+        return _story(e, "deploy", "bad", subj, f"{subj} began on an empty volume", f"The {vol} was gone from this server, and no backup takes it.")
+    if ev == "recovery.images_back":
+        return _story(e, "heal", "ok", "platform", "Put images back from the backups", f"{plural(int(e.get('images') or 0), 'image')} that the releases here need had gone from this server's registry.")
+    if ev == "recovery.volume_new":
+        return _story(e, "heal", "warn", subj, f"Made a new, empty volume for {subj}", f"Its {vol} was gone, and somebody said that nobody needs what was in it.")
+    return _story(e, "heal", "ok", subj, f"Put a volume of {subj} back from the backups", f"Its {vol} was gone. It has the files of {e.get('point', 'a backup')} now.")
+
+
+def _of_reach(e: dict, subj: str) -> dict:
+    """What the watchdog found at the doors of the apps (reach.py): one, or several at once."""
+    them = [str(x) for x in e.get("apps") or []]
+    who = f"{e.get('count', len(them))} apps" if them else str(e.get("service") or subj)
+    names = f" ({', '.join(them[:8])}{' ...' if len(them) > 8 else ''})" if them else ""
+    if e.get("event") == "app.reached":
+        return _story(e, "heal", "ok", subj, f"Visitors get through to {who} again", f"Nobody did since {e.get('since', 'some minutes before')}{names}.")
+    return _story(e, "heal", "bad", subj, f"Nobody got through to {who}", f"Since {e.get('since', 'a few minutes before')}{names}: {str(e.get('error') or '')[:240]}.")
+
+
+def _of_a_door(e: dict, subj: str) -> dict:
+    if e.get("event") == "door.open":
+        return _story(e, "heal", "ok", "platform", "The public addresses are back", f"{e.get('service') or 'The way in'} works again.")
+    return _story(e, "heal", "bad", "platform", "The public addresses of this server are down",
+                  f"{str(e.get('service') or 'The way in')}: {str(e.get('error') or '')[:240]}.")
+
+
+def _of_a_restart(e: dict, subj: str) -> dict:
+    """`pctl restart`, or the watchdog after a data service got another address or certificate (restarts.py)."""
+    if e.get("event") == "app.restart_failed":
+        return _story(e, "heal", "bad", subj, f"{subj} did not come up when it was started again", f"Release {_short(e.get('release'))}: {str(e.get('error') or '')[:240]}.")
+    who = str(e.get("why") or "").capitalize() if e.get("by") == "watchdog" else "Somebody asked for it"
+    return _story(e, "heal", "info", subj, f"Started {subj} again", f"{who}. The same release, {_short(e.get('release'))}, in new containers ({_secs(e.get('seconds'))}).")
+
+
+def _of_an_overload(e: dict, subj: str) -> dict:
+    if e.get("event") == "host.overload_over":
+        return _story(e, "heal", "ok", "platform", "This server has its time again", f"It was short of time for {_secs(e.get('seconds'))}.")
+    said = str(e.get("error") or "")[:200]
+    return _story(e, "heal", "bad", "platform", f"This server is short of {e.get('of') or 'time'}",
+                  f"{said[:1].upper()}{said[1:]}. Not started again for a health check that could not pass: {', '.join(map(str, e.get('apps') or []))[:200]}.")
+
+
+_TOLD_BY = {"network.rejoined": _of_docker, "host.docker_networks_lost": _of_docker, "host.docker_rules_lost": _of_docker, "app.unreached": _of_reach,
+            "host.forwarding_off": _of_docker, "host.overloaded": _of_an_overload, "host.overload_over": _of_an_overload,
+            **dict.fromkeys(("host.docker_data_away", "host.docker_data_back", "volume.lost", "recovery.volume_back", "recovery.volume_new", "recovery.images_back"),
+                            _of_lost_data),
+            "app.reached": _of_reach, "door.closed": _of_a_door, "door.open": _of_a_door, "app.restarted": _of_a_restart, "app.restart_failed": _of_a_restart}
+
+
+def _of_a_start(e: dict, subj: str) -> dict:
+    """An app, or a data service, that did not come up with the server."""
+    what = subj if e.get("app") else str(e.get("service"))
+    return _story(e, "boot", "bad", subj, f"{what} did not start with the server",
+                  f"{str(e.get('error') or 'It did not come up')[:200].rstrip('.')}. The watchdog tries to bring it back.")
+
+
+def _of_a_service(e: dict) -> dict | None:
+    """What the watchdog did for a data service."""
+    ev, name = e.get("event"), e.get("service")
+    if ev == "service.failed":
+        return _of_a_start(e, "platform")
+    if ev == "service.revived":
+        return _story(e, "heal", "warn" if e.get("ok") else "bad", "platform", f"{'Started' if e.get('ok') else 'Could not start'} {name} again",
+                      f"It should run and did not: {', '.join(map(str, e.get('missing') or []))[:160]}.")
+    if ev == "service.restore_undone":
+        return _story(e, "heal", "warn", "platform", f"Undid a restore of {name} that was cut off",
+                      f"{str(e.get('detail') or 'It did not come to its end').capitalize()[:200]}. The service holds what it held before; the restore can be started again.")
+    if ev == "service.restored" and e.get("by") == "watchdog":
+        return _story(e, "heal", "ok", "platform", f"Ended a restore of {name} that was cut off", "Its data was back already; the watchdog did the rest.")
+    return None
+
+
 def stories(events: list[dict], limit: int = 12) -> list[dict]:
     """Newest first. Repeats of the same story within 15 minutes are folded into one (count)."""
     out: list[dict] = []
@@ -830,6 +1030,8 @@ def stories(events: list[dict], limit: int = 12) -> list[dict]:
                 s = _story(e, "deploy", "ok", subj, f"Deployed {subj}",
                            f"Release {_short(e.get('release'))} went live after passing its health check "
                            f"({_secs(e.get('seconds'))}, risk {e.get('risk', 'unknown')}).")
+        elif ev == "boot.app_failed" or ev == "deploy.failed" and app and e.get("stage") == "boot":         # up to 0.26 it was called a deploy
+            s = _of_a_start(e, subj)
         elif ev == "deploy.failed" and app and e.get("stage") == "desired-state":
             s = _story(e, "deploy", "warn", subj, f"Could not read the desired state of {subj}",
                        f"Commit {str(e.get('commit') or '?')[:12]} cannot be applied: {str(e.get('error') or '')[:200]}. "
@@ -844,8 +1046,13 @@ def stories(events: list[dict], limit: int = 12) -> list[dict]:
         elif ev == "rollback.auto":
             s = _story(e, "rollback", "bad", subj, f"{subj} recovered by automatic rollback",
                        f"Release {_short(e.get('release'))} kept crashing ({str(e.get('reason') or '')[:120]}). "
-                       "The platform rolled back to the previous release and marked this one failed, so "
-                       "reconcile will not apply it again until a new commit.")
+                       "The platform rolled back to " + (_short(e["to"]) if e.get("to") else "the previous release") +
+                       " and marked this one failed, so reconcile will not apply it again until a new commit.")
+        elif ev in ("rollback.held", "rollback.failed"):
+            what = "waits for you" if ev == "rollback.held" else "failed"
+            s = _story(e, "rollback", "bad", subj, f"{subj} keeps crashing: the automatic rollback {what}",
+                       f"Release {_short(e.get('release'))} is still the one serving. {str(e.get('error') or '')[:240]}."
+                       + (f" Next: {str(e['hint'])[:200]}." if e.get("hint") else ""))
         elif ev == "routes.refreshed":
             for ch in e.get("changes") or []:
                 m = _UPSTREAM_RE.match(str(ch))
@@ -871,6 +1078,9 @@ def stories(events: list[dict], limit: int = 12) -> list[dict]:
         elif ev == "watchdog.revived":
             s = _story(e, "heal", "info", subj, f"Revived {subj}",
                        f"{e.get('had', '?')} running where {e.get('expected', '?')} should be; the missing ones were started again.")
+        elif ev in ("watchdog.revive_refused", "watchdog.revive_failed"):
+            s = _story(e, "heal", "bad", subj, f"{subj} is down and was not started",
+                       f"{e.get('had', '?')} of {e.get('expected', '?')} containers are there. {str(e.get('error') or '')[:300]}".strip())
         elif ev == "routes.converged":
             s = _story(e, "heal", "warn", "platform", "Put routes back on the active releases",
                        "A route named another release than the one active (a recovery while the proxy was down, or a "
@@ -879,12 +1089,29 @@ def stories(events: list[dict], limit: int = 12) -> list[dict]:
             s = _story(e, "heal", "bad", "platform", "The edge proxy did not start after a reboot",
                        "The apps and data services were started anyway; boot runs again in a minute. "
                        f"{str(e.get('error') or '')[:160]}".strip())
+        elif ev == "edge.down":
+            s = _story(e, "heal", "bad", "platform", "The edge proxy does not come back",
+                       f"{str(e.get('error') or '')[:200]}. The watchdog goes on trying every minute.")
+        elif ev == "registry.started":
+            s = _story(e, "heal", "warn", "platform", "Started this server's image registry again",
+                       f"No new release could be deployed before that: {str(e.get('why') or 'it did not run')[:160]}.")
+        elif ev == "registry.down":
+            s = _story(e, "heal", "bad", "platform", "This server's image registry does not come back",
+                       f"{str(e.get('error') or '')[:200]}. What serves goes on.")
+        elif ev.startswith("service."):
+            s = _of_a_service(e)
+        elif ev in _TOLD_BY:
+            s = _TOLD_BY[ev](e, subj)
+        elif ev == "edge.started":
+            s = _story(e, "heal", "warn", "platform", "Started the edge proxy again",
+                       f"No app could be reached before that: {str(e.get('why') or 'it did not run')[:160]}.")
         elif ev == "watchdog.giveup":
             s = _story(e, "heal", "bad", subj, f"Stopped restarting {subj}",
                        f"{e.get('container', 'A container')} restarted {e.get('restarts', 'several')} times within the hour; "
                        "restarting it again would hide the problem. It needs a look.")
         elif ev == "deploy.recovered":
-            s = _story(e, "heal", "info", subj, f"Finished an interrupted deploy of {subj}", str(e.get("action") or ""))
+            s = _story(e, "heal", "info", subj, f"{recovered(e).capitalize()} an interrupted deploy of {subj}",
+                       str(e.get("action") or ""))
         elif ev == "backup.succeeded":
             s = _story(e, "backup", "ok", "platform", "Backup completed",
                        f"{e.get('files', '?')} files, {round(float(e.get('bytes') or 0) / 1e6, 1)} MB, "
@@ -892,7 +1119,11 @@ def stories(events: list[dict], limit: int = 12) -> list[dict]:
         elif ev == "backup.restore_test":
             ok = e.get("ok")
             s = _story(e, "backup", "ok" if ok else "bad", "platform", "Restore test " + ("passed" if ok else "FAILED"),
-                       f"{e.get('checked', '?')} files restored and compared, {e.get('mismatched', '?')} mismatched.")
+                       f"{e.get('checked', '?')} files restored and compared, {e.get('mismatched', '?')} mismatched"
+                       + (f"; {e['not_compared']} more are stored and were not compared." if e.get("not_compared") else "."))
+        elif ev == "backup.incomplete":
+            s = _story(e, "backup", "bad", "platform", "Backup " + ("incomplete" if e.get("status") == "partial" else "failed"),
+                       f"Not stored: {', '.join(str(x) for x in e.get('parts') or [])[:200] or '?'}.")
         elif ev == "backup.failed":
             s = _story(e, "backup", "bad", "platform", "Backup failed", f"Stage '{e.get('stage', '?')}'.")
         elif ev == "audit.violation":

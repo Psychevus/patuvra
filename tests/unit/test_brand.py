@@ -1,5 +1,5 @@
 """Brand neutrality: the software names itself in ONE place (pctl/product.py); installations name
-themselves in platform.toml; runtime identifiers are neutral (paas). See docs/brand-architecture.md."""
+themselves in platform.toml; runtime identifiers are neutral (paas). See pctl/product.py."""
 import ast
 import io
 import os
@@ -20,7 +20,7 @@ CODE_DIRS = ["pctl", "console", "host", "ops", "templates", "poc/vm"]
 _DENY = Path(os.environ.get("PAAS_HYGIENE_DENYLIST", Path.home() / ".config/paas/hygiene-denylist"))
 _EXTRA = [ln.strip() for ln in _DENY.read_text().splitlines() if ln.strip() and not ln.startswith("#")] if _DENY.is_file() else []
 PERSONAL = re.compile("|".join([r"@(gmail|googlemail|yahoo|outlook|hotmail|icloud|proton(mail)?)\.", *_EXTRA]), re.I)
-# install-path references to the product id that a rename migrates (docs/brand-architecture.md, "Rename")
+# install-path references to the product id that a rename migrates
 MIGRATION_LIST = {"host/files/audit/50-patuvra.rules", "host/files/sudoers-patuvra", "host/files/ssh/10-patuvra-agent.conf",
                   "host/ssh-access.sh", "host/checkpoint.sh", "host/audit-trail.py", "host/bench.sh",
                   "host/systemd/paas-maintenance.service", "host/systemd/paas-tunnel.service", "host/bootstrap.sh",

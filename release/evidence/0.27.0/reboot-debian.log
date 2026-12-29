@@ -1,0 +1,15 @@
+["hello/production@dd7f6c53d2a9d0dd17bc158dfb23c3670ad4471b3e7451e1443c10edef0b4832", "hello/staging@456e63bc50a77deb9eda8380582078678ecd9b156fcad16f61bccfa552da1474", "other/production@b0798dd6e801ee22afb3f5e633667adb78e33ad8654ffab976ad066084ed8c2a"]
+kernel_boot_to_now=16s
+Bootup is not yet finished (org.freedesktop.systemd1.Manager.FinishTimestampMonotonic=0).
+Please try again later.
+Hint: Use 'systemctl list-jobs' to see active jobs
+paas-boot: activating | timers: 5
+  "restored": [
+  "restored": [
+{"ok": true, "issues": []}
+{"ts": "2026-12-29T12:59:15Z", "level": "info", "msg": "host.profiled", "flush_p50_ms": 2.913, "read_qd1_iops": 6813, "queue_scaling": 9.9, "safe_budget_mb": 1792}
+{"ok": true, "findings": ["exposed_socket", "exposed_socket", "exposed_socket", "exposed_socket"]}
+ssh after 11846 ms, all apps serving after 19236 ms (from reboot command)
+PASS reboot: secrets restored ({"API_TOKEN": "d7ca52a78b0a", "DATABASE_URL": "40dc00a705fd"})
+logs kept in /var/log/paas-release-gate/0.27.0-51634832b499/vm-logs
+removed paas-install-test-vm and /var/lib/paas-install-test

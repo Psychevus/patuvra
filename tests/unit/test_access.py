@@ -49,5 +49,33 @@ class CheckKey(unittest.TestCase):
         self.assertEqual(self.check(self.d / "win.pub").returncode, 0)
 
 
+@unittest.skipUnless(os.geteuid() == 0, "the script wants root")
+class Confirm(unittest.TestCase):
+    def confirm(self, first: str) -> subprocess.CompletedProcess:
+        """`confirm` on a server whose journal has thousands of lines after the login, as one on the internet has."""
+        with tempfile.TemporaryDirectory() as d:
+            mark = Path(d, "mark")
+            mark.write_text("1700000000")
+            Path(d, "systemctl").write_text("#!/bin/sh\nexit 0\n")
+            Path(d, "journalctl").write_text(f"#!/bin/sh\necho '{first}'\nexec seq 200000\n")
+            for f in ("systemctl", "journalctl"):
+                Path(d, f).chmod(0o755)
+            r = subprocess.run(["bash", str(SCRIPT), "confirm"], capture_output=True, text=True,
+                               env={**os.environ, "PATH": f"{d}:{os.environ['PATH']}", "SSH_STAGEB_MARK": str(mark)})
+            self.assertEqual(mark.exists(), r.returncode != 0)
+            return r
+
+    def test_a_key_login_is_seen_however_much_was_logged_after_it(self):
+        """It was looked for with `journalctl | grep -q`, which is false when it hits and more follows (R14-141)."""
+        r = self.confirm("Accepted publickey for root from 203.0.113.5 port 50000 ssh2")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("permanent", r.stdout)
+
+    def test_no_key_login_keeps_the_way_back(self):
+        r = self.confirm("Accepted password for root from 203.0.113.5 port 50000 ssh2")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("no key login as root", r.stderr)
+
+
 if __name__ == "__main__":
     unittest.main()

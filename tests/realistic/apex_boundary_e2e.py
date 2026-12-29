@@ -26,6 +26,7 @@ import argparse
 import importlib.util
 import json
 import os
+import re
 import shutil
 import socket
 import subprocess
@@ -148,7 +149,8 @@ def main() -> int:
     a = ap.parse_args()
     if docker("image", "inspect", a.image).returncode:
         subprocess.run(["docker", "pull", "-q", a.image], check=True)
-    image = docker("image", "inspect", a.image, "--format", "{{index .RepoDigests 0}}", check=True).stdout.strip()
+    names = json.loads(docker("image", "inspect", a.image, "--format", "{{json .RepoDigests}}", check=True).stdout)
+    image = next(n for n in names if n.startswith(re.split("[:@]", a.image)[0] + "@"))       # not the name that an import gave it in the server's own registry
     tmp = Path(tempfile.mkdtemp(prefix="paas-apex-e2e-"))
     hostdir = tmp / "hostonly"
     hostdir.mkdir()

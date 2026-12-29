@@ -111,6 +111,23 @@ class TestGuide(unittest.TestCase):
         standalone.plan = ingress.plan = boom
         g, s, _ = self.guide()
         self.assertEqual((s["state"]["done"], s["visitors"]["done"], g["next"]), (False, False, "state"))
+        self.assertEqual(s["visitors"]["detail"], "not known: platform.toml: permission denied")
+
+    def test_what_cannot_be_read_is_not_said_to_be_missing(self):
+        """With its record unreadable for Bridge's user, a backup that ran an hour ago was "not configured"."""
+        def boom(*a, **k):
+            raise PermissionError(13, "Permission denied", "/var/lib/paas/backup/status.json")
+        pctl.backup_status = self.ctx.notify_conf = boom
+        g, s, text = self.guide()
+        for step in ("backups", "notify"):
+            self.assertIn("not known: [Errno 13] Permission denied", s[step]["detail"])
+            self.assertEqual((s[step]["unknown"], s[step]["done"]), (True, False))
+            self.assertIn("sudo pctl broker-access apply", " ".join(s[step]["next"]))
+        self.assertNotIn("not configured", text)
+        # what another source shows to be in place stays in place
+        self.host["units"]["paas-tunnel.service"] = "active"
+        ingress.plan = boom
+        self.assertEqual((self.guide()[1]["visitors"]["done"], "unknown" in self.guide()[1]["visitors"]), (True, False))
 
     def test_switching_automation_on_names_the_directory_installed_from(self):
         _, s, _ = self.guide()

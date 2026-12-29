@@ -19,6 +19,7 @@ import argparse
 import importlib.util
 import json
 import os
+import shutil
 import sys
 import tempfile
 import threading
@@ -98,8 +99,8 @@ def main() -> int:
     t.start()
     rendered = {"signed": 0, "planted": 0, "error": 0}
     errors = []
-    real_which = pctl.shutil.which
-    with mock.patch.object(pctl.shutil, "which", lambda n: None if no_systemd and n == "systemd-run" else real_which(n)):
+    real_which = shutil.which
+    with mock.patch.object(shutil, "which", lambda n: None if no_systemd and n == "systemd-run" else real_which(n)):
         for _ in range(a.runs):
             try:
                 img = pctl.normalize_compose(app)["services"]["web"]["image"]

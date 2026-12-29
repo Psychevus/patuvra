@@ -13,6 +13,7 @@ Access redirect, wildcard 404). The tunnel token is written root-only and never 
 """
 from __future__ import annotations
 
+import contextlib
 import ipaddress
 import json
 import re
@@ -20,11 +21,13 @@ import socket
 import ssl
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 
 import integrations as ig
 
 TAG = "managed by paas"            # + " instance <id>" in the record comment
+PRIVATE = TAG + ": private access"  # the record of `pctl access dns`: a private address, never the tunnel's to take
 DOMAIN_RE = re.compile(r"^(?=.{4,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 CF_V4 = [ipaddress.ip_network(n) for n in ("173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22",
                                          "141.101.64.0/18", "108.162.192.0/18", "190.93.240.0/20", "188.114.96.0/20",
@@ -79,8 +82,19 @@ class Cloudflare:
         return z
 
 
-def plan(cfg: dict, domain: str, emails: list[str], instance_id: str, instance_name: str = "") -> dict:
-    """Read-only: what apply() would create or change, with collisions. Never writes."""
+def _merge(mine: list[dict], there: list[dict], former: str = "") -> tuple[list[dict], list[dict]]:
+    """(the whole ingress, the rules of others in it). Cloudflare takes a tunnel's rules as one list, so what somebody else
+    added (the remote MCP address, a hostname from the dashboard) is written back with ours, in its order. The first rule
+    that fits answers: theirs go before our wildcard, and one that would take a name of ours goes after our names."""
+    names = {r["hostname"] for r in mine} | ({h["name"] for h in layout(former)["hosts"]} if former else set())
+    theirs = [r for r in there if (r.get("hostname") or r.get("path")) and (r.get("path") or r.get("hostname") not in names)]
+    broad = [r for r in theirs if not r.get("path") and any(_takes(r, x["hostname"]) for x in mine)]
+    return [r for r in theirs if r not in broad] + mine + broad + [{"service": "http_status:404"}], theirs
+
+
+def plan(cfg: dict, domain: str, emails: list[str], instance_id: str, instance_name: str = "", former: str = "") -> dict:
+    """Read-only: what apply() would create or change, with collisions. Never writes. `former`: the platform's domain until
+    now, whose names leave the tunnel when it is another one."""
     cf, lay = Cloudflare(cfg), layout(domain)
     z = cf.zone(domain)
     acct = cfg["account_id"]
@@ -92,10 +106,13 @@ def plan(cfg: dict, domain: str, emails: list[str], instance_id: str, instance_n
     dns, collisions = [], []
     for hst in lay["hosts"]:
         existing = [r for r in records if r.get("name") == hst["name"]]
-        mine = [r for r in existing if TAG in (r.get("comment") or "")]
+        mine = [r for r in existing if TAG in (r.get("comment") or "") and PRIVATE not in r["comment"]]
         if existing and not mine:
+            private = PRIVATE in (existing[0].get("comment") or "")
             collisions.append({"name": hst["name"], "type": existing[0].get("type"), "content": existing[0].get("content"),
-                               "why": "a record this platform did not create: left untouched"})
+                               "why": "the address of private access (pctl access dns): delete the record in Cloudflare if Bridge "
+                                      "is to be reached through the tunnel instead" if private else
+                                      "a record this platform did not create: left untouched"})
             continue
         if mine and mine[0].get("content") == target and mine[0].get("proxied"):
             dns.append({"name": hst["name"], "action": "keep"})
@@ -110,9 +127,12 @@ def plan(cfg: dict, domain: str, emails: list[str], instance_id: str, instance_n
     emails = sorted({e.strip().lower() for e in emails if re.fullmatch(r"[^@\s]{1,64}@[a-z0-9.-]{1,253}", e.strip().lower())})
     if not emails:
         raise DomainError("at least one login email is required for Cloudflare Access")
-    return {"domain": domain, "zone": {"id": z["id"], "status": z.get("status"), "name_servers": z.get("name_servers", [])},
+    there = (cf.call("GET", f"/accounts/{acct}/cfd_tunnel/{tunnel['id']}/configurations") or {}).get("config") if tunnel else None
+    kept = _merge([{"hostname": h["name"], "service": h["service"]} for h in lay["hosts"]], (there or {}).get("ingress") or [], former)[1]
+    return {"domain": domain, "former": former if former != domain else "", "zone": {"id": z["id"], "status": z.get("status"), "name_servers": z.get("name_servers", [])},
             "tunnel": {"name": name, "id": tunnel["id"] if tunnel else None, "action": "keep" if tunnel else "create"},
             "ingress": [{"hostname": h["name"], "service": h["service"], "access": h["access"]} for h in lay["hosts"]],
+            "kept": [{k: r[k] for k in ("hostname", "path", "service") if r.get(k)} for r in kept],
             "dns": dns, "collisions": collisions, "access": access, "emails": emails, "reserved": lay["reserved"],
             "cost": "Cloudflare Tunnel, DNS and Access (Zero Trust Free, up to 50 users): no charge",
             "instance": {"id": instance_id, "name": instance_name or instance_id},
@@ -136,14 +156,17 @@ def apply(cfg: dict, pl: dict, team: str, token_path) -> dict:
         t = cf.call("POST", f"/accounts/{acct}/cfd_tunnel", {"name": pl["tunnel"]["name"], "config_src": "cloudflare"})
         tid = t["id"]; done.append(f"tunnel {pl['tunnel']['name']} created")
     tok = cf.call("GET", f"/accounts/{acct}/cfd_tunnel/{tid}/token")
-    _write_secret(token_path, tok)                      # root-only; never returned or logged
+    fresh = _write_secret(token_path, tok)              # root-only; never returned or logged
     # Access first, so the tunnel never routes a protected host without its policy
     pol_name = f"{pl['instance']['name']} owners ({pl['domain']})"
     pols = cf.call("GET", f"/accounts/{acct}/access/policies?per_page=100") or []
-    pol = next((p for p in pols if p.get("name") == pol_name), None)
+    # by its end when the instance was renamed since: the Access apps hold the policy they were made with, not a new one
+    pol = next((p for p in pols if p.get("name") == pol_name),
+               next((p for p in pols if str(p.get("name")).endswith(f" owners ({pl['domain']})")), None))
     body = {"name": pol_name, "decision": "allow", "include": [{"email": {"email": e}} for e in pl["emails"]], "session_duration": "24h"}
-    pol = cf.call("PUT", f"/accounts/{acct}/access/policies/{pol['id']}", body) if pol else cf.call("POST", f"/accounts/{acct}/access/policies", body)
-    done.append("Access policy for " + ", ".join(pl["emails"]))
+    if not pol or any(pol.get(k) != body[k] for k in body):
+        pol = cf.call("PUT", f"/accounts/{acct}/access/policies/{pol['id']}", body) if pol else cf.call("POST", f"/accounts/{acct}/access/policies", body)
+        done.append("Access policy for " + ", ".join(pl["emails"]))
     apps = cf.call("GET", f"/accounts/{acct}/access/apps?per_page=100") or []
     auds = {}
     for a in pl["access"]:
@@ -163,15 +186,19 @@ def apply(cfg: dict, pl: dict, team: str, token_path) -> dict:
         if h["access"] and auds.get(h["hostname"]):
             rule["originRequest"] = {"access": {"required": True, "teamName": team.split(".")[0], "audTag": [auds[h["hostname"]]]}}
         ingress.append(rule)
-    ingress.append({"service": "http_status:404"})
-    cf.call("PUT", f"/accounts/{acct}/cfd_tunnel/{tid}/configurations", {"config": {"ingress": ingress}})
-    done.append(f"tunnel ingress: {len(ingress) - 1} hostnames")
+    was = (cf.call("GET", f"/accounts/{acct}/cfd_tunnel/{tid}/configurations") or {}).get("config") or {}
+    rules, kept = _merge(ingress, was.get("ingress") or [], pl.get("former") or "")
+    if rules != was.get("ingress"):
+        cf.call("PUT", f"/accounts/{acct}/cfd_tunnel/{tid}/configurations", {"config": {**was, "ingress": rules}})
+        done.append(f"tunnel ingress: {len(ingress)} hostnames"
+                    + (f", and {len(kept)} that were there: {', '.join(r.get('hostname') or r['path'] for r in kept[:8])}" if kept else ""))
     zid = pl["zone"]["id"]
     records = cf.call("GET", f"/zones/{zid}/dns_records?per_page=500") or []
     for d in pl["dns"]:
         body = {"type": "CNAME", "name": d["name"], "content": f"{tid}.cfargotunnel.com", "proxied": True,
                 "comment": f"{TAG} instance {pl['instance']['id']}"}
-        mine = next((r for r in records if r.get("name") == d["name"] and TAG in (r.get("comment") or "")), None)
+        mine = next((r for r in records if r.get("name") == d["name"] and TAG in (r.get("comment") or "")
+                     and PRIVATE not in r["comment"]), None)
         if mine and mine.get("content") == body["content"]:
             continue
         if mine:
@@ -179,17 +206,21 @@ def apply(cfg: dict, pl: dict, team: str, token_path) -> dict:
         else:
             cf.call("POST", f"/zones/{zid}/dns_records", body)
         done.append(f"DNS {d['name']}")
-    return {"tunnel_id": tid, "bridge_aud": auds.get(f"bridge.{pl['domain']}"), "auds": auds, "done": done}
+    return {"tunnel_id": tid, "new_token": fresh, "bridge_aud": auds.get(f"bridge.{pl['domain']}"), "auds": auds, "done": done}
 
 
-def _write_secret(path, value: str) -> None:
-    """The tunnel's token, in a directory the console broker writes (/etc/paas/keys/tunnel): by safefs, not by name
+def _write_secret(path, value: str) -> bool:
+    """True: it is another one than before. The tunnel's token, in a directory the console broker writes (/etc/paas/keys/tunnel): by safefs, not by name
     (up to 0.23 root wrote token.tmp by name, through any link the broker left there: R11-4)."""
     from pathlib import Path
     import safefs
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
+    with contextlib.suppress(OSError, ValueError):
+        if safefs.read_text(p) == value:
+            return False                                # a connector that runs with it keeps its connections
     safefs.write_atomic(p, value, {p.parent}, mode=0o400)
+    return True
 
 
 # ------------------------------------------------------------------------- one more host
@@ -248,6 +279,8 @@ def route_host(cfg: dict, tunnel_id: str, host: str, service: str, remove: bool 
                 dns = f"DNS {host} covered by {wild[0]['name']}"
             else:
                 create = {"type": "CNAME", "name": host, "content": target, "proxied": True, "comment": f"{TAG} remote MCP"}
+    if remove:
+        mine = [r for r in mine if r.get("service") == service]          # the name may serve something else by now
     if remove and mine:
         conf["ingress"] = [r for r in ingress if r not in mine]
         done.append(f"tunnel route {host} removed")
@@ -289,6 +322,17 @@ def _get(url: str) -> tuple[int, str, str]:
         return 0, "", f"{type(e).__name__}: {getattr(e, 'reason', e)}"
 
 
+def access_login(loc: str) -> bool:
+    """A redirect to Cloudflare Access's login: https, to a host under cloudflareaccess.com. Judged by the
+    redirect's host, never by its text: a path, a query or a look-alike host that only contains the name is not."""
+    try:
+        u = urllib.parse.urlsplit(loc)
+        host = (u.hostname or "").rstrip(".").lower()
+    except ValueError:
+        return False
+    return u.scheme == "https" and host.endswith(".cloudflareaccess.com")
+
+
 def verify(domain: str, resolve=_resolve, get=_get) -> dict:
     """From the outside: names resolve to Cloudflare, TLS is valid, protected hosts redirect to Access,
     a random app name reaches Caddy and gets 404 (wildcard works, nothing leaks)."""
@@ -299,7 +343,7 @@ def verify(domain: str, resolve=_resolve, get=_get) -> dict:
         cf = bool(ips) and all(any(ipaddress.ip_address(i) in n for n in CF_V4) for i in ips if ":" not in i)
         code, loc, err = get(f"https://{name}/") if ips else (0, "", "does not resolve")
         if h["access"]:
-            ok = cf and code in (302, 303) and ".cloudflareaccess.com" in loc
+            ok = cf and code in (302, 303) and access_login(loc)
             want = "redirect to Cloudflare Access login"
         else:
             ok = cf and code == 404

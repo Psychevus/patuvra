@@ -26,3 +26,9 @@ cpus = 0.25
 
 [backup]
 volumes = ["data"]
+
+# What a release does to this app's data. Its volume is not something the platform can compare, so after a crash loop
+# the watchdog goes back to the release before only because this says that no release changes what is in there. An app
+# with SQLite in a volume leaves it out, or declares what each release does (docs/rollback.md, "Migration declarations").
+[migration]
+kind = "none"

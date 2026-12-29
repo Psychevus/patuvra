@@ -11,6 +11,7 @@ import os
 import re
 import sys
 import tempfile
+import subprocess
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -71,6 +72,9 @@ class Witness(unittest.TestCase):
         self.ctx.env_dir("shop", "production").mkdir(parents=True, exist_ok=True)
         self.journal = FakeJournal()
         self.saved, jobs.WITNESS = jobs.WITNESS, self.journal
+        gone = mock.patch.object(pctl, "run", lambda cmd, **kw: subprocess.CompletedProcess(cmd, 1, "", ""))    # no such container
+        gone.start()
+        self.addCleanup(gone.stop)
         self.ledger = jobs.ledger_path(self.ctx, "shop", "production")
         self.n = 0
 

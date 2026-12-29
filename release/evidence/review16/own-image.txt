@@ -1,0 +1,10 @@
+Repositories with a Dockerfile of their own, launched on an installed lab host (upg-dr2) with real images, 2026-12-23 22:33 UTC
+tests/realistic/own_image_e2e.py
+
+{"check": "told_first", "ok": true}
+{"check": "live", "ok": true}
+{"check": "variable", "ok": true}
+{"check": "changed", "ok": true}
+{"check": "health_said", "ok": true}
+{"check": "no_program", "ok": true}
+apps from their own Dockerfile: 6 of 6 passed

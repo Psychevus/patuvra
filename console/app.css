@@ -501,6 +501,7 @@ a.berth-name:hover { color: var(--accent); }
 .source-name { margin-left: 5px; padding-left: 8px; border-left: 1px solid var(--line-strong); }
 .build-meta { margin: 10px 0 0; }
 .approve p { margin: 3px 0; }
+.environment-view .approve:first-child { margin: 0 0 14px; }
 .pipe .serving { color: var(--ok); }
 .tabs { overflow-x: auto; scrollbar-width: thin; }
 @media (max-width: 1100px) {
@@ -551,11 +552,12 @@ a.berth-name:hover { color: var(--accent); }
 .notch.active i { border-color: var(--accent); background: var(--accent); box-shadow: 0 0 0 5px var(--accent-soft); }
 .notch.failed i, .notch.blocked i { border-color: var(--bad); background: var(--bad-soft); border-radius: 3px; transform: rotate(45deg); width: 12px; height: 12px; }
 .notch.retired i { border-color: var(--line-strong); }
+.notch.canary i { border-color: var(--line-strong); border-style: dashed; }
 .notch.sel i { box-shadow: 0 0 0 3px var(--surface), 0 0 0 5px var(--focus); }
 .notch span { font: 11px var(--mono); color: var(--text-3); white-space: nowrap; }
 .notch.active span { color: var(--accent); font-weight: 500; }
 .notch b { position: absolute; top: -2px; font-size: 10px;  color: var(--accent); }
-.rail-legend { display: flex; flex-wrap: wrap; gap: 14px; padding: 0 18px 14px; color: var(--text-3); font-size: 12px; }
+.rail-legend { position: sticky; left: 0; width: fit-content; display: flex; flex-wrap: wrap; gap: 14px; padding: 0 18px 14px; color: var(--text-3); font-size: 12px; }
 
 /* ---------- details ---------- */
 .split { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr); gap: 16px; align-items: start; }
@@ -1054,6 +1056,7 @@ textarea.input { height: auto; padding: 8px 10px; line-height: 1.45; }
 .cx-count.over { color: var(--bad); }
 .cx-count:empty { display: none; }
 textarea.cx-text { min-height: 300px; tab-size: 2; white-space: pre; overflow-x: auto; }
+textarea.cx-env { min-height: 104px; }
 .row3 { display: grid; grid-template-columns: minmax(0, 1.4fr) minmax(0, .6fr) minmax(0, 1fr); gap: 12px; }
 .cx-svcs { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
 .cx-svcs > li { border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--surface); padding: 10px 12px; display: grid; gap: 6px; min-width: 0; }

@@ -231,7 +231,7 @@ class Model(unittest.TestCase):
         r = subprocess.run([sys.executable, str(ROOT / "tools" / "model" / "deploy_model.py"), "--no-nested"],
                            capture_output=True, text=True, timeout=900)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("I1, I2 and I3 hold in every explored run", r.stdout)
+        self.assertIn("I1, I2, I3 and I4 hold in every explored run", r.stdout)
 
 
 if __name__ == "__main__":

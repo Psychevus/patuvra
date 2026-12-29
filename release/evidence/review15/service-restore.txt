@@ -1,0 +1,35 @@
+# Services put back from their backup, tests/realistic/service_restore_e2e.py, tree of commit 937ef68 of 0.26.0
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-23. This is not the VM release gate (docs/release-gate.md).
+{"ts": "2026-12-23T06:05:30Z", "level": "info", "msg": "service.created", "service": "restpg", "kind": "postgres", "version": "17.12", "memory": "256m", "by": "cli"}
+{"ts": "2026-12-23T06:05:40Z", "level": "info", "msg": "service.backup", "service": "restpg", "databases": 2, "bytes": 538532, "seconds": 3.6}
+{"ts": "2026-12-23T06:05:43Z", "level": "info", "msg": "backup.succeeded", "snapshot": "850f4701e756699a3e71f3054b2a341b9ff479de39f5a3f41e740f93b7ef1eae", "files": 22, "bytes": 7480907, "paths": 4, "point": "rp-20261223T060542Z-06c8ae22", "seconds": 9.6}
+{"ts": "2026-12-23T06:05:44Z", "level": "info", "msg": "backup.retention", "ok": true, "removed": 0, "kept": 5}
+{"ts": "2026-12-23T06:05:51Z", "level": "info", "msg": "service.backup", "service": "restpg", "databases": 2, "bytes": 538546, "seconds": 3.6}
+{"ts": "2026-12-23T06:05:54Z", "level": "info", "msg": "backup.succeeded", "snapshot": "af4696c3e4d508f6b59bcc12edb4f857877f5eac9a8d05dc40b256b8592f7a80", "files": 26, "bytes": 7489616, "paths": 4, "point": "rp-20261223T060552Z-7c3dab29", "seconds": 7.7}
+{"check": "pg-refuses", "ok": true, "said": "restpg: its volume paas-svc-restpg-data exists, and a restore never writes over data. To see an older state beside it: pctl service pitr restpg restore, or pctl"}
+{"ts": "2026-12-23T06:06:15Z", "level": "info", "msg": "service.restored", "service": "restpg", "backup": "2026-12-23T06:05:51Z", "ok": true, "seconds": 20.1, "by": "cli"}
+{"check": "pg-restored", "ok": true, "seconds": 20.1, "logins": [true, true], "next": "nothing is bound to it here: pctl reconcile deploys what the desired state holds"}
+{"ts": "2026-12-23T06:06:23Z", "level": "info", "msg": "service.drill", "service": "restpg", "ok": true, "seconds": 7.5, "backup": "2026-12-23T06:05:51Z", "proved": ["restored", "bytes", "content", "schema", "sequences", "roles", "app-login"], "databases": 2, "by": "cli"}
+{"check": "pg-drill", "ok": true, "seconds": 7.5}
+{"ts": "2026-12-23T06:06:44Z", "level": "info", "msg": "service.restored", "service": "restpg", "backup": "2026-12-23T06:05:40Z", "ok": true, "seconds": 20.0, "by": "cli"}
+{"check": "pg-earlier", "ok": true, "backup": "2026-12-23T06:05:40Z", "rows": 20000}
+{"ts": "2026-12-23T06:07:09Z", "level": "info", "msg": "service.restored", "service": "restpg", "backup": "2026-12-23T06:05:51Z", "ok": true, "seconds": 21.0, "by": "cli"}
+{"check": "pg-cut-off", "ok": true, "said": "restpg: its restore was cut off, so its volume holds half of its data: pctl service restore restpg"}
+{"ts": "2026-12-23T06:07:09Z", "level": "info", "msg": "service.deleted", "service": "restpg", "purge": false, "volume_kept": true, "network_removed": true, "by": "cli"}
+{"ts": "2026-12-23T06:07:21Z", "level": "info", "msg": "service.restored", "service": "restpg", "kept_volume": "paas-svc-restpg-data", "by": "cli"}
+{"check": "pg-kept", "ok": true, "volume": "paas-svc-restpg-data"}
+{"ts": "2026-12-23T06:07:31Z", "level": "error", "msg": "service.restore_failed", "service": "restpg", "backup": "2026-12-23T06:05:51Z", "by": "cli"}
+{"ts": "2026-12-23T06:07:52Z", "level": "info", "msg": "service.restored", "service": "restpg", "backup": "2026-12-23T06:05:51Z", "ok": false, "seconds": 21.2, "by": "cli"}
+{"check": "pg-differs", "ok": true, "said": "restpg: what was restored is not what the backup recorded, so it was removed again and nothing was started: shop_production (different tables: public.orders). Try an earlier backup (--from), or keep t", "recorded": {"ts": "2026-12-23T06:07:41Z", "backup": "2026-12-23T06:05:51Z", "by": "cli", "differences": "shop_production (different tables: public.orders)"}}
+{"ts": "2026-12-23T06:08:07Z", "level": "info", "msg": "service.created", "service": "restpitr", "kind": "postgres", "version": "17.12", "memory": "256m", "by": "cli"}
+{"ts": "2026-12-23T06:08:24Z", "level": "info", "msg": "service.pitr_on", "service": "restpitr", "keep_days": 7, "restarted": true, "by": "cli"}
+{"ts": "2026-12-23T06:08:28Z", "level": "info", "msg": "service.backup", "service": "restpitr", "databases": 1, "bytes": 16105, "seconds": 2.7}
+{"ts": "2026-12-23T06:08:48Z", "level": "info", "msg": "service.restored", "service": "restpitr", "backup": "2026-12-23T06:08:28Z", "ok": true, "seconds": 19.7, "by": "cli"}
+{"ts": "2026-12-23T06:08:57Z", "level": "info", "msg": "service.pitr_restored", "service": "restpitr", "target": "2026-12-23T06:08:49Z", "base": "20261223T060846Z", "database": "shop_production", "replace": true, "by": "cli"}
+{"check": "pitr", "ok": true, "archive": {"volume": "paas-svc-restpitr-wal", "old_kept_as": "before-restore-20261223T060834Z", "base": "20261223T060846Z"}, "recovered": {"shop_production": {"tables": 1, "rows": 1000}}}
+{"ts": "2026-12-23T06:09:12Z", "level": "info", "msg": "service.created", "service": "restvk", "kind": "valkey", "version": "8.1.12", "memory": "64m", "by": "cli"}
+{"ts": "2026-12-23T06:09:19Z", "level": "info", "msg": "service.backup", "service": "restvk", "databases": 1, "bytes": 64029, "seconds": 5.5}
+{"ts": "2026-12-23T06:09:34Z", "level": "info", "msg": "service.restored", "service": "restvk", "backup": "2026-12-23T06:09:19Z", "ok": true, "seconds": 14.4, "by": "cli"}
+{"check": "vk-restored", "ok": true, "seconds": 14.4, "users": ["default", "paas-admin", "shop_production"], "keys_after_restart": "3001"}
+{"passed": 9, "failed": []}
+rc=0

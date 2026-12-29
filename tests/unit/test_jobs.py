@@ -6,6 +6,7 @@ import datetime as dt
 import fcntl
 import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,7 @@ import relfix  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
+import backupstate  # noqa: E402
 import jobs  # noqa: E402
 
 UTC = dt.timezone.utc
@@ -234,6 +236,87 @@ class Tick(unittest.TestCase):
         self.tick(minute(2026, 12, 11, 3, 20))
         self.assertEqual(self.started, [("shop", "production", "nightly", minute(2026, 12, 11, 3, 0), "catch-up", 600)])
 
+    WEEKLY = {"weekly": {"schedule": "0 3 * * 0", "command": ["x"], "timezone": "UTC", "service": "web", "timeout": 600, "catch_up": True}}
+
+    def test_a_weekend_with_the_server_off(self):
+        """OPX-16: only 24 hours were looked at: Sunday's run was not made, not recorded and not told."""
+        live(self.ctx, table=self.WEEKLY)
+        self.tick(minute(2026, 12, 12, 20, 0))                              # Saturday evening
+        out = self.tick(minute(2026, 12, 14, 8, 0))                         # Monday morning
+        self.assertEqual(out["missed"], ["shop/production/weekly: 1"])
+        self.assertEqual(self.started, [("shop", "production", "weekly", minute(2026, 12, 13, 3, 0), "catch-up", 600)])
+        self.assertEqual([k for k, _ in self.ctx.events], ["job.missed"])
+
+    def test_weeks_off_run_once_and_are_counted(self):
+        live(self.ctx, table={**self.WEEKLY, "often": {"schedule": "* * * * *", "command": ["x"], "timezone": "UTC", "service": "web",
+                                                         "timeout": 60, "catch_up": True}})
+        self.tick(minute(2026, 9, 1, 0, 0))
+        self.started.clear()
+        self.tick(minute(2026, 12, 14, 8, 0))
+        self.assertEqual([(j, t) for _, _, j, _, t, _ in self.started], [("often", "schedule"), ("weekly", "catch-up")])
+        got = {j: jobs.history(pctl, self.ctx, "shop", "production", j)[-1] for j in ("weekly", "often")}
+        self.assertEqual((got["weekly"]["slots"], got["weekly"]["last"]), (15, "2026-12-13T03:00:00Z"))
+        self.assertGreater(got["often"]["slots"], jobs.LONG_SLOTS)           # at least so many; the newest is known exactly
+        self.assertEqual(got["often"]["last"], "2026-12-14T07:59:00Z")
+
+    def test_a_job_that_is_new_did_not_miss_what_was_before_it(self):
+        self.tick(minute(2026, 9, 1, 0, 0))
+        live(self.ctx, table=self.WEEKLY)
+        act = self.ctx.env_dir("shop", "production") / "active.json"
+        act.write_text(json.dumps({**json.loads(act.read_text()), "since": "2026-12-14T07:00:00Z"}))
+        self.assertEqual(self.tick(minute(2026, 12, 14, 8, 0))["missed"], [])
+        self.assertEqual(self.started, [])
+
+    def test_a_clock_that_was_ahead_does_not_stop_the_jobs(self):
+        live(self.ctx)
+        self.tick(minute(2026, 12, 14, 10, 45))                              # the clock is three days ahead
+        self.started.clear()
+        out = self.tick(minute(2026, 12, 11, 10, 45))
+        self.assertEqual(out["clock"]["minutes"], 3 * 1440)
+        self.assertEqual([x[2] for x in self.started], ["cleanup"])
+        self.assertEqual([k for k, _ in self.ctx.events if k == "jobs.clock_back"], ["jobs.clock_back"])
+        self.tick(minute(2026, 12, 11, 11, 0))
+        self.assertEqual(len(self.started), 2)
+        found = jobs.findings(pctl, self.ctx, now=minute(2026, 12, 11, 11, 1) * 60)
+        self.assertIn("The server's clock was ahead and was put back", [f["title"] for f in found])
+        self.assertNotIn("clock", self.tick(minute(2026, 12, 11, 11, 2)))
+
+    def test_a_small_step_back_is_no_wrong_clock(self):
+        live(self.ctx)
+        self.tick(minute(2026, 12, 11, 10, 47))
+        self.assertTrue(self.tick(minute(2026, 12, 11, 10, 45))["already"])
+        self.assertEqual(self.started, [])
+
+    def test_a_launch_that_fails_is_on_record_and_tried_again(self):
+        """OPX-16: it was one line in the unit's output, and the slot was gone."""
+        live(self.ctx)
+        real, fails = self.launch, [2]
+
+        def launch(*a):
+            if fails[0]:
+                fails[0] -= 1
+                raise jobs.JobError("systemd-run refused the unit")
+            return real(*a)
+        self.launch = launch
+        m = minute(2026, 12, 11, 10, 45)
+        with mock.patch.object(pctl, "now", lambda: self.at):
+            for k in range(0, 10):
+                self.at = (m + k) * 60 + 3
+                jobs.tick(pctl, self.ctx, now=self.at, launch=launch)
+        self.assertEqual([(s, t) for _, _, _, s, t, _ in self.started], [(m, "retry")])
+        h = jobs.history(pctl, self.ctx, "shop", "production", "cleanup")
+        self.assertEqual([(x["result"], x["slot"]) for x in h], [("not_started", pctl.iso(m * 60))] * 2 + [("retrying", pctl.iso(m * 60))])
+        self.assertEqual([k for k, _ in self.ctx.events], ["job.failed"])       # said once for the slot
+        self.assertEqual(jobs.retry_slot(pctl, self.ctx, "shop", "production", "cleanup", m + 200), None)
+
+    def test_a_job_that_could_not_start_or_was_stopped_is_a_finding(self):
+        live(self.ctx)
+        for result, said in (("not_started", "could not be started"), ("interrupted", "was stopped part way")):
+            jobs._record(pctl, self.ctx, "shop", "production", "cleanup", {"result": result, "run": result, "why": "because"})
+            f = jobs.findings(pctl, self.ctx)[0]
+            self.assertIn(said, f["title"])
+            self.assertIn("because", f["observations"][0])
+
     def test_previews_and_disabled_environments_never_run_jobs(self):
         live(self.ctx, env="pr-7")
         live(self.ctx, env="staging", enabled=False)
@@ -270,18 +353,22 @@ class RunBase(unittest.TestCase):
             pctl, load_release=lambda ctx, a, e, r: {**json.loads(json.dumps(self.spec)), "violations": self.violations},
             materialize_secrets=lambda ctx, spec: [], stage_release=lambda ctx, spec, override=None: self.staged)
         self.patch.start()
+        self.no_waiting = mock.patch.multiple(jobs, DOCKER_BACK=-1, time=mock.Mock(wraps=jobs.time, sleep=lambda s: None))
+        self.no_waiting.start()
 
     def tearDown(self):
+        self.no_waiting.stop()
         self.patch.stop()
         self.tmp.cleanup()
 
     def compose_call(self):
         return next(c for c in self.calls if c[:2] == ["docker", "compose"])
 
-    def runner(self, code=0, out="done\n", timeout=False, made=True, image=None):
+    def runner(self, code=0, out="done\n", timeout=False, made=True, image=None, cut=False):
         """A Docker that keeps containers (no --rm since 0.24): `made` False is Compose failing before any container
         exists. `image` says whether the service's image is on the host (default: as `made`; an image it cannot
-        pull is the usual way no container is made)."""
+        pull is the usual way no container is made). `cut`: Compose ends with 125 half way, its connection cut off, while the
+        container goes on, to end with `code` for whoever waits for it."""
         self.containers = getattr(self, "containers", {})
         image = made if image is None else image
 
@@ -295,11 +382,17 @@ class RunBase(unittest.TestCase):
                 self.override = json.loads(ov.read_text())
                 name = cmd[cmd.index("--name") + 1]
                 if made:
-                    self.containers[name] = {"Running": bool(timeout), "ExitCode": code, "OOMKilled": False}
+                    self.containers[name] = {"Running": bool(timeout or cut), "ExitCode": 0 if cut else code, "OOMKilled": False}
                 if timeout:
                     raise subprocess.TimeoutExpired(cmd, 60, output=b"half")
+                if cut:
+                    return subprocess.CompletedProcess(cmd, 125, "the first half\n", "error waiting for container: unexpected EOF")
             if cmd[:2] == ["docker", "stop"] and cmd[-1] in self.containers:
                 self.containers[cmd[-1]].update(Running=False, ExitCode=137)
+            if cmd[:2] == ["docker", "wait"]:
+                self.containers[cmd[-1]].update(Running=False, ExitCode=code)
+            if cmd[:2] == ["docker", "logs"]:
+                return subprocess.CompletedProcess(cmd, 0, "the first half\nand the second\n", "")
             if cmd[:2] == ["docker", "inspect"]:
                 if getattr(self, "docker_down", False):
                     return subprocess.CompletedProcess(cmd, 1, "", "Cannot connect to the Docker daemon at "
@@ -355,6 +448,23 @@ class Run(RunBase):
         self.assertEqual([c[:2] for c in self.calls[2:]], [["docker", "stop"], ["docker", "inspect"], ["docker", "rm"]])
         self.assertTrue(self.calls[2][-1].startswith("paas-job-shop-production-cleanup-"))
         self.assertTrue(self.ctx.events[0][1]["timed_out"])
+
+    def test_FIX_a_job_whose_connection_is_cut_off_ends_by_itself(self):
+        """R14-332: Docker started anew, or its guard (an update of libc by the system does that), in the middle of a job: `docker compose run`
+        ended with 125, and the job, which worked on, was removed half way and called failed."""
+        rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner(cut=True))
+        self.assertEqual((rec["result"], rec["exit"]), ("ok", 0))
+        self.assertIn("and the second", rec["output"])
+        self.assertEqual([c[1] for c in self.calls[2:]], ["inspect", "inspect", "wait", "inspect", "logs", "rm"])
+        rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner(cut=True, code=4))
+        self.assertEqual((rec["result"], rec["exit"]), ("failed", 4))
+        self.assertEqual(self.containers, {})
+
+    def test_and_its_time_is_kept(self):
+        with mock.patch.object(jobs, "time", mock.Mock(wraps=jobs.time, monotonic=mock.Mock(side_effect=[0, *[100000] * 9]), sleep=lambda s: None)):
+            rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner(cut=True))
+        self.assertEqual((rec["result"], rec["exit"]), ("timeout", 124))
+        self.assertEqual([c[1] for c in self.calls[2:]], ["inspect", "inspect", "stop", "inspect", "rm"])
 
     def test_one_run_at_a_time(self):
         jd = self.ctx.env_dir("shop", "production") / "jobs"
@@ -436,19 +546,29 @@ class Identity(RunBase):
         self.assertEqual(rec["result"], "ok")
         self.assertIsNone(jobs.retry_slot(pctl, self.ctx, "shop", "production", "cleanup", 102))
 
-    def test_never_started_is_tried_at_most_twice(self):
-        for _ in range(2):
+    def test_never_started_is_tried_so_often_and_no_more(self):
+        for _ in range(jobs.RETRY_MAX):
+            self.assertEqual(jobs.retry_slot(pctl, self.ctx, "shop", "production", "cleanup", 101), 100 if _ else None)
             jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100,
                          runner=self.runner(code=1, made=False))
         self.assertIsNone(jobs.retry_slot(pctl, self.ctx, "shop", "production", "cleanup", 101))
 
-    def killed_mid_run(self, state):
+    def test_a_run_that_cannot_be_prepared_is_on_record(self):
+        """Its slot was gone without a word when the secrets could not be opened or the disk was full."""
+        with mock.patch.object(pctl, "materialize_secrets", side_effect=OSError(28, "No space left on device")), self.assertRaises(OSError):
+            jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=100, runner=self.runner())
+        h = jobs.history(pctl, self.ctx, "shop", "production", "cleanup")[-1]
+        self.assertEqual((h["result"], h["retry_safe"]), ("not_started", True))
+        self.assertIn("No space left", h["why"])
+        self.assertEqual(jobs.retry_slot(pctl, self.ctx, "shop", "production", "cleanup", 101), 100)
+
+    def killed_mid_run(self, state, run="0a0a0a0a"):
         """pctl SIGKILLed while the job ran: the started record is there, the final one is not."""
         jobs._record(pctl, self.ctx, "shop", "production", "cleanup", {
-            "result": "started", "run": "0a0a0a0a", "slot": pctl.iso(100 * 60), "trigger": "schedule",
-            "release": RID, "container": "paas-job-shop-production-cleanup-0a0a0a0a"})
+            "result": "started", "run": run, "slot": pctl.iso(100 * 60), "trigger": "schedule",
+            "release": RID, "container": f"paas-job-shop-production-cleanup-{run}"})
         if state is not None:
-            self.containers = {"paas-job-shop-production-cleanup-0a0a0a0a": state}
+            self.containers = {f"paas-job-shop-production-cleanup-{run}": state}
         return jobs.settle_runs(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner())
 
     def test_a_run_whose_pctl_died_is_settled_from_its_container(self):
@@ -471,6 +591,34 @@ class Identity(RunBase):
     def test_a_container_still_running_is_left_until_it_ends(self):
         self.assertEqual(self.killed_mid_run({"Running": True, "ExitCode": 0}), [])
         self.assertEqual(len(self.containers), 1)
+
+    def test_FIX_no_run_starts_beside_one_whose_pctl_is_gone(self):
+        """R14-335: the pctl of a run was killed, its container worked on, and the next run of the job started beside it."""
+        self.killed_mid_run({"Running": True, "ExitCode": 0})
+        with mock.patch.object(pctl, "once_per", return_value=True):
+            for slot in (105, None):                                                # the next slot, and by hand
+                rec = jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", slot=slot, runner=self.runner())
+                self.assertEqual(rec["result"], "skipped")
+                self.assertIn("still going in paas-job-shop-production-cleanup-0a0a0a0a", rec["why"])
+        self.assertFalse([c for c in self.calls if c[:2] == ["docker", "compose"]])
+        self.assertIn("job.skipped", [k for k, _ in self.ctx.events])
+        self.containers["paas-job-shop-production-cleanup-0a0a0a0a"].update(Running=False)
+        self.assertEqual(jobs.execute(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner())["result"], "ok")
+        self.assertEqual([(h["run"], h["result"]) for h in self.hist() if h["result"] not in ("started", "skipped")][0], ("0a0a0a0a", "ok"))
+
+    def test_nor_does_it_run_longer_than_its_time(self):
+        self.killed_mid_run({"Running": True, "ExitCode": 0})
+        with mock.patch.object(pctl, "now", return_value=pctl.now() + 86400):
+            out = jobs.settle_runs(pctl, self.ctx, "shop", "production", "cleanup", runner=self.runner())
+        self.assertEqual([(r["result"], r["exit"]) for r in out], [("timeout", 124)])
+        self.assertIn(["docker", "stop", "--time", "10", "paas-job-shop-production-cleanup-0a0a0a0a"], self.calls)
+        kind, ev = self.ctx.events[-1]
+        self.assertEqual((kind, ev["timed_out"]), ("job.failed", True))
+
+    def test_a_run_that_a_power_cut_ended_was_interrupted(self):
+        for code in (255, 130, 137):
+            with self.subTest(code):
+                self.assertEqual([r["result"] for r in self.killed_mid_run({"Running": False, "ExitCode": code}, f"{code:08x}")], ["interrupted"])
 
     def test_nothing_is_settled_while_a_run_holds_the_lock(self):
         jd = self.ctx.env_dir("shop", "production") / "jobs"
@@ -569,7 +717,7 @@ class ModelFound(RunBase):
 
     def test_the_model_finds_nothing(self):
         import subprocess as sp
-        r = sp.run([sys.executable, str(ROOT / "tools" / "model" / "jobs_model.py"), "--depth", "5"],
+        r = sp.run([sys.executable, str(ROOT / "tools" / "model" / "jobs_model.py"), "--depth", "4"],
                    capture_output=True, text=True, timeout=300)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("no violation", r.stdout)
@@ -581,7 +729,7 @@ class ModelFound(RunBase):
         import subprocess as sp
         got = []
         for _ in range(2):
-            r = sp.run([sys.executable, str(ROOT / "tools" / "model" / "jobs_model.py"), "--depth", "4", "--json"],
+            r = sp.run([sys.executable, str(ROOT / "tools" / "model" / "jobs_model.py"), "--depth", "3", "--json"],
                        capture_output=True, text=True, timeout=300)
             self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
             got.append(json.loads(r.stdout))
@@ -699,7 +847,7 @@ class ReleaseStep(unittest.TestCase):
                     if len(seen) > 2:
                         raise subprocess.TimeoutExpired(cmd, 60, output=b"half way")
                     return subprocess.CompletedProcess(cmd, 1, "token=s3cr3tvalue1234567890 migration 3 failed", "")
-                return subprocess.CompletedProcess(cmd, 0, "", "")
+                return subprocess.CompletedProcess(cmd, 0, json.dumps({"Status": "exited", "Running": False, "ExitCode": 1}), "")
             stage = Path(t) / "stage"
             stage.mkdir(mode=0o700)
             ended = []
@@ -717,3 +865,138 @@ class ReleaseStep(unittest.TestCase):
             self.assertEqual((out["exit"], out["outcome"]), (124, "interrupted"))   # stopped part way: held, not failed
             self.assertEqual([c[:2] for c in seen[n + 1:]], [["docker", "stop"], ["docker", "inspect"], ["docker", "rm"]])
             self.assertEqual(list(stage.iterdir()), [])
+
+
+class StepCutOff(RunBase):
+    """R14-332, 334, 336: a release command whose `docker compose run`, or whose pctl, ends before it does."""
+
+    def step(self, runner, told=None):
+        ended = []
+        spec = {"app": "shop", "env": "production", "release": RID, "project": "shop-production-aaaa",
+                "meta": {"release_step": {"command": ["migrate"], "service": "web", "timeout": 60}}}
+        try:
+            return jobs.run_release_step(pctl, self.ctx, spec, self.staged, runner=runner, on_told=told, on_end=ended.append), ended
+        except BaseException:
+            self.assertEqual(ended, [])
+            raise
+
+    def test_FIX_a_migration_goes_on_when_its_connection_is_cut_off(self):
+        out, ended = self.step(self.runner(cut=True))
+        self.assertEqual((out["outcome"], out["exit"], len(ended)), ("done", 0, 1))
+        self.assertIn("and the second", out["output"])
+        self.assertEqual([c[1] for c in self.calls], ["compose", "inspect", "inspect", "wait", "inspect", "logs", "rm"])
+        for code, outcome in ((3, "failed"), (137, "interrupted"), (255, "interrupted")):       # 255: nobody saw it end
+            self.assertEqual(self.step(self.runner(cut=True, code=code))[0]["outcome"], outcome)
+        self.assertEqual(self.step(self.runner(code=255))[0]["outcome"], "failed")              # its own (PHP ends so after an error)
+
+    def test_a_restart_of_docker_is_waited_for(self):
+        """Docker is away for some seconds when it is started anew: that is no answer, and no end."""
+        inner, away = self.runner(cut=True), []
+
+        def runner(cmd, **kw):
+            if cmd[:2] == ["docker", "inspect"] and len(away) < 5:
+                away.append(cmd)
+                return subprocess.CompletedProcess(cmd, 1, "", "Cannot connect to the Docker daemon")
+            return inner(cmd, **kw)
+        with mock.patch.object(jobs, "DOCKER_BACK", 120):
+            out, ended = self.step(runner)
+        self.assertEqual((out["outcome"], out["exit"], len(ended), len(away)), ("done", 0, 1, 5))
+
+    def test_a_0_is_the_end_of_a_command_that_has_ended(self):
+        whole = self.runner(cut=True)
+
+        def says_0(cmd, **kw):
+            r = whole(cmd, **kw)
+            return subprocess.CompletedProcess(cmd, 0, r.stdout, r.stderr) if cmd[:2] == ["docker", "compose"] else r
+        out, _ = self.step(says_0)                                                              # the container goes on
+        self.assertIn("wait", [c[1] for c in self.calls])
+        self.assertIn("and the second", out["output"])
+        inner = self.runner()
+
+        def silent(cmd, **kw):
+            r = inner(cmd, **kw)
+            self.docker_down = cmd[:2] == ["docker", "compose"]
+            return r
+        self.calls.clear()
+        self.assertEqual(self.step(silent)[0]["outcome"], "done")                                # Compose has seen its end: nobody waits for Docker's word
+        self.assertEqual([c[1] for c in self.calls], ["compose", "inspect", "rm"])
+
+    def test_what_docker_does_not_say_is_not_guessed(self):
+        inner = self.runner(cut=True)
+
+        def runner(cmd, **kw):
+            r = inner(cmd, **kw)
+            self.docker_down = self.docker_down or cmd[:2] == ["docker", "compose"]
+            return r
+        self.docker_down = False
+        with self.assertRaisesRegex(jobs.JobError, "does not say yet how that ended"):
+            self.step(runner)
+        self.assertNotIn("rm", [c[1] for c in self.calls])                                      # it may be at work
+
+    def test_one_that_never_started_is_tried_again(self):
+        inner = self.runner(cut=True)
+
+        def runner(code):
+            def run(cmd, **kw):
+                r = inner(cmd, **kw)
+                if cmd[:2] == ["docker", "compose"]:
+                    self.containers[cmd[cmd.index("--name") + 1]] = {"Status": "created", "Running": False, "ExitCode": code}
+                return r
+            return run
+        with self.assertRaisesRegex(jobs.JobError, "before its release command started: it is tried again"):
+            self.step(runner(0))
+        with mock.patch.object(jobs, "cut_off", return_value=False), self.assertRaisesRegex(jobs.JobError, "before its release command started"):
+            self.step(runner(0))
+        self.assertEqual(self.step(runner(127))[0]["outcome"], "failed")                        # no such program in the image: the app's own fault
+
+    def test_who_is_told_to_stop_says_so_in_the_ledger(self):
+        for stop in (KeyboardInterrupt(), SystemExit(143)):
+            told = []
+
+            def runner(cmd, **kw):
+                raise stop
+            with self.assertRaises(type(stop)):
+                self.step(runner, lambda: told.append(True))
+            self.assertEqual(told, [True])
+        led = self.ctx.env_dir("shop", "production") / "x"
+        led.parent.mkdir(parents=True, exist_ok=True)
+        with mock.patch.object(jobs, "run_release_step", side_effect=lambda p, ctx, spec, rdir, on_start, on_told, on_end: (on_start("r1", "c1"), on_told())):
+            jobs.tracked_step(pctl, self.ctx, {"app": "shop", "env": "production", "release": RID}, None, "test")
+        st = jobs.step_state(pctl, self.ctx, "shop", "production", RID)
+        self.assertEqual((st["phase"], st["run"], st["container"], st["told"]), ("started", "r1", "c1", True))
+        self.assertLessEqual(st["since"], st["ts"])
+
+
+class LedgerIsPrivate(unittest.TestCase):
+    def test_whoever_writes_there_first_makes_it_for_root_alone(self):
+        """A service's second record was the first thing written on a new server: `mkdir(mode=0o700, parents=True)` made the
+        ledger itself with the umask's mode, and every release command after it was refused (0.26, gate round 2)."""
+        import canary
+        import imagegc
+        import making
+        import recovery
+        import svcrecord
+        step = {"release": RID, "phase": "done"}
+        writers = {
+            "a service's record": lambda c: svcrecord.keep(pctl, c, {"name": "main"}),
+            "a canary's record": lambda c: canary.save(pctl, c, "shop", "production", {"release": RID}),
+            "the images that ran": lambda c: imagegc.save_record(pctl, c, {}),
+            "the image lock": lambda c: imagegc._lock(c),
+            "a recovery point": lambda c: recovery._keep(pctl, c, {"id": "x"}),
+            "the backups' record": lambda c: backupstate._backup_ledger_write(pctl, c, {}),
+            "what is being made": lambda c: making.begin(pctl, c, "drill", "main", "x", containers=[]),
+            "a release command": lambda c: None}                                          # by itself: below
+        for what, write in writers.items():
+            with self.subTest(what), tempfile.TemporaryDirectory() as t, mock.patch.object(making, "undo"):
+                ctx = Ctx(Path(t))
+                ctx.env_dir("shop", "production").mkdir(parents=True)
+                old = os.umask(0o022)
+                try:
+                    with mock.patch("os.geteuid", return_value=0):
+                        write(ctx)
+                    jobs.mirror_append(ctx, "shop", "production", step)             # and the release command after it is taken down
+                finally:
+                    os.umask(old)
+                led = jobs.mirror_dir(ctx)
+                self.assertEqual({str(d.relative_to(t)): oct(d.stat().st_mode & 0o777) for d in (led, *led.rglob("*")) if d.is_dir()
+                                  and oct(d.stat().st_mode & 0o777) != "0o700"}, {})

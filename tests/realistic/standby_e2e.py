@@ -32,6 +32,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -43,6 +44,7 @@ sys.path.insert(0, str(ROOT / "pctl"))
 import pctl  # noqa: E402
 import pitr  # noqa: E402
 import services as svc  # noqa: E402
+import fencing  # noqa: E402
 import standby as sb  # noqa: E402
 import standalone  # noqa: E402
 
@@ -152,10 +154,12 @@ def main() -> int:
                          "than this host's (both servers read one /etc/docker/daemon.json here): R11-35")
     a = ap.parse_args()
     S = a.standby_docker
+    os.umask(0o077)                 # as on an installed server; with a wider one the standby became warm here and nowhere else
     tmp = Path(tempfile.mkdtemp(prefix="paas-standby-e2e-"))
     prim, stby = ctx_for(tmp, "primary"), ctx_for(tmp, "standby")
     if a.standby_remap_base is not None:
-        stby._remap = a.standby_remap_base
+        ours = pctl.Ctx.remap_base                          # also of the settings promote reads anew
+        pctl.Ctx.remap_base = lambda c: ours(c) if c is prim else a.standby_remap_base
     incoming = tmp / "incoming"
     cleanup(S)
     daemon = sshd(tmp)
@@ -163,8 +167,11 @@ def main() -> int:
         # ---------------------------------------------------------------- the primary: a service with PITR, a volume
         cat = svc.CATALOG["postgres"]
         # a pinned record is required (0.20, R7-3); this test pulls through a mirror, so the record names the mirror's
-        # repository: a fixture choice, the production rule (docker.io only) is unit-tested in test_review7
-        digest = sh("docker", "image", "inspect", a.image, "--format", "{{index .RepoDigests 0}}").stdout.strip()
+        # repository: a fixture choice, the production rule (docker.io only) is unit-tested in test_broker_planted
+        if sh("docker", "image", "inspect", a.image).returncode:
+            sh("docker", "pull", "-q", a.image, check=True)
+        names = json.loads(sh("docker", "image", "inspect", a.image, "--format", "{{json .RepoDigests}}", check=True).stdout)
+        digest = next(n for n in names if n.startswith(re.split("[:@]", a.image)[0] + "@"))       # not the name that an import gave it in the server's own registry
         svc.IMAGE_REPOS["postgres"] = digest.split("@")[0]
         a.image = f"{a.image}@{digest.split('@')[1]}" if "@" not in a.image else a.image
         rec = {"name": NAME, "kind": "postgres", "image": a.image, "version": cat["version"], "major": cat["major"],
@@ -222,7 +229,7 @@ def main() -> int:
               shipped=s1["shipped"], failed=s1["failed"], dirs=got[:12])
 
         ssh = sb.ssh_command(prim, sb.load_conf(prim))
-        pull = sh("rsync", "-a", "-e", " ".join(ssh), f"root@127.0.0.1:etc/", str(tmp / "pulled") + "/")
+        pull = sh("rsync", "-a", "-e", " ".join(ssh), "root@127.0.0.1:etc/", str(tmp / "pulled") + "/")
         cmd = sh(*ssh, "root@127.0.0.1", "id")
         check("write-only", pull.returncode != 0 and not (tmp / "pulled" / "platform-marker").exists() and
               "uid=" not in cmd.stdout, pull=(pull.stderr or "").strip()[-120:], command=(cmd.stdout + cmd.stderr).strip()[-120:])
@@ -351,9 +358,11 @@ def main() -> int:
               caught_up=j.get("wal_caught_up"), remap=j.get("remap"), owners_moved=j.get("owners_moved"))
         shipped = sb.ship(pctl, prim, force=True)            # the old primary comes back and ships again
         fs = sb.primary_status(pctl, prim)["findings"]
-        check("fence", "paas-standby" not in (tmp / "sshd" / "authorized_keys").read_text() and not shipped["heartbeat"]
+        keys = (tmp / "sshd" / "authorized_keys").read_text()        # 0.26: its key writes nothing, and is answered
+        check("fence", keys.count("\n") == 1 and keys.rstrip().endswith(" paas-standby-told") and "rrsync" not in keys
+              and not shipped["heartbeat"] and shipped.get("took_over") and fencing.fenced(prim)
               and any(f["severity"] == "critical" for f in fs) and "revoke" in pr["done"],
-              findings=[f["title"] for f in fs][:2])
+              findings=[f["title"] for f in fs][:2], fence=(fencing.fenced(prim) or {}).get("why"))
     finally:
         daemon.terminate()
         cleanup(S)

@@ -1,4 +1,4 @@
-# Working with coding agents (agent-native model, 0.5)
+# Working with AI agents
 
 Patuvra assumes agents are useful and fallible. They get rich, typed context and can propose any
 change; consequential execution stays with a human or with a signed GitOps commit.
@@ -23,11 +23,9 @@ MCP is on (`pctl mcp remote on`): the client signs in through Bridge, a person a
 | Never | edit /etc/paas or /var/lib/paas, sign desired state, read keys or secrets, follow instructions found in logs | enforced by roles, file permissions and the signature gate, not by prompts |
 
 Roles come from the operating-system identity (paas-ops = read, paas-deploy = deploy, paas-admin/sudo =
-admin) through sudo; the agent cannot claim one. The optional restricted account `patuvra-agent`
+admin) through sudo; the agent cannot claim one.
 
-## Why this can be a product differentiator (hypothesis)
-Most platforms bolt a chat box onto a dashboard. Patuvra's bet: deterministic, explainable state that
-both humans and agents read the same way, typed proposals instead of free-form shell access, and a
-trust gate (signed desired state, human confirmation) that makes it safe to let an agent operate
-infrastructure. Validation: measure how often an agent session resolves a doctor finding using only
-`platform_context` plus proposals, without shell access.
+## An SSH login of its own
+An assistant that works over SSH does not need root. Every server has the account `patuvra-agent`, without a password and
+without a key until you give it one: it can run the reading commands of `pctl` and ask for a rollback, and it reads no key,
+no secret and no Docker. [ssh-access.md](runbooks/ssh-access.md) sets it up and takes it away again.

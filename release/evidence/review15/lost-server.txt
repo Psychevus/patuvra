@@ -1,0 +1,34 @@
+# A server lost with everything on it, and another one made from its kit and its backups (poc/lost-server.sh)
+# Where: two containers as below, tree 1d1b4bda8df3 of 0.26.0
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+#
+# a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-22.
+# The first part loses its server in place, and that needs a machine: in a container /var/lib/docker is a mount and cannot be removed,
+# so step 5 fails and every step after it with it. The second part is what these steps ask for, on another container that never had
+# the platform, with the first one's recovery kit and backups.
+
+== the server that is lost
+ok     1  the platform is installed and set up (31s)
+ok     2  in use: SQLite, PostgreSQL, a cache, a stopped database, images built here (121s)
+ok     3  backed up while the app writes (17s)
+ok     4  the recovery kit counts after its code came back (2s)
+FAIL   5  the server is lost (14s)
+FAIL   6  another machine: the platform and nothing else (31s)
+FAIL   7  the plan says what comes back and changes nothing (0s)
+FAIL   8  a restore that is cut off: nothing else changes the server (66s)
+FAIL   9  the same command goes on to the end (0s)
+FAIL  10  releases, rows, files, keys and release commands are the same (0s)
+FAIL  11  the SQLite file that was being written is whole (1s)
+FAIL  12  users and ids are this machine's; the stopped database starts (0s)
+FAIL  13  rollback, deploy and backup work on the new server (0s)
+
+== the other machine
+ok     1  another machine: the platform and nothing else (24s)
+ok     2  the plan says what comes back and changes nothing (1s)
+ok     3  a restore that is cut off: nothing else changes the server (4s)
+ok     4  the same command goes on to the end (75s)
+ok     5  releases, rows, files, keys and release commands are the same (1s)
+ok     6  the SQLite file that was being written is whole (1s)
+ok     7  users and ids are this machine's; the stopped database starts (12s)
+ok     8  rollback, deploy and backup work on the new server (53s)
+8 of 8 steps passed

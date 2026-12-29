@@ -39,11 +39,13 @@ COMPOSE_E2E = """services:
       CACHE_HOST: cache
     depends_on: [cache]
   cache:
-    image: redis:7.4-alpine
+    image: redis:${REDIS_TAG}
     volumes: ["cache-data:/data"]
 volumes:
   cache-data: {}
 """
+COMPOSE_ENV = "REDIS_TAG=no-such-tag\nPORT=8080\n"          # its .env: a tag that does not exist, so the first import fails
+TYPED = "typed-by-a-person-4711"
 
 
 def check(name, ok, detail=""):
@@ -100,6 +102,20 @@ def remove_launch(app):
     ok = not in_state and not left and not live
     return ok, ("" if ok else f"in the desired state: {in_state}, containers: {len(left)}, live: {live or 'none'}; "
                 + (out.stdout + out.stderr).strip()[-200:].replace("\n", " | "))
+
+
+def serious(findings):
+    return sorted({f"{f['severity']}: {f['title']}" for f in findings if f["severity"] in ("critical", "high")})
+
+
+def doctors_agree():
+    """Bridge asks the doctor inside its broker's sandbox, where most of the server is mounted read-only and root's directories
+    are not there: three healthy disks were called broken in Bridge and nowhere else, and no test compared the two."""
+    root = json.loads(subprocess.run(["pctl", "--json", "doctor"], capture_output=True, text=True).stdout)
+    req = urllib.request.Request(args.base + "/api/doctor", headers={"Authorization": f"Bearer {token('read')}"})
+    bridge = json.loads(urllib.request.urlopen(req, timeout=60).read())["findings"]
+    a, b = serious(root), serious(bridge)
+    check("Bridge's doctor and root's name the same serious findings", a == b, f"only root: {sorted(set(a) - set(b))}; only Bridge: {sorted(set(b) - set(a))}")
 
 
 def live_release(app, env):
@@ -316,10 +332,10 @@ with sync_playwright() as pw:
 
     def logs_signals():
         page.keyboard.press("l")
-        page.wait_for_selector(".logs div")
+        page.wait_for_selector(".logs div:not(.muted)")
         page.wait_for_timeout(500)
         shot(page, "05-logs")
-        check("logs tab shows lines", page.locator(".logs div").count() > 0)
+        check("logs tab shows lines", page.locator(".logs div:not(.muted)").count() > 0)
         page.click("button[role=tab]:has-text('Signals')")
         page.wait_for_selector("text=Golden signals by release", timeout=60000)   # first fold after a reboot reads the whole window (risk 11)
         rows = page.locator("table.table tbody tr").count()
@@ -343,13 +359,14 @@ with sync_playwright() as pw:
                 names = jobs.locator("td:first-child b").all_inner_texts()
                 core = ["Reconcile", "Watchdog", "Metrics", "Backup", "Security audit", "Maintenance window", "Vault copy"]
                 check("platform lists the background jobs by name, each with its state",
-                      names[:7] == core and set(names[7:]) <= {"Automatic deploys", "Scheduled jobs", "Image collection"}
+                      names[:7] == core and set(names[7:]) <= {"Automatic deploys", "Scheduled jobs", "Image collection", "Restore proof"}
                       and jobs.locator(".pill").count() == len(names), ", ".join(names))
         page.keyboard.press("?")
         page.wait_for_selector("text=Keyboard shortcuts")
         shot(page, "10-shortcuts")
         page.keyboard.press("Escape")
     step(page, "doctor / activity / platform", pages)
+    step(page, "the same doctor in Bridge and for root", doctors_agree)
 
     def machine_and_network():
         page.goto(f"{args.base}/#/platform")
@@ -472,7 +489,50 @@ with sync_playwright() as pw:
         page.wait_for_timeout(500)
         shot(page, "15-rollback-done-dark")
     step(page, "rollback via console", rollback)
+    subprocess.run(["pctl", "resume", "hello", "production"], capture_output=True)      # a rollback holds until then (0.26)
     subprocess.run(["pctl", "reconcile"], capture_output=True)
+
+    def approval():
+        """A change that says it cannot be undone waits for a person, and the person finds it in Bridge: until 0.26 only
+        an app with a repository of its own had the button (Deployments), and nothing said why a release waits."""
+        script = r"""set -e
+        cd /root/state && git pull -q
+        python3 - <<'PY'
+import re, tomllib
+p = "apps/hello/paas.toml"
+s = open(p).read()
+if "migration" in tomllib.loads(s):          # its app may declare one: written twice, the file is no TOML any more
+    s = re.sub(r'(?ms)^\[migration\]\n.*?(?=^\[|\Z)', '[migration]\nkind = "irreversible"\n', s)
+else:
+    s = s.rstrip() + '\n\n[migration]\nkind = "irreversible"\n'
+assert tomllib.loads(s)["migration"]["kind"] == "irreversible"
+open(p, "w").write(s)
+PY
+        git commit -qam 'hello: a change that waits' && git push -q
+        pctl reconcile"""
+        r = subprocess.run(["bash", "-c", script], capture_output=True, text=True, timeout=300)
+        if r.returncode != 0:
+            raise RuntimeError(f"the change that waits was not made: {(r.stderr or r.stdout)[-400:]}")
+        before = live_release("hello", "production")
+        page.goto(f"{args.base}/#/")
+        page.wait_for_selector(".strip")
+        page.reload()
+        page.get_by_role("link", name="Review", exact=True).first.click()
+        page.wait_for_selector(".approve", timeout=15000)
+        shot(page, "15b-approval")
+        axe(page, "a release that waits")
+        why = page.locator(".approve p").inner_text()
+        check("the release that waits says why", "irreversible" in why.lower(), why)
+        page.click(".approve button.primary")
+        page.fill("input[aria-label^='Type']", "hello/production")
+        page.click(".modal button.primary")
+        page.wait_for_selector("text=Approved hello/production", timeout=60000)
+        page.wait_for_timeout(3000)
+        check("once approved, nothing asks again", page.locator(".approve").count() == 0)
+        subprocess.run(["pctl", "reconcile"], capture_output=True, timeout=300)
+        after = live_release("hello", "production")
+        check("an approval in Bridge deploys the release", after != before, f"{before[:8]} -> {after[:8]}")
+    step(page, "approval via console", approval)
     ctx.close()
 
     # ---- journey 4: admin session: integration center + launch an app end to end
@@ -487,15 +547,15 @@ with sync_playwright() as pw:
         page.goto(f"{args.base}/#/integrations")
         page.wait_for_selector(".features .feature")
         page.wait_for_timeout(300)
-        # pctl/integrations.py FEATURES and PROVIDERS: 13 and 9 since notifications (0.22)
-        check("integration center lists the capability map and nine providers",
-              page.locator(".feature").count() == 13 and page.locator(".provider").count() == 9,
+        # pctl/integrations.py FEATURES and PROVIDERS: 11 and 7 since what nothing did is gone (0.27)
+        check("integration center lists the capability map and seven providers",
+              page.locator(".feature").count() == 11 and page.locator(".provider").count() == 7,
               f"{page.locator('.feature').count()} features, {page.locator('.provider').count()} providers")
         shot(page, "20-integrations")
         axe(page, "integrations")
-        page.click("#ig-neon button:has-text('Connect')")
+        page.click("#ig-ghcr button:has-text('Connect')")
         page.wait_for_selector(".modal.wide")
-        shot(page, "21-connect-neon")
+        shot(page, "21-connect-ghcr")
         page.click(".modal button:has-text('Test & save')")
         page.wait_for_selector(".modal .igerr")
         check("connect validates before contacting the provider", "required" in page.locator(".modal .igerr").inner_text())
@@ -679,6 +739,7 @@ with sync_playwright() as pw:
         page.click("button.src:has-text('Docker Compose file')")
         page.wait_for_selector("#cx-text")
         page.fill("#cx-text", COMPOSE_E2E)
+        page.fill("#cx-env", COMPOSE_ENV)
         page.fill("input[aria-label='App name']", "notes")
         shot(page, "28f-compose-file")
         page.click("button:has-text('Read the file')")
@@ -686,25 +747,41 @@ with sync_playwright() as pw:
         text = page.locator(".stage").inner_text()
         check("the import lists each service and what changes", "web" in text and "cache" in text and "What changes" in text,
               text[:160].replace("\n", " | "))
+        check("the values of the .env file are filled in", "redis:no-such-tag" in text, text[:160].replace("\n", " | "))
         shot(page, "28g-compose-understand")
         axe(page, "launch-compose")
         page.click("button:has-text('Configure')")
         check("a token in the file becomes a secret", page.locator("input[aria-label='API_TOKEN is a secret']").is_checked())
+        page.fill("input[aria-label='API_TOKEN']", TYPED)
         page.select_option("select[aria-label='Memory per service']", "128m")     # nginx and redis: 256 MB in all
         shot(page, "28h-compose-configure")
         page.click("button:has-text('Review')")
         page.wait_for_selector("text=Passes the platform policy", timeout=60000)
         files = page.locator(".stage").text_content()
         check("the reviewed files keep it private and the token out of Git", "private = true" in files and "secrets_env" in files
-              and "API_TOKEN" in files, files[:160].replace("\n", " | "))
+              and "API_TOKEN" in files and TYPED not in files, files[:160].replace("\n", " | "))
         shot(page, "28i-compose-review")
         if os.environ.get("CATALOG_OFFLINE"):
             check("Compose import journey (needs Docker Hub)", True, "skipped: CATALOG_OFFLINE")
             return
-        page.click("button:has-text('Continue')")
-        page.wait_for_selector("text=Ready to import")
-        page.click("button:has-text('Import notes')")
-        page.wait_for_selector(".cx-imgs", timeout=30000)
+        def start():
+            page.click("button:has-text('Continue')")
+            page.wait_for_selector("text=Ready to import")
+            page.click("button:has-text('Import notes')")
+            page.wait_for_selector(".cx-imgs", timeout=30000)
+        start()
+        page.wait_for_selector("text=Importing notes failed", timeout=120000)
+        said = page.locator(".igerr").inner_text()
+        check("an import whose image does not exist commits nothing and says which", "Nothing was committed" in said and "no-such-tag" in said, said[:200].replace("\n", " | "))
+        shot(page, "28i-compose-failed")
+        page.click("button:has-text('Back to the review')")
+        page.locator(".stage button", has_text="Back").first.click()
+        page.wait_for_selector(".cx-vars")
+        check("what was typed is still there after a failed import (R14-270)", page.input_value("input[aria-label='API_TOKEN']") == TYPED)
+        page.fill("input[aria-label='REDIS_TAG']", "7.4-alpine")
+        page.click("button:has-text('Review')")
+        page.wait_for_selector("text=Passes the platform policy", timeout=60000)
+        start()
         page.wait_for_timeout(3000)
         shot(page, "28j-compose-copying")
         page.locator("text=notes is live").or_(page.locator("button:has-text('Approve and continue')")).or_(
@@ -723,6 +800,8 @@ with sync_playwright() as pw:
         page.goto(f"{args.base}/#/apps/notes/production")
         page.wait_for_selector("button:has-text('Open private app')", timeout=30000)
         check("the imported app has its own page", True)
+        stored = page.evaluate("JSON.stringify([Object.entries(localStorage), Object.entries(sessionStorage)])")
+        check("the browser keeps nothing of the typed secret", TYPED not in stored)
     step(page, "import a Docker Compose file", compose_import)
     check("the imported app is taken off again (room for the release switch)", *remove_launch("notes"))
     ctx.close()

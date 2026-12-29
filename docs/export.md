@@ -18,7 +18,7 @@ backups (docs/runbooks/backup-restore.md), which are encrypted and drilled.
 | `services/NAME/roles.sql` | SQL (`pg_dumpall --roles-only`) | `psql -f roles.sql`; it holds the roles' password hashes |
 | `services/NAME/DB.sql` | plain SQL (`pg_dump -Fp`) | `createdb DB && psql -d DB -f DB.sql`, on the same or a newer PostgreSQL major version |
 | `services/NAME/dump.rdb` | RDB | Valkey or Redis loads it as its `dump.rdb` |
-| `volumes/VOLUME.tar` | POSIX tar (pax) | `tar -xpf VOLUME.tar` as root keeps owners and modes; links are stored as links |
+| `volumes/VOLUME.tar` | POSIX tar (pax) | `tar -xpf VOLUME.tar` as root keeps owners and modes; links are stored as links; a SQLite file is the copy SQLite made of it, without its journals (0.27) |
 | `manifest.json` | JSON | every file with its size and SHA-256 |
 | `README.md` | Markdown | the same list, the counts, what was left out, and where the data lives and goes |
 
@@ -34,6 +34,8 @@ that the disk has room for the databases as they are on disk plus the volumes.
   stack's database can be dumped with `pg_dump` from its container.
 * **Stopped services.** They are listed as left out; start one to export it.
 * **Preview databases.** They are disposable copies and are never exported, as they are never backed up.
+* **Volumes that no backup takes** (`[backup] volumes` in the app's paas.toml does not name them) and the **directories of this
+  server** apps were given ([host-directories.md](host-directories.md)). They are listed as left out, by name (0.27).
 
 ## Residency statement
 
@@ -51,10 +53,11 @@ disk.
 
 ## Limits
 
-* The export is a copy taken while the apps run. Each database dump is consistent on its own (pg_dump's snapshot).
-  The volumes are read file by file, so a volume an app writes during the export may be caught midway.
-* The volume walk runs as root over the volume's directory. Links are stored, never followed, but a directory swapped
-  for a link during the walk is not detected.
+* The export is a copy taken while the apps run. Each database dump is consistent on its own (pg_dump's snapshot), and so is
+  each SQLite file. The other files of a volume are read one after another: files that belong together may be of two moments. A
+  database SQLite could not copy, and a file that became shorter while it was read, are named with what was left out.
+* The volume walk runs as root over the volume's directory. Links are stored, never followed, also when an app puts one in
+  the place of a directory or a file meanwhile (0.27).
 * An export is not a backup: it is not encrypted, nothing drills it, and it holds everything an attacker would want.
   Delete it when you are done. Deleting it is only as final as the disk under it: no deletion proof is offered.
 

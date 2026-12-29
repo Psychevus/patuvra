@@ -26,7 +26,7 @@ An image stays, whatever its age, when any of these names it:
 | a container uses it | running or stopped |
 | an upload in progress reuses its layers | the intake told a client a layer was already here; the manifest holding it stays until that upload ends |
 | first seen less than the grace period ago | `image_gc_grace_days` (default 7) after the collector first saw it; the first run after an upgrade has seen nothing before, so it removes nothing |
-| the newest of its repository | the image each repository got last (by when the collector first saw it) |
+| the newest of its repository | the image each repository got last (by when the collector first saw it). Not for ever where only a Compose import writes, `import/APP/SERVICE`: one that nothing names (the import failed, nobody committed it, or the app has that service no longer) goes after 30 days, or at once with `--repository import/APP/SERVICE --grace-days 0` (0.27) |
 
 The children of a kept multi-platform index stay with it.
 
@@ -55,6 +55,11 @@ else `paas-registry` or, on a server the proof-of-concept path installed, `poc-r
 exists with the label `paas.platform=true`), running this release's pinned image. A registry the owner runs under
 that name with another image is left alone. Before 0.25 only the setting or `paas-registry` was looked at: a
 `poc-registry` was neither settled nor collected (R11-56).
+
+The watchdog keeps it running (0.27): one that was stopped is started within a minute, one that was removed is made again on
+its volume, and one that does not answer in two passes is started again, three times an hour at most. When it does not come
+back, `registry.down` is sent and `pctl doctor` says why. A server that no longer builds or imports anything can do without
+it: take `127.0.0.1:5000/` out of `allowed_registries`, then `docker rm -f paas-registry`; the volume of that name holds the images.
 
 At every upgrade (`pctl image-gc --settle`) and before every collection, a registry started with older settings is
 created again on its volume so that it refuses deletes (R11-27). One that cannot be (another name, a bind mount, the

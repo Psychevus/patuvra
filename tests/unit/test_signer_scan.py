@@ -38,6 +38,7 @@ spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 sys.modules.setdefault("pctl", pctl)
 spec.loader.exec_module(pctl)
+import signers  # noqa: E402
 import autodeploy  # noqa: E402
 
 
@@ -59,25 +60,15 @@ class SignerScan(unittest.TestCase):
         self.keys, self.homes = t / "keys", t / "home"
         self.keys.mkdir()
         (self.homes / "eve" / ".ssh").mkdir(parents=True)
-        saved = (pctl.KEY_SEARCH, getattr(pctl, "USER_HOMES", None), getattr(pctl, "KEY_SCAN_MAX", None))
-        pctl.KEY_SEARCH = (str(self.keys), str(self.homes))
-        pctl.USER_HOMES = (str(self.homes),)
-        self.addCleanup(self.restore, saved)
+        for name in ("KEY_SEARCH", "USER_HOMES", "KEY_SCAN_MAX"):
+            self.addCleanup(setattr, signers, name, getattr(signers, name))
+        signers.KEY_SEARCH = (str(self.keys), str(self.homes))
+        signers.USER_HOMES = (str(self.homes),)
         self.addCleanup(self.tmp.cleanup)
         self.addCleanup(os.environ.pop, "PAAS_SANDBOXED", None)
 
-    @staticmethod
-    def restore(saved):
-        pctl.KEY_SEARCH = saved[0]
-        for name, v in (("USER_HOMES", saved[1]), ("KEY_SCAN_MAX", saved[2])):
-            if v is None:
-                with __import__("contextlib").suppress(AttributeError):
-                    delattr(pctl, name)
-            else:
-                setattr(pctl, name, v)
-
     def cache(self) -> str:
-        return (self.ctx.state / pctl.SIGNER_FACTS).read_text()
+        return (self.ctx.state / signers.SIGNER_FACTS).read_text()
 
     def allow(self, *blobs: str) -> None:
         f = self.t / "allowed"
@@ -115,7 +106,7 @@ class SignerScan(unittest.TestCase):
             autodeploy._signer(pctl, self.ctx)
 
     def test_a_tree_larger_than_the_limit_is_cut_and_the_scan_is_partial(self):
-        pctl.KEY_SCAN_MAX = 50
+        signers.KEY_SCAN_MAX = 50
         junk = self.homes / "eve" / "junk"
         junk.mkdir()
         for i in range(120):

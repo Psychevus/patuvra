@@ -68,8 +68,8 @@ clients > Connection key, or `sudo pctl mcp key "Laptop" --role read --days 90`)
 
 Admin is never granted to an agent. Approving needs a deploy or admin session in Bridge, and an agent never gets
 more than the session that approved it. Approving a client and making a connection key give a way in that
-outlives the session, so from a web sign-in session they need a sign-in within the last 10 minutes (Bridge offers
-to sign in again and comes back to the request; R11-40). Declining never waits.
+outlives the session, so from a web sign-in session Bridge asks for you once more: your passkey, or the next code of
+your authenticator app ([team.md](team.md#it-is-you-once-more)). Declining never asks.
 
 ### How it is protected
 - **Standards.** OAuth 2.1 as the MCP authorization specification (2026-07-28) describes it: protected resource
@@ -89,8 +89,10 @@ to sign in again and comes back to the request; R11-40). Declining never waits.
   Bridge names the domain that vouches for it. A self-registered name is shown as "not verified".
 - **No browsers.** Any request with an `Origin` header is refused; there is no CORS. Web pages cannot call the
   endpoint with your sign-in.
-- **Limits.** 120 calls a minute per client; 20 failed token requests per address in 10 minutes; 10 new client
-  registrations an hour; at most 100 connected clients.
+- **Limits.** 120 calls a minute per client; at most 100 connected clients. For each address: 20 failed token requests
+  in 10 minutes, 10 new client registrations an hour, 30 metadata documents in 10 minutes (one at a time, each for 10
+  seconds at most) and 5 sign-ins that wait for their approval. Beyond 200 waiting sign-ins or 200 clients nobody uses,
+  the oldest makes room, so nobody can fill these lists and keep you out. An IPv6 /64 is one address.
 - **Audit.** Connecting, declining, disconnecting, connection keys, refresh-token reuse and every prepared
   rollback are events in Activity. Bridge shows when each client was last used and how many calls it made.
 

@@ -23,6 +23,8 @@
 # A backup is matched to its disk by the GPT disk identifier, so a different device name is fine.
 # Rehearsal-only: GRUB_REHEARSAL=1 (loop device, no debconf), GRUB_BOOT_DIR.
 set -euo pipefail
+export LC_ALL=C.UTF-8 PATH="$PATH:/usr/local/sbin:/usr/sbin:/sbin"; unset LANGUAGE CDPATH; umask 022      # the same for whoever calls (host/os.sh)
+for v in ${!DOCKER_@} ${!COMPOSE_@}; do [[ $v == DOCKER_CONFIG ]] || unset "$v"; done; export DOCKER_CONTEXT=default
 BIOS_BOOT=21686148-6449-6E6F-744E-656564454649
 HERE=$(cd "$(dirname "$0")" && pwd)
 die() { echo "error: $*" >&2; exit 1; }

@@ -2,7 +2,7 @@
 name: tests
 on:
   push:
-    branches: [main]
+    branches: [main, "candidate/**"]     # a release's commit passes here before main takes it (docs/governance.md)
   pull_request:
 permissions:
   contents: read
@@ -13,18 +13,19 @@ jobs:
   unit:
     name: unit tests
     runs-on: ubuntu-24.04            # Python 3.12, as on a supported server
-    timeout-minutes: 15
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
         with:
           persist-credentials: false
-      - name: tools some tests use (they skip themselves without them)
-        run: sudo apt-get update -qq && sudo apt-get install -y -qq age openssh-client >/dev/null
+      - name: what the suite needs beyond a plain Ubuntu (restic, age, the proxy, PostgreSQL)
+        run: echo "PAAS_TEST_CADDY=$(sudo tools/ci/unit-tools.sh | tail -1)" >> "$GITHUB_ENV"
       - name: python3 -m unittest discover -s tests/unit
         # as root, like pctl itself: some tests set up what an installed host has (a sandbox under /run, a signing
         # key); signing tests need a clean git configuration. tools/unittest_clean.py also fails on any
-        # ResourceWarning (the warnings policy, docs/error-handling.md)
-        run: sudo env GIT_CONFIG_GLOBAL=/dev/null python3 tools/unittest_clean.py
+        # ResourceWarning (the warnings policy, docs/error-handling.md) and on a test that was skipped without being
+        # listed for this machine (release/expected-skips.json)
+        run: sudo env GIT_CONFIG_GLOBAL=/dev/null PAAS_CRYPTO_DIFFERENTIAL=1 PAAS_TEST_CADDY="$PAAS_TEST_CADDY" python3 tools/unittest_clean.py --env ci --jobs 4
 
   hygiene:
     name: publication hygiene
@@ -62,7 +63,31 @@ jobs:
           persist-credentials: false
       - name: every page renders from the demo fixtures, with no overflow, overlap or script error
         run: |
-          npm install --no-save --no-audit --no-fund playwright@1 >/dev/null
+          npm install --no-save --no-audit --no-fund playwright@1 axe-core@4.10.2 >/dev/null
           npx playwright install --with-deps chromium >/dev/null
           node tests/browser/mock_console.js --fixtures tests/browser/fixtures/demo --out "$RUNNER_TEMP/shots"
           python3 -c "import json,sys; r=json.load(open(sys.argv[1])); bad={k:v for k,v in r.items() if v}; print(json.dumps(bad, indent=1)); sys.exit(1 if bad else 0)" "$RUNNER_TEMP/shots/report.json"
+      - name: what broke once in Bridge, page by page, and what a waiting or a mute server is told
+        run: node tests/browser/ui_regressions.js "$PWD" node_modules/axe-core/axe.min.js
+
+  # The upgrade suite of the release gate, without its VM: from the newest release to this commit, upgrades that fail, are
+  # killed half way and are taken back. Up to 0.26 nothing ran it between two gates (UPG-19).
+  upgrade:
+    name: upgrade from the last release
+    if: github.event_name != 'pull_request' || !github.event.pull_request.draft
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: room for it (the platform wants 20 GB free, and this image's toolkits, which nothing here uses, leave 14)
+        run: |
+          sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc /usr/local/.ghcup /usr/share/swift /opt/hostedtoolcache/CodeQL
+          df -h /
+      - name: install the last release, upgrade it to this commit, go back
+        run: sudo PAAS_THROWAWAY=yes PAAS_FULL_DISK=no poc/upgrade-here.sh
+      - name: the logs of a run that failed
+        if: failure()
+        run: sudo sh -c 'tail -n 200 /var/lib/paas-test/upgrade/*.log; journalctl -u "paas-*" --no-pager -n 300'

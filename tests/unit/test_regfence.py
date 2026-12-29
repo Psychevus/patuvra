@@ -1,4 +1,4 @@
-"""The registry fence (R3-3, B-REGISTRY; pctl/regfence.py): the image registry answers root and the intake only.
+"""The registry fence (R3-3, B-REGISTRY; pctl/regfence.py): the image registry answers root only.
 The real-kernel half is tests/realistic/registry_fence_e2e.py.
 Run: python3 -m unittest discover -s tests/unit -v"""
 from __future__ import annotations
@@ -97,16 +97,16 @@ class Host(unittest.TestCase):
                 p.write_text(bad)
                 self.assertEqual(regfence.bridge_name(p), "docker0", bad)
 
-    def test_allowed_uids(self):
-        with mock.patch.object(regfence.pwd, "getpwnam", side_effect=KeyError):
-            self.assertEqual(regfence.allowed_uids(), [0])
-        with mock.patch.object(regfence.pwd, "getpwnam", return_value=mock.Mock(pw_uid=997)):
-            self.assertEqual(regfence.allowed_uids(), [0, 997])
+    def test_the_door_the_intake_had_is_not_the_rule_any_more(self):
+        self.assertEqual(regfence.ALLOWED, (0,))
+        with mock.patch.object(regfence, "_nft", return_value=done(json.dumps(LISTING))):      # 0.26's: one uid more
+            self.assertFalse(regfence.status()["current"])        # said, and the next boot or setup loads the new ones
 
     def test_finding(self):
         with mock.patch.object(regfence, "status", return_value={"current": False, "why": "not loaded"}):
             f = regfence.finding(registry_present=True)
             self.assertEqual((f["severity"], f["kind"]), ("high", "registry_open"))
+            self.assertIn("Fix: pctl registry-fence apply", f["detail"])      # up to 0.26: `systemctl enable --now` of a unit that counts as active already
             self.assertIsNone(regfence.finding(registry_present=False))
         with mock.patch.object(regfence, "status", return_value={"current": True}):
             self.assertIsNone(regfence.finding(registry_present=True))
@@ -114,14 +114,38 @@ class Host(unittest.TestCase):
 
 class Wiring(unittest.TestCase):
     def test_boot_fences_before_anything_starts(self):
-        src = (ROOT / "pctl" / "pctl.py").read_text()
-        body = src[src.index("def boot(ctx: Ctx) -> dict:"):]
-        self.assertLess(body.index("fence_registry(ctx)"), body.index("edge_up(ctx)"))
+        src = (ROOT / "pctl" / "hostboot.py").read_text()
+        body = src[src.index("def boot(p, ctx) -> dict:"):]
+        self.assertLess(body.index("fence_registry(ctx)"), body.index("edge_up(ctx"))
 
     def test_setup_fences_before_the_registry_starts(self):
-        src = (ROOT / "pctl" / "standalone.py").read_text()
-        body = src[src.index("def _start_registry"):]
-        self.assertLess(body.index("regfence.apply()"), body.index('"docker", "run"'))
+        import standalone
+        did = []
+
+        def run(argv, **kw):
+            did.append(argv[1])
+            return done(rc=1)                                       # no registry container yet
+        p = mock.Mock(run=run, PctlError=RuntimeError)
+        with mock.patch.object(regfence, "apply", side_effect=lambda: did.append("fence")):
+            standalone._start_registry(p)
+        self.assertEqual(did, ["fence", "inspect", "run"])
+        did.clear()
+        with mock.patch.object(regfence, "apply", side_effect=regfence.FenceError("nft said no")):
+            with self.assertRaisesRegex(RuntimeError, "stays off: nft said no"):
+                standalone._start_registry(p)
+        self.assertEqual(did, [], "no registry without its fence")
+
+    def test_the_command_loads_the_other_fence_as_well_and_does_not_wait_for_a_docker_that_waits_for_it(self):
+        import cmd_platform
+        import svcfence
+        for state, docker in (("active", True), ("inactive", False), ("activating", False)):
+            said, asked = [], []
+            with mock.patch.object(regfence, "apply", return_value={"uids": [0], "bridge": "docker0"}), \
+                    mock.patch.object(cmd_platform, "pctl", mock.Mock(run=lambda cmd, check=True: done(state + "\n") if cmd[-1] == "docker.service" else self.fail(cmd))), \
+                    mock.patch.object(svcfence, "keep", lambda p, ctx, docker, again: asked.append((docker, again)) or docker):
+                rc = cmd_platform.cmd_registry_fence(mock.Mock(), mock.Mock(action="apply"), lambda res, text: said.append(text), "admin", "cli")
+            self.assertEqual((rc, asked), (0, [(docker, True)]))
+            self.assertRegex(said[0], "the one between the apps of a data service: " + ("loaded$" if docker else r"NOT loaded \(pctl audit\)$"))
 
     def test_roles(self):
         args = mock.Mock(cmd="registry-fence", action="status")

@@ -1,0 +1,97 @@
+# A warm standby between two installed servers, 2026-12-23
+# Where: two systemd containers (Ubuntu 24.04, each with its own Docker Engine, userns-remap, UFW and systemd) on one machine.
+# These are two installations, not two machines: distances, disks and networks that fail for real are not in it (X-STANDBY-2HOST).
+
+The primary had: six apps (two replicas, a canary, a release command, a job, a volume, one volume in no backup, a granted directory of the
+server), PostgreSQL with point-in-time recovery, Valkey, a Supabase plane, a standalone state repository and image registry. A writer
+put one numbered row a second into PostgreSQL through an app.
+
+## What 0.26 and the first 0.27 tree did (docs/standby.md followed to the letter)
+
+- The standby never became warm. The base backup it received belonged to root and PostgreSQL could not read it; the volume the first
+  try left was taken for a warm engine's from then on. `pctl standby status` said "NOT replaying", its doctor said nothing.
+- `rsync` shipped every second minute only ("due" after 60 s, looked at every 60 s), and left out a file that was written again at the
+  same size within the same second.
+- A granted directory stayed behind. A promotion stopped at the first missing one, was judged by the wrong platform.toml, gave Bridge's
+  files to whoever has that number here, and left one app of six down for a volume that no backup takes. Backups, watchdog and
+  deploys stayed off.
+- **The old primary, started again, went on serving.** It heard the answer "I took over", and could not write its own fence down:
+  the record was below /etc/paas, which is read-only for each unit that finds it out (ProtectSystem=full). Fenced by hand, it went on
+  with its backups, its scheduled jobs, its vault copies and its tunnel.
+- Bridge said none of this, on either side: the pairing is a file of root's. And Bridge called three healthy disks "read-only" (critical)
+  and every data service's creation and restore "did not end", because its own sandbox refused it a look (0.26 and 0.27 before
+  their release).
+
+## The first takeover, after the repairs so far (s1 -> s2)
+
+Finished with a second `promote`, 14.4 s after the volume was made: it goes on where it stopped. The old primary was started again:
+fenced within a minute, all of its apps and services stopped, its jobs, backup and vault copy skipped with the reason, `pctl deploy`,
+`pctl service start` and `pctl jobs run` refused with it. The 1,164 rows it still had (up to n 2163) were read there with the
+documented container `look`, against 1,000 on the new server.
+
+## The way back, by "After a takeover" in docs/standby.md
+
+`host/uninstall.sh --purge-data`, `./install.sh`, `standby pair`, `accept`, `ship --force`: the old primary was the standby. Its
+databases followed; a base of an older day was replaced with `pctl standby warm --rebuild upg` (another name is refused with the
+names there are); the images the primary runs were fetched ahead (supabase, valkey, postgres).
+Five files written again at the same size within the same second arrived with their new content.
+
+## The second takeover (s2 -> s1), 14:16 to 14:23 UTC, in one go
+
+    14:16:22  the primary is killed (its container, with everything in it)
+    14:21:05  the standby has heard nothing for five minutes: standby.primary_silent
+              sent to the primary's own address, which was down as well: kept, and delivered at 14:22:10, once it answered
+              `promote` before that: refused while the primary was heard from
+              promote --confirm PROMOTE: 64.6 s from the command to its end; 6 of 6 apps serve
+    rows      87 of 87 written up to 14:15:22 are there. The 52 of the last 59 seconds (n 88 to 139) are lost; the stated limit is
+              about two minutes
+    named     the volume vol/production: data is new and empty; `pctl service restore plane` for the Supabase plane
+    after     a first base backup taken, the automation of the primary switched on, the doors named
+    14:23     the old primary started again: it fenced itself before any app started
+
+## After the repairs
+
+- On both servers Bridge's doctor and root's name the same findings (the fenced one: "The standby took over: this server is
+  fenced", and that the copy it was made from is still there).
+- A start of the server: the proxy failed once and was started again before (its directory on /run was not there yet), 0 times after;
+  healthy about 5 s after Docker. On the fenced server it had been restarted without end, and is healthy.
+
+- `tests/realistic/standby_e2e.py --standby-remap-base 100000`, now with the umask an installed server gives root (077), between a
+  daemon without and one with remapped ids: 10 of 10 checks, 421 of 421 rows, the volume's four entries given to the new range,
+  a promotion stopped in the middle and resumed.
+- The pass that runs every minute (`pctl reconcile`), on the server that took over, six environments: 0.42 s of CPU, against 0.30 s
+  before the pair was looked after. It asked for engines that no longer existed. Now 0.29 s, against 0.29 s (three runs each,
+  the two releases in turn). On a server that has no standby and is none, the same question starts no program and
+  takes 0.2 ms.
+
+## A release, and a registry that hangs, between the two installed servers (the second pair made a third time, 15:25 to 15:52)
+
+- The fenced server was uninstalled with its data, installed anew and accepted within 70 s; its first copy took 5 s.
+- A new release of hello, its image of 3 MB pushed to the primary's own registry a moment before: active at 15:30:02; at 15:31:03 the
+  standby has the image, the commit and the platform's record of it. Up to then: with the next quarter of an hour.
+- An image of a registry that stalls in the middle of a layer: asked for at 15:50:27 and still on its way at 15:52:29. A row written
+  at 15:50:47 was followed by then ("follows, up to the write of 2026-12-23T15:50:47Z"). Before, nothing was followed until the
+  pull had been given up after 30 minutes, and the next pass began with the same image.
+- `tests/realistic/standby_e2e.py --standby-remap-base 100000` with these changes: 10 of 10 checks.
+
+## The primary gets another address (172.18.0.2, then 172.18.0.77), 15:54 to 15:58
+
+- Before: "[critical] The standby refuses this server's shipping key: it may have taken over ... stop this server's apps and edge".
+  The standby had taken nothing over; these apps were the only ones that served.
+- Now: "[high] The standby refuses this server: its address has changed", "this server was 172.18.0.2 when it last got through, and is
+  172.18.0.77 now", and the whole `pctl standby accept` line. Run there, the next copy arrived a second later.
+- The same day this server was given another host name and the time zone Asia/Tehran: backup, recovery point, proof of the restore
+  (files and both services), jobs and copies went on as before.
+
+## The standby is upgraded while it waits, 16:08 to 16:09
+
+- `./install.sh --upgrade` on the standby took 55 s; the engine went on, the timer came back, the primary's copies arrived meanwhile.
+- While a pass was waiting for an image from a registry that hangs, the upgrade gave up after 120 s with nothing changed, and said why.
+- The primary's doctor had "Bridge cannot reach files it needs: /var/lib/paas/standby/facts": made with a mode of its own, which shut
+  the broker out. Made like the directories beside it now.
+
+## Known, and left
+
+- After a promotion Bridge shows the old primary's backup record until the next hourly audit.
+- A Supabase plane is not kept warm: it comes back from its nightly backup.
+- Two machines, a network between them that fails, and the time all this takes there: not tried (docs/dr-test.md).

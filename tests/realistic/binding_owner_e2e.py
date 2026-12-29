@@ -52,7 +52,7 @@ def main() -> int:
     a = ap.parse_args()
     service = "bindowne2e"
     name = svc.container(service)                 # the record must name the container its name gives (R7-3)
-    sh("docker", "rm", "-f", name)
+    sh("docker", "rm", "-f", "-v", name)
     # the platform's pg_hba: the superuser never over the network, every other role with a password
     sh("docker", "run", "-d", "--name", name, "--network", "none", "-e", "POSTGRES_PASSWORD=x", a.postgres, check=True)
     tmp = Path(tempfile.mkdtemp(prefix="paas-bindown-e2e-"))
@@ -115,7 +115,7 @@ def main() -> int:
         rc, out = as_role("blog_pr_9", "shop_pr_9", "SELECT count(*) FROM orders") if made else (None, "no database")
         check("seed-other", err is not None and not made, error=err, shop_pr_9_owner=made or None, as_blog=[rc, out])
     finally:
-        sh("docker", "rm", "-f", name)
+        sh("docker", "rm", "-f", "-v", name)
         sh("rm", "-rf", str(tmp))
     bad = [r["check"] for r in RESULTS if not r["ok"]]
     print(json.dumps({"summary": f"{len(RESULTS) - len(bad)}/{len(RESULTS)} passed", "failed": bad}))

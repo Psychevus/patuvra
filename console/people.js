@@ -84,12 +84,57 @@ function viewInvite(token) {
     d.reset ? null : h("div", { class: "field" }, h("label", { for: "iv-name" }, "Your name ", h("small", null, "shown to the other people here")), name),
     ways, pwForm, err);
 }
+async function passkeyCreate(o) {
+  const c = await navigator.credentials.create({ publicKey: { ...o, challenge: b64uBytes(o.challenge), user: { ...o.user, id: b64uBytes(o.user.id) },
+    excludeCredentials: (o.excludeCredentials || []).map((x) => ({ ...x, id: b64uBytes(x.id) })) } });
+  const r = c.response;
+  return { id: c.id, type: c.type, response: { clientDataJSON: bytesB64u(r.clientDataJSON), attestationObject: bytesB64u(r.attestationObject),
+    transports: r.getTransports ? r.getTransports() : [] } };
+}
 // a name for a new passkey that a person recognises later ("Windows", "iPhone"); they can tell them apart by date too
 function guessDevice() {
   const ua = navigator.userAgent;
   const os = /iPhone/.test(ua) ? "iPhone" : /iPad/.test(ua) ? "iPad" : /Android/.test(ua) ? "Android" : /Mac OS X/.test(ua) ? "Mac"
     : /Windows/.test(ua) ? "Windows" : /Linux/.test(ua) ? "Linux" : "This device";
   return `${os}, ${new Date().toLocaleDateString(undefined, { month: "short", year: "numeric" })}`;
+}
+
+// ================================================================== is it you?
+// what outlives this session (a passkey, an invitation, an MCP key) or changes what the server is connected to asks the
+// person once more (stepup.py): the passkey signs this very request, or the authenticator app gives its next code
+function askAgain({ what, key, code, said }) {
+  return new Promise((yes, no) => {
+    let got = null, usable = key && passkeysWork();
+    const err = h("p", { class: "igerr", role: "alert", hidden: !said }, said || "");
+    const use = usable && h("button", { class: "btn primary", type: "button", onclick: async () => {
+      use.disabled = err.hidden = true;
+      try { got = { id: key.id, credential: await passkeyGet(key.options) }; close(); }
+      catch (x) { err.textContent = passkeyError(x); err.hidden = use.disabled = false; }
+    } }, icon("key"), "Use my passkey");
+    const digits = code && h("input", { class: "input", id: "again-code", inputmode: "numeric", autocomplete: "one-time-code", maxlength: "7", placeholder: "123 456" });
+    const close = overlay(h("form", { class: "modal again", role: "dialog", "aria-label": "Confirm that it is you", onsubmit: (e) => {
+      e.preventDefault(); if (digits?.value.trim()) { got = { code: digits.value.trim() }; close(); }
+    } }, h("h3", null, "Is it you?"),
+      h("p", null, "You are ", h("b", null, what), ". That has effect beyond this session, so it needs you and not only the session."),
+      code ? h("div", { class: "field" }, h("label", { for: "again-code" }, `${usable ? "Or the" : "The"} next code of your authenticator app `, h("small", null, "each code works once")), digits)
+        : usable ? null : h("p", { class: "igerr" }, "This browser cannot use your passkey: open Bridge where you signed in with it."), err,
+      h("div", { class: "actions" }, h("button", { class: "btn", type: "button", onclick: () => close() }, "Not now"),
+        code ? h("button", { class: `btn${usable ? "" : " primary"}`, type: "submit" }, usable ? "Use the code" : "Confirm") : null, use)),
+    () => (got ? yes(got) : no(new Error("Nothing was changed: it was not confirmed."))));
+    (use || digits)?.focus();
+  });
+}
+// an account that signs in with single sign-on alone has neither: it needs a sign-in less than 10 minutes old; the page
+// stays where it is, so it can be done again right after
+function offerSignInAgain() {
+  if (document.querySelector(".modal.sign-in-again")) return;
+  const ok = h("button", { class: "btn primary" }, "Sign in again");
+  const close = overlay(h("div", { class: "modal sign-in-again", role: "dialog", "aria-label": "Sign in again" },
+    h("h3", null, "Sign in again to do this"),
+    h("p", null, "It makes a way in that lasts after this session, so it needs a sign-in from the last 10 minutes. You come back to this page."),
+    h("div", { class: "actions" }, h("button", { class: "btn", onclick: () => close() }, "Not now"), ok)));
+  ok.focus();
+  ok.addEventListener("click", () => { close(); signOut().then(() => { S.notice = "Sign in again, then repeat what you were doing."; render(); }); });
 }
 
 // ================================================================== Access page: your account, People, single sign-on

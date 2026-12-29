@@ -1,5 +1,1090 @@
 # Changelog
 
+## 0.27.0
+
+Every feature was run to its end on an installed server, many of them for the first time, with real counterparts: other
+people's Compose files, a private Git server, a sign-in provider that hangs, a tunnel that is down, two servers in a pair, and a
+database whose files are damaged. More than a hundred faults came up, some as old as the feature, and are fixed here. The
+platform's own cost no longer grows with the number of apps, and its largest functions are steps with names.
+
+**0.26.0 was finished but never released by itself.** What it changed is below, under its own heading, and comes with this
+release.
+
+### Before you upgrade
+
+- **From 0.25 or older, read "Before you upgrade" of 0.26.0 below:** all of it is about you. Two things there are to be done
+  afterwards: a new recovery kit with its code, and the new `ship.py` in repositories that deploy through GitHub Actions.
+- **Apps that share a data service no longer reach each other's containers through its network** (R14-256). One that called
+  another by the address or the name it had there has to use its public name now. Nothing changes for the way to the service itself, nor between the
+  parts of one app.
+- **What serves the web has to answer `health_path` before it gets a visitor** (R14-278). A release that has only errors there is
+  refused without anybody having seen it; up to 0.26 it was switched to and taken back. With `replicas` every copy has to answer.
+- **`healthcheck: {test: NONE}` is no health check** for the service that serves the web. It passed for one, and such an app is refused at
+  its next release: give it a check, or leave the line out and take the image's.
+- **A volume belongs to the app, also while it is empty** (R14-274). Each app gets that with its next release or the next start of the server.
+- **More is told than before.** An app that lost its containers, a tunnel that carries nothing, a sign-in that somebody is
+  guessing at, an alert that could not be delivered at the time: each sends a notification now. The first days may be louder.
+- **Alert rules of your own Prometheus** need the new ones of docs/metrics-export.md: the old rule never noticed an app
+  without containers.
+- **Scripts:** a misspelt app or environment, and a check that found something, end with exit status 1 where they ended with 0.
+
+### New
+
+* **One app's files out of a backup** (R14-211): `pctl recovery files shop/production/data --to /root/shop-data` puts a volume, or a
+  directory an app was given, as it was at a recovery point into a new directory, beside what the app has now. Its SQLite files
+  are whole, its owners are this server's, and the answer says how to put one file back and how all of it. Until now the
+  guide had a `restic` command for that. On a server that was itself restored from its backups it brought nothing, "0 files" and no
+  error: Docker's directory has another name there. A SQLite file came as it was read while the app wrote it.
+
+* **The doctor says when there is no room for another environment.** Docker gives a server a fixed number of container
+  networks (256 with the pool this platform sets, about 125 environments). A release that finds none left is not a
+  failed release any more: it says so once, what served keeps serving, and the next reconcile after a network came free
+  deploys it. Measured on a real engine with 256 of 256 in use.
+
+* **`pctl restart APP ENV`** (R14-242) starts the release that serves once more, in new containers: for a program that hangs, or that reads
+  something only when it starts. An app with copies goes copy by copy, and no request is lost. A deploy of the release that serves does
+  nothing, so until now a new commit was the only way. The watchdog does the same by itself for the apps of a data service that came
+  back under another address or with another certificate.
+
+* **`pctl help` is one screen**: the ten commands of every day, then all others by subject (`pctl help safety`); the whole list
+  is `pctl help all`. A command that does not exist is answered with the nearest one, not with a list of eighty.
+
+* **Deletion protection of the backups is proven on any S3 server, not only on R2** (B-BACKUP). With Object Lock root tries to
+  delete the version it has just written with the backups' own key, and reads for how long it is kept. In compliance mode
+  that reaches the highest level of protection, which R2's bucket locks cannot show. The runbook says how to make such a
+  bucket and how to get the backups back after somebody deleted and overwrote all of them; both were done against a real
+  MinIO server.
+
+* **What strangers reach has no way to the images any more** (B-REGISTRY). The service that takes uploads from CI put them
+  into the image registry itself, which knows no accounts: taken over, it could read every app's image, with whatever a
+  build left in there. It keeps them in its own directory now, the registry answers root alone, and root brings in the
+  image it is about to deploy, once GitHub's signature, the commit and the digests are right. The first upload of each app
+  after the upgrade sends all of its layers once. An upload whose files are gone, or a registry that does not answer, is
+  waited for with the reason; it was a failed deploy that stayed failed.
+
+* **Bridge asks for you, not only for your session** (C-AUTH). Inviting someone, more access for an account, a new passkey,
+  single sign-on, an MCP key or client, connecting a service and the platform's settings now need your passkey or your
+  authenticator app's next code each time, and the passkey signs that one request. Up to 0.26 a session stolen within ten
+  minutes of the sign-in could make itself a way in that lasts. What lowers or ends access never asks, and neither do
+  sessions over SSH, WireGuard or Cloudflare Access ([team.md](docs/team.md#it-is-you-once-more)).
+
+* **Slow readers of a large file no longer fill an app's memory.** What an app has written and nobody has taken yet waits at
+  128 KB for each connection; it was up to 1 MB, and a few hundred slow requests for one file were enough to have the app
+  killed. 600 of them left 452 MB in its connections before and 118 MB now; one reader is served as fast as before.
+  Each environment gets it with its next release or the next start of the server; nothing is deployed for it.
+
+* **Bridge says which file it cannot read, and what to do** (R14-101). Whole pages were "internal error (see journal)", and the
+  journal's line had only the word PermissionError. The answer names the file and the command that lets Bridge read it
+  again, and the journal has the place in the code. Getting started no longer calls backups "not configured" when it is
+  their record that cannot be read, and a sign-in page on which nobody can sign in says why.
+
+* **A check of the platform's own that stops working is said** (R14-102). The look from outside, the network check, the
+  comparison with Git and nine more ride on other commands' runs, and their errors were swallowed so that the run went on.
+  One that failed every time was missed by nobody, and the doctor kept showing what it had found last. After three runs
+  and ten minutes the doctor now names it, and the situation briefing says what it could not find out.
+
+* **"Not known" is no longer said as "none"** (R14-103). A volume whose folder Docker does not name is a copy to the standby
+  that failed; it was left out while every status said that all was well. Bridge keeps the snapshots listed last while
+  the backup target does not answer, and an export's README no longer says that no copy leaves the server when the
+  backup settings could not be read.
+
+* **Apps from a Docker Compose file start** (R14-104 to R14-109). Brought in with real files, WordPress with MariaDB, Uptime
+  Kuma and everything with PostgreSQL's Alpine image never came up. A new volume now belongs to the user the app runs as,
+  whoever its folder belongs to in the image; that holds for every app, not only imported ones. The user of an image that
+  starts as root is who has its data. `postgres:16-alpine` is taken as `postgres:16`. `links` to services of the same file
+  are understood. A registry that breaks off is asked again. `--yes` works without a name and ends with what became of the
+  app: live, or why not. An image that must start as root is explained, with the two ways out. The release gate imports
+  such files with their real images on both systems.
+
+* **An app may answer its health path with a redirect** (R14-108). The platform's own request after a deploy followed it to
+  wherever it led, with a preview's pass in it. It stays in the edge now: a redirect to the app's own address is followed
+  there, any other counts as an answer. An app whose first page sends to its full address no longer fails its deploy, and
+  neither does a health path that answers 204.
+
+* **A `docker` command that was killed is no alarm** (R14-110). The doctor called its half request "something asked Docker for
+  more than the platform's policy allows".
+
+* **Private repositories are read with the app's own deploy key** (R14-112). Since Bridge has its own user, ssh ignored every key
+  that `pctl repo connect` or Bridge > Launch made, because of the permission that user has on the file, and the answer was to
+  add the key that was there already. Keys that earlier releases made work with their next use. Tried with a real Gitea server:
+  from the address to the push that deploys, with builds that fail, keys taken away and exchanged, and a changed host key.
+
+* **An app that is down and cannot be started again is said to be down** (R14-114). When an app's containers are gone the watchdog
+  starts them again. When that failed it reported "revived" all the same, every minute; when this server's rules refuse the
+  release by now, that was a line in the event log, and the doctor, which looks at containers that are there, said nothing.
+  You get a message after two minutes and every six hours, the doctor calls it critical with the reason, and an image that
+  somebody removed is fetched again.
+
+* **A database can be given more memory again** (R14-116). Since 0.18 the Docker guard refused `pctl service resize` and the same
+  in Bridge, whatever the size, and called each try an alarm. For the same reason a primary with a standby could not confirm that
+  it had fenced itself. It can now, and lifting the fence gives every container its restart policy back.
+
+* **`pctl deploy` reads Git first** (R14-117). In the minute after a push it deployed the release before it, because only the
+  reconcile job read Git, and said that this is what Git asks for; with that job paused it stayed so. Now a deploy by hand
+  and `pctl rehearse` take the newest commit, with the same checks, and say which one they used when they could not.
+  `pctl plan` changes nothing, as before, and names a commit in Git that it does not show yet. An environment that is switched
+  off in Git (`enabled = false`) is not deployed by hand either.
+
+* **A data service that was deleted with `--purge` comes back from its backup** (R14-118): `pctl service restore NAME`, with every
+  password and key it had. The purge asked for a fresh backup and then removed the passwords without which nothing could put
+  it back; "to start over: delete --purge, then restore" was advice that did not work.
+* **A deletion names what it leaves** (R14-252). `pctl service delete` and `pctl destroy` say which volumes stay and how they go for good. Of a
+  Supabase plane it named the database's alone, and the files of its users stayed on the disk without a word. The passwords of a deleted
+  service are kept for its backups also when a new one of its name is made; a creation that failed took them along.
+
+* **A database whose files are damaged while an app uses it can be put back** (R14-195). Such a service could not be stopped
+  (its apps are bound to it, and the backup a clean stop takes cannot be made of a broken engine), so its volume could not be
+  removed, so every documented way was refused. Now `pctl service restore NAME --replace --confirm NAME` moves what is there
+  into a volume of its own, by name and at once, and puts the backup in its place; the bound apps go on without a new deploy once
+  it is healthy. What was moved aside is in no backup, so the doctor names it and it stays until you
+  remove it, and `pctl service restore NAME --kept --confirm NAME` puts it back, so a restore that was the wrong answer costs
+  nothing. Cut off at any point, the same command finishes it the same way. `pctl service show` and the doctor repeat the engine's own
+  words (`FATAL: database files are incompatible with server`), and `pctl service stop NAME --confirm NAME` stops a service
+  under its apps or without a backup. Proven on real PostgreSQL ([services.md](docs/services.md#putting-a-service-back-pctl-service-restore-name)).
+
+* **Point-in-time recovery reaches past last night's backup** (R14-197). With it on, a lost or damaged engine came back only
+  from the last backup, with no word of what its archive held since. `pctl service restore NAME --to latest` rebuilds the whole
+  engine to the last write that can be read; from a damaged engine's volume it also takes what had not been archived yet.
+  `--to TIME` rebuilds it as it was at a moment. Where the archive has more than the last backup, a plain restore names both
+  ways and does nothing until you choose ([pitr.md](docs/pitr.md#the-whole-engine-from-its-archive-pctl-service-restore-name-to)).
+
+* **Archives survive a restore, a resize and a damaged base backup.** The archive from before a restore stays readable for
+  `keep_days` and is then removed; it was on the disk for ever, and no command could read it (R14-194). A service that was
+  made smaller can be restored to a moment before that (R14-198). A base backup that cannot be read is skipped for the one
+  before it (R14-199). Recovery turned on for a service with a former one's name failed for ever on what that one had left
+  (R14-196).
+
+* **The standby notices when the primary's database is restored or made anew** (R14-192). Its warm engine followed a database
+  that no longer existed, and a takeover would have lost everything written since. It looks every minute, says so, refuses the
+  takeover and builds the engine again from the new base by itself. Seen between two installed servers
+  ([standby.md](docs/standby.md#warm-not-cold)).
+
+* **`pctl standby unpair` ends a pair, from either side** (R14-178), and a server that waits to take over says that on every page
+  and command, with what it waits for and when it heard the primary last. It looked like an empty server that wanted to be
+  set up. One whose own way out is down says that it is cut off itself, and does not report the primary silent (R14-179).
+
+* **An app finds its secrets where its code looks** (R14-164). Launch delivered them as files only, and most code reads variables.
+  They are both now. The variables are found in PHP, Java, Kotlin, Rust, C# and Elixir too, and one the app does not need can be
+  left out on purpose (R14-169). A value with quotes or spaces at its ends arrives as it was typed (R14-168).
+
+* **`pctl secrets list | set | unset APP ENV`** (R14-171): a secret can be changed after the launch, typed without being shown or
+  from a pipe. It is a signed commit and a new release like any other change; up to 0.26 the only way was to edit the state
+  repository by hand ([onboarding.md](docs/onboarding.md#change-a-secret)).
+
+* **An app with a Dockerfile of its own becomes healthy** (R14-165, R14-166). Go, PHP, Ruby, Java and sites behind nginx never did: the
+  check called a program that only the platform's own recipes contain. It asks with what the image has now, and an image
+  without a shell is told before the launch which line it needs. What nginx and Apache write at every start is prepared, and
+  the port is read from the last stage, the command or the nginx configuration. Tried with real images on an installed server.
+
+* **Where the state repository is on another Git host, Launch ends with commands that work** (R14-186): which file goes where, and
+  `pctl secrets encrypt KEY` for each environment. `env clone --out DIR` writes the clone's files, and a clone no longer
+  names variables whose secret it does not have, which stopped each of its deploys (R14-167). `import compose --out` never
+  writes a secret in plain text, and the account behind sudo can take the files (R14-187). The doctor's last step after the
+  move is the right one (R14-184).
+
+* **Nightly backups over SFTP work** (R14-185). By hand they did; in the nightly run the key in root's home could not be read. The
+  target has a key and a known host of its own now, which travel in the recovery kit, and the kit's commands by hand use
+  them (R14-193). No kit is made with a password that is not the backups' (R14-189).
+
+* **A server restored from another one's backups keeps serving** (R14-190). It took over that server's pairing too, and with a lease
+  it stopped its own apps within minutes. It also says the truth about its backups, its kit and the restore itself
+  afterwards (R14-191).
+
+* **Integrations promises what the code does** (R14-175). A Neon or Supabase key was taken for features that did not exist; one that
+  you gave is shown as not used, so revoke it. The GitHub App asks for the right to show deployments and no longer for your
+  code. Bridge no longer calls recovery to a moment off for every database that has it (R14-176), and other answers in which
+  it differed from root are the same now (R14-177).
+
+* **Smaller things that were wrong.** `pctl domain verify` only looks; it had changed the server's domain (R14-172). `destroy` says when
+  Git will bring the environment back (R14-173). `capacity`, the doctor and Situation give one date for a full disk (R14-174). A
+  service without any backup says how it can be purged (R14-182). The Recovery page names no backup that does not exist, and
+  `backup status` and `image-gc` speak in sentences (R14-183). Options may stand before a command's words (R14-188). What an
+  analysis in Bridge proposes is checked before it goes into a file (R14-170). Commands and files that messages named and nobody
+  had are gone, and about thirty places in the guides say what the platform does (R14-180, R14-181).
+
+* **A tunnel that carries nothing is said to be down** (R14-121). With a `cloudflared` that could not start, or that ran without a
+  connection to Cloudflare, every public address was gone and nothing said so. After three looks, a minute apart and also while
+  Docker is down, the owner is told, and once it is back; `pctl doctor` says why and what to do, `pctl domain status` how many
+  connections there are. Direct HTTPS is watched the same way ([domains.md](docs/domains.md#when-the-tunnel-carries-nothing)).
+
+* **`pctl domain apply` keeps what others added to the tunnel** (R14-120): the remote MCP address, an upload address, a hostname from
+  Cloudflare's dashboard. It wrote the whole list anew, for one more login e-mail. It leaves the address of private access
+  alone, changes nothing the second time, not even the connector's connections, and its plan says who can no longer log in.
+  `pctl mcp remote off` takes its route away. If your remote MCP address stopped answering after an `apply`:
+  `pctl mcp remote on` puts it back.
+
+* **`pctl access` says what is so** (R14-122). On a server whose kernel has no WireGuard, or where another program holds the port,
+  `pctl access enable` answered "up". It says why it does not come up now, and leaves no firewall rule open behind it.
+  After `pctl access disable`, removing a device switched private access on again and opened its port; it stays off, and
+  `status` no longer calls it enabled. A server behind NAT is told that it needs `--endpoint-v4` before a device's key is
+  made and lost. Another port or network takes the firewall rule and the listener with it, and one that does not
+  work leaves the old one working.
+
+* **An account that is limited to some apps sees nothing of the others** (R14-123). In Bridge's list of scheduled jobs the environment
+  and the job were taken as they came, and with `../` in them the answer was the history of another app's jobs with what they had
+  printed, another app's deploys, or the events of the whole server. A session with the read role could do the same with
+  `pctl jobs history`. A name of an app or an environment is one directory now, whoever asks. **If you have limited accounts, or
+  gave somebody the read role, look at what your jobs print.**
+
+* **"Last restored as a test" is the day something was restored** (R14-124). A weekly proof that found no room for any restore,
+  or `pctl recovery prove` with nothing due, was shown as a proof of that day in the answer to "is my data safe?". What
+  failed last time and did not fit this time is still reported as failed.
+
+* **An outage is over when it is over** (R14-125). `pctl net`, which only looks at this server, said "no findings" during one and told Bridge
+  and the briefing that the network was back. After an outage it is asked again every ten minutes, not every hour; IPv4 is
+  said to work again even while another finding stays; and one lost packet is tried again before anybody is told.
+
+* **One public name has one owner, and every review says so** (R14-129). A second environment that asks for a name was refused by its
+  deploy only: Bridge's review of a clone, of a changed setting, of a launch and of an import found nothing wrong, the change was
+  committed, and `pctl validate`, which the failed deploy names as the next step, said "valid". All of them name the
+  owner now. A Supabase plane, the web sign-in and the remote MCP address cannot be given an app's name any more; the app
+  or they answered nowhere.
+
+* **Moving from another platform: a disk is not left out without a word** (R14-130). `[mounts]` in a `fly.toml`, the older form of
+  `[[mounts]]`, was read as nothing, and the app came over without its volume. What a deploy file says and the import does not
+  read is listed now ("not read here: ..."), variables are named, and a file of an unexpected form is a sentence, not an error of Bridge.
+
+* **A notification that cannot be delivered waits, and is sent when the address answers** (R14-132). Each was tried once, in the
+  second of the event. "The tunnel is down" and "Unreachable from outside" come with a broken network, so the most urgent messages
+  were the likeliest to be lost, and lost for good. The watchdog sends them again now, with the time they are from; more than
+  three that waited arrive as one. While nothing gets through, `pctl notify` and the doctor say so: a webhook that somebody
+  deleted was a line in the journal until now.
+
+* **The owner hears it when the whole server is down** (R14-133). `pctl notify --alive URL` calls an address every five minutes
+  after a pass of the watchdog that went through; healthchecks.io and others raise the alarm when the calls stop.
+
+* **The owner is told who got in, and who tried** (R14-134). Twenty wrong attempts that closed the web sign-in, an AI client's token that was
+  used twice, a new passkey, a new password, a new account, a new device: all of it was in the event log only. It is a
+  notification now, sent by root within the minute, so that no sign-in waits for an address on the internet.
+
+* **A stranger cannot close the sign-in for you** (R14-135). Twenty wrong passwords an hour, which anybody can send, closed the
+  web sign-in for everybody, with the passkeys and the single sign-on that nobody can guess. They close passwords only now, and not for
+  an address somebody signed in from in the last 30 days. An IPv6 line (/64) counts as one address.
+
+* **A stranger cannot hold up your AI clients** (R14-136). With the remote MCP address on, one request that named a slow server
+  as its client stopped every connected client's calls until that server was done; fifty opened sign-ins kept new clients out. The
+  document is read beside the calls now and for ten seconds at most, and beyond the limits the oldest makes room.
+
+* **Ask Bridge leaves a model room to think** (R14-137). An answer was allowed 300 tokens, and with models that think before
+  they write nothing was left of them: "No answer was written". The provider's own words about an error are shown now, an
+  answer that was cut off says so, and a provider that never finishes no longer keeps the assistant busy for everybody.
+  **If you connected Gemini or ChatGPT and left the model empty, save the integration once more:** the newest one is picked by
+  its version now, not by the date in its name.
+
+* **Prometheus is told what is not there at all** (R14-138). The metrics described containers, so an app that had lost its
+  containers, a data service that was down and a Docker that did not answer were only missing lines, and none of the rules on
+  the documentation's page fired. New: `paas_app_up`, `paas_service_up`, `paas_docker_up` and `paas_edge_up`. **Take the new
+  rules into your Prometheus** (docs/metrics-export.md); the old rule on `paas_container_healthy` never noticed these.
+
+* **A request of the wrong shape is the sender's mistake, not an internal error** (R14-139). Anybody could write faults of the
+  platform into the journal, with their trace, by one odd line: half a character, a token made of lists, JSON nested a
+  thousand deep. The worst was `pctl mcp`: one call whose parameters were a word ended it, and the assistant had lost its
+  server. Fourteen thousand requests at random found no other.
+
+* **A server that builds in containers can be upgraded** (R14-140). The check before every upgrade took the build network's
+  bridge for a network of somebody else in the platform's address range and refused. Up to 0.26 every upgrade of a server with
+  `build_isolation = "container"` ended there; the check of the new release is the one that runs, so 0.27.0 installs on them.
+
+* **Two that begin within one second keep out of each other's way.** Copies are named after the second they are made in. The
+  second try of an upgrade wrote its copy of `/etc/paas` over the one from before the first try, and going back then kept
+  the newer release's settings (R14-201); a second base backup failed on the first one's directory and took it away
+  (R14-202). It takes a very fast machine or a clock that was set back; the release gate met the first one.
+
+* **A git that was cut off no longer stops everything after it** (R14-205). Git leaves a lock file when it is killed or the
+  server loses its power, and refuses to work in that repository until somebody deletes it. A power cut during a push to the
+  state repository on this server had every later push refused. One during a fetch, or a repository too large for the five
+  minutes a fetch had, was the last thing heard of that app's repository; so was one damaged file in the copy that is kept of
+  it here. And an upgrade whose power went while git wrote the checkout could be run from there again only after `git` commands
+  by hand. These lock files go by themselves now, a damaged copy is fetched anew, and the checkout is written again. A
+  repository that did not come within five minutes gets fifteen, half an hour later or with `pctl autodeploy run APP --retry`.
+* **The source of an app that is gone goes too** (R14-206). The copy this server keeps of an app's repository stayed on it for
+  good after the app was removed or no longer deployed from there.
+* **The restore drill runs on Debian 12** (R14-207). `poc/backup-drill.sh` read what the platform told it with `jq`, which a fresh
+  Debian has not, and then said that no backup target was configured. Three measuring scripts of `host/` stopped on the same
+  word. A test now looks for such tools in everything that is shipped for a server.
+
+* **What an app writes while it is copied arrives whole, wherever it is copied to** (R14-209). Since 0.26 the nightly backup asks
+  SQLite for a copy of its files, in volumes only. A SQLite file in a directory an app was given, on its way to the warm standby, in
+  a new environment's `seed` or in an export was still copied like a photo. Of fifteen such copies of a database that is written
+  fifty times a second fourteen were damaged, and nothing said so. All of these ask SQLite now, and name a file it could not
+  copy. Valkey rewrites its log into new files, and one of twenty copies made for the standby meanwhile lacked a file that Valkey does not
+  start without: its files are taken as they are at one moment. And 500 SQLite files have copies in each volume and directory, not on the
+  whole server; the restore test compares the directories apps were given too, and says how many files its list had no room for.
+* **A backup of the server before is not called foreign** (R14-208). Docker's directory is named after the user ids it gives the
+  containers, which differ between two servers. On a new server `pctl backup restore-test` and the restore drill compared the paths
+  with its own, and said of the platform's own backup that somebody had planted it. Root's record of that backup counts now.
+* **A server that takes another one's place takes its Git too** (R14-213). When the standby, or the new server for a restore, had been
+  set up before, it held on to the last commit of its own state repository. After the takeover the apps ran, and every deploy
+  from Git was refused as a rewritten history; the doctor's advice was to destroy the apps. It goes on from the other server's
+  last commit now, and keeps its own repository aside.
+* **Whoever waited goes by the settings of now** (R14-214). A command reads `platform.toml` when it begins and then waits for its turn.
+  When a takeover, `pctl domain apply` or an editor changed the file meanwhile, one pass more went by the old settings.
+* **A file that is only being written is not one Bridge lacks** (R14-215). After a boot and every six hours the audit measures the
+  disk on a file of its own, up to 256 MiB, beside the platform's records. When the hourly check of what Bridge can read came by just
+  then, the doctor said "Bridge cannot reach files it needs" for an hour. That file has no name now, so no backup copies it and a
+  measurement that is killed leaves nothing (what an older release left goes with the next one), and the check looks twice before it
+  says that something is missing.
+* **What a log says by the way is not told as the cause** (R14-216). nginx's own start script says at every start that it can not
+  modify its configuration, "(read-only file system?)", and goes on. `pctl explain`, Bridge and the messages gave that as the cause,
+  "with high confidence", of whatever went wrong with an nginx image. A line that calls itself information is passed over now, and what
+  the health check itself said comes first where that is the whole reason: its program is not in the image, or the app answers 404.
+* **The server's own image registry is looked after** (R14-217). `docker stop $(docker ps -q)` before some work on the server also stops
+  the registry that `pctl setup` started, and nothing brought it back, not even the next start of the server: the apps served on, and
+  every new release failed with "Registry unreachable". The watchdog starts it again within a minute now, makes it again on its volume
+  when it was removed, and says so when it does not come back (`registry.down`, `pctl doctor`). An app whose image was removed as well
+  (`docker system prune -a`) used to stay down until a person came; it is back in the minute in which the registry answers.
+* **The rest of one restore is not the next one** (R14-218). A `pctl service restore` that was killed at its last steps, once the data was
+  back, is brought to its end by the same command. Whoever ran it days later for a newer backup got that, too: an "ok", the first
+  restore's last steps, and nothing put back. It says now what is unfinished and which backup is the last, and an answer that only
+  ended something names it.
+* **A restore that is cut off does not leave the database down** (R14-219). `pctl service restore NAME --replace` first moves aside what
+  the service holds. An SSH connection that broke just then ended the command on the spot, and the database and its apps stayed down until
+  somebody gave the same command again. Every command that has begun to change the server goes on without its terminal now, a deploy
+  and a takeover by the standby too, as an upgrade always did; Ctrl-C still ends them. What a kill or a power cut leaves half done, the
+  watchdog settles within a minute or two: it does the rest when the backup's data was whole, else it puts back what the service held
+  before, starts it and tells you (`service.restore_undone`).
+* **The way back can be cut off as well** (R14-220). When the way back from such a restore was cut off itself, between two files, the
+  next run took what was back already for the half-filled restore and removed it.
+* **Everything stopped by hand and the networks pruned: all of it comes back** (R14-221). Docker starts a container only on the network it
+  was made with, and `docker network prune` takes the network of one that is stopped. After `docker stop $(docker ps -q)` and that, or
+  when Docker had lost its own list of networks, every database and app stayed down: the watchdog said "restarted" three times, and took
+  a healthy release back as one that crashes. A data service that was stopped on purpose could not be started either, and the next new
+  service got its address. What Docker cannot start is made anew now, on its own data and in one pass. The address of a stopped service
+  counts as taken, and one that shares an address already gets a free one when it is started (`service.moved`; the command says which
+  apps to deploy again). A restart that Docker refused is no longer called done.
+* **An app that nobody can reach is not called healthy for ever** (R14-222). Docker asks a container for its health from the inside. After
+  `docker network disconnect` every visitor got 502, the status page said "healthy", and nothing changed that before the next deploy. The
+  watchdog puts an app's or a data service's container back into the networks it was made for, without a restart
+  (`network.rejoined`); the parts of an app whose own network was pruned after that are made anew. The larger case: Docker was started without its own list of networks while containers ran, which is what the
+  usual advice for a daemon that does not start leads to (`network/files/local-kv.db` is removed). Every app answered 502, nothing could be
+  started, and to start Docker again did not help, because its old firewall rules kept the new containers from each other. The watchdog
+  stops the containers now, starts Docker again, removes what it no longer knows and makes everything anew: two minutes in the test
+  (`host.docker_networks_lost`). Where somebody else's containers run as well, it tells you instead: `reboot` does the same.
+* **The platform's own containers are not "unmanaged"** (R14-223). While a restore was tried on a throwaway engine, or a helper filled a
+  volume for a few seconds, `pctl audit`, the doctor and Bridge named it as a container that nobody manages. Everything the platform
+  starts carries a label of its own now, and only a container without one is named.
+* **A public name moves from one app to another without a gap** (R14-224). The guide says to change both files in one commit. Whichever app
+  came first by its own name was then deployed first. When that was the new owner, it was refused ("already owned by"), every channel was
+  told of a failed deploy, and the name answered 404 until a later pass; the other way round it answered 404 until the new owner was up.
+  Two apps that swapped their names were refused for good. The old owner answers now until the new one is live, and `pctl status` says
+  whom it waits for. Of two that swap, the first one deployed answers on both names until the other is live, however long that one
+  waits for an approval or fails (R14-229).
+* **An app that gave a name away can go back** (R14-226). A rollback to a release from before that commit was refused, to a person and to the
+  watchdog, because the older release asks for a name that is another app's by now. It answers on the names it has left, and the
+  other one stays with its new owner.
+* **A rollback takes no public name away** (R14-230). A name that had come with a newer release answered 404 after a rollback, also when
+  the watchdog had gone back by itself a minute after a commit that gave the app a name in use. The names belong to the environment, as Git
+  says: the older release goes on answering on them.
+* **A rollback opens a private app to nobody** (R14-232). Whether visitors need the app's pass (`private = true`) came back with the older
+  release: an app that its owner had closed was open to everybody after a rollback, the watchdog's own as well, and one that had been
+  opened by now showed its visitors the private page. Who may open it belongs to the environment now, like its names, and the next deploy
+  of what Git asks for decides again. `pctl status` marks a private environment, and one whose strategy is `canary` can be opened (until
+  now that release failed three times).
+* **A release that failed after it rewrote the data is not forgotten** (R14-237). A rollback asks what every release since then declared about
+  the data, and only releases that had served were asked. One whose command had rewritten prices and that then failed its health check
+  did not count: when the release before it crashed later, the watchdog went one further back, onto data that only the failed one
+  understood. Whatever ran since counts now, with what it had declared, and the doctor names a failed release that had declared a
+  destructive migration until another one serves.
+* **An epoch is not forgotten because a later release said nothing** (R14-235, never in a release). With data at epoch 2, one release without
+  `[data]` in between was enough for the watchdog to put code back that reads epoch 1. Nor because the environment was destroyed:
+  code that does not read the data that stayed waits for a person there too (R14-239).
+* **An app that was removed and put back starts anew** (R14-238), as the guide says. Its "previous release" was one of the app from before
+  the removal: for `pctl rollback`, for the button in Bridge, and for the watchdog once the releases since then had failed. Such a
+  release is a person's to name now (`--to`), and the history says where the old environment ended.
+* **`pctl rollback --dry-run` asks for exactly what the rollback asks for** (R14-236). It looked at the database alone: past a release that
+  declared a destructive migration and left the schema as it was it said "unchanged", and the rollback was then refused; past an
+  expansion it asked for `--schema-changed-ok`, which nobody needs there. Bridge names the declared migration as the reason too.
+* **One visitor's request cannot take an app down** (R14-247). A request that ended the process which served it got no answer, and the proxy sent
+  it again for five seconds, to each copy in turn: all copies of an app went down, and everybody got 503. It is given up at once now and
+  nobody else notices; measured on two copies with 60 such requests a second. Only a request that no copy took waits for one.
+* **An app with copies is not down because another one is** (R14-246). The proxy kept its memory of failed copies for all apps with
+  `replicas` together. While one of them was down, requests for the others waited five seconds and got 503. If you run two such apps on one
+  server, this alone is a reason to upgrade.
+* **A copy that hangs gets no requests** (R14-248), nor does one that was stopped or has just been started, while another one is well. It kept
+  its share until Docker had started it again, and every request that went there waited for its whole time.
+* **Copies that were lost come back into the traffic** (R14-243). Compose gives the container it makes for a missing one the next number, and
+  the proxy looked for the old ones: after the last of them everybody got 502 from an app that was healthy by every account.
+* **A firewall that takes Docker's rules out is noticed** (R14-244). `iptables -F`, another firewall, or `systemctl restart nftables` on Debian
+  left every app at 502, or no longer kept apart from the others, until somebody happened to start Docker again. The watchdog does that now, within
+  a minute and without stopping a container (`host.docker_rules_lost`). And it asks once a minute whether the proxy gets
+  through to each app, which no health check does: where a rule of your own is in the way, or the program listens at another port, you are
+  told (`app.unreached`), with the rule that is missing ([troubleshooting.md](docs/runbooks/troubleshooting.md#an-app-is-healthy-and-answers-502)).
+* **A new release is asked before anybody is sent to it** (R14-278). The front door was switched first and the platform asked afterwards. A release that its
+  own health check liked and that had only errors for visitors got all of them until it was refused: 111 of 168 requests failed within 11
+  seconds, 362 of 421 within 37 where it hung, and again at its second and third try. Now each of its containers is asked for `health_path`
+  from where the proxy stands, before the switch and before a canary gets its share: 1,970 requests in five ways of failing, and none failed. An
+  app that says 503 until it is ready is waited for as long as `wait_timeout` lasts. Ghost could never go live for that.
+* **An app may end until its database is there** (R14-271). `docker compose up --wait` gives up at the first end of a program, so such an app failed its first deploy
+  within two seconds, and its database was stopped with it in the middle of its first setup. MySQL, MariaDB and PostgreSQL never take that up
+  again: every later try failed too. Nothing is judged now while a part that the app may need is on its way, and a database that sets itself up
+  is not stopped half way. What a deploy waits for has a section in [onboarding.md](docs/onboarding.md).
+* **Docker Compose files as they are out there** (R14-261 to R14-267, R14-275, R14-276, R14-281). The files of 55 well-known projects were the measure. 15 could not be
+  read before. Now one cannot, which is made of several files, and one asks which of its profiles is meant. Brought in to the end with their real images, these are live: BookStack, WordPress (two
+  ways), Drupal, Joomla, MediaWiki, Redmine, Ghost, Listmonk, Miniflux, Mongo Express, DocuSeal, Uptime Kuma, Twenty.
+  - Variables are filled in as Compose does, wherever they stand. `pctl import compose FILE --env-file .env`, or a second box in Bridge, takes the values.
+  - A secret in a `command` or a health check is read from the encrypted secrets when it runs. It was left out, which left a Redis open, or
+    stood in Git as plain text.
+  - Each service gets its own secrets, and two may have different ones under one name: `secrets_env = { "web.PASSWORD" = "WEB_PASSWORD", … }`.
+    A password that the file has twice stays one, and nothing is made up that only its provider can give.
+  - The names by which the parts call each other stay: `container_name`, aliases, `hostname`. Nothing is replaced in web addresses any more.
+  - A folder that two services share is one volume. The app's own address is its public one here, not `http://localhost:8080`.
+  - An image with an init of its own (linuxserver.io's) starts. A first start may take three minutes, whatever the file's health check expects.
+  - What is left out or means something else here is named in the review, each of it. A database without the password that its first start needs, or a file with
+    nothing but databases, stops the import with the reason.
+  - The official nginx and Apache images, and what is built on them (most front ends), come up (R14-284): the folders of root's that they write in before they
+    listen are kept in memory.
+  - An image made for root that keeps its data below `/root` (Ollama, Flowise, AFFiNE) reaches it (R14-286).
+  - What a service's own health check asks for is what the platform asks before a release gets visitors (R14-288), instead of `/`, which an S3 server and many an API
+    answer with an error. MinIO goes live from its own file.
+* **An app that is still at work is not stopped** (R14-290). Metabase and others make their tables at the first start, for minutes on a small server, and their health check
+  says no until then. The deploy ended in the middle of that, and with half of its tables a Metabase never comes up again. It goes on now until `wait_timeout`, as long as
+  the app or its database use a processor; `pctl explain` says so when that was not enough.
+* **An app that receives everybody with a sign-in page can be deployed** (R14-289), also when that page says 403 and sends the browser on, as the one of Jenkins does.
+* **An app whose `/tmp` is full is told that** (R14-287), and not that the server's disk is. A container has 64 MB there, unless its `compose.yaml` says more.
+* **A program at its own limit of memory is told apart from a container at its limit** (R14-291): Java uses a quarter of what its container may have, and Node.js sets
+  itself a limit as well. `pctl explain` names the variable that gives it more, and the review of an import says which services run on Java.
+* **A name stays in the app** (R14-260). Docker answers for a container's `hostname` in every network it is in. `hostname: pay.example.org` in one app took that name for
+  every other app on the same database, and their requests went to a container of the first.
+* **What an app may say in `compose.yaml` besides**: `networks: {default: {aliases: […]}}`, `ulimits: {nofile: …}`, `init: false`; variables may have
+  lower-case names ([onboarding.md](docs/onboarding.md)).
+* **A sign-in is an answer** (R14-273). An app that answers 401 at every address, because it asks for a password of its own, could not be deployed.
+* **The cause that is told is the one that ended the deploy** (R14-272, R14-280). `pctl explain` looked for it in the logs of all containers together, and named what the
+  database had said in passing. Bridge's launch page had its own way of guessing; it says what `pctl explain` says now.
+* **A folder kept in memory can be written** (R14-284). `tmpfs: ["/var/cache/app"]` in an app's own `compose.yaml` had the owner of the image's folder, mostly root, and no app
+  runs as root here. It belongs to the user of its service now, unless the line says to whom. An app that runs gets it with its next release or a
+  `pctl restart`.
+* **The port where an app does listen is named** (R14-285). A release whose health check found nobody at its port was told to "check the port". `pctl explain` and Bridge say now
+  at which one the program listens, and what to write where. An app that wants to listen on IPv6, on a server that has none, is told that too.
+* **"Waits for approval" says what for** (R14-282), in `pctl import` and `pctl explain` as in the plan and in Bridge.
+* **Behind a company's proxy deploys work** (R14-279). With `http_proxy` set in root's shell the platform's own request to 127.0.0.1 left through it, and every deploy by
+  hand failed at its last step.
+* **Long texts in Bridge** (R14-269, R14-270). A Compose file near 64 KB, or a long one in Persian, was answered with 503. What was typed for an import that failed
+  stays in the page until one is committed.
+* **An environment without secrets deploys** (R14-268): a clone, or one whose last secret was removed, kept the names of `[defaults] secrets_env` and stopped at the first.
+* **What an import leaves behind goes** (R14-283). One that failed or was never committed left its images in this server's registry for ever. They go after 30 days, or at
+  once with `pctl image-gc --apply --repository import/APP/SERVICE --grace-days 0`.
+* **A very long run of blanks costs no time** (R14-294). A `requirements.txt` with half a megabyte of empty lines, or a Compose file made for it, kept Bridge or
+  the builds of all apps busy for up to half an hour.
+* **A port that the firewall lets in is called open** (R14-295). `pctl audit` said "blocked by ufw" of a port that is open through a range (`8000:8100/tcp`), a list
+  (`80,443/tcp`), a profile (`OpenSSH`) or `ufw default allow incoming`. The first audit after the upgrade may name such a port for the first time. An upgrade is not
+  refused any more where SSH is let in through a list.
+* **CI delivers to a small server, and never fills one** (R14-298). An upload began only with 10 GB free, whatever the size of the disk: a server
+  of 40 GB took no image from three quarters on. An eighth of a disk below 80 GB is enough now, only what is new of the image counts, and so does
+  what other uploads have still to send: four that began together could fill the disk of every app.
+* **The first start after an upgrade is as short as any other** (R14-301). When the proxy's own file had changed, every app came back and was then away for about
+  seven seconds more, until the new proxy was in the apps' networks. It is in them before it starts now. The same for `pctl edge up`.
+* **A database is made without Docker Hub** (R14-303) when its image is on the server: `pctl service create` and `pctl service update` asked for it all the same.
+* **A Git server with nothing but git and SSH** (R14-305) is read by the address that `git clone` takes: `ssh://git@HOST/srv/git/shop.git`, `git@HOST:shop.git`. The path
+  was changed on the way, and the answer was that the repository was not found.
+* **A Docker older than 25 is refused before anything changes** (R14-307), at an installation and at an upgrade, with the command that updates it. No app from a template
+  or from the launch page could start on one.
+* **Your own Docker settings stay** (R14-309). The installer and every upgrade put the platform's file in the place of `/etc/docker/daemon.json`. With `data-root` in it, Docker's data
+  on a larger disk, all apps and databases were away after the next upgrade, and going back did not help. What you wrote there is kept now and the platform's settings are added;
+  [upgrade.md](docs/upgrade.md#your-own-docker-settings) says which.
+  How to move Docker's data to a larger disk is in the [runbook](docs/runbooks/troubleshooting.md#dockers-data-on-a-larger-disk).
+* **A server that starts without Docker's disk waits for it** (R14-308). Docker began in an empty directory, and the platform helped it: a push of that time went live on an empty volume, and the
+  backup of that night was called complete. Now Docker does not start without the disk that `/etc/fstab` names for it, the doctor says which one is missing, and nothing is deployed on empty data. When the
+  disk is back everything goes on by itself. Is it gone for good, `pctl recovery files APP/ENV/VOLUME --put-back` and `pctl recovery images` bring back what the backups have
+  ([disaster-recovery.md](docs/runbooks/disaster-recovery.md#dockers-data-is-gone)).
+* **A backup without a volume that it should have is incomplete, and says so** (R14-308), and a deploy does not begin with an empty volume in the place of one that somebody removed.
+* **A log that is made for it costs no minutes** (R14-310). Eight patterns that look for secrets and causes in what a program prints took four minutes for one megabyte of the right text.
+* **A database is up as soon as it answers** (R14-312). Docker looked at it for the first time after ten seconds, and everything that is started after it waited: other databases, then the apps.
+  `pctl service start` takes 2.3 s instead of 11.5.
+* **A Docker that holds something of yours is not taken over** (R14-314). The installer called such a server ready, and afterwards your containers were stopped and in no list, because Docker works in another
+  directory with the platform's settings. Now the check before it names them and nothing is changed; an empty Docker is used as it is, also with its own network up, which had been refused. A removal keeps what was
+  there before the platform ([install.md](docs/install.md#a-server-that-has-docker-already)).
+* **The system's security updates go on, and the doctor says when they do not** (R14-313). Beside a Docker from Docker's older instructions an installation wrote a second entry for its repository, and apt read none of its
+  lists from then on, without a word. The next upgrade takes that entry away. The weekly Docker window no longer says "up to date" when apt could not answer
+  ([patching.md](docs/runbooks/patching.md#when-the-systems-own-updates-stop)).
+* **The installer does not shut a site of yours unasked** (R14-317). On a server without a firewall it switched `ufw` on with only SSH let in, with `--yes` without naming what that closes, and also when it
+  refused the server right after. Now it says first what stands in the way, and names what would not answer from outside any more; with `--yes` it stops there. A port with a rule stays open
+  ([install.md](docs/install.md#what-it-does-in-order)).
+* **SSH that you keep to one network stays there** (R14-319). On a server whose `ufw` lets SSH in over Tailscale, WireGuard or from a few addresses, `install.sh --yes` added a rule for everybody, and no upgrade went ahead
+  without one. A firewall that is on is left as it is now.
+* **The check looks at all three ports of the platform** (R14-318): 8080, 7070 (Bridge) and 5000 (the image registry), and names the program that has one. What did not start is said at the end of an installation.
+* **An installation waits for the system's own update** (R14-321). A new server often fetches its first updates while somebody installs the platform. The check called the package manager idle at all times, and the
+  installation ended at `Could not get lock`. Now it says who has it, and goes on when that one has ended.
+* **A server that speaks another language than English can be installed and upgraded** (R14-322). On one set to German, or for a German who came in by SSH, `ufw` says "Status: Aktiv": the installer and every
+  upgrade refused the server, and the hourly audit reported that its firewall is off.
+* **Apps keep their way out on a hardened server** (R14-325 to R14-327). The usual guides end with `net.ipv4.ip_forward = 0`. Docker undoes that when it starts and the next `sysctl --system` does it again: no app
+  reached a payment provider, a mail server or another API any more, while the front door and all checks looked well. With the newer guides' second line, for new networks, that held for each new release and
+  after each start of the server. The watchdog and the start of the server switch both on again and say so (`host.forwarding_off`), and the doctor names the file with the line before it does any harm.
+  Where SSH hands no port on (`AllowTcpForwarding no`), the installer says how Bridge is reached all the same. A kernel that gives containers no users of their own
+  (`user.max_user_namespaces = 0`) is named by the check, the doctor and `pctl explain`: Docker's words for it are those of a full disk.
+* **A standby that gets nothing is told** (R14-328). On a server without `rsync` (a small Debian) `pctl standby pair` said "paired", and nothing was ever sent: each run ended with a traceback, and neither the doctor nor
+  `pctl standby status` knew of it. Now `pair` names the package, a copy that finds none is a failed copy, and a pair that has sent nothing after five minutes is a finding.
+* **Half a dump is not a backup** (R14-331). The Docker guard, through which every dump goes, cut each one after an hour, and when it was started anew (an update of the system does that by itself at night, see below) in the
+  middle. Docker's client called that a success: the backup was stored, and said to be good. Now a dump that was cut off is made again, or the backup has failed, and there is no hour any more. Does the backup of one of your
+  databases take longer than an hour? After the upgrade make a new one (`pctl service backup NAME`) and try it (`pctl service drill NAME`): the ones from before may end after that hour.
+* **A migration goes on when its connection is cut off, and one that was stopped waits for you** (R14-332 to R14-336). A release command works in a container of its own. When Docker or its guard was started anew, or `pctl` was
+  killed, the platform itself ended the command in the middle of its work and ran it again; when it was cut off right before its start, the release went live without it; and after Ctrl-C or a power cut it was run
+  again by itself, half done as it was, although the guide says that this waits for you. Now it has the rest of its time, and the next deploy waits for its end. Is it stopped part way, by whatever it may be, the
+  release is held and `pctl status` names the two answers. The same for scheduled jobs: none is ended by a lost connection, and the next run does not start beside one that works
+  ([jobs.md](docs/jobs.md#release-command)).
+* **A migration from Git has all of its `timeout`** (R14-338). Up to an hour is allowed, but the unit that deploys what Git says ended after half an hour and stopped it in the middle. The copy of a large database for a new
+  environment never got further than that either. Whatever takes long asks for its time first now, and who waits for a deploy is no longer called failed.
+* **So has every build of a long queue** (R14-339). The unit that builds images had four hours for the whole queue, and cut off the build that it was at.
+* **A server that has no time does not take its apps down as well** (R14-341). When the provider gives a server's processors to other machines for some minutes, one program takes all of them, or the disk answers after
+  seconds, no health check ends in its time. The watchdog started every app again for that, one after the other: apps that still answered everybody were away for 20 to 50 seconds each. It measures the server first now, starts
+  nothing again that only waits, and says what is short and who takes it ([rollback.md](docs/rollback.md#when-the-server-itself-is-short-of-time)). An app that hangs on a well server is started again as before.
+* **The start of such a server is no row of failed deploys** (R14-342). After a restart of the provider's machine every app came back within a minute, and each was called "Deploy failed", because no health check ended in
+  time. What runs has come up now. What really did not is told as "An app did not start with this server", and so is a database, of which no message said a word before.
+* **Log lines that are missing are said** (R14-343). All containers write into one journal, and it takes only so many lines of them together: beside an app in debug mode another one kept every fifth of its lines, and
+  `pctl logs` and Bridge showed them as if nothing was missing. They say so between the lines now, and the doctor names who writes most, and says when the logs reach back a few hours only
+  ([what to do](docs/runbooks/troubleshooting.md#log-lines-are-missing)).
+* **A repository with large files can be added** (R14-345). The look at it before an app is added fetched every file whole, one after the other, and a site with some hundred photos ended in "internal error" after a minute.
+* **A build has every file of the commit** (R14-344), also what `export-ignore` keeps out of a release's archive: up to 0.26 the tests of a check stage or the Dockerfile itself could be missing. What a commit does not have, the
+  folder of a Git submodule and the contents of files in Git LFS, is named in the build's log, with a build that fails and before an app is added ([what to do](docs/autodeploy.md#builds-on-this-server)).
+* **Projects without a Dockerfile are built, and start** (R14-346 to R14-354). Of 16 ordinary Node.js projects 5 came up before, and 16 do now: with Prisma, husky, patches and workspaces, with the lockfile of an
+  older pnpm, and whatever their start command calls. So do Go and Rust apps with templates, Streamlit and Gradio, Python projects with `psycopg2`, `mysqlclient` or pins of two years ago, and apps that a function makes. A
+  package.json beside Django, Flask, Go or Rust is taken for what it is there, the tool for the styles, and its build runs too. Laravel, Rails, Java, .NET, Hugo and Jekyll are told that they need a Dockerfile, instead of going live as a part of
+  themselves ([recipes.md](docs/recipes.md)). **Is a site of files with a `.php` in it live on your server?** Its source could be read by anybody: the next build answers 404 for it.
+* **The database's own migrations run** (R14-356). The page of the launch said so, and nothing did it. It proposes the command of the project's tool now (Prisma, Drizzle, Knex, Sequelize, TypeORM, Django, Flask-Migrate, Alembic, or a
+  script of yours), which runs before each release, and a database of this server is chosen on the same page: nobody has to know its address ([onboarding.md](docs/onboarding.md#an-app-with-a-database)). Apps that are live already
+  stay as they are: add `[release]` to their `paas.toml` ([jobs.md](docs/jobs.md#release-command)), and their image is built again with the tool in it.
+* **A database of this server works with SQLAlchemy** (R14-361): the address of a new binding begins with `postgresql://`. An app that is live keeps the old spelling until its binding says `scheme = "postgresql"`
+  ([services.md](docs/services.md)).
+* **A whole backup is not called half** (R14-367) for a file that an app makes anew at every write, such as the journal of a busy SQLite database.
+* **A question in the moment of a push is answered** (R14-365). It waits until the files are written.
+* **An app that was removed can be launched again** (R14-363, R14-364): it starts, whatever became of the one that had its name, and where its database was made again too, its migrations run.
+* **A build that fails says why** (R14-357), in one sentence with the next step, in Bridge and in the message, for the reasons that real projects had.
+* **The look at a large repository finds its app** (R14-355), also behind thousands of files of documentation, and reads its lockfile, however large it is.
+* **An imported command may begin with `NAME=value`** (R14-358): it runs in a shell then, as it did where it comes from.
+* **An update of the system cuts nothing off** (R14-330). Ubuntu Server starts every service anew whose library was replaced, at once and in the middle of its work: requests to all apps ended with an error, and backups, jobs and
+  deploys were cut off. The platform's services are left out of that and take the new library in a quiet moment ([patching.md](docs/runbooks/patching.md#what-an-update-of-libc-or-openssl-does-here)).
+* **`pctl` means this server's Docker** (R14-329). In a shell with a `DOCKER_HOST` (a rootless Docker, a remote one) `pctl deploy` started the release there and said "deployed", while your visitors stayed on the one before.
+* **Stay on Ubuntu 24.04** (R14-337). It offers 26.04 at every login now (`do-release-upgrade`), and the platform is not tried there: its own next upgrade would be refused. The guide says it
+  ([install.md](docs/install.md#supported-systems)), and the doctor when somebody took it all the same.
+* **Ubuntu's own Docker Compose, and older ones** (R14-370, R14-371). With Compose 2 a file with `env_file`, or with a memory limit from a variable, could not be imported. And with one before 2.35 the
+  installation passed and no app could be deployed: the check says so now, and what to install.
+* **An account that may use `sudo` and is not in the group `sudo`** (R14-366), as on Google Cloud: the installation ended half way. It goes on, and says
+  how the account gets its role: `sudo usermod -aG paas-admin NAME`.
+* **A Debian without `sudo`, and root after `su`** (R14-323, R14-324). Debian's installer leaves `sudo` out where root has a password: the installation ended half way at "sudoers file invalid". It adds the package now. After
+  `su`, which leaves the sbin directories out of root's PATH, the check called the settings of SSH broken. Every script and command brings its own PATH, language and umask now.
+* **An upgrade right after a restart of Docker leaves the proxy running** (R14-320). It made the proxy anew in the first ten seconds, and every app was away for half a second.
+* **What you have set for logs and updates stays** (R14-315): the sizes of the audit log, how long the journal is kept, whether the server may start again by itself.
+* **1 GB is a size** (R14-277). Bridge offers it for an app and a database, and the check behind the form refused it.
+* **Sharing a database is not sharing a network** (R14-256). Every container of every app that uses a data service is in that service's Docker network, and
+  there it reached all the others on every port, past the proxy: an app that only its owner may open, a cache without a password, production from its
+  staging. A fence in the kernel lets each app through to the service and to its own containers. It is there before Docker starts, and `pctl audit` says
+  when it is not ([services.md](docs/services.md#model)).
+* **`http://web:8080` is the app's own `web`** (R14-257). In an environment with `egress = "none"` whose name comes after `paas-svc-` in the alphabet, Docker looked
+  into the network of its data service first, and the `web` of another app there answered: production's, for the staging beside it. Such a release is
+  started again once by the watchdog after the upgrade, where that was so.
+* **A data service gets its address back** (R14-258). While its engine was stopped or being updated, a container that was started could be given its address, once
+  eight others were in the network; the engine never came up again then ("Address already in use") until somebody found out who had it. Whoever has
+  it gets another one now, and new services keep their addresses out of what Docker gives away.
+* **An app may say itself what `/tmp` is** (R14-253). Its `tmpfs: /tmp`, which goes with a read-only root in most Compose files, or a volume there
+  stood beside the platform's own, and Compose refuses two mounts in one place: such an app could not be deployed, and the reason given was
+  "unclassified failure". Now its own holds (64 MB when it names no size). One that asked for more, as the ready-made Gitea does with 256 MB,
+  had got 64. Where Compose refuses a project for another reason, its own words are the reason that is shown.
+* **An app may have a part that does one thing and ends** (R14-255), such as a `migrate` that the web waits for (`depends_on` with `condition:
+  service_completed_successfully`), as many Compose files have. It was started again whenever it ended, so the web never started: such an app could
+  not be deployed, and nothing said why. It runs before the web at each start of the app now, is not missed when it has ended and sets no memory
+  aside, and the import says which parts those are ([onboarding.md](docs/onboarding.md#a-part-that-does-one-thing-and-ends)).
+* **One lost copy no longer takes the others down** (R14-254). After an upgrade that gives containers another setting, the watchdog made the copies
+  and parts anew that still ran, all of them at once, when it had to bring back one.
+* **An app that listens for itself only is told so** (R14-251). It is the commonest mistake of a new app: healthy inside its container, and nobody
+  outside gets through. The deploy asked for almost two minutes, during which no other app could be deployed, and ended in "status=0" and
+  "unclassified failure". It ends after some twenty seconds now, and `pctl explain` says at which address the program listens and what to
+  change. What this server itself could not prepare (a binding to a service that is not there, a secret without its file) is told in its own words too.
+* **Visitors who got no answer count** (R14-245). The proxy's own 502 named no release, so neither the figures of a release nor the comparison
+  of a canary saw it. It carries `X-Paas-Unreached` now.
+* **No 502 for a form sent after a pause** (R14-249). The proxy kept an idle connection longer than most apps do, and a POST that
+  went out in the moment the app closed it was lost.
+* **A database that was put back is not a changed one** (R14-240). PostgreSQL writes some rules in another way after a restore, `CHECK (state IN
+  ('new', 'paid'))` for one, and every way back to a release from before the restore was then refused as "schema changed".
+* **A restore says whose schema is older now** (R14-241), and what helps: the release command once more, `pctl restart` for an app that
+  migrates when it starts, or a rollback. The doctor goes on saying it until the two agree. Never in a release.
+* **The Storage of a Supabase plane has the memory it needs** (R14-250). Forty visitors with a file of 4 MB each were enough to have it killed.
+  It has 256 MB, which come out of the plane's `memory`; a plane that exists gets them at its next start, and one that is too small
+  for that goes on with what it had.
+* **The comparison of two releases names everything** (R14-233). `pctl diff`, `pctl rollback --dry-run` and Bridge called two releases
+  "identical" that differed in a variable, replicas, a job, a binding, the port or whether the app is private. The preview of a rollback says
+  too what stays as it is, and what would refuse it now.
+* **A canary may bring a new public name** (R14-225). Where `strategy = "canary"`, a release whose first name was new failed at every try
+  ("failed at proxy-verify"): the edge was asked for the canary under a name that nothing answers on before the promotion.
+* **The first look after an upgrade is the new release's own** (R14-227). What the doctor and Bridge measure is remembered for one to ten
+  minutes, and the new release read what the old one had left, in that one's words and by its rules. Each release has its own now.
+* **`pctl status` knows what a person has just done** (R14-228). For up to a minute after `pctl resume` it still said "held" and to type
+  `pctl resume`; of a release whose canary a person had just started it said that it had failed.
+* **And what Git asks for by now** (R14-234). After a rollback it named the release that was left, also when the commit had been taken back
+  or a later one had failed.
+* **The newest backup is the newest one** (R14-212). restic writes a snapshot's time with the offset of the server it ran on. Bridge
+  and `pctl backup status` showed it hours wrong on a server that does not run on UTC, and where two servers in different time zones had
+  written into one repository, the restore test could take an older snapshot for the last.
+
+* **An app that serves is not "desired but not deployed"** (R14-204). The doctor, the status page and Bridge read the differences from
+  Git every few minutes. A reading made while a deploy was going on was still shown when it had ended, with a step to take.
+
+* **`host/ssh-access.sh confirm` sees the key login it waits for** (R14-141). On a server with a busy SSH log it said that there
+  was none, and password login came back by itself. The same mistake in the installer's check overlooked, one time in ten, that
+  another network already uses the platform's address range.
+
+* **After a removal and a new installation the ways in are not forgotten** (R14-143). `host/uninstall.sh` keeps your data and closes
+  direct HTTPS and the tunnel. Installed again, every app ran, and no visitor reached one: the installer said that nothing is
+  deployed yet, and the doctor was content. The installer lists what starts everything again now, and a way in that has its
+  settings here and is off is a finding.
+
+* **A complete removal is complete** (R14-144). `host/uninstall.sh --purge-data` ended in the middle where `/var/lib/docker` is a disk
+  of its own, and said nothing of what was left. Such a directory is emptied now, whatever cannot be deleted is named, a second run
+  is no error, the proxy's and the tunnel's programs go too, and a backup repository you put elsewhere is named as what stays.
+
+* **No alert for a data service that is back** (R14-145). The hourly check read an answer up to two minutes old. It asks again before it
+  reports one as missing.
+
+* **The warm standby works on installed servers** (R14-146 to R14-149). It had only ever run in a test, as one user on one machine.
+  Set up by the documentation, its databases never followed, and nothing said so. A server that had been replaced went on
+  serving beside the new one, because it could not write down that it was fenced. Now a standby follows within two
+  minutes, names what does not and why, fetches the images ahead, and takes a server over whole: the granted directories, the
+  volumes with their owners, the automation. The replaced server stops itself, its backups and jobs too, and
+  [standby.md](docs/standby.md#after-a-takeover) says how it becomes the next standby. After five silent minutes of the
+  primary you get a message, and both doctors and Bridge know of the pair. Two takeovers between two installed servers, there
+  and back: the second took 65 seconds for six apps. It has not been tried between two separate machines. **If you have a
+  standby, run `pctl standby status` on it after the upgrade.**
+
+* **An app whose commit was refused is no longer called "unknown"** (R14-152). The first push of an app without a signature:
+  `pctl deploy` answered "unknown app", `autodeploy run` "no [autodeploy] table in Git", and why the commit was not taken stood
+  in the doctor only. Each now names the commit that was read, the one Git has, and why that one is not taken.
+* **`pctl deploy` waits for the first image too** (R14-153). For an app that this server or CI still has to build it pulled the
+  placeholder, recorded a failed release and alerted the owner. It says now that there is no image yet, and what builds it.
+* **A build that cannot start is told** (R14-154). Where the server builds images itself and could not, because the setup of
+  the builder failed or there was no memory or disk for a build, every push read "queued" for as long as that took, and nothing
+  else said a word. `pctl autodeploy status` and Bridge give the reason now, and after a quarter of an hour the doctor does,
+  and with it the alert. A failed setup is tried again every ten minutes, not every minute.
+* **The databases go on being copied to the standby while a large volume is on its way** (R14-155). One copy ran after another, so
+  the first copy of a large volume, or a large file in it that had changed, kept every write of the databases on the primary
+  for hours, where the documentation says about two minutes. A copy that takes too long no longer ends the others, and a
+  standby that is away is one event, not one a minute.
+* **On Debian 12 the doctor names the real cause of a tunnel that is down** (R14-160). Its `journalctl` gives the first 60 lines of the last
+  quarter of an hour where Ubuntu's gives the last 60: a token that is no longer valid was shown as "ICMP proxy feature is disabled".
+* **Upgrading a pair of servers** (R14-161): the standby first. One that runs an older release than its primary says so, in its status, its
+  doctor and the plan of a takeover, which would read with the older release what the newer one wrote.
+* **A server that got another address is told so** (R14-159). Its standby takes its key from the old one only. The doctor said "it may have
+  taken over" and to stop the apps, the only ones that served. Now it names both addresses and prints the command for the standby. A standby
+  that cannot be reached is no longer to be "shipped to again": see that it runs, or pair with its new address.
+* **One app's slow registry no longer holds the others up** (R14-158). A deploy fetched its images with the platform's one lock in its
+  hand. Measured with a registry that stalls in the middle of a layer: a change of another app was live after 4 minutes 27 seconds,
+  a rollback and the healing waited as long. Now they are fetched before anything of the deploy begins, the lock is free, and the
+  others are looked after every minute: 55 seconds, and 6 for the rollback. An image may take 15 minutes instead of 5, and when it
+  does not come the message names it instead of a command line.
+* **Nor does an app that is rehearsed before each deploy** (R14-162, `before_deploy = true`). Its data was copied and three instances
+  started with that same lock in hand. It ends after fifteen minutes now, says so, and the deploy goes on by the other rules.
+* **A server that is installed and not set up yet is told so** (R14-163). `pctl doctor` said that its background jobs were stopped by
+  hand and to start their timers; `pctl reconcile` asked GitHub for the repository that the settings file only has as an example, and
+  ended with ssh's words; the briefing could not read the disk. All of them name `pctl guide` now, the one next step.
+* **A new release reaches the standby with the next minute's copy** (R14-156), its image first. It took up to a quarter of an hour,
+  the writes of its databases two minutes: a takeover in between served the new data with the code before the last migration.
+* **A registry that hangs holds no takeover up** (R14-157), nor a restore, nor the databases that follow on a standby: an image that
+  does not arrive in its time is named, that registry is not asked again for the next one, and the rest goes on.
+* **After a start of the server the proxy is there at once** (R14-151). It failed at its first try, because the directory it needs was
+  made only after Docker had started, and every app waited for the next one.
+
+* **What was refused or does not verify ends with exit status 1** (R14-131): `pctl vault connect` and `integrations connect` with
+  a token the provider does not accept, `integrations check`, `vault check` and `ingress --check`. They printed the reason and
+  ended with 0, so a script went on. A file name mistyped on the command line is one sentence now, not a traceback.
+
+* **A slip of the hand is answered as one** (R14-127). `pctl resume shop prodution` said "nothing was held back",
+  `pctl plan` "no app in the state repository", and `pctl destroy` "destroyed", as if the environment were there. Every command and
+  every AI tool names the environments there are now, a missing word is answered with the command's form, and Ctrl-C or
+  an unanswered question ends without a traceback. Also said only when it is so: an integration was disconnected, a
+  session was ended, an app is deployed from Git by itself.
+
+* **A new signing key leaves Bridge its keys** (R14-128). After `pctl setup --apply --move-signer`, Bridge could not reach any
+  key in `/etc/paas/keys` (deploy keys, the tunnel, integrations, accounts) until the next upgrade or
+  `sudo pctl broker-access apply`. **If you moved the signer and the doctor says that Bridge cannot reach its files, run that
+  command.**
+
+* **At a terminal, words instead of JSON** (R14-126): `pctl plan`, `releases`, `drift`, `audit`, `validate`, `capacity`, `automation`,
+  `backup status` and `jobs history`. A pipe, a file and `--json` get exactly what they got, and `--json` may stand behind the
+  command. `pctl events` names the device, the job, the person and the setting an event is about, and who did it;
+  `--since` there is an answer, not ignored.
+
+* **Answers after an unusual end** (R14-119). `pctl explain` says why a canary was taken back and what to do after a release command
+  that was cut off (it said "unclassified failure"), `pctl plan` names an app whose file cannot be read and a release that
+  waits for approval, `pctl status` drops what a deploy by hand has overtaken, and `pctl approve` takes the short id that
+  `pctl status` prints.
+
+* **[A directory of this server inside an app](docs/host-directories.md) has a page**, and one that the app's own user cannot
+  write to is named by the deploy and the doctor, with the command that mends it (R14-115).
+
+* **After `pctl access web unlock` used codes stay used** (R14-113), and the doctor no longer says that Bridge cannot reach the file
+  it was written to.
+
+* **A single sign-on provider that hangs stops nobody else** (R14-111). It was asked under the lock every sign-in takes: while it
+  said nothing, passkeys and passwords waited too, and twenty tries closed web sign-in for an hour. It is asked outside that
+  lock now, the page says what else works, and only a wrong answer counts as a failed sign-in. An answer that is opened a
+  second time says so, and no longer speaks of a passkey.
+
+* **Upgrades, faults and a lost server are proven on Debian 12 too.** The release gate made these on Ubuntu 24.04 only: the upgrade
+  under load, killed half way, with the power cut, and back again; Docker, containerd and the proxy restarted under traffic;
+  the reboot; and a server that is lost and comes back from its recovery kit and its backups. It makes them on both systems
+  now.
+
+* **Dialogs that hold a form are dialogs for screen readers.** Four of them said both things at once, which some readers
+  resolve as "form" and then do not say that the page behind is out of reach.
+
+### Cheaper
+
+What the platform takes while nothing happens, as a share of one CPU core, measured on the same machine (`tools/bench/routine.py`):
+
+| | 0.26.0 | 0.27.0 |
+| --- | --- | --- |
+| one app | 5.1 % | 2.3 % |
+| 26 environments | about 20 % | 3.8 % |
+
+CPU seconds of one run with 24 to 26 environments:
+
+| | 0.26.0 | 0.27.0 |
+| --- | --- | --- |
+| `reconcile` with nothing to do | 3.52 | 0.38 |
+| the watchdog's pass | 3.67 | 0.44 |
+| metrics | 1.66 | 0.41 |
+| audit | 2.42 | 0.79 |
+
+* **What Compose made of an app's `compose.yaml` is kept** until that file or Compose itself changes (`composecache.py`; below
+  `/run`, root's alone, gone with a restart). Before, every reconcile started Compose once for each environment.
+* **The platform asks Docker over its socket instead of with a process for each question** (`engineapi.py`), through the
+  Docker guard like everything else. Only questions, and only the forms whose answer is known to be the same as the
+  command's (compared on a real engine); whatever else comes back, the command is asked.
+* **The watchdog, the routes and the status ask one question for all environments** (`fleet.py`). A test holds the
+  number of questions for 20 environments to that for 3.
+* Which tree a path is in is asked about ten times cheaper, and a path with two slashes at its front is the same path.
+* **The release gate has a CPU budget** beside the one for memory (`release/routine-budget.json`): a timer's command that
+  got more expensive, or a new timer that nobody gave a limit, fails it.
+* **The release gate attacks the platform from inside.** Every root unit of the installed server runs for real beside
+  configuration files, programs and Python modules that the platform's other users have planted wherever they can write,
+  and the installer runs over links they have set in its way. None of it may be used, and none of root's files may change
+  (`tests/realistic/hostile_units_e2e.py`, `hostile_install_e2e.py`; B-ENV, B-INSTALL).
+* **A deploy, the start of a command, the Docker guard and a point-in-time restore have a limit in the gate too**, and every
+  figure is held to the last release's evidence: more than 15 % worse fails, also where the limit would still allow it.
+  A deploy is timed until the new version answers. Up to 0.26 the tool looked for it only when the old one was gone, about 1.5 s
+  later; the comparison with an older release still uses that moment.
+
+### How a release is made
+
+* **Main takes only a commit whose checks passed** (REL-PROTECTED). The commit runs the `tests` and `codeql` workflows on
+  `candidate/VERSION` first; `tools/release/rulesets.py passed` says which check did not pass, and `publish.sh` refuses
+  a repository whose ruleset does not ask for them. The owner applies the ruleset once (docs/governance.md).
+
+### For whoever reads the code
+
+* About 500 notes of reviews (`R7-2`, `review L3`) are gone from comments: the sentence beside them says why the code is as
+  it is, and the numbers are in the register and in Git. No statement changed: the parsed code is the same before and after.
+* Tests that were named after a review have the name of their subject. `host/migrate-id.sh`, for installations from before
+  0.13 under another name, is gone; `v0.25.0` still has it (docs/upgrade.md).
+* A deploy is a transaction of named steps in a module of its own (`rollout.py`), where it was one function of 292 lines.
+  The Compose import (342 lines), a takeover (255), the doctor's judgement, the onboarding proposal and the command
+  line (1,424) are cut the same way. Each was compared with the function it replaces: 15,000 random Compose files,
+  6,000 random states for the doctor, 26,000 for the proposal, every command's help, and the deploy model's crash at
+  every effect; no difference.
+* The largest circle of modules that import one another is 6 (0.25: 24, 0.26: 12). The longest function has a limit in a
+  test, which is only ever lowered.
+* `pctl.py` is 2,100 lines (0.24.0: 7,735, 0.26.0: 6,783). Its 17 subjects are modules: an app's files and the policy (`manifest`),
+  a release and its secrets (`releasespec`, `storedrelease`, `appsecrets`), what happens to it (`transitions`), the proxy
+  (`routing`), the server's start and the watchdog's pass (`hostboot`, `healing`), and what is read (`overview`, `readmodels`,
+  `exposure`, `backupstate`, `hostfacts`, `signers`), and four small ones. A tool moved them and compared every function's
+  parsed code with what it was. No module is over 2,500 lines.
+* A deliberate error whose area names no tests is refused by the mutation runner instead of being counted as missed.
+* **The unit suite leaves the server it runs on alone, and says which test does not** (R14-200). Run as root on an installed
+  server, 49 tests changed something of it: one ended the pairing of a primary with its standby, one gave the image
+  intake a list of apps that do not exist, one removed the container of a build in progress. The runner now sees every file
+  of the platform that a test writes or removes and every unit or container it touches, and fails by name.
+* The gate's upgrade on Debian 12 brings git first, as docs/install.md now says for a checkout of your own: Debian's cloud image
+  has none, and all 33 steps failed on that one word (R14-203). Steps without an installation to work on are not run and say so.
+* What an AI client sees is a module of its own (`mcptools.py`), and a test speaks to `pctl mcp` as a client does: every
+  tool has to answer. A second one reads all modules for a name that a function reads before it has given it a value.
+
+## 0.26.0
+
+A first-principles reassessment of the released 0.25.0 found 89 things that were wrong, missing or said too well
+(docs/threat-model.md, "Review #14"; docs/register.md). This release closes them, each reproduced on a real engine or an
+unmodified tree first. Most had one thing in common: a second step (after a rollback, a rejected image, a failed dump, a
+cut-off upgrade, a lost server) that did not know what the first one had decided, or that showed "not known" as "fine".
+
+### Before you upgrade: what behaves differently
+
+- **Your rollback holds until you end it.** Reconcile no longer deploys the release you rolled back from. The next
+  change in Git deploys as usual; `pctl resume APP ENV` (or picking it under Releases in Bridge) deploys that same one.
+  A script that ran `pctl rollback` twice to go there and back names the release now: `pctl rollback APP ENV --to R`.
+- **Apps whose data the platform cannot read wait for you.** SQLite or files in a volume, an external database, a
+  release command with no declared migration: after a crash loop the watchdog no longer goes back by itself, it holds
+  and tells you. To let it, declare what a release does to its data (`[data]`, or `[migration] kind = "none"`), or set
+  `recovery = "availability"` for the environment (docs/rollback.md). The doctor names the environments this is about.
+- **A backup run with a part missing fails.** `pctl backup run` exits 1, `paas-backup.service` fails and the doctor
+  says which part. If a database has not been dumping for a while, you will hear about it on the first night.
+- **Your recovery kit does not count until you confirm it.** Make a new one after the upgrade (`pctl recovery-kit`), put
+  it away from this server, and type the code that is inside it (`--confirm CODE`). Without it readiness is not full.
+- **Backups are bigger the first night and are thinned from then on.** Images, stored releases, the ledger and the state
+  repository are in them now, and database dumps are stored uncompressed so that restic can share what did not change.
+  Kept: 8 days, 5 weeks, 12 months (`backup_keep_*` in platform.toml; 0 days keeps everything).
+- **Once a week a backup is restored and compared** (`paas-proof.timer`), beside everything and with its own limits.
+- **A standby that took over fences the old primary** by its answer to the next heartbeat, whether a lease is set or
+  not; `pctl standby unfence` asks the standby, or takes `--standby-is-gone --confirm STANDBY-IS-GONE`.
+- **Copy the new `ship.py` into the repositories that deploy through GitHub Actions** (`templates/github/ship.py` to
+  `.github/deploy/ship.py`). With it GitHub's signature covers the image itself, and nobody between the job and root can
+  put another in its place. The old file keeps working; the doctor names the apps that still have it.
+- **The program lies in a directory of its own for each release** (`/usr/local/lib/<id>/releases/`, `current`). A script
+  that ran a file from `/usr/local/lib/<id>/` takes it from `current/pctl/`.
+- **`pctl reconcile` exits 1 only for what is new.** What failed in the pass before is `standing`, what waits on purpose is
+  `waiting`; both stay in the doctor's list. A typed `sudo pctl reconcile` uses the server's deploy key, as the timer does.
+- **`pctl destroy` and `host/uninstall.sh` want a `--yes` where nobody is there to ask**, and `--purge-data` wants
+  `--confirm HOSTNAME`.
+
+### New
+
+* **A lost server comes back with one command.** `pctl recovery restore` on a fresh machine takes the kit and the
+  backup repository and puts back keys, state, services with their logins and contents, volumes, images and apps, checks
+  every database against what was recorded, and says what is not whole; cut off, it goes on where it was. `pctl recovery
+  list` shows what can be restored, `prove` tries it beside everything. docs/runbooks/disaster-recovery.md.
+* **One service comes back with one command**, from the newest dump, a moment, a snapshot or the volume it kept: `pctl
+  service restore NAME`. Up to 0.25 there was no way but by hand, and none for Valkey.
+* **Engine updates.** `pctl service update NAME` moves PostgreSQL, Valkey and pooler to this release's builds, with a dump
+  before, a check after and a way back; the doctor says when one is due. docs/services.md.
+* **Data epochs.** A release can say which version of its data it writes and which it reads (`[data] writes = 2, reads =
+  "1..2"`); no older code goes back on data it does not read, by anybody's hand, and a canary does not write beside a
+  release that would misread it. docs/rollback.md.
+* **The way back can be tried on a copy.** `pctl rehearse APP ENV` copies the data, lets the next release work on it, puts the
+  release that serves back on the same copy and compares what it answers with what it answers today. One that no longer
+  works holds every later way back until a person says otherwise; with `[rehearsal] before_deploy = true` each deploy
+  tries it first. Volumes with SQLite, PostgreSQL and Valkey; no way out of its network. docs/rollback.md, "Rehearsal".
+* **Upgrades that come through a power cut**, and go back in one command without a network (`install.sh --rollback`,
+  `--repair`). A journal and a unit finish or undo an upgrade nobody watches; each release keeps its own tools; an
+  older release, or one that does not know the state on disk, is refused by name. The doctor and Bridge say when a newer
+  release is out (`release_check`; nothing about the server is sent). docs/upgrade.md.
+* **`pctl explain`, `status`, the doctor and Bridge give one account of an environment**: what serves, what Git asks for,
+  why they differ, and what happens next without anybody. An app that never served is in the list ("Not live"), with its
+  own last words; `pctl logs --release` has the rest of them. The doctor answers with Docker down.
+* **A server without a domain can be tried in one command.** `install.sh --trial` makes a name of its address, installs with
+  desired state on the server, automation and direct HTTPS, and serves a first app; `pctl setup --domain example.com`
+  moves the platform and every app to your own domain in one commit. docs/install.md, "Try it first".
+* **Build caches have a limit together** (`pctl build cache`), and no build starts on a disk that is nearly full.
+* **Settings that do nothing are named** by `pctl validate`, `pctl plan` and the doctor, with the nearest one there is.
+* `pctl help VERB`, `pctl release-step APP ENV rerun` in either order, `--after-restore`, `pctl data`.
+
+### Fixed
+
+* **One decision about what Git asks for (`pctl/decide.py`, `holds.py`).**
+  * A person's rollback was undone by the next reconcile within a minute, or by the watchdog.
+  * The order of `[autodeploy] envs` counts for reconcile too: an image staging rejected does not reach production.
+  * A failed release is tried again by itself, twice, where a try costs nothing (nothing changed the data, the old release
+    keeps serving); a fault of the network or the edge, or a full disk, never
+    counts against the release: with room again it is deployed by itself.
+  * "Rolled back automatically" is said after the rollback, not before.
+* **Nothing is removed on a file that cannot be read.** One bad line in paas.toml removed all of an app's live previews
+  with their data; an unreadable app counted as gone. The preview limit no longer removes live previews.
+* **"Not compared" is never "unchanged".** Every way back asks one rule, which counts what an app can write to and the
+  platform does not read.
+* **An environment that ends leaves nothing that speaks for the next one.** Destroyed and put back with the same files, an
+  app stayed out because of an old failure or a canary's old record; a pull request that was opened again came back on an
+  empty database, because its migrations counted as done. What of its data could not be deleted is named, and tried again.
+  A removal that was cut off was never gone on with, and every environment that ended kept a network: a server has 256,
+  and then nothing can be deployed on it. The first reconcile after the upgrade takes away what earlier versions left.
+* **A backup is whole or it says what is missing (`pctl/backuprun.py`).** Every part is tried and judged by itself. SQLite
+  files are copied by SQLite, not while they change. A Valkey dump no longer kills the engine; the engine's own database
+  (`postgres`) and extensions are in; a dump that breaks off leaves no snapshot; one lock does not fail the night.
+* **Point-in-time recovery archives what was written.** An idle database archived about 22 GiB a day; segments are
+  compressed, pruned with their base, and a hole is named with the times that can be reached.
+* **A restore of a data service that was cut off after its data was back is ended by the same command.** It said the
+  volume was there already, and the apps' release commands stayed marked as done; the doctor names it until it has ended.
+* **A new environment starts on a whole copy of another one's data, or not at all.** A first deploy that was cut off while it
+  copied (`seed = "production"`) left half of the files or an empty database, and the next one took that for the
+  environment's own data. A copy is made again until it is whole now, and counts once it is on the disk: until now a power
+  cut a moment later left files that were there and empty, after a restore of a server too.
+* **A data service that was cut off in the middle ends.** A killed `pctl service create` blocked its name for good; a killed
+  drill, import or point-in-time restore left an engine running on a full copy of the data. The same command goes on, or
+  the next reconcile takes it away (`pctl/making.py`).
+* **A database that should run is started again.** Cut off while its container was made anew (an update, point-in-time
+  recovery switched on), it stayed down until somebody looked. The watchdog starts it, three times an hour at most.
+* **A database whose volume was lost is not started on an empty one.** Docker makes a volume that is missing; the engine
+  never came up on it, the doctor said to start it again, and the restore refused because the volume was there. The start
+  and the doctor name the restore now, and it works.
+* **A Supabase plane's backup has what your project added to Supabase's own schemas.** The dump follows Supabase's CLI,
+  which leaves the definitions of `auth` and `storage` out: the policies that say who may read which file, and the trigger
+  that makes a new user's profile. The drill compared the rest and said "identical"; after a restore or an import every
+  private file was refused and new users had no profile. They are carried and compared now, with event triggers, grants and
+  the settings of the API's roles. **If you imported a hosted project with an earlier version, compare its policies and
+  triggers on `storage` and `auth` with the original once.** docs/services.md, "Backups".
+* **A sound backup is not called different.** PostgreSQL writes some expressions in another way after a dump and a restore:
+  a `CHECK (status IN (...))` on a varchar column was enough for a drill that failed each time.
+* **Edge Functions come back with their plane**, and one that asks for a token is no longer reported as "not started" after
+  each deploy. An import works before the server's first backup, and on the first night of a month.
+* **A database put back to an earlier moment does not skip its migrations.** The ledger marks what ran after that moment,
+  and the next deploy asks.
+* **Warm standby**: a standby that had not taken over could stop a healthy primary; a promotion with the primary alive now
+  needs its lease run out or a fence that was checked. A volume it cannot take, or a disk that is full, is said.
+* **The state repository**: a changed `repo_url` is followed when the history goes on, locks a killed git left are cleared,
+  a checkout that a full disk cut off is finished before anything is deployed from it, and a refused commit is named once,
+  with the way out.
+* **A power cut no longer damages the state repository.** Git answers a push before what it wrote is on the disk; a server
+  that lost its power within about ten seconds of one had empty objects in it afterwards, and deployed nothing from then
+  on. Git waits for the disk here now, a damaged working copy is made again by itself, and a damaged repository is named
+  with the way back (docs/runbooks/troubleshooting.md). The clone root works from shared its files with that repository until
+  0.25, so what emptied one emptied both; they are its own now.
+* **Bridge reads the records root decides by and no longer writes them.** What serves, what a person left or approved, which
+  releases failed: until 0.25 the console's broker, a web-facing process, could write every one of those files. It writes
+  only its own directories in the state tree now, an approval in Bridge is a root action like a rollback, and
+  `pctl broker-access check` names whatever it could still write. docs/architecture.md, "What the broker does not run".
+* **With Docker down Bridge says that it does not know what runs.** It said "nothing running" for every app, which may all
+  be serving, beside the one finding that was true.
+* Bridge offered a way back to a release that had only been a canary; root refused it.
+* **A release that waits for approval can be approved in Bridge, whatever it came from.** Only an app with a repository of
+  its own had the button; "Review" led everybody else to a page with nothing to press, and the reasons were never shown.
+* The Situation page named a change that came before a failure as its "most likely cause". Nearness is all it knows; it
+  says which change to look at first.
+* What only root can see (an upgrade that did not finish, data a way back left ahead) is in Bridge's list of findings too.
+  Until now `sudo pctl doctor` said it and Bridge showed a healthy server.
+* **A rollback that failed says what is true.** It promised to be tried again by itself, which nothing does, and a second try
+  went, without a word, to the release before the one that had failed through no fault of its own.
+* **A lost connection to Docker.** On a busy server the guard in front of Docker could end a connection that had nothing to
+  do with the one it was closing; a deploy or a rollback then failed on `EOF`.
+* **Direct HTTPS is on when it answers.** `pctl ingress --apply` said so for a proxy that had already ended; `--check` trusts
+  the server's own authority where that is the one configured, and asks for all names at the same time.
+* **Scheduled jobs** make up the last slot an outage took (once), go by the right hour after the clock was put back, and a
+  job that never ran is no longer "ok".
+* **An upgrade that was cut off can be run again**, also when `pctl` no longer starts. The preflight, the copy of
+  /etc/paas and the check of its free space come before the first change. One that was killed on its very last steps no
+  longer leaves the timers (watchdog, backups, jobs) off until the next boot.
+* **The uninstaller** ran `docker compose down` on every Compose project of the server. It removes what carries the
+  platform's labels, shows it first (`--dry-run`), and an installation on kept data starts its services and apps again; it
+  asks for 5 GB of free disk, not 20, because what fills the disk is what comes back.
+* **One app's broken paas.toml stops that app only.** A table written twice, a byte that is not UTF-8 or a value of the wrong
+  kind (`env = 1`, `hosts = "a.example.com"`) ended every autodeploy run and Bridge's Deployments page for all apps. The
+  error names the app, the file and the line now, and the doctor and Bridge say it until it is right; before, reconcile
+  said it once. A broken preview file no longer holds up the app's production either, and a slip in platform.toml is one
+  sentence with its line, where every `pctl` command ended in a traceback.
+* **A Supabase plane that lost its Vault key, files, functions or certificate is not started on empty ones**, after which no
+  secret could be read again. `pctl service restore NAME` brings back only what is gone and leaves the database as it is.
+  Each backup looks for every file of Storage that the database lists, and the doctor names those that are not there. Where
+  no backup has the key, `--accept-differences` starts with a new one, and its sealed copy is written in the same step.
+* **A state file that cannot be read is no longer taken for "none".** A power cut or an edit by hand can
+  damage one. If it was the one that says what serves, reconcile removed the running app; if it was a database's record, the
+  database was left out of the nightly backup, the doctor and the list, without a word. What serves is told from the
+  history or the last route now, a stored release is written again from Git, a database's record has a second copy, and
+  where nobody can tell, nothing is removed and the doctor says so. The accounts of the web sign-in are never written over
+  by an empty list. docs/runbooks/troubleshooting.md, "A record cannot be read".
+* **A Docker daemon that hangs is said within seconds.** One that is there and never answers kept `pctl status`, the doctor
+  and a reconcile (with the platform's lock) waiting for a quarter of an hour, without a word. A question to Docker waits a
+  minute now, the next ones five seconds, and the status is told from the records meanwhile.
+* **Apps go on serving when the Docker daemon is down or hangs for longer than a minute.** What they print goes to the daemon
+  through a pipe of 64 KiB, and an app that prints a line for each request stood still after 1,162 of them. Each has 8 MiB
+  now, and the watchdog starts a daemon that has not answered for five minutes again (`docker_restart_after` in
+  platform.toml; 0: never). The containers stay up meanwhile; one that somebody stopped stays stopped.
+* **A rollback no longer waits for every other app's deploy.** One reconcile kept the platform's lock for its whole pass: with
+  24 releases that did not become healthy, a rollback of another app waited until each of them had been given up after 90
+  seconds, and nothing was healed meanwhile. It has its turn after the one that is starting now, and is told for whom it waits.
+* **A Git server that hangs holds nobody up.** With a state repository on another server, reconcile waited five minutes for
+  one that took the connection and never answered, held the platform's lock meanwhile, so a rollback waited too, and ended in
+  a traceback. It asks before it takes the lock now, for 45 seconds at most, and goes on with the last commit. Autodeploy
+  asks such a server once in a run, so the apps that live elsewhere are not kept waiting.
+* **Many clients at once no longer take the front door down.** The proxy every app is reached through had 128 MiB, and an open
+  connection costs it about 130 KB: with a thousand clients it was killed for its memory, started again and killed again,
+  and every app was gone meanwhile. It holds the 2,000 connections its relay lets in now, also when nobody reads what they
+  asked for; the next one is turned away. Direct HTTPS and the tunnel got limits that fit too. A proxy that runs gets its
+  new limit in the upgrade without being started again; the relay's own from the next restart of the server on.
+* **Nor do clients that do not read, or that send what nobody takes.** Linux counts what waits in a connection as the memory of
+  the program that holds it. In the release gate's own virtual machine 2,500 slow clients had the relay in front of every app
+  killed; the proxy was close to it, and a Supabase plane's gateway needed no more than about a hundred. Each keeps little in a
+  connection now and has the memory for all it lets in: 2,000 at the front door, 400 at a plane's gateway (it was 1,000 on
+  paper), about 140 at its own HTTPS end. One client is served as fast as before (R14-93).
+* **A Supabase plane's data API is not taken down by one large request.** Up to now 4 to 10 MB to `/rest/v1/` had PostgREST
+  killed for its memory. More than 2 MB from the internet, or more than 5 MB from an app on the server, is answered with 413
+  (R14-94). Send large batches in parts, and files to Storage. An old curl that speaks HTTP/2 (7.88, Debian 12) shows a
+  stream error in place of that answer.
+* **An app called `task-management-dashboard` keeps its name.** What looks like a key is taken out of everything the platform
+  says, and "sk-" with twenty more letters looked like one: that app was "ta[REDACTED]" in Bridge, in `pctl --json` and in the
+  event log, its page could not be opened, and the audit reported a secret. Any long name with "task-", "desk-", "disk-" or
+  "risk-" in it did that. For the same reason about one in 12,000 sign-ins, invitations, API keys and passkeys arrived
+  damaged; they are made again now before anybody sees them (R14-96).
+* **A copy of a database that stops half way ends at once.** Filling a preview's or a rehearsal's database waited half an hour
+  after psql had stopped at an error; it says now which side failed and why. And a dump that ends without an error and without
+  a byte is no longer taken for a backup.
+* **Logs are there whatever the service is called.** `pctl logs`, Bridge's Logs and the AI tools showed an empty log for an app
+  whose service is not called `web`. They take the one visitors reach now, and Bridge has a list of all of them (R14-97).
+* **The proxy comes back with every app behind it.** Removed by a cleanup, or by an upgrade that was killed while it made the
+  proxy anew, it was started without the apps' networks: every app was down until somebody ran `pctl edge up`, while `pctl
+  status` said that the proxy runs. One that hung was left alone. The watchdog puts both right within two minutes, writes
+  down that it did, and tells you when the proxy does not come back (`edge.down`).
+* **The weekly Docker upgrade waits for what runs.** It took a deploy, a dump or a job that was running for none at all and
+  replaced Docker under it. It waits now, up to ten minutes, keeps new ones out while it works, or leaves Docker for the next
+  window and says so in the doctor. Killed half way, it no longer leaves the platform's timers off.
+* **Nobody can close Bridge by sending slowly.** Eighty clients that sent a byte every few seconds, without a sign-in, kept all of
+  its workers, and the owner got no page; sixteen did the same to the intake CI delivers to. The one that has waited longest
+  makes room for the next now.
+* **A Supabase plane's gateway is no longer killed for its memory.** Each start of the plane, by the platform or by you, changed one
+  unused value in the gateway's configuration, and it kept the old one beside the new for ten minutes: nine starts in that
+  time, fewer on a server with many cores, and it was killed, for a second without an answer. With many clients the
+  gateway, its HTTPS end and the Data API behind it were killed in turn. They hold what they let in now. A plane that exists gets
+  the first part at its next start, the rest when these parts are made again (`pctl service configure`, or a delete and `--kept`).
+* **A file written while the backup reads it is named on Debian 12 and Ubuntu 24.04 too** when both writes fall within one tick
+  of the kernel's timer (4 ms).
+* **You are told when something runs out of its memory.** The kernel stops a process that wants more than its container's
+  limit. When that was an app's worker or a database session, nothing said so. The watchdog reads the kernel's own counts
+  now: a notification with what to do, once in six hours for each, and a finding in `pctl doctor` for a day. The same for a
+  part of the platform that is no container, and for a server that has no memory left at all. A database or
+  a part of the platform that Docker starts again and again is told too.
+* **A backup target that does not answer is a failed backup, at once and on record.** One that took the connection and said
+  nothing ended the night's run without a word in `pctl backup status`: the run before it stayed the last one. One that
+  went away during the run was waited for again by every database and by the files, a quarter of an hour each. The run is
+  started again by itself after one, two and four hours, so an outage of an hour does not cost a day of your data.
+* **You are told before a disk has no room for more files.** It then says "No space left on device" with half of its space free;
+  many small files, as in images of Node apps, get it there. The doctor counts them now, with what frees them.
+* **You are told when the server's disk takes nothing more.** A disk that reports errors becomes read-only. The apps go on,
+  every pass of the watchdog ended at its first write, and that was a line in the journal: the alert itself ended at the
+  event log. An alert is sent now whether the log can be written or not, the watchdog says it once in six hours, and the
+  doctor has it as critical.
+* **A server clock that was wrong for a while does no lasting harm.** With the clock ahead (a bad hardware clock after a
+  start, `date -s`) every base backup of a database but the newest was too old and went with its archive, so did the last
+  days' backups and every preview. After the correction a backup of that hour counted as the newest and as fresh, an alert
+  stayed quiet and a sign-in code was refused until real time had caught up. Nothing is deleted for its age by a clock that
+  went forward by more than a day until a time server confirms it, and a time that lies ahead is neither fresh nor the
+  newest.
+* **A canary's retreat that was cut off sends nobody to containers that are gone.** The next reconcile removed them before
+  the proxy knew, and the canary's share of the visitors got a 502 until the watchdog came. The proxy is told first now,
+  and what the platform writes down as the proxy's configuration is what the proxy took.
+* **A taken-over image intake could deploy an image of its own.** Root took GitHub's keys from the copy the intake keeps,
+  and the token it checked named the commit and not the image. Now the job says which image it delivers, GitHub signs
+  that, and root checks it with keys it fetched itself (R14-88).
+* On a new server the deploy job could wait for its end for ever, and `build_env` could give the build no variables: root
+  had published both where the intake could not read them (R14-89).
+* On a server whose image has no `python3-cryptography`, every upload from GitHub Actions was answered with an internal
+  error. The intake needs no package now (R14-90).
+* **The first account invited over SSH can be opened.** `pctl users invite`, the way the documents begin with accounts, left
+  a lock file that Bridge's own user could not open when nobody had used accounts before. From then on every invitation,
+  passkey sign-in and change of an account was answered with "console back end unavailable" (0.23 to 0.25, until
+  `pctl broker-access apply` or the next upgrade; R14-91). And who joined with a password could sign out and be refused with
+  right codes for up to a minute (R14-92).
+* **Bridge shows the builds of a server that turned them on after its install.** `pctl build setup` made the directories of the
+  queue, the results and the logs for root alone, so Bridge's page said that nothing had been built (0.23 to 0.25, until
+  `pctl broker-access apply` or the next upgrade; R14-99).
+* Host control, the Docker guard and Bridge's broker that an install or an upgrade stops are stopped for systemd, not failed
+  (R14-100).
+* The doctor said how to delete the credentials of a deleted database whose volume was kept: the only way into its data.
+* The doctor went on for ten minutes about a damaged installation that had been repaired.
+* **A server that was uninstalled with its data can be installed again at once**, not only after a restart.
+* One container that ended while Docker was asked about several no longer makes the answer "nothing runs".
+* A deploy cut off in its last seconds is in the history; a switch that a full disk fails keeps the release the edge
+  points at; readiness no longer counts a cancelled timer, an undelivered alert or an unconfirmed kit as done.
+
+### For whoever checks this release
+
+* A test reads every call from one of the platform's modules to another and refuses one that does not fit.
+* The gate runs every suite on both distributions again, refuses one that skipped a test it had not announced, records what
+  each VM ran (image, kernel, packages, engines) and takes the previous release from its signed tag. The upgrade suite kills
+  and unplugs an upgrade at every step, and pctl in the middle of deploys, canaries, removals and restores; it takes the
+  VM's power away three times while it deploys; CI runs it for every change. `tools/release/publish.sh` publishes only what the
+  sealed evidence names, and reads back what protects the repository.
+* The unit tests no longer read or write the platform of the machine they run on. Thirteen of them named its settings with a
+  variable that nothing reads, so on a server the programs they started used that server's own state and backup settings.
+* 521 deliberate errors in the paths that must not be wrong (`tools/mutation/`); a test notices them, or the run fails.
+* The largest circle of modules is 12 (24 in 0.25.0), what decides is tested with every combination of facts, and
+  docs/adr/0009 says what keeps the control plane readable now that it is not small.
+* The documentation of recovery, upgrades, operations and the installation by hand was written again; every command, link
+  and measured number in it is checked against the program, the pages and the sealed evidence.
+
+Known and open: docs/register.md. Nobody outside the project has audited the platform or run it in a beta; automatic
+failover, more than one server and arm64 are not offered.
+
 ## 0.25.0
 
 Review #12 (docs/threat-model.md, R11-56 to R11-58), after 0.24.0 went live: the live server's registry was not the

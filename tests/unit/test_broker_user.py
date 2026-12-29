@@ -7,7 +7,9 @@ records; the proxy's access log is readable through the broker's ACL (the file i
 own sockets by their user. The units say so, and bootstrap makes the sockets again and starts the broker after its
 access is set. tests/realistic/broker_user_e2e.py runs the broker as that user on a real Docker daemon.
 """
+import contextlib
 import importlib.util
+import io
 import json
 import os
 import pwd
@@ -86,7 +88,11 @@ class TheUnits(unittest.TestCase):
         early = b[:b.index("pctl broker-access apply")]
         self.assertNotIn("try-restart paas-routes.service paas-console.service paas-console-broker.service", early)
         late = b[b.index("pctl broker-access apply"):]
-        self.assertIn("systemctl try-restart paas-console-broker.service", late)
+        self.assertIn("systemctl start paas-console-broker.socket", late)
+        # and it is closed from the first change until then: a request a second took it to its start limit (UPG-06)
+        self.assertLess(b.index("systemctl stop paas-console-broker.socket paas-console-broker.service"),
+                        b.index("pctl broker-access apply"))
+        self.assertNotIn("--now paas-console-broker.socket", b)
         self.assertLess(b.index("useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin "
                                 "paas-broker"), b.index('for u in "$REPO_DIR"/host/systemd/paas-*; do'),
                         "the group exists before its sockets are made")
@@ -108,8 +114,21 @@ class Roles(unittest.TestCase):
             self.assertFalse(roles.own_user_may("broker"), "root needs no exception")
 
     def test_the_cli_lets_it_through(self):
-        src = (ROOT / "pctl" / "cli.py").read_text()
-        self.assertIn("if pctl.ROLES[role] < pctl.ROLES[need] and not pctl.own_user_may(c):", src)
+        import cli
+        import pctl as root
+        self.addCleanup(cli.bind, cli.pctl)
+        cli.bind(root)
+        said = io.StringIO()
+        with mock.patch.object(root, "caller", return_value=("none", "paas-broker")), \
+                mock.patch.object(root, "Ctx", side_effect=root.PctlError("past the role check")), contextlib.redirect_stderr(said):
+            with mock.patch.object(root, "own_user_may", return_value=False):
+                self.assertEqual(cli.main(["status"]), 77)
+            self.assertIn("permission denied", said.getvalue())
+            self.assertNotIn("past the role check", said.getvalue())
+            with mock.patch.object(root, "own_user_may", return_value=True) as asked:
+                self.assertEqual(cli.main(["status"]), 1)
+            self.assertIn("past the role check", said.getvalue())
+            self.assertEqual(asked.call_args.args, ("status",))
 
 
 class HostControl(unittest.TestCase):
@@ -224,7 +243,7 @@ class HostControl(unittest.TestCase):
         self.assertIn("only root and the console broker", no.stdout)
 
     def test_pctl_hostctl_serve_hands_it_roots_redaction(self):
-        src = (ROOT / "pctl" / "cli.py").read_text()
+        src = (ROOT / "pctl" / "cmd_platform.py").read_text()
         self.assertIn("hostctl.serve(idle=args.idle, redact=pctl.journal_redactor(ctx))", src)
 
 
@@ -284,10 +303,18 @@ class Logs(unittest.TestCase):
             pctl.load_redactions(self.ctx, "shop", "production")
 
     def test_mcp_logs_go_the_same_way(self):
-        src = (ROOT / "pctl" / "pctl.py").read_text()
-        body = src[src.index("    def logs(a):"):src.index("    def plan(a):")]
-        self.assertIn('app_journal(ctx, a["app"], a["env"]', body)
-        self.assertNotIn('"journalctl"', body)
+        import mcptools
+        import starter
+        asked = []
+
+        def journal(ctx, *a):
+            asked.append(a)
+            return "one\npassword=hunter2hunter2\n"
+        with mock.patch.multiple(pctl, app_journal=journal, redact=lambda s: s.replace("hunter2hunter2", "[redacted]"),
+                                 run=mock.Mock(side_effect=AssertionError("a command of its own"))), mock.patch.object(starter, "known"):
+            got = mcptools.tools(pctl, None, "read")["app_logs"][2]({"app": "shop", "env": "production", "service": "web", "lines": 9000})
+        self.assertEqual(asked, [("shop", "production", "web", 500, "cat")])
+        self.assertEqual(got["lines"], ["one", "password=[redacted]"])
 
 
 class Parser(unittest.TestCase):
@@ -305,7 +332,7 @@ class Parser(unittest.TestCase):
                 mock.patch.object(pctl, "run", side_effect=lambda cmd, **kw: (seen.append(cmd), SimpleNamespace(
                     stdout="{}"))[1]), \
                 mock.patch.object(pctl.os, "geteuid", return_value=996), \
-                mock.patch.object(pctl.shutil, "which", return_value="/usr/bin/systemd-run"):
+                mock.patch.object(shutil, "which", return_value="/usr/bin/systemd-run"):
             self.assertEqual(pctl.sandboxed(["docker", "compose", "config"], src), "{}")
         cmd = seen[0]
         self.assertEqual(cmd[:2], ["systemd-run", "--wait"])
@@ -359,8 +386,20 @@ class RootsRecords(unittest.TestCase):
             self.assertEqual(cp.wg_item(SimpleNamespace(IFACE="paas-wg"), self.d)["class"], "harvest-risk")
 
     def test_metrics_collect_writes_the_record(self):
-        src = (ROOT / "pctl" / "samples.py").read_text()          # root's collection, moved out of pctl.py (A-MODULES)
-        self.assertIn("_cp.record_host(ctx.state, p.write_atomic, p.now(), _wg.IFACE)", src)
+        import brokeraccess
+        import loglost
+        import samples
+        p = SimpleNamespace(now=lambda: 1000.0, write_atomic=self.write, in_broker=lambda: False,
+                            status=lambda ctx: {"host": {"mem_total": 2, "mem_available": 1, "load": [0.1]}, "apps": []})
+        ctx = SimpleNamespace(state=self.d, cfg={})
+        with mock.patch.object(samples, "root_db", return_value=self.d / "samples.db"), \
+                mock.patch.object(cp, "record_host") as host, mock.patch.object(brokeraccess, "record") as access, \
+                mock.patch.object(loglost, "record") as lost:
+            samples.collect(p, ctx)
+            self.assertEqual((host.call_count, lost.call_count, access.call_count), (1, 1, 1))
+            p.in_broker = lambda: True                        # what the broker lacks is root's to say
+            samples.collect(p, ctx)
+            self.assertEqual((host.call_count, lost.call_count, access.call_count), (2, 2, 1))
 
 
 class Offsite(unittest.TestCase):
@@ -461,13 +500,6 @@ class TheDoctor(unittest.TestCase):
         with mock.patch.object(safefs, "UNTRUSTED", {self.d}):
             self.assertEqual(ba.findings(self.ctx, 1060.0), [])
 
-    def test_metrics_records_it_as_root_and_the_doctor_reads_it(self):
-        src = (ROOT / "pctl" / "samples.py").read_text()
-        collect = src[src.index("        _cp.record_host(ctx.state, p.write_atomic"):]
-        self.assertIn("_ba.record(ctx, p.write_atomic, p.now())", collect[:600])
-        src = (ROOT / "pctl" / "pctl.py").read_text()
-        doc = src[src.index("def doctor_findings"):src.index("def signals_store")]
-        self.assertIn("_ba.findings(ctx, now())", doc)
 
 
 class Ingress(unittest.TestCase):

@@ -3,9 +3,10 @@
 // * Docker CE / containerd: NOT here. They restart dockerd, which stalls published traffic for
 //   1-5 s, so they run in the weekly maintenance window (paas-maintenance.timer, Sun 04:30 UTC)
 //   with verification, or immediately with `host/maintenance.sh docker` for an urgent fix.
-// * Reboots are never automatic: doctor reports a pending reboot; the owner schedules it.
+//   The names in the second line are those of Ubuntu's own Docker.
+// * Reboots: not said here. The distribution's own default is never, doctor reports a pending one, and an owner who
+//   sets Unattended-Upgrade::Automatic-Reboot gets what they set.
 Unattended-Upgrade::Package-Blacklist {
-        "docker-ce$"; "docker-ce-cli$"; "docker-ce-rootless-extras$"; "containerd.io$";
-        "docker-buildx-plugin$"; "docker-compose-plugin$";
+        "docker-ce$"; "docker-ce-cli$"; "docker-ce-rootless-extras$"; "containerd.io$"; "docker-buildx-plugin$"; "docker-compose-plugin$";
+        "docker.io$"; "containerd$"; "runc$"; "docker-buildx$"; "docker-compose-v2$";
 };
-Unattended-Upgrade::Automatic-Reboot "false";

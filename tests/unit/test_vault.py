@@ -17,6 +17,7 @@ import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
@@ -70,7 +71,7 @@ class VaultEndToEnd(unittest.TestCase):
         sh("restic", "init", env=self.env)
         self.backup()
         self.saved_env = dict(os.environ)
-        os.environ.update({"PAAS_CONFIG": str(conf), "PAAS_INTEGRATION_SECRET_DIR": str(t / "secrets"),
+        os.environ.update({"PAAS_CONF": str(conf), "PAAS_INTEGRATION_SECRET_DIR": str(t / "secrets"),
                            "PAAS_DOCKER_DAEMON_JSON": str(t / "nodaemon.json")})
         # module constants read the environment at import time: set them directly too (an earlier run
         # that imported integrations first wrote a test secret into the real /etc/paas/integrations)
@@ -399,6 +400,12 @@ class VaultEndToEnd(unittest.TestCase):
 
 
 class Format(unittest.TestCase):
+    def test_the_snapshots_it_names_carry_the_time_they_were_made(self):
+        snaps = [{"id": "b", "time": "2026-12-24T03:00:00Z"}, {"id": "a", "time": "2026-12-24T05:00:00.5+03:30"}, {"id": "gone", "time": "2026-12-24T09:00:00Z"}]
+        p = mock.Mock(run=lambda cmd, **kw: subprocess.CompletedProcess(cmd, 0, json.dumps(snaps), ""), backup_env=lambda ctx: {})
+        got = vault.manifest_snapshots(p, None, {"files": {"snapshots/a": 1, "snapshots/b": 1}})
+        self.assertEqual([(s["id"], s["time"]) for s in got], [("a", "2026-12-24T01:30:00Z"), ("b", "2026-12-24T03:00:00Z")])
+
     def test_volume_roundtrip_and_strict_parsing(self):
         e = [({"p": "config", "o": 0, "n": 4, "size": 4, "h": "x"}, b"abcd"),
              ({"p": "data/" + "a" * 64, "o": 10, "n": 2, "size": 20, "h": "y"}, b"zz")]

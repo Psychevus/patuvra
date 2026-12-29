@@ -13,7 +13,7 @@ import shutil
 import subprocess
 from pathlib import Path
 from words import plural
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 CLASSES = {
     "pq-hybrid": ("post-quantum hybrid", "confidentiality holds against a future quantum computer (ML-KEM or NTRU Prime) "
@@ -103,7 +103,6 @@ def _host_record(state_dir: Path | None) -> dict | None:
     """In the broker: root's record from the last two hours, or None."""
     if state_dir is None:
         return None
-    import json
     import time
     try:
         rec = safefs.load_json(Path(state_dir) / HOST_RECORD, 16384)
@@ -149,10 +148,9 @@ SSHD_KEEP = ("kexalgorithms ", "hostkey ", "passwordauthentication ")
 
 def _sshd_text(state_dir: Path | None) -> str:
     """`sshd -T` loads the host's private keys and fails without them. The console broker cannot read them (its unit
-    hides them, R11-7): it shows root's reading from the last two hours (record_sshd, from metrics collect)."""
+    hides them): it shows root's reading from the last two hours (record_sshd, from metrics collect)."""
     if os.environ.get("PAAS_SANDBOXED") != "1" or state_dir is None:
         return _run(["sshd", "-T"])
-    import json
     import time
     import safefs
     try:
@@ -233,12 +231,12 @@ def wg_item(wgaccess, state_dir: Path | None = None) -> dict:
 def bridge_tls_item(wgaccess) -> dict:
     """Bridge's TLS as a browser meets it. Up to 0.21.0 this ran the host's own `openssl s_client`, which described
     that client (Ubuntu 24.04's OpenSSL 3.0 never offers a post-quantum group), not the server. tlsprobe sends the
-    ClientHello a current browser sends and reads the group the server picks (docs/crypto.md, C-PQ)."""
+    ClientHello a current browser sends and reads the group the server picks (docs/crypto.md)."""
     import ssl
     import tlsprobe
     st = wgaccess.load()
     ip = st.get("host_ip")
-    if not ip:
+    if not ip or not wgaccess.on():
         return item("bridge-tls", "Bridge HTTPS", "Bridge pages and API calls", "listener not enabled", "inactive", "pctl access status")
     v = tlsprobe.browser_view(ip, 443, st.get("bridge_host") or None)
     b = v["browser"]

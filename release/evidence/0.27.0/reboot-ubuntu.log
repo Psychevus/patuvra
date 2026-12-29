@@ -1,0 +1,13 @@
+["hello/production@0e55c70d196f2512fbd65cd71f59660128d79a143a7f2d431839178405c434b3", "hello/staging@9c641b64980a02945a5e8284e4ed17c48451e0eec77e7b4486f0a3969661cdf8", "other/production@97ae5db305781a7a3d3da006bfc4c9b9617166a5c1649d3f9855a6a5a8d77b01"]
+kernel_boot_to_now=14s
+Bootup is not yet finished (org.freedesktop.systemd1.Manager.FinishTimestampMonotonic=0).
+Please try again later.
+Hint: Use 'systemctl list-jobs' to see active jobs
+paas-boot: activating | timers: 5
+  "restored": [
+  "restored": [
+{"ok": true, "issues": []}
+{"ts": "2026-12-29T10:37:32Z", "level": "info", "msg": "host.profiled", "flush_p50_ms": 2.918, "read_qd1_iops": 7161, "queue_scaling": 6.1, "safe_budget_mb": 1792}
+{"ok": true, "findings": []}
+ssh after 13498 ms, all apps serving after 17258 ms (from reboot command)
+PASS reboot: secrets restored ({"API_TOKEN": "4466496a323c", "DATABASE_URL": "f393fb6e4509"})

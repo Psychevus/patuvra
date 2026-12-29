@@ -7,6 +7,10 @@ Documentation=man:systemd-socket-proxyd(8)
 # listening socket, so it stays up while dockerd restarts or the relay restarts (connections queue).
 ListenStream=127.0.0.1:8080
 NoDelay=true
+# what waits for a client that reads slowly is the proxy's memory: up to 4 MB each without this, by Linux's own measure
+SendBuffer=64K
+# and what waits for an app that reads an upload slowly is the relay's: up to 32 MB each without this
+ReceiveBuffer=64K
 Backlog=4096
 Service=paas-edge-relay.service
 

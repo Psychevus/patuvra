@@ -17,21 +17,27 @@ What each setting becomes here:
 - **Start and build commands** go into `[autodeploy.recipe]`, so the server builds the app without a Dockerfile
   (docs/recipes.md). A Dockerfile in the repository still wins.
 - **Release, pre-deploy and migration commands** become `[release] command`: once per new release, before it
-  starts; a failure starts nothing (docs/jobs.md, "Release command").
+  starts; a failure starts nothing (docs/jobs.md, "Release command"). A line that needs a shell (`&&`, `$NAME`, or `NAME=value` in front of
+  the program) runs as `sh -c` in the app's own image.
 - **Workers** (Procfile process types, Fly process groups, Render workers, Kamal roles) become services that run
   the same image with their own command, listed in `[autodeploy] also` so every build updates them too.
 - **Cron** becomes `[jobs.NAME]`, read in UTC as on the source platform.
 - **Instance counts** become `replicas` on the web service (docs/replicas.md), on this one server.
 - **Databases** become a binding to a PostgreSQL or Valkey service on this server (`[bindings.DATABASE_URL]`,
-  delivered as the same variable). If no such service exists yet, Launch says which one to create first.
+  delivered as the same variable). Launch lists the services there are and takes the one you choose; if there is none yet, it says which
+  one to create first.
 - **Volumes and disks** become named volumes, backed up nightly; the app deploys one copy at a time. They start
   empty: copy the data over before switching DNS.
-- **Secrets** never come from these files. Only their names are carried over, and Launch asks for each value.
+- **Secrets** never come from these files. Only their names are carried over, and Launch asks for each value. The app
+  reads them from the same environment variables as before (`secrets_env`), and also finds each one as a file in
+  `/run/secrets`. A value you do not have can be left out: Launch asks once more and names it.
   Fly and Railway keep variables outside the file: `fly secrets list` or the Railway dashboard names them.
 
 Everything is shown before anything is written, in three lists: what is carried over as it is, what is carried
 over differently (and how), and what has no equivalent here (regions, autoscaling, sleeping apps, edge
-functions, build plugins, ...). The policy validator then checks the merged files as it checks any app.
+functions, build plugins, ...). Whatever else the file says and the import does not read is named by its place in the
+file (`not read here: swap_size_mb, services[1]`). The port the file names is the one that is used, also where the
+Dockerfile's `EXPOSE` says another: it is the one your app was reached on. The policy validator then checks the merged files as it checks any app.
 
 ## Safety
 

@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "pctl"))
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
+import exposure  # noqa: E402
 import autodeploy as ad  # noqa: E402
 import builder as bd  # noqa: E402
 
@@ -315,7 +316,7 @@ class ContainerIsolation(unittest.TestCase):
         self.assertIn("label:org.opencontainers.image.source=https://github.com/Acme/shop", build)
         self.assertIn(f"id=buildenv,src={bd.CTR_WORK}/buildenv", build)
         self.assertEqual(build[build.index("--output") + 1].split(",")[:2], ["type=oci", "dest=-"])
-        self.assertTrue(c.endswith("prune --keep-storage 12288 >&2 || true"))
+        self.assertTrue(c.endswith("|| rc=$?; buildctl-daemonless.sh prune --keep-storage 12288 >&2 || true; exit ${rc:-0}"))
         check = bd.ctr_command(j, target="test")
         self.assertIn("--opt target=test", check)
         self.assertNotIn("--output", check)                    # the check stage only fills the cache
@@ -399,22 +400,22 @@ class AuditOfTheBuildContainer(unittest.TestCase):
             ctx.p["build_isolation"] = "container"
             c, weak = self.inspect(ctx)
             self.assertTrue(weak)
-            self.assertTrue(pctl.build_container_expected(ctx, c, weak))
+            self.assertTrue(exposure.build_container_expected(ctx, c, weak))
             for over in ({"HostConfig__Privileged": True}, {"HostConfig__CapAdd": ["SETUID", "SETGID", "SYS_ADMIN"]},
                          {"HostConfig__UsernsMode": "host"}, {"HostConfig__NetworkMode": "host"},
                          {"Config__Image": "docker.io/library/alpine@sha256:" + "2" * 64}, {"top__Name": "/web"},
                          {"top__Mounts": [{"Type": "bind", "Source": "/"}]}, {"HostConfig__CapDrop": []},
                          {"Config__Labels": {"paas.role": "build"}}):
                 c2, w2 = self.inspect(ctx, **over)
-                self.assertFalse(pctl.build_container_expected(ctx, c2, w2), over)
+                self.assertFalse(exposure.build_container_expected(ctx, c2, w2), over)
             c3, _ = self.inspect(ctx)
-            self.assertFalse(pctl.build_container_expected(ctx, c3, ["label=disable"]))
+            self.assertFalse(exposure.build_container_expected(ctx, c3, ["label=disable"]))
 
     def test_not_while_builds_use_the_vm(self):
         with tempfile.TemporaryDirectory() as t:
             ctx = ctx_in(Path(t))
             c, weak = self.inspect(ctx)
-            self.assertFalse(pctl.build_container_expected(ctx, c, weak))
+            self.assertFalse(exposure.build_container_expected(ctx, c, weak))
 
 
 class FakeRegistry:
@@ -549,8 +550,10 @@ class LogReadableToTheBroker(unittest.TestCase):
             except OSError as e:
                 self.skipTest(f"no ACLs here: {e}")
             boom = mock.patch.object(bd, "source_tar", side_effect=bd.BuildError("stopped after the log was opened"))
-            with boom, mock.patch.object(safefs, "READABLE", {P.logs}), mock.patch.object(bd, "isolation", lambda c: "container"):
+            with boom, mock.patch.object(safefs, "READABLE", {P.logs}), mock.patch.object(bd, "isolation", lambda c: "container"), \
+                    mock.patch.object(bd, "ctr_stop") as stopped:            # not the build this server may have in hand
                 rec = bd.build(pctl, ctx, job())
+            stopped.assert_called()
             log = Path(rec["log"])
             self.assertTrue(log.is_file(), rec)
             self.assertEqual(ba.group_perm(str(log), g), 4)
@@ -741,6 +744,47 @@ class Queue(unittest.TestCase):
         self.assertEqual(bd.lookup(self.ctx, "shop", self.cfg, COMMIT, TREE, retry=True, registry=FakeRegistry())[1],
                          "waiting-for-build")
         self.assertEqual(bd.queued(self.ctx, "shop")["commit"], COMMIT)
+
+    def test_an_image_of_a_recipe_that_does_not_know_the_command_is_built_anew(self):
+        """A release command that was added later: its program may be missing in an image that was made before (R14-356)."""
+        reg, P, run = FakeRegistry(), bd.Paths(self.ctx), ["prisma", "migrate", "deploy"]
+        reg.manifests[("shop", "sha256:" + "1" * 64)] = b"{}"
+        P.records.mkdir(parents=True)
+        cfg = {**self.cfg, "runs": [run]}
+        for more, builds in (({"recipe": "Next.js", "runs": []}, True), ({"recipe": "Next.js", "runs": [["node", "work.js"]]}, True), ({"recipe": "Next.js", "runs": [["node", "work.js"], run]}, False),
+                             ({"recipe": "Next.js"}, False), ({}, False), ({"runs": []}, False)):             # built by 0.26, which says nothing; a Dockerfile of its own
+            for state in ("ok", "failed"):
+                with self.subTest(more=more, state=state):
+                    rec = {"id": "3", "sha": COMMIT, "tree": TREE, "state": state, "digest": "sha256:" + "1" * 64, "detail": "npm ci failed", **more}
+                    with mock.patch.object(bd, "records", lambda ctx, app, rec=rec: [rec]):
+                        got = bd.lookup(self.ctx, "shop", cfg, COMMIT, TREE, dry_run=True, registry=reg)[:2]
+                        self.assertEqual(got, (None, "waiting-for-build") if builds else (rec, "") if state == "ok" else (None, "build-failed"))
+                        self.assertEqual(bd.lookup(self.ctx, "shop", self.cfg, COMMIT, TREE, dry_run=True, registry=reg)[1], "" if state == "ok" else "build-failed")
+                        self.assertEqual(bd.outgrown(self.ctx, "shop", cfg, COMMIT), builds)
+                        self.assertFalse(bd.outgrown(self.ctx, "shop", self.cfg, COMMIT) or bd.outgrown(self.ctx, "shop", cfg, "d" * 40))
+
+    def test_what_the_apps_files_have_the_image_run(self):
+        repo = Path(self.t.name) / "state-repo"
+        (repo / "apps/shop").mkdir(parents=True)
+        self.ctx.repo = repo
+        paas = {**PAAS, "autodeploy": {**SERVER, "also": ["worker"]}, "release": {"command": ["prisma", "migrate", "deploy"]},
+                "jobs": {"clean": {"command": ["node", "clean.js"]}, "dump": {"command": ["pg_dump"], "service": "db"}, "late": {"command": ["tsx", "a.ts"], "service": "worker"}}}
+        compose = {"services": {"web": {"image": "a"}, "worker": {"image": "a", "command": ["npm", "run", "work"]}, "db": {"image": "b", "command": ["postgres"]}}}
+        p = types.SimpleNamespace(load_paas=lambda r, app: paas, normalize_compose=lambda path: compose)
+        got = bd.with_runs(p, self.ctx, "shop", self.cfg)
+        self.assertEqual(got, {**self.cfg, "runs": [["prisma", "migrate", "deploy"], ["node", "clean.js"], ["tsx", "a.ts"], ["npm", "run", "work"]]})
+        own = {**self.cfg, "builder": "dockerfile"}
+        self.assertIs(bd.with_runs(p, self.ctx, "shop", own), own, "it says itself what is in it")
+        paas = {**PAAS, "autodeploy": SERVER}
+        compose = {}
+        self.assertEqual(bd.with_runs(p, self.ctx, "shop", self.cfg)["runs"], [])
+        bd.request(self.ctx, "shop", got, COMMIT, TREE)
+        self.assertEqual(bd.queued(self.ctx, "shop")["cfg"]["runs"], got["runs"], "the build is told")
+
+        def broken(*_):
+            raise pctl.PctlError("compose.yaml: line 3")
+        for more in ({"load_paas": broken, "normalize_compose": lambda path: {}}, {"load_paas": lambda r, app: PAAS, "normalize_compose": broken}):
+            self.assertIs(bd.with_runs(types.SimpleNamespace(PctlError=pctl.PctlError, **more), self.ctx, "shop", self.cfg), self.cfg, "files that cannot be read stop no build")
 
     def test_dry_run_queues_nothing(self):
         state = bd.lookup(self.ctx, "shop", self.cfg, COMMIT, TREE, dry_run=True, registry=FakeRegistry())[1]

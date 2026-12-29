@@ -19,36 +19,55 @@ What every recipe does:
     change;
   * it listens on 0.0.0.0 and the port the recipe names (PORT is set, so the app can read it).
 
-Overrides, in [autodeploy] (all optional): `start` (the command that runs the app), `build_command`, `output`
-(the folder a static site is built into), `port`.
+Overrides, in [autodeploy.recipe] (all optional): `start` (the command that runs the app), `build_command`, `output`
+(the folder a static site is built into), `main` (Go, Rust); the port is paas.toml's.
+
+What a folder is that has the marks of more than one kind of app: repokind.py. The recipe of a Node.js project: nodeapp.py. What a start
+command runs: startcmd.py.
 """
 from __future__ import annotations
 
 import json
+import posixpath
 import re
-import shlex
 import subprocess
+import sys
 import tomllib
-from pathlib import Path, PurePosixPath
+from pathlib import Path
 
 from product import PRODUCT
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import dbmigrate
+import nodeapp
+import pywheels
+import repokind
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
+import startcmd
 
 # ------------------------------------------------------------------------------------------- base images
 # Resolved from these tags by tools/recipes/pins.py; the digest is of the multi-platform index.
 IMAGES = {
-    "node:22": "docker.io/library/node:22-trixie-slim@sha256:8aab0e10f343ab58893adc2250a47ec2bd1d3bf0d255e2d971a3045abbaea4e1",
-    "node:24": "docker.io/library/node:24-trixie-slim@sha256:dba4ec110a0d6a2f5c030319586a231e634325e344b80577e25f9cbf303aa6f7",
-    "node:26": "docker.io/library/node:26-trixie-slim@sha256:d1bc497dd8ceb2b022365a924f667bca16d1cfe64079911ede70f426a8346818",
-    "bun:1": "docker.io/oven/bun:1-slim@sha256:b780593f3e10918cbdaec3d5a08d52224b9198069a65eb47812085c2ec007643",
-    "python:3.12": "docker.io/library/python:3.12-slim-trixie@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453ee6ee789c0045ba6ec15016",
-    "python:3.13": "docker.io/library/python:3.13-slim-trixie@sha256:168d3a5d10f2152f8e8d77b6843ac82c22a846cfefeef7afdf9aa630404e82a7",
-    "python:3.14": "docker.io/library/python:3.14-slim-trixie@sha256:38252129834048ebaf378a26f982717f92dc6328708291e8638eb3d9c5940e58",
-    "python:3.15": "docker.io/library/python:3.15-slim-trixie@sha256:41ffdbb4535cfbbf0217721cee1e491b961b3e72f2bd53b5504317a11f3ad381",
+    "node:22": "docker.io/library/node:22-trixie-slim@sha256:45721e27b64d8e502e2f73c1662ecc4ec1e21da6c750402cbff7b508b4e42298",
+    "node:24": "docker.io/library/node:24-trixie-slim@sha256:fc3d17e5f2086c620cceb5410af6a7b1e44e6e3079865fbd991101784c896fe6",
+    "node:26": "docker.io/library/node:26-trixie-slim@sha256:a74d637856659a6f5bb7e8e815a0c9c0be1901711ae0d0279c1e8a53e8d0c27e",
+    "bun:1": "docker.io/oven/bun:1-slim@sha256:87bb0c95059d336a4f0eeb75385e4035a6027e7323ac0d91587c2fa83e44123d",
+    "python:3.11": "docker.io/library/python:3.11-slim-trixie@sha256:460ebf263e489b10d56154d7e3f4380623a3dbbb28c1c71d49a0a9766864801d",
+    "python:3.12": "docker.io/library/python:3.12-slim-trixie@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76",
+    "python:3.13": "docker.io/library/python:3.13-slim-trixie@sha256:8ecf205d1da0963036b80808e1d91b2a92c6eb305ecf9e663b5b4934e33d0f1f",
+    "python:3.14": "docker.io/library/python:3.14-slim-trixie@sha256:6d1ef73b35eb9aa9e2e268517bc82e2e8ec7a74dbac397b46c70b020331084d0",
+    "python:3.15": "docker.io/library/python:3.15-slim-trixie@sha256:0f67aa500f18586fe4e9bb124c4431661e28e5254fddab76027fc8b8fc751b8a",
     "golang:1.25": "docker.io/library/golang:1.25-trixie@sha256:2c4c60ef415fbfa5e90300722293bef36c5e63fae17570ce18f580af933dbd73",
-    "golang:1.26": "docker.io/library/golang:1.26-trixie@sha256:6528405cc3bc8f204383389e66fe5f3c4e436d1a1a02f154a8ea2d133fe34163",
-    "golang:1.27": "docker.io/library/golang:1.27-trixie@sha256:ca6998586c00a2d9337f4ba25f3548ca39a5973b3f15e3d8353ed46fbb330fa2",
-    "rust:1": "docker.io/library/rust:1-slim-trixie@sha256:391b75c3f92c9be38199a8c5b93a4e05394f1b33e288aac99f327706f918a578",
+    "golang:1.26": "docker.io/library/golang:1.26-trixie@sha256:b2c8c53becd3d01a624909c470eb30447fd04bbdd6785b24dfc6ec9842f73045",
+    "golang:1.27": "docker.io/library/golang:1.27-trixie@sha256:9e90ede802d84ae4c908cea5ebd9751386bd5c925d94e51c45b38844341e4e50",
+    # the same Debian and versions, with a compiler, the usual headers and git: for a build that needs them, never for what runs
+    "python:3.11 full": "docker.io/library/python:3.11-trixie@sha256:451ded09f0f625f8e484ce55d0652460361878e613687bd20609d83e1f3d888e",
+    "python:3.12 full": "docker.io/library/python:3.12-trixie@sha256:6a5147c10864953ec4f0bfb231392018cf6eef451f6226a1355f8009864d4a31",
+    "python:3.13 full": "docker.io/library/python:3.13-trixie@sha256:c755b9da2bbf247d2ee0b9ea65436657f28b6e16fe086a8f5a3db99eea1d46de",
+    "python:3.14 full": "docker.io/library/python:3.14-trixie@sha256:1a2244eb9c1f40330594e20bc12c862ec8c3aba4ad6f8d027305f24e5330f561",
+    "python:3.15 full": "docker.io/library/python:3.15-trixie@sha256:75ff2c421ef26d5a83ea3bfa5296d8fb66942745325809744f930547dc74067d",
+    "node:22 full": "docker.io/library/node:22-trixie@sha256:797b650165d4bcb42a5b09cf1322cd75269a46d9aa4c7dcfae4442f30b0380ea",
+    "node:24 full": "docker.io/library/node:24-trixie@sha256:d1ad65ef0c4244223de9fb5fb5752cf756231585484fd1de67e1d66e156ca4c5",
+    "node:26 full": "docker.io/library/node:26-trixie@sha256:92161bd46fb90ae229ff170d73c37f231bb152f52d2264b72b8ac5d00c760f21",
+    "rust:1": "docker.io/library/rust:1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e",
     "static": "gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5",
     "cc": "gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd",
     # the edge proxy's own image (edge/compose.yaml): one Caddy, one supply chain
@@ -56,14 +75,16 @@ IMAGES = {
 }
 NODE = (22, 24, 26)            # maintained lines; the default is the newest one most packages support
 NODE_DEFAULT = 24
-PYTHON = (12, 13, 14, 15)      # 3.x
+PYTHON = pywheels.LINES        # 3.x
 PYTHON_DEFAULT = 13
 GO = (25, 26, 27)              # 1.x
 # Tools installed at a fixed version where a project does not bring its own.
-PINS = {"gunicorn": "27.0.1", "uvicorn": "0.56.0", "poetry": "2.5.3", "poetry-plugin-export": "1.10.2",
-        "corepack": "0.37.0"}          # Node 25 and later no longer bundle corepack
+PINS = {"gunicorn": "27.0.1", "uvicorn": "0.58.0", "poetry": "2.5.3", "poetry-plugin-export": "1.10.2",
+        "corepack": "0.37.0",          # Node 25 and later no longer bundle corepack
+        # pnpm for a project that does not name its own, by the version its lockfile is written in (nodeapp.pnpm_for)
+        "pnpm-lock 5": "7.33.7", "pnpm-lock 6": "8.15.9", "pnpm-lock 9": "10.34.10", "pnpm-lock 9, newest": "12.31.0"}
 # uv for projects with uv.lock: the wheel from PyPI, checked against its hash (linux/amd64, the platform builds target)
-UV = ("0.13.14", "85c4e2d5f0523ada5960ac12795462083e0b5a28a32498637563704d7bff4632")
+UV = ("0.14.0", "db600d1278ae358b79cad74f956e1e147a9d234303dbf67c2749bb9f0446bb66")
 
 RECIPE = "recipe"               # the named build context that holds the generated files, beside the app's own
 EJECT_DIR = f".{PRODUCT['id']}"  # where `pctl build recipe --eject` puts those files in a repository
@@ -76,6 +97,10 @@ NAME_RE = re.compile(r"^[A-Za-z0-9._@/+-]{1,200}$")
 
 class RecipeError(Exception):
     pass
+
+
+class NothingStartsIt(RecipeError):
+    """The files are of that language, and none of them is a program that serves."""
 
 
 # A container health check needs a program inside the image. Go and Rust images have no shell and no curl, so the
@@ -267,11 +292,11 @@ def _major(spec: str, lines: tuple[int, ...], default: int, python: bool = False
     """The maintained line for a version requirement such as "20.x", ">=18", "^22.3", ">=3.11,<3.14", "~=3.12".
     Node lines are majors, Python lines are 3.x minors. Inside the range: the default if it fits, else the newest
     line nearest to it; no line inside: the closest one above it, with a warning."""
-    spec = (spec or "").strip()
+    spec = " ".join((spec or "").split())
     if not spec:
         return default, None
     low, high = 0, 10 ** 6
-    for part in re.split(r"\s*(?:\|\||,)\s*|\s+(?=[<>=~^])", spec):
+    for part in re.split(r" ?(?:\|\||,) ?| (?=[<>=~^])", spec):
         m = re.match(r"^(>=|>|<=|<|\^|~=|~|===|==|=|v)?\s*(\d+)(?:\.(\d+|x|\*))?(?:\.(\d+|x|\*))?", part.strip())
         if not m:
             continue
@@ -309,9 +334,13 @@ def _q(s: str) -> str:
     return json.dumps(s)
 
 
+def _shell_word(s: str) -> str:
+    return s if re.fullmatch(r"[\w@%+=:,./-]+", s) else "'" + s.replace("'", "'\\''") + "'"
+
+
 def _shell_cmd(cmd: str) -> str:
-    """CMD for a shell command (a Procfile line, a start script): `exec` so the app is PID 1 and gets SIGTERM."""
-    return f'CMD ["/bin/sh", "-c", {_q("exec " + cmd)}]'
+    """CMD for a shell command (a Procfile line, a start script): the app is PID 1 and gets SIGTERM."""
+    return f'CMD ["/bin/sh", "-c", {_q(startcmd.with_exec(cmd))}]'
 
 
 def _buildenv(cmd: str) -> str:
@@ -320,13 +349,20 @@ def _buildenv(cmd: str) -> str:
             f"if [ -f /run/secrets/buildenv ]; then set -a; . /run/secrets/buildenv; set +a; fi; {cmd}")
 
 
-def _procfile(tree: Tree) -> tuple[str | None, str | None]:
-    text = tree.read("Procfile")
-    for line in (text or "").splitlines():
-        m = re.match(r"^\s*web\s*:\s*(.+?)\s*$", line)
-        if m:
-            return m.group(1), "Procfile: web"
-    return None, None
+def _copy(files: list[str]) -> str:
+    """COPY of named files, keeping their folders (a JSON array, so odd names are safe)."""
+    lines, plain = [], [f for f in files if "/" not in f]
+    if plain:
+        lines.append("COPY " + json.dumps([*plain, "./"]))
+    for f in [f for f in files if "/" in f]:
+        lines.append("COPY " + json.dumps([f, f]))
+    return "\n".join(lines)
+
+
+def _procfile(tree: Tree) -> dict[str, str]:
+    """{process type: its command}"""
+    found = (re.match(r"^\s*([\w-]+)\s*:\s*(\S.*?)\s*$", line) for line in (tree.read("Procfile") or "").splitlines())
+    return {m.group(1): m.group(2) for m in reversed([m for m in found if m])}
 
 
 def _header(label: str, evidence: list[str]) -> str:
@@ -338,7 +374,8 @@ def _header(label: str, evidence: list[str]) -> str:
 
 # ---------------------------------------------------------------------------------------------- caddy
 def caddyfile(port: int, spa: bool) -> str:
-    """The static site server: the edge's own Caddy, no admin API, nothing written to disk."""
+    """The static site server: the edge's own Caddy, no admin API, nothing written to disk. A folder of a repository has more in it than pages:
+    files that begin with a dot (.htpasswd, .env) and programs whose source would be handed out as text are not there for a visitor (R14-346)."""
     fallback = "try_files {path} /index.html" if spa else "try_files {path} {path}.html {path}/index.html"
     return f"""{{
 \tadmin off
@@ -352,6 +389,11 @@ def caddyfile(port: int, spa: bool) -> str:
 
 :{port} {{
 \troot * /srv
+\t@private {{
+\t\tpath_regexp (?i)/\\.[^/]|\\.({"|".join(repokind.PROGRAMS)})$
+\t\tnot path /.well-known/*
+\t}}
+\terror @private 404
 \tencode zstd gzip
 \theader -Server
 \t@hashed path_regexp hashed (^/(assets|_astro|_next/static|_nuxt|static)/|\\.[0-9a-f]{{8,}}\\.(js|css|woff2?|png|jpe?g|svg|webp|avif)$)
@@ -370,291 +412,192 @@ def caddyfile(port: int, spa: bool) -> str:
 """
 
 
-def _static_runtime(src_stage: str, out_dir: str, port: int) -> str:
-    """The runtime stage of a static site: the built folder of `src_stage`, served by Caddy."""
+def _static_runtime(src_stage: str, folder: str, port: int) -> str:
+    """The runtime stage of a static site: that folder of `src_stage`, served by Caddy."""
     return (f"FROM {IMAGES['caddy']} AS runtime\n"
             f"COPY --from={RECIPE} Caddyfile /etc/caddy/Caddyfile\n"
-            f"COPY --from={src_stage} /app/{out_dir.strip('/')}/ /srv/\n"
+            f"COPY --from={src_stage} {folder} /srv/\n"
             f"ENV XDG_CONFIG_HOME=/tmp XDG_DATA_HOME=/tmp PORT={port}\n"
             f"USER {UID}\nEXPOSE {port}\n"
             'CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]\n')
 
 
-# ----------------------------------------------------------------------------------------------- node
-LOCKS = (("pnpm-lock.yaml", "pnpm"), ("bun.lock", "bun"), ("bun.lockb", "bun"), ("yarn.lock", "yarn"),
-         ("package-lock.json", "npm"), ("npm-shrinkwrap.json", "npm"))
+# --------------------------------------------------------------------------------------------- python
+def _py_app(tree: Tree, cls: str) -> tuple[str, str, bool] | None:
+    """(module path, name, is it a function that makes the app) of the app that a server is given, shallowest file first: `app = Flask(...)`, else
+    `app = create_app()` with a function of the project's own, else that function alone where it asks for nothing (Flask's own tutorial)."""
+    read = {p: tree.read(p, 256 * 1024) or "" for p in sorted(
+        (p for p in tree.files() if p.endswith(".py") and p.count("/") <= 3 and not re.search(r"(^|/)(tests?|venv|\.venv|site-packages|migrations)/", p)),
+        key=lambda p: (p.count("/"), p not in ("main.py", "app.py", "app/main.py", "src/main.py"), p))}
+    makes = {p: re.findall(r"^def ([A-Za-z_]\w*)\(([^()]*)\)", t, re.M) for p, t in read.items() if re.search(rf"\b{cls}\(", t)}
+    own = {name for functions in makes.values() for name, _ in functions}
 
+    def module(path: str) -> str:
+        mod = path[:-3].replace("/", ".").removesuffix(".__init__")
+        return mod[4:] if mod.startswith("src.") and tree.has("pyproject.toml") else mod
 
-def _pm(tree: Tree, pkg: dict) -> tuple[str, str | None, str | None]:
-    """(package manager, its pinned version from packageManager, the lockfile)"""
-    declared = str(pkg.get("packageManager") or "")
-    m = re.match(r"^(npm|pnpm|yarn|bun)@(\d+\.\d+\.\d+[\w.+-]*)", declared)
-    lock = next(((f, n) for f, n in LOCKS if tree.has(f)), None)
-    if m:
-        return m.group(1), m.group(2), lock[0] if lock and lock[1] == m.group(1) else None
-    if lock:
-        return lock[1], None, lock[0]
-    return "npm", None, None
-
-
-def _install(pm: str, version: str | None, lock: str | None, tree: Tree, prod: bool = False,
-             node: int = NODE_DEFAULT) -> tuple[str, list[str]]:
-    """The install step for a package manager, frozen to the lockfile, and the files it needs."""
-    files = ["package.json"] + ([lock] if lock else [])
-    for extra in (".npmrc", ".yarnrc.yml", ".yarnrc", "pnpm-workspace.yaml", "bunfig.toml", ".pnpmfile.cjs"):
-        if tree.has(extra):
-            files.append(extra)
-    if tree.has(".yarnrc.yml"):
-        for p in tree.files():
-            if p.startswith(".yarn/releases/") or p.startswith(".yarn/plugins/") or p.startswith(".yarn/patches/"):
-                files.append(p)
-    for p in tree.files():                                  # patch-package and pnpm patches run at install time
-        if p.startswith("patches/") and p.endswith(".patch"):
-            files.append(p)
-    corepack = ""
-    if pm in ("pnpm", "yarn"):
-        corepack = (f"npm install -g corepack@{PINS['corepack']} --no-audit --no-fund >/dev/null && " if node >= 25 else "") \
-            + f"corepack enable {pm} && "
-    if pm == "pnpm":
-        cmd = f"{corepack}pnpm install --frozen-lockfile" + (" --prod" if prod else "")
-        cache = "/root/.local/share/pnpm/store"
-    elif pm == "yarn":
-        berry = tree.has(".yarnrc.yml") or (version or "1").split(".")[0] not in ("1", "0")
-        if berry:
-            cmd = f"{corepack}yarn install --immutable"
-            cache = "/root/.yarn/berry/cache"
-        else:
-            cmd = f"{corepack}yarn install --frozen-lockfile --non-interactive" + (" --production" if prod else "")
-            cache = "/usr/local/share/.cache/yarn"
-    elif pm == "bun":
-        cmd = "bun install --frozen-lockfile" + (" --production" if prod else "")
-        cache = "/root/.bun/install/cache"
-    else:
-        cmd = ("npm ci" if lock else "npm install") + " --no-audit --no-fund" + (" --omit=dev" if prod else "")
-        cache = "/root/.npm"
-    if prod:
-        cmd += " && mkdir -p node_modules"     # an app whose dependencies are all dev-only still has the folder
-    # sharing=locked: two stages installing at once (deps, prod-deps) must not share a cache mid-write
-    return f"RUN --mount=type=cache,target={cache},sharing=locked {cmd}", sorted(set(files), key=files.index)
-
-
-def _run_script(pm: str, script: str) -> str:
-    return {"npm": f"npm run {script}", "pnpm": f"pnpm run {script}", "yarn": f"yarn run {script}",
-            "bun": f"bun run {script}"}[pm]
-
-
-def _copy(files: list[str]) -> str:
-    """COPY of named files, keeping their folders (a JSON array, so odd names are safe)."""
-    lines, plain = [], [f for f in files if "/" not in f]
-    if plain:
-        lines.append("COPY " + json.dumps([*plain, "./"]))
-    for f in [f for f in files if "/" in f]:
-        lines.append("COPY " + json.dumps([f, f]))
-    return "\n".join(lines)
-
-
-def _angular_out(tree: Tree) -> str | None:
-    cfg = _json(tree, "angular.json") if tree.has("angular.json") else {}
-    for proj in (cfg.get("projects") or {}).values():
-        opts = ((proj.get("architect") or {}).get("build") or {}).get("options") or {}
-        out = opts.get("outputPath")
-        if isinstance(out, dict):
-            out = out.get("base")
-        if isinstance(out, str) and NAME_RE.match(out):
-            builder_ = str(((proj.get("architect") or {}).get("build") or {}).get("builder") or "")
-            return out.rstrip("/") + ("/browser" if "application" in builder_ else "")
+    for made_by in ({cls}, own):
+        for path, text in read.items():
+            for name, maker in re.findall(r"^([A-Za-z_]\w*)[ \t]*(?::[ \t]*[\w.\[\]]+[ \t]*)?=[ \t]*(?:\w+\.)?([A-Za-z_]\w*)\(", text, re.M):
+                if maker in made_by:
+                    return module(path), name, False
+    for path, functions in makes.items():
+        for name, given in functions:
+            if re.fullmatch(r"(?:create|make|get|build)_(?:app|application)", name) and all("=" in a or a.strip()[:1] in ("*", "") for a in given.split(",")):
+                return module(path), name, True
     return None
 
 
-def _node(tree: Tree, ov: dict) -> dict:
-    pkg = _json(tree, "package.json")
-    deps = {**(pkg.get("dependencies") or {}), **(pkg.get("devDependencies") or {})}
-    prod_deps = pkg.get("dependencies") or {}
-    scripts = {k: str(v) for k, v in (pkg.get("scripts") or {}).items() if isinstance(v, str)}
-    ev, warn = ["package.json"], []
-    pm, pm_version, lock = _pm(tree, pkg)
-    if lock:
-        ev.append(lock)
-    else:
-        warn.append(f"no lockfile: dependencies are resolved fresh on every build; commit the lockfile of {pm} "
-                    "so builds are repeatable")
-    if pm in ("pnpm", "yarn") and pm_version:
-        ev.append(f"packageManager {pm}@{pm_version}")
-    spec = str((pkg.get("engines") or {}).get("node") or "")
-    vfile = next((f for f in (".nvmrc", ".node-version") if tree.has(f)), None)
-    if not spec and vfile:
-        spec = (tree.read(vfile) or "").strip().lstrip("v")
-        if spec in ("lts/*", "lts", "node", "latest"):
-            spec = ""
-    major, why = _major(spec, NODE, NODE_DEFAULT)
-    if why:
-        warn.append(f"Node {why}")
-    ev.append(f"Node {major}" + (f" ({'engines.node' if (pkg.get('engines') or {}).get('node') else vfile})"
-                                 if spec else " (no version named: the default)"))
-    base = IMAGES["bun:1"] if pm == "bun" else IMAGES[f"node:{major}"]
-    run_js = "bun" if pm == "bun" else "node"
-    port = int(ov.get("port") or 3000)
-    build_script = ov.get("build_command") or (_run_script(pm, "build") if "build" in scripts else None)
-    install, inst_files = _install(pm, pm_version, lock, tree, node=major)
-    prod_install, _ = _install(pm, pm_version, lock, tree, prod=True, node=major)
-    pm_env = "ENV COREPACK_ENABLE_DOWNLOAD_PROMPT=0 NEXT_TELEMETRY_DISABLED=1 ASTRO_TELEMETRY_DISABLED=1 " \
-             "NUXT_TELEMETRY_DISABLED=1 CI=1\n"
-
-    deps_stage = f"FROM {base} AS deps\nWORKDIR /app\n{pm_env}{_copy(inst_files)}\n{install}\n"
-    build_stage = (f"FROM deps AS build\nCOPY . .\n" +
-                   (_buildenv(f"NODE_ENV=production {build_script}") + "\n" if build_script else ""))
-
-    def runtime(copy: str, cmd: str, env: str = "") -> str:
-        return (f"FROM {base} AS runtime\nWORKDIR /app\n"
-                f"ENV NODE_ENV=production PORT={port} HOSTNAME=0.0.0.0 HOST=0.0.0.0 NEXT_TELEMETRY_DISABLED=1{env}\n"
-                f"{copy}USER {UID}\nEXPOSE {port}\n{cmd}\n")
-
-    def static(out: str, spa: bool, label: str, framework: str) -> dict:
-        if not build_script:
-            raise RecipeError(f"{label}: package.json has no build script to produce {out}/")
-        sport = int(ov.get("port") or 8080)
-        df = deps_stage + "\n" + build_stage + "\n" + _static_runtime("build", ov.get("output") or out, sport)
-        return {"stack": "static", "framework": framework, "label": f"{label} (static, served by Caddy)",
-                "port": sport, "health_path": "/", "dockerfile": df, "caddy": caddyfile(sport, spa), "probe": "caddy",
-                "evidence": ev, "warnings": warn}
-
-    start_override = ov.get("start") or _procfile(tree)[0]
-    if ov.get("start"):
-        ev.append("start from [autodeploy]")
-    elif start_override:
-        ev.append("Procfile: web")
-
-    def with_modules(cmd: str, label: str, framework: str, extra_copy: str = "") -> dict:
-        """Run from the built tree with production dependencies only."""
-        df = (deps_stage + "\n" + build_stage + "\n" +
-              "FROM build AS app\nRUN rm -rf node_modules\n\n" +      # the dev dependencies stay behind
-              f"FROM {base} AS prod-deps\nWORKDIR /app\n{pm_env}{_copy(inst_files)}\n{prod_install}\n\n" +
-              runtime("COPY --from=app /app ./\nCOPY --from=prod-deps /app/node_modules ./node_modules\n" + extra_copy,
-                      cmd, " PATH=/app/node_modules/.bin:$PATH"))
-        return {"stack": "node", "probe": "bun" if pm == "bun" else "node", "framework": framework, "label": label, "port": port, "health_path": "/",
-                "dockerfile": df, "evidence": ev, "warnings": warn}
-
-    if start_override:
-        return with_modules(_shell_cmd(start_override), "Node.js (start command given)", "node")
-
-    nxt_cfg = next((f for f in ("next.config.ts", "next.config.mjs", "next.config.js", "next.config.cjs")
-                    if tree.has(f)), None)
-    if "next" in deps:
-        ctext = tree.read(nxt_cfg) if nxt_cfg else ""
-        ev.append(f"next {deps['next']}")
-        if re.search(r"output\s*:\s*['\"]export['\"]", ctext or ""):
-            ev.append(f"{nxt_cfg}: output 'export'")
-            return static("out", False, "Next.js", "nextjs")
-        if re.search(r"output\s*:\s*['\"]standalone['\"]", ctext or ""):
-            ev.append(f"{nxt_cfg}: output 'standalone'")
-            df = (deps_stage + "\n" + build_stage + "RUN mkdir -p public\n\n" +
-                  runtime("COPY --from=build /app/.next/standalone ./\n"
-                          "COPY --from=build /app/.next/static ./.next/static\n"
-                          "COPY --from=build /app/public ./public\n", f'CMD ["{run_js}", "server.js"]'))
-            return {"stack": "node", "probe": "bun" if pm == "bun" else "node", "framework": "nextjs", "label": "Next.js (standalone server)", "port": port,
-                    "health_path": "/", "dockerfile": df, "evidence": ev, "warnings": warn}
-        warn.append("Next.js without output: 'standalone' ships every production dependency; add "
-                    "output: 'standalone' to next.config for an image a fraction of the size")
-        return with_modules('CMD ["next", "start"]', "Next.js", "nextjs")
-    if "nuxt" in deps:
-        ev.append(f"nuxt {deps['nuxt']}")
-        if re.search(r"\bnux[ti]\s+generate\b", scripts.get("build", "")):
-            return static(".output/public", False, "Nuxt (generated)", "nuxt")
-        df = (deps_stage + "\n" + build_stage + "\n" +
-              runtime("COPY --from=build /app/.output ./.output\n", f'CMD ["{run_js}", ".output/server/index.mjs"]',
-                      f" NITRO_PORT={port} NITRO_HOST=0.0.0.0"))
-        return {"stack": "node", "probe": "bun" if pm == "bun" else "node", "framework": "nuxt", "label": "Nuxt (Nitro server)", "port": port, "health_path": "/",
-                "dockerfile": df, "evidence": ev, "warnings": warn}
-    if "@sveltejs/kit" in deps:
-        ev.append(f"@sveltejs/kit {deps['@sveltejs/kit']}")
-        if "@sveltejs/adapter-node" in deps:
-            ev.append("@sveltejs/adapter-node")
-            df = (deps_stage + "\n" + build_stage + "\n" +
-                  f"FROM {base} AS prod-deps\nWORKDIR /app\n{pm_env}{_copy(inst_files)}\n{prod_install}\n\n" +
-                  runtime("COPY --from=build /app/build ./build\nCOPY --from=build /app/package.json ./\n"
-                          "COPY --from=prod-deps /app/node_modules ./node_modules\n", f'CMD ["{run_js}", "build"]'))
-            return {"stack": "node", "probe": "bun" if pm == "bun" else "node", "framework": "sveltekit", "label": "SvelteKit (Node adapter)", "port": port,
-                    "health_path": "/", "dockerfile": df, "evidence": ev, "warnings": warn}
-        if "@sveltejs/adapter-static" in deps:
-            ev.append("@sveltejs/adapter-static")
-            return static("build", True, "SvelteKit", "sveltekit")
-        raise RecipeError("SvelteKit needs an adapter that runs on a server: add @sveltejs/adapter-node "
-                          "(or @sveltejs/adapter-static for a static site) to svelte.config")
-    for serve, binary, label in (("@react-router/serve", "react-router-serve", "React Router"),
-                                 ("@remix-run/serve", "remix-serve", "Remix")):
-        if serve in deps:
-            ev.append(serve)
-            start = scripts.get("start") or f"{binary} ./build/server/index.js"
-            return with_modules(_shell_cmd(start), f"{label} (server)", "remix")
-    if "astro" in deps:
-        ev.append(f"astro {deps['astro']}")
-        if "@astrojs/node" in deps:
-            ev.append("@astrojs/node")
-            return with_modules(f'CMD ["{run_js}", "dist/server/entry.mjs"]', "Astro (Node adapter)", "astro")
-        return static("dist", False, "Astro", "astro")
-    if "@nestjs/core" in deps:
-        ev.append(f"@nestjs/core {deps['@nestjs/core']}")
-        if not build_script:
-            raise RecipeError("NestJS: package.json has no build script")
-        return with_modules(f'CMD ["{run_js}", "dist/main"]', "NestJS", "nestjs")
-    if "@angular/core" in deps and "@angular/ssr" not in deps:
-        ev.append(f"@angular/core {deps['@angular/core']}")
-        out = _angular_out(tree) or "dist"
-        return static(out, True, "Angular", "angular")
-    if "react-scripts" in deps:
-        ev.append("react-scripts")
-        return static("build", True, "Create React App", "cra")
-    server_dep = next((d for d in ("express", "fastify", "hono", "koa", "@hapi/hapi", "@modelcontextprotocol/sdk",
-                                   "socket.io", "elysia") if d in prod_deps), None)
-    dev_server = re.search(r"^\s*(vite|serve|http-server|live-server|parcel)\b", scripts.get("start", ""))
-    if "start" in scripts and (server_dep or not dev_server):
-        ev.append(f"scripts.start: {scripts['start'][:60]}")
-        return with_modules(_shell_cmd(scripts["start"]), f"Node.js ({pm} start)", "node")
-    if "vite" in deps:
-        ev.append(f"vite {deps['vite']}")
-        out = ov.get("output") or "dist"
-        cfg_text = "".join(tree.read(f) or "" for f in ("vite.config.ts", "vite.config.js", "vite.config.mjs"))
-        m = re.search(r"outDir\s*:\s*['\"]([\w./-]+)['\"]", cfg_text)
-        if m and not ov.get("output"):
-            out = m.group(1)
-        return static(out.strip("./") or "dist", True, "Vite", "vite")
-    main = str(pkg.get("main") or "")
-    entry = next((f for f in ([main] if main else []) + ["server.js", "index.js", "app.js", "src/index.js",
-                                                         "server.mjs", "index.mjs"] if f and tree.has(f)), None)
-    if entry:
-        ev.append(f"entry {entry}")
-        return with_modules(f"CMD [{_q(run_js)}, {_q(entry)}]", "Node.js", "node")
-    raise RecipeError("a Node.js project, but nothing says how to start it: add a \"start\" script to package.json, "
-                      "or set start in [autodeploy]")
+def _py_install(tree: Tree, project: dict, req: str, given: bool, ev: list[str]) -> tuple[str, str]:
+    """(the steps that install the app's dependencies and bring its files, the command that installs one package more)"""
+    if tree.has("uv.lock"):
+        ev.append("uv.lock")
+        return (f"RUN python -m venv /opt/uv && echo 'uv=={UV[0]} --hash=sha256:{UV[1]}' > /tmp/uv.txt && "
+                "/opt/uv/bin/pip install --no-cache-dir --require-hashes -r /tmp/uv.txt && "
+                "ln -s /opt/uv/bin/uv /usr/local/bin/uv\n"
+                "ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never\n"
+                + _copy(["pyproject.toml", "uv.lock"]) + "\n"
+                "RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked uv sync --locked --no-dev --no-install-project\n"
+                "COPY . .\n"
+                "RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked uv sync --locked --no-dev --no-editable\n",
+                "uv pip install --python /opt/venv/bin/python")
+    if tree.has("poetry.lock"):
+        ev.append("poetry.lock")
+        return (f"RUN python -m venv /opt/venv /opt/poetry && /opt/poetry/bin/pip install --no-cache-dir "
+                f"poetry=={PINS['poetry']} poetry-plugin-export=={PINS['poetry-plugin-export']}\n"
+                + _copy(["pyproject.toml", "poetry.lock"]) + "\n"
+                "RUN /opt/poetry/bin/poetry export --only main --format requirements.txt --output /tmp/req.txt && "
+                "pip install --no-cache-dir --require-hashes -r /tmp/req.txt\n"
+                "COPY . .\n", "pip install --no-cache-dir")
+    if tree.has("requirements.txt"):
+        ev.append("requirements.txt")
+        local = re.search(r"^[ \t]*(-e\s|-r\s|-c\s|\.|file:)", req, re.M)    # refers to files in the repository
+        return ("RUN python -m venv /opt/venv\n" + ("COPY . .\n" if local else _copy(["requirements.txt"]) + "\n") +
+                "RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked pip install -r requirements.txt\n" +
+                ("" if local else "COPY . .\n"), "pip install")
+    if project:
+        ev.append("pyproject.toml [project]")
+        return ("RUN python -m venv /opt/venv\nCOPY . .\n"
+                "RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked pip install .\n", "pip install")
+    if given:
+        return "RUN python -m venv /opt/venv\nCOPY . .\n", "pip install"
+    raise RecipeError("a Python project without requirements.txt, pyproject.toml dependencies, uv.lock or "
+                      "poetry.lock: list the dependencies in one of them")
 
 
-# --------------------------------------------------------------------------------------------- python
-def _py_modules(tree: Tree, pattern: str) -> list[tuple[str, str]]:
-    """(module path, variable) of top-level assignments like `app = FastAPI(`, shallowest file first."""
-    out = []
-    rx = re.compile(rf"^([A-Za-z_][A-Za-z0-9_]*)\s*(?::\s*[\w.\[\]]+\s*)?=\s*{pattern}\(", re.M)
-    for path in sorted((p for p in tree.files() if p.endswith(".py") and p.count("/") <= 3
-                        and not re.search(r"(^|/)(tests?|venv|\.venv|site-packages|migrations)/", p)),
-                       key=lambda p: (p.count("/"), p not in ("main.py", "app.py", "app/main.py", "src/main.py"), p)):
-        text = tree.read(path, 256 * 1024) or ""
-        m = rx.search(text)
-        if m:
-            mod = path[:-3].replace("/", ".")
-            if mod.endswith(".__init__"):
-                mod = mod[: -len(".__init__")]
-            if mod.startswith("src.") and tree.has("pyproject.toml"):
-                mod = mod[4:]
-            out.append((mod, m.group(1)))
+def _py_start(tree: Tree, has_dep, dep_text: str, ev: list[str], warn: list[str]) -> tuple[str, str, str, list[str], str]:
+    """(start command, label, framework, servers the app does not list itself, a step at the end of the build), read from the app's own files."""
+    if tree.has("manage.py") or has_dep("django"):
+        manage = tree.read("manage.py") or ""
+        m = re.search(r"DJANGO_SETTINGS_MODULE['\"]\s*,\s*['\"]([\w.]+)\.settings", manage)
+        pkg_ = m.group(1) if m else next((p.rsplit("/", 1)[0].replace("/", ".") for p in sorted(tree.files())
+                                           if p.endswith("/wsgi.py") and p.count("/") <= 2), None)
+        if not pkg_:
+            raise RecipeError("Django: could not find the project's wsgi module (manage.py names the settings)")
+        ev.append(f"Django, {pkg_}.wsgi")
+        settings, collect = tree.read(pkg_.replace(".", "/") + "/settings.py") or "", ""
+        if "STATIC_ROOT" in settings:
+            collect = ("RUN SECRET_KEY=collectstatic-only DJANGO_SECRET_KEY=collectstatic-only "
+                       "python manage.py collectstatic --noinput || echo 'collectstatic did not run: static files "
+                       "come from the app itself (set STATIC_ROOT and what settings need at build time)'\n")
+            ev.append("STATIC_ROOT: collectstatic at build")
+        return (f"gunicorn {pkg_}.wsgi:application --bind 0.0.0.0:$PORT --workers ${{WEB_CONCURRENCY:-2}} --access-logfile -",
+                "Django (gunicorn)", "django", [] if has_dep("gunicorn") else ["gunicorn"], collect)
+    if has_dep("fastapi"):
+        app = _py_app(tree, "FastAPI")
+        if not app:
+            raise RecipeError("FastAPI: no `app = FastAPI(...)` found; set start in [autodeploy.recipe]")
+        ev.append(f"FastAPI app {app[0]}:{app[1]}")
+        return (f"uvicorn {'--factory ' if app[2] else ''}{app[0]}:{app[1]} --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips '*'", "FastAPI (uvicorn)", "fastapi",
+                [] if has_dep("uvicorn") or "fastapi[standard]" in dep_text else ["uvicorn"], "")
+    if has_dep("flask"):
+        app = _py_app(tree, "Flask")
+        if not app:
+            raise RecipeError("Flask: no `app = Flask(...)` found; set start in [autodeploy.recipe]")
+        ev.append(f"Flask app {app[0]}:{app[1]}")
+        name = _shell_word(f"{app[0]}:{app[1]}()") if app[2] else f"{app[0]}:{app[1]}"
+        return (f"gunicorn {name} --bind 0.0.0.0:$PORT --workers ${{WEB_CONCURRENCY:-2}} --access-logfile -", "Flask (gunicorn)", "flask",
+                [] if has_dep("gunicorn") else ["gunicorn"], "")
+    if has_dep("streamlit"):                     # its pages are run by its own program: `python app.py` ends at once
+        page = next((p for p in ("streamlit_app.py", "app.py", "main.py", "Home.py", *sorted(p for p in tree.files() if p.endswith(".py") and p.count("/") <= 1))
+                     if re.search(r"^[ \t]*(?:import|from) streamlit\b", tree.read(p) or "", re.M)), None)
+        if not page:
+            raise RecipeError("Streamlit: no file that imports it found; set start in [autodeploy.recipe], for example \"streamlit run app.py\"")
+        ev.append(f"Streamlit page {page}")
+        return f"streamlit run {_shell_word(page)}", "Streamlit", "streamlit", [], ""
+    entry = next((f for f in ("main.py", "app.py", "server.py") if tree.has(f)), None)
+    if not entry:
+        raise NothingStartsIt("a Python project, but nothing says how to start it: add a Procfile with a web: line, "
+                              "or set start in [autodeploy.recipe]")
+    ev.append(entry)
+    warn.append(f"started with `python {entry}`: it must listen on 0.0.0.0 and the port in $PORT")
+    return f"python {entry}", "Python", "python", [], ""
+
+
+# What these servers go by where a command names no address and port. Without it they answer nobody but the container itself, or on their own port.
+PY_ENV = (("streamlit", "STREAMLIT_SERVER_ADDRESS=0.0.0.0 STREAMLIT_SERVER_PORT={port} STREAMLIT_SERVER_HEADLESS=true STREAMLIT_BROWSER_GATHER_USAGE_STATS=false"),
+          ("gradio", "GRADIO_SERVER_NAME=0.0.0.0 GRADIO_SERVER_PORT={port}"), ("flask", "FLASK_RUN_HOST=0.0.0.0 FLASK_RUN_PORT={port}"),
+          ("uvicorn", "UVICORN_HOST=0.0.0.0 UVICORN_PORT={port}"), ("fastapi", "UVICORN_HOST=0.0.0.0 UVICORN_PORT={port}"))
+
+
+def _required(tree: Tree, path: str = "requirements.txt", seen: tuple[str, ...] = ()) -> str:
+    """The text of a requirements file with those that it takes in (`-r requirements/prod.txt`)."""
+    text, here = tree.read(path) or "", path.rpartition("/")[0]
+    if path in seen or len(seen) > 8:
+        return ""
+    for name in re.findall(r"^[ \t]*(?:-r|--requirement)[ =\t]+(\S+)", text, re.M):
+        inner = posixpath.normpath(posixpath.join(here, name))
+        text += "\n" + _required(tree, inner, (*seen, path))
+    return text
+
+
+def _py_pins(lock: str, dep_text: str) -> dict[str, str]:
+    """The packages that the project names, each with the version it is fixed to, "" where it is not: from its lockfile (uv.lock, poetry.lock), if any."""
+    locked = re.findall(r'^\[\[package\]\]\nname = "([^"\n]+)"\nversion = "([^"\n]+)"', lock, re.M)
+    if locked:
+        return {pywheels.name_of(name): version for name, version in locked}
+    named = re.findall(r"^[ \t]*([a-z0-9][a-z0-9._-]*)[ \t]*(\[[^\]\n]*\])?[ \t]*(?:===?[ \t]*([0-9][\w.]*))?", dep_text, re.M)
+    out = {pywheels.name_of(name): version for name, _, version in named}
+    out.update({f"psycopg-{x}": version for name, extra, version in named if name == "psycopg" for x in re.findall(r"\w+", extra) if x in ("binary", "c")})
     return out
 
 
-def _python(tree: Tree, ov: dict) -> dict:
+def _py_version(spec: str, pins: dict[str, str], ev: list[str], warn: list[str]) -> tuple[int, list[str]]:
+    """(Python 3.x, the packages that have to be compiled for it). Where the project leaves a choice it is the one its pins are ready made for."""
+    first, why = _major(spec, PYTHON, PYTHON_DEFAULT, python=True)
+    if why:
+        warn.append(f"Python {why}")
+    minor = pywheels.fitting(pins, {_major(spec, PYTHON, d, python=True)[0] for d in PYTHON}, first)
+    older = pywheels.missing(pins, first)
+    ev.append(f"Python 3.{minor}" + (f" ({older[0]} is not ready made for 3.{first})" if minor != first else ""))
+    missing = pywheels.missing(pins, minor)
+    if missing:
+        warn.append(f"{', '.join(missing[:3])}{' and more' if len(missing) > 3 else ''}: not ready made for Python 3.{minor}, so compiled in the build. "
+                    "Where that fails, take a newer version of the package or name an older Python in .python-version")
+    return minor, missing + sorted(pywheels.COMPILED & set(pins))
+
+
+NATIVE = "/opt/venv/lib/native"
+# A lockfile often has the SSH address of a public repository, and a build has no key: the same repository without one.
+GIT_BY_HTTPS = ("RUN for h in github.com gitlab.com bitbucket.org; do for a in \"ssh://git@$h/\" \"git@$h:\"; do "
+                "git config --system --add \"url.https://$h/.insteadOf\" \"$a\"; done; done\n")
+
+
+def bring_libraries(packages: str, into: str) -> str:
+    """The step that takes along what a package compiled here links to and the small image that runs it does not have (the stage `slim`): libpq for
+    psycopg2 and pg-native, libmariadb for mysqlclient."""
+    return (f"RUN --mount=type=bind,from=slim,target=/slim mkdir -p {into} && find {packages} -type f \\( -name '*.so*' -o -name '*.node' \\) -exec ldd {{}} + 2>/dev/null "
+            f"| awk '$3 ~ \"^/\" && index($3, \"{packages}/\") != 1 {{print $3}}' | sort -u | while read -r f; do "
+            f"[ -e \"/slim$f\" ] || cp -L \"$f\" {into}/; done\n")
+
+
+def _python(tree: Tree, ov: dict, start: str, said: str) -> dict:
     ev, warn = [], []
     pyproject = _toml(tree, "pyproject.toml") if tree.has("pyproject.toml") else {}
     req = tree.read("requirements.txt") or ""
     project = pyproject.get("project") or {}
     poetry = ((pyproject.get("tool") or {}).get("poetry") or {})
-    dep_text = (req + "\n" + "\n".join(str(d) for d in project.get("dependencies") or []) + "\n" +
+    dep_text = (_required(tree) + "\n" + "\n".join(str(d) for d in project.get("dependencies") or []) + "\n" +
                 "\n".join(str(k) for k in (poetry.get("dependencies") or {}))).lower()
 
     def has_dep(name: str) -> bool:
@@ -672,117 +615,63 @@ def _python(tree: Tree, ov: dict) -> dict:
             ev.append("requires-python")
     if spec and re.fullmatch(r"3\.\d+(\.\d+)?", spec):
         spec = "==" + ".".join(spec.split(".")[:2])
-    minor, why = _major(spec, PYTHON, PYTHON_DEFAULT, python=True)
-    if why:
-        warn.append(f"Python {why}")
-    base = IMAGES[f"python:3.{minor}"]
-    ev.append(f"Python 3.{minor}")
-    port = int(ov.get("port") or 8000)
+    lock = next((tree.read(f, nodeapp.LOCK_READ) or "" for f in ("uv.lock", "poetry.lock") if tree.has(f)), "")
+    pins = _py_pins(lock, dep_text)
+    minor, compiled = _py_version(spec, pins, ev, warn)
+    base, port = IMAGES[f"python:3.{minor}"], int(ov.get("port") or 8000)
+    tools = bool(ov.get("compiler") or compiled or re.search(r'^source = \{ git = |^type = "git"' if lock else r"\bgit\+", lock or dep_text, re.M))
+    if tools:
+        ev.append("a compiler and git for the build" + (f": {', '.join(p.split()[0] for p in compiled[:3])}" if compiled else ""))
     env = ("ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 PIP_DISABLE_PIP_VERSION_CHECK=1 "
            "PIP_ROOT_USER_ACTION=ignore VIRTUAL_ENV=/opt/venv PATH=/opt/venv/bin:$PATH\n")
-    extra = []                                  # servers the app does not list itself, at a pinned version
-
-    if tree.has("uv.lock"):
-        ev.append("uv.lock")
-        install = (f"RUN python -m venv /opt/uv && echo 'uv=={UV[0]} --hash=sha256:{UV[1]}' > /tmp/uv.txt && "
-                   "/opt/uv/bin/pip install --no-cache-dir --require-hashes -r /tmp/uv.txt && "
-                   "ln -s /opt/uv/bin/uv /usr/local/bin/uv\n"
-                   "ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never\n"
-                   + _copy(["pyproject.toml", "uv.lock"]) + "\n"
-                   "RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked uv sync --locked --no-dev --no-install-project\n"
-                   "COPY . .\n"
-                   "RUN --mount=type=cache,target=/root/.cache/uv,sharing=locked uv sync --locked --no-dev --no-editable\n")
-        pip = "uv pip install --python /opt/venv/bin/python"
-    elif tree.has("poetry.lock"):
-        ev.append("poetry.lock")
-        install = (f"RUN python -m venv /opt/venv /opt/poetry && /opt/poetry/bin/pip install --no-cache-dir "
-                   f"poetry=={PINS['poetry']} poetry-plugin-export=={PINS['poetry-plugin-export']}\n"
-                   + _copy(["pyproject.toml", "poetry.lock"]) + "\n"
-                   "RUN /opt/poetry/bin/poetry export --only main --format requirements.txt --output /tmp/req.txt && "
-                   "pip install --no-cache-dir --require-hashes -r /tmp/req.txt\n"
-                   "COPY . .\n")
-        pip = "pip install --no-cache-dir"
-    elif tree.has("requirements.txt"):
-        ev.append("requirements.txt")
-        local = re.search(r"^\s*(-e\s|-r\s|-c\s|\.|file:)", req, re.M)    # refers to files in the repository
-        install = ("RUN python -m venv /opt/venv\n" + ("COPY . .\n" if local else _copy(["requirements.txt"]) + "\n") +
-                   "RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked pip install -r requirements.txt\n" +
-                   ("" if local else "COPY . .\n"))
-        pip = "pip install"
-    elif project:
-        ev.append("pyproject.toml [project]")
-        install = ("RUN python -m venv /opt/venv\nCOPY . .\n"
-                   "RUN --mount=type=cache,target=/root/.cache/pip,sharing=locked pip install .\n")
-        pip = "pip install"
-    else:
-        raise RecipeError("a Python project without requirements.txt, pyproject.toml dependencies, uv.lock or "
-                          "poetry.lock: list the dependencies in one of them")
-
-    start, label, framework = ov.get("start"), None, "python"
+    install, pip = _py_install(tree, project, req, bool(start), ev)
     if start:
-        ev.append("start from [autodeploy]")
-    if not start:
-        start, why_ = _procfile(tree)
-        if start:
-            ev.append(why_)
-    collect = ""
-    if not start and (tree.has("manage.py") or has_dep("django")):
-        manage = tree.read("manage.py") or ""
-        m = re.search(r"DJANGO_SETTINGS_MODULE['\"]\s*,\s*['\"]([\w.]+)\.settings", manage)
-        pkg_ = m.group(1) if m else next((p.rsplit("/", 1)[0].replace("/", ".") for p in sorted(tree.files())
-                                           if p.endswith("/wsgi.py") and p.count("/") <= 2), None)
-        if not pkg_:
-            raise RecipeError("Django: could not find the project's wsgi module (manage.py names the settings)")
-        if not has_dep("gunicorn"):
-            extra.append(f"gunicorn=={PINS['gunicorn']}")
-        start = f"gunicorn {pkg_}.wsgi:application --bind 0.0.0.0:$PORT --workers ${{WEB_CONCURRENCY:-2}} " \
-                "--access-logfile -"
-        label, framework = "Django (gunicorn)", "django"
-        ev.append(f"Django, {pkg_}.wsgi")
-        settings = tree.read(pkg_.replace(".", "/") + "/settings.py") or ""
-        if "STATIC_ROOT" in settings:
-            collect = ("RUN SECRET_KEY=collectstatic-only DJANGO_SECRET_KEY=collectstatic-only "
-                       "python manage.py collectstatic --noinput || echo 'collectstatic did not run: static files "
-                       "come from the app itself (set STATIC_ROOT and what settings need at build time)'\n")
-            ev.append("STATIC_ROOT: collectstatic at build")
-    if not start and has_dep("fastapi"):
-        mods = _py_modules(tree, r"FastAPI")
-        if not mods:
-            raise RecipeError("FastAPI: no `app = FastAPI(...)` found; set start in [autodeploy]")
-        if not has_dep("uvicorn") and "fastapi[standard]" not in dep_text:
-            extra.append(f"uvicorn=={PINS['uvicorn']}")
-        mod, var = mods[0]
-        start = f"uvicorn {mod}:{var} --host 0.0.0.0 --port $PORT --proxy-headers --forwarded-allow-ips '*'"
-        label, framework = "FastAPI (uvicorn)", "fastapi"
-        ev.append(f"FastAPI app {mod}:{var}")
-    if not start and has_dep("flask"):
-        mods = _py_modules(tree, r"Flask")
-        if not mods:
-            raise RecipeError("Flask: no `app = Flask(...)` found; set start in [autodeploy]")
-        if not has_dep("gunicorn"):
-            extra.append(f"gunicorn=={PINS['gunicorn']}")
-        mod, var = mods[0]
-        start = f"gunicorn {mod}:{var} --bind 0.0.0.0:$PORT --workers ${{WEB_CONCURRENCY:-2}} --access-logfile -"
-        label, framework = "Flask (gunicorn)", "flask"
-        ev.append(f"Flask app {mod}:{var}")
-    if not start:
-        entry = next((f for f in ("main.py", "app.py", "server.py") if tree.has(f)), None)
-        if not entry:
-            raise RecipeError("a Python project, but nothing says how to start it: add a Procfile with a web: line, "
-                              "or set start in [autodeploy]")
-        start = f"python {entry}"
-        ev.append(entry)
-        warn.append(f"started with `python {entry}`: it must listen on 0.0.0.0 and the port in $PORT")
-    extra_step = f"RUN {pip} {' '.join(extra)}\n" if extra else ""
-    df = (f"FROM {base} AS build\nWORKDIR /app\n{env}{install}{extra_step}{collect}\n"
-          f"FROM {base} AS runtime\nWORKDIR /app\n{env}ENV PORT={port}\n"
+        ev.append(said)
+        start = startcmd.spelled_out(start, {}, ())             # `poetry run` and `uv run`: the environment is the image's own
+        label, framework, collect = "Python", "python", ""
+        extra = [s for s in ("gunicorn", "uvicorn") if any(c.program == s for c in startcmd.commands(start) or []) and not has_dep(s)
+                 and not (s == "uvicorn" and "fastapi[standard]" in dep_text)]
+    else:
+        start, label, framework, extra, collect = _py_start(tree, has_dep, dep_text, ev, warn)
+    stages, install = _with_assets(tree, install, ev, warn)
+    extra_step = f"RUN {pip} {' '.join(f'{s}=={PINS[s]}' for s in extra)}\n" if extra else ""
+    served = sorted({text.format(port=port) for name, text in PY_ENV if has_dep(name)})
+    database = dbmigrate.found(tree, names=pins, start=start)
+    server = re.search(r"\b(?:gunicorn|uvicorn|hypercorn|waitress-serve)\b([^&|;]*)", start)
+    app = server and re.search(r"\s'?([\w.]+:[\w.]+(?:\(\))?)", server[1])
+    if app and any(d["tool"] == "Flask-Migrate" for d in database) and not tree.has(".flaskenv"):
+        served.append(f'FLASK_APP="{app[1]}"')                  # `flask db upgrade` looks for the app by itself in app.py and wsgi.py only
+    if tools:
+        stages += f"FROM {base} AS slim\n\n"
+        served.append(f"LD_LIBRARY_PATH={NATIVE}")
+    df = (f"{stages}FROM {IMAGES[f'python:3.{minor} full'] if tools else base} AS build\nWORKDIR /app\n{env}{GIT_BY_HTTPS if tools else ''}"
+          f"{install}{extra_step}{collect}"
+          f"{bring_libraries('/opt/venv', NATIVE) if tools else ''}\n"
+          f"FROM {base} AS runtime\nWORKDIR /app\n{env}ENV PORT={port} HOST=0.0.0.0 HOME=/tmp{''.join(' ' + s for s in served)}\n"
           "COPY --from=build /opt/venv /opt/venv\nCOPY --from=build /app ./\n"
           f"USER {UID}\nEXPOSE {port}\n{_shell_cmd(start)}\n")
-    return {"stack": "python", "framework": framework, "label": label or "Python", "port": port, "health_path": "/",
-            "dockerfile": df, "probe": "python", "evidence": ev, "warnings": warn}
+    return {"stack": "python", "framework": framework, "label": label, "port": port, "health_path": "/",
+            "dockerfile": df, "probe": "python", "evidence": ev, "warnings": warn, "database": database}
+
+
+def _with_assets(tree: Tree, steps: str, ev: list[str], warn: list[str]) -> tuple[str, str]:
+    """(stages that build the pages' styles and scripts with package.json, the steps with the repository as those stages leave it)"""
+    made = nodeapp.assets(sys.modules[__name__], tree)
+    if not made:
+        return "", steps
+    ev += made[1]
+    warn += made[2]
+    return made[0], steps.replace("COPY . .\n", "COPY --from=assets /app ./\n", 1)
 
 
 # ------------------------------------------------------------------------------------------------- go
+def _beside_binary(sources: str) -> str:
+    """The step that sets aside what a program finds in the folder it is started in: templates, pages, migrations, its settings. Up to 0.26 the
+    image had the binary alone, and a program that reads its templates at its start ended there (R14-352)."""
+    return ("RUN mkdir /out-files && tar -cf - --exclude=.git --exclude=node_modules --exclude=./vendor --exclude=./target "
+            f"--exclude='*.{sources}' . | tar -xf - -C /out-files\n")
+
+
 def _go(tree: Tree, ov: dict) -> dict:
     mod = tree.read("go.mod") or ""
     ev, warn = ["go.mod"], []
@@ -793,7 +682,7 @@ def _go(tree: Tree, ov: dict) -> dict:
         warn.append(f"go.mod asks for Go 1.{want}, newer than this recipe's 1.{max(GO)}")
     ev.append(f"Go 1.{minor}" + (f" (go.mod: 1.{want})" if m else ""))
     if ov.get("start"):
-        raise RecipeError("Go: the recipe builds one binary; name its package with main (for example ./cmd/server) "
+        raise RecipeError("Go: the recipe builds one binary; name its package with main in [autodeploy.recipe] (for example ./cmd/server) "
                           "instead of start")
     main = ov.get("main")
     if not main:
@@ -805,8 +694,8 @@ def _go(tree: Tree, ov: dict) -> dict:
         elif len(mains) == 1:
             main = "./" + mains[0]
         elif not mains:
-            raise RecipeError("Go: no package main found (a .go file that starts with `package main`); set main in "
-                              "[autodeploy], for example main = \"./cmd/server\"")
+            raise NothingStartsIt("Go: no package main found (a .go file that starts with `package main`); set main in "
+                                  "[autodeploy.recipe], for example main = \"./cmd/server\"")
         else:
             name = (re.search(r"^module\s+(\S+)", mod, re.M) or [None, ""])[1].rsplit("/", 1)[-1]
             pick = [d for d in mains if d.endswith("/" + name) or d.endswith("/server") or d.endswith("/api")]
@@ -814,7 +703,7 @@ def _go(tree: Tree, ov: dict) -> dict:
                 main = "./" + pick[0]
             else:
                 raise RecipeError("Go: more than one main package (" + ", ".join(mains[:5]) + "): set main in "
-                                  "[autodeploy], for example main = \"./cmd/server\"")
+                                  "[autodeploy.recipe], for example main = \"./cmd/server\"")
     if not re.fullmatch(r"\.(/[A-Za-z0-9._-]+)*", main):
         raise RecipeError(f"Go: main must be a package path such as ./cmd/server, got {main!r}")
     ev.append(f"main package {main}")
@@ -823,15 +712,16 @@ def _go(tree: Tree, ov: dict) -> dict:
     runtime = IMAGES["cc"] if cgo else IMAGES["static"]
     if cgo:
         warn.append("uses cgo (go-sqlite3): built with CGO_ENABLED=1 on a glibc runtime")
-    df = (f"FROM {IMAGES[f'golang:1.{minor}']} AS build\nWORKDIR /src\nENV GOTOOLCHAIN=local GOFLAGS=-mod=readonly\n"
+    stages, source = _with_assets(tree, "COPY . .\n", ev, warn)
+    df = (f"{stages}FROM {IMAGES[f'golang:1.{minor}']} AS build\nWORKDIR /src\nENV GOTOOLCHAIN=local GOFLAGS=-mod=readonly\n"
           + _copy(["go.mod"] + (["go.sum"] if tree.has("go.sum") else [])) + "\n"
-          "RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked go mod download\nCOPY . .\n"
+          f"RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked go mod download\n{source}"
           f"RUN --mount=type=cache,target=/go/pkg/mod,sharing=locked --mount=type=cache,target=/root/.cache/go-build,sharing=locked "
           f"CGO_ENABLED={1 if cgo else 0} go build -trimpath -ldflags='-s -w' -o /out/app {main}\n"
-          f"COPY --from={RECIPE} healthcheck.go /hc/main.go\n"
+          f"{_beside_binary('go')}COPY --from={RECIPE} healthcheck.go /hc/main.go\n"
           "RUN cd /hc && go mod init healthcheck >/dev/null 2>&1 && GOFLAGS= CGO_ENABLED=0 "
           "go build -trimpath -ldflags='-s -w' -o /out/healthcheck .\n\n"
-          f"FROM {runtime} AS runtime\nCOPY --from=build /out/app /app\n"
+          f"FROM {runtime} AS runtime\nWORKDIR /srv\nCOPY --from=build /out-files ./\nCOPY --from=build /out/app /app\n"
           f"COPY --from=build /out/healthcheck /bin/healthcheck\nENV PORT={port}\n"
           f"USER {UID}\nEXPOSE {port}\nENTRYPOINT [\"/app\"]\n")
     return {"stack": "go", "framework": "go", "label": "Go", "port": port, "health_path": "/", "dockerfile": df,
@@ -843,33 +733,44 @@ def _go(tree: Tree, ov: dict) -> dict:
 def _rust(tree: Tree, ov: dict) -> dict:
     cargo = _toml(tree, "Cargo.toml")
     if "workspace" in cargo and "package" not in cargo:
-        raise RecipeError("a Cargo workspace: set context in [autodeploy] to the crate that serves")
+        raise RecipeError("a Cargo workspace: set context under [autodeploy] to the crate that serves")
     bins = [b.get("name") for b in cargo.get("bin") or [] if isinstance(b, dict) and b.get("name")]
     name = ov.get("main") or (bins[0] if len(bins) == 1 else (cargo.get("package") or {}).get("name"))
     if not name or not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", str(name)):
-        raise RecipeError("Rust: could not tell which binary to run: set main in [autodeploy] to its name")
+        raise RecipeError("Rust: could not tell which binary to run: set main in [autodeploy.recipe] to its name")
     ev = ["Cargo.toml", f"binary {name}"] + (["Cargo.lock"] if tree.has("Cargo.lock") else [])
+    warn = [] if tree.has("Cargo.lock") else ["no Cargo.lock: dependencies resolve fresh on every build"]
     port = int(ov.get("port") or 8080)
     locked = " --locked" if tree.has("Cargo.lock") else ""
-    df = (f"FROM {IMAGES['rust:1']} AS build\nWORKDIR /src\nCOPY . .\n"
+    stages, source = _with_assets(tree, "COPY . .\n", ev, warn)
+    df = (f"{stages}FROM {IMAGES['rust:1']} AS build\nWORKDIR /src\n{source}"
           "RUN --mount=type=cache,target=/usr/local/cargo/registry,sharing=locked --mount=type=cache,target=/src/target,sharing=locked "
           f"cargo build --release{locked} --bin {name} && cp target/release/{name} /out-app\n"
-          f"COPY --from={RECIPE} healthcheck.rs /hc.rs\nRUN rustc -C opt-level=2 -o /out-hc /hc.rs\n\n"
-          f"FROM {IMAGES['cc']} AS runtime\nCOPY --from=build /out-app /app\n"
+          f"{_beside_binary('rs')}COPY --from={RECIPE} healthcheck.rs /hc.rs\nRUN rustc -C opt-level=2 -o /out-hc /hc.rs\n\n"
+          f"FROM {IMAGES['cc']} AS runtime\nWORKDIR /srv\nCOPY --from=build /out-files ./\nCOPY --from=build /out-app /app\n"
           f"COPY --from=build /out-hc /bin/healthcheck\nENV PORT={port}\n"
           f"USER {UID}\nEXPOSE {port}\nENTRYPOINT [\"/app\"]\n")
     return {"stack": "rust", "framework": "rust", "label": "Rust", "port": port, "health_path": "/", "dockerfile": df,
-            "probe": "binary", "hc_source": ("healthcheck.rs", HC_RS), "evidence": ev, "warnings": ([] if locked else ["no Cargo.lock: dependencies resolve fresh on every build"])
-            + ["the binary must listen on 0.0.0.0 and the port in $PORT"]}
+            "probe": "binary", "hc_source": ("healthcheck.rs", HC_RS), "evidence": ev,
+            "warnings": warn + ["the binary must listen on 0.0.0.0 and the port in $PORT"]}
 
 
 # -------------------------------------------------------------------------------------------- static
 def _static(tree: Tree, ov: dict) -> dict:
-    root = ov.get("output") or next((d for d in (".", "public", "site", "www", "docs")
-                                     if tree.has("index.html" if d == "." else f"{d}/index.html")), None)
+    root = ov.get("output") or next((p.rpartition("/")[0] or "." for p in repokind.PAGES if tree.has(p)), None)
     if not root:
         raise RecipeError("no index.html")
     src = "" if root == "." else root.strip("/")
+    page, warn = f"{src}/index.html" if src else "index.html", []
+    why, programs = repokind.unfinished(tree, page), repokind.programs_in(tree, src)
+    if why and why.startswith("it begins"):
+        raise RecipeError(f"{page} is what a page is made from, not the page: {why}, and a site generator has to finish it. Add a Dockerfile that runs "
+                          "it, or commit the finished pages and set output in [autodeploy.recipe] to their folder")
+    if why:
+        warn.append(f"{page} looks like a template: {why}. It is served as it is")
+    if programs:
+        warn.append(f"nothing runs {', '.join(programs[:3])}{' and more' if len(programs) > 3 else ''} here: this is a site of files. "
+                    "Such an address answers 404, so that nobody reads the source")
     port = int(ov.get("port") or 8080)
     df = (f"FROM {IMAGES['caddy']} AS runtime\nCOPY --from={RECIPE} Caddyfile /etc/caddy/Caddyfile\n"
           f"COPY {(src + '/') if src else '.'} /srv/\n"
@@ -877,11 +778,11 @@ def _static(tree: Tree, ov: dict) -> dict:
           'CMD ["caddy", "run", "--config", "/etc/caddy/Caddyfile", "--adapter", "caddyfile"]\n')
     return {"stack": "static", "framework": "static", "label": "Static site (served by Caddy)", "port": port,
             "health_path": "/", "dockerfile": df, "caddy": caddyfile(port, False), "probe": "caddy",
-            "evidence": [f"{src + '/' if src else ''}index.html"], "warnings": []}
+            "evidence": [page], "warnings": warn}
 
 
 # ----------------------------------------------------------------------------------------------- plan
-OVERRIDES = {"start", "build_command", "output", "port", "main"}
+OVERRIDES = {"start", "build_command", "output", "port", "main", "compiler"}
 
 
 def check_overrides(ov: dict) -> dict:
@@ -893,6 +794,9 @@ def check_overrides(ov: dict) -> dict:
         if k == "port":
             if not isinstance(v, int) or isinstance(v, bool) or not 1024 <= v <= 65535:
                 raise RecipeError("port must be a number from 1024 to 65535")
+        elif k == "compiler":
+            if not isinstance(v, bool):
+                raise RecipeError("compiler must be true or false")
         elif not isinstance(v, str) or not v.strip() or len(v) > 500 or any(c in v for c in "\n\r\0"):
             raise RecipeError(f"{k} must be one line of text")
         elif k in ("output", "main") and (".." in v.split("/") or v.startswith("/") or not NAME_RE.match(v)):
@@ -901,27 +805,14 @@ def check_overrides(ov: dict) -> dict:
     return out
 
 
-def plan(tree: Tree, context: str = ".", overrides: dict | None = None) -> dict:
-    """Which recipe fits, and the files it writes. Raises RecipeError with what to add when none fits."""
+def plan(tree: Tree, context: str = ".", overrides: dict | None = None, runs=()) -> dict:
+    """Which recipe fits, and the files it writes. Raises RecipeError with what to add when none fits. `runs`: what else the image is started with
+    (a release command, jobs, workers), each as it stands in the app's files: the image keeps what they need."""
     ov = check_overrides(overrides or {})
     t = tree.sub(context)
     if not t.files():
         raise RecipeError(f"the folder {context!r} is empty in this commit")
-    if t.has("package.json"):
-        p = _node(t, ov)
-    elif any(t.has(f) for f in ("pyproject.toml", "requirements.txt", "uv.lock", "poetry.lock", "manage.py")):
-        p = _python(t, ov)
-    elif t.has("go.mod"):
-        p = _go(t, ov)
-    elif t.has("Cargo.toml"):
-        p = _rust(t, ov)
-    elif any(t.has(f) for f in ("index.html", "public/index.html", "site/index.html", "www/index.html",
-                                "docs/index.html")) or ov.get("output"):
-        p = _static(t, ov)
-    else:
-        found = sorted(f for f in t.files() if "/" not in f)[:8]
-        raise RecipeError("no recipe fits: there is no Dockerfile, package.json, pyproject.toml, requirements.txt, "
-                          "go.mod, Cargo.toml or index.html" + (f" (top level: {', '.join(found)})" if found else ""))
+    p = _recipe(t, ov, runs)
     head = _header(p["label"], p["evidence"])
     files = {"Dockerfile": head + "\n" + p.pop("dockerfile")}
     if p.get("caddy"):
@@ -933,6 +824,82 @@ def plan(tree: Tree, context: str = ".", overrides: dict | None = None) -> dict:
     files["Dockerfile.dockerignore"] = ignore.rstrip("\n") + "\n" if ignore else DEFAULT_IGNORE
     p["files"] = files
     return p
+
+
+ALSO_IN_PROCFILE = "the Procfile also names "
+
+
+def _recipe(t: Tree, ov: dict, runs=()) -> dict:
+    """The recipe of one folder. What it is started with decides first, then what its files say of it (repokind.py)."""
+    procs = _procfile(t)
+    start, said = (ov["start"], "start from [autodeploy.recipe]") if ov.get("start") else (procs.get("web", ""), "Procfile: web")
+    speaks = startcmd.language(start) if start else None
+    if speaks and speaks != "python":
+        raise RecipeError(f"the start command ({start[:80]}) runs {speaks}, and no recipe builds that: add a Dockerfile")
+    kind, marks = repokind.other(t), [lang for lang, files in repokind.LANGUAGES if any(t.has(f) for f in files)]
+    p, node = None, nodeapp.App(sys.modules[__name__], t, ov, start, said, runs) if t.has("package.json") and not speaks else None
+    if node:
+        why = repokind.node_app(t, node.pkg, _json(t, "angular.json") if t.has("angular.json") else {}, start) if kind or marks else "package.json"
+        p = node.plan() if why else None
+        if p and (kind or marks):
+            p["warnings"].append(_beside(why, kind, marks))
+    if p is None:
+        page = t.has("index.html") and not (node and "vite" in node.deps)         # Vite's index.html is a source, and its pages go to the app beside it
+        p = _by_language(t, ov, start, said, kind, ["python"] if speaks else marks, page)
+    if p is None and node:
+        p = node.pages(next((f for f in repokind.PAGES if t.has(f)), None))
+        if p is None and not (any(t.has(f) for f in repokind.PAGES) or ov.get("output")):
+            raise RecipeError(node.nothing() + _elsewhere(t))
+    p = p or _files(t, ov)
+    others = [f"{k} ({v[:60]})" for k, v in procs.items() if k != "web"]
+    if others:
+        p["warnings"].append(f"{ALSO_IN_PROCFILE}{', '.join(others[:3])}: nothing here runs that. What prepares a release goes into command under "
+                             "[release] in paas.toml; a worker is a service of its own in compose.yaml")
+    return p
+
+
+def _by_language(t: Tree, ov: dict, start: str, said: str, kind: tuple[str, str] | None, marks: list[str], page: bool) -> dict | None:
+    """The recipe of the first of these languages, or None where the folder is a site and only has some of its files."""
+    try:
+        if "python" in marks:
+            return _python(t, ov, start, said)
+        if "go" in marks:                            # a Hugo site has a go.mod for its themes
+            return _go(t, ov)
+        if "rust" in marks:
+            return _rust(t, ov)
+    except NothingStartsIt as e:
+        if not kind and not page:
+            raise RecipeError(str(e) + _elsewhere(t))
+    if kind and not (page or (kind[0].endswith("site") and (ov.get("output") or any(t.has(f) for f in repokind.PAGES)))):
+        raise RecipeError(repokind.refusal(kind))
+    if kind and kind[1] in ("artisan", "bin/rails", "config/application.rb", "mix.exs"):
+        raise RecipeError(repokind.refusal(kind))
+    return None
+
+
+def _files(t: Tree, ov: dict) -> dict:
+    """A folder of finished pages, or what to add where there is none."""
+    if any(t.has(f) for f in repokind.PAGES) or ov.get("output"):
+        p, kind = _static(t, ov), repokind.other(t)
+        if kind:
+            p["warnings"].append(f"the folder is also {kind[0]} ({kind[1]}), and nothing here builds or runs that: its files are served as they lie there")
+        return p
+    found = sorted(f for f in t.files() if "/" not in f)[:8]
+    raise RecipeError("no recipe fits: there is no Dockerfile, package.json, pyproject.toml, requirements.txt, "
+                      "go.mod, Cargo.toml or index.html" + (f" (top level: {', '.join(found)})" if found else "") + _elsewhere(t))
+
+
+def _elsewhere(t: Tree) -> str:
+    """Where a repository of several apps keeps them."""
+    below = repokind.folders(t)
+    return f". There is something to build in {', '.join(below[:5])}: set context under [autodeploy] to the one to serve" if below else ""
+
+
+def _beside(why: str, kind: tuple[str, str] | None, marks: list[str]) -> str:
+    """What is said where package.json was taken in a folder that has the marks of another language too."""
+    what = f"{kind[0]} ({kind[1]})" if kind else {"python": "Python", "go": "Go", "rust": "Rust"}[marks[0]] + " code"
+    told = f"the folder also has {what}, and this recipe neither installs nor runs any of it: it goes by package.json ({why})"
+    return told + ("" if kind or marks[0] != "python" else ". To run the Python program instead, set start in [autodeploy.recipe] (gunicorn, uvicorn or python ...)")
 
 
 DEFAULT_IGNORE = ".git\nnode_modules\n.venv\n__pycache__\ntarget\n.next\n.nuxt\n.svelte-kit\n.env\n.env.*\n"

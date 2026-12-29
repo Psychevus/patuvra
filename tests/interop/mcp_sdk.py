@@ -34,7 +34,7 @@ import mcpremote as mr  # noqa: E402
 tmp = tempfile.mkdtemp()
 conf = Path(tmp) / "platform.toml"
 conf.write_text(f'[platform]\nstate_dir = "{tmp}/state"\nrun_dir = "{tmp}/run"\nmemory_budget = "1g"\ndomain = "poc.test"\n')
-os.environ["PAAS_CONFIG"] = str(conf)
+os.environ["PAAS_CONF"] = str(conf)
 os.environ["PAAS_DOCKER_DAEMON_JSON"] = str(Path(tmp) / "nodaemon.json")
 (Path(tmp) / "state").mkdir()
 real = pctl.Ctx

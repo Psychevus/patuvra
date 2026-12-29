@@ -18,6 +18,7 @@ reset_vault() {
   pctl integrations disconnect telegram >/dev/null 2>&1
   rm -rf /var/lib/paas/vault /etc/paas/vault.json /etc/paas/keys/vault_sign /etc/paas/keys/vault_sign.pub "$DROP"
   systemctl daemon-reload
+  pctl broker-access apply >/dev/null 2>&1      # the folder is made anew by whoever needs it first: as Bridge's own user needs it
 }
 cleanup() { kill "$FAKE" 2>/dev/null; reset_vault; pctl automation resume vault >/dev/null 2>&1; rm -rf "$W"; }
 trap cleanup EXIT
@@ -61,7 +62,7 @@ report connect-confirm "$([[ $(jq -r '.choices|length' <<<"$c1") == 2 && $(jq -r
 
 # 3. the real backup unit triggers the vault (OnSuccess) with the test endpoint
 mkdir -p "$DROP"; printf '[Service]\nEnvironment=PAAS_INTEGRATION_BASE_TELEGRAM=%s\n' "$API" > "$DROP/test-endpoint.conf"; systemctl daemon-reload
-sleep 2; systemctl is-active -q paas-vault.service && sleep 30     # connect may have started the first copy already
+sleep 2; for _ in $(seq 60); do [[ $(systemctl show -p ActiveState --value paas-vault.service) == activating ]] || break; sleep 1; done     # connect may have started the first copy already
 systemctl start paas-backup.service
 for _ in $(seq 1 120); do [[ $(systemctl show -p ActiveState --value paas-vault.service) == inactive && $(tg documents) -gt 0 ]] && break; sleep 2; done
 st=$(pctl --json vault status); watch_docs

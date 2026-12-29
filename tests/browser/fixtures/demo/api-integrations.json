@@ -2,32 +2,11 @@
  "body": {
   "features": [
    {
-    "benefit": "Pick a repository; Patuvra reads it to detect the framework, env vars and build strategy.",
+    "benefit": "Give Launch an address on GitHub, GitLab or any Git server; Patuvra reads it to find the framework, the variables and how to build it. A private repository gets a key of its own.",
     "id": "import",
-    "missing": [
-     {
-      "cap": "repo.read",
-      "label": "Read the repositories you select",
-      "provider": "github",
-      "provider_name": "GitHub"
-     }
-    ],
-    "name": "Import from GitHub",
-    "ready": false
-   },
-   {
-    "benefit": "Deploy progress starts at the CI build, not when the image appears.",
-    "id": "build_status",
-    "missing": [
-     {
-      "cap": "actions.read",
-      "label": "Read build (Actions) status",
-      "provider": "github",
-      "provider_name": "GitHub"
-     }
-    ],
-    "name": "Live build progress",
-    "ready": false
+    "missing": [],
+    "name": "Launch from a repository",
+    "ready": true
    },
    {
     "benefit": "Each pushed commit shows its deploy (queued, live, failed, waiting for approval) with the live URL.",
@@ -44,17 +23,17 @@
     "ready": false
    },
    {
-    "benefit": "Pull private GHCR images by digest (public images need nothing).",
+    "benefit": "Push-to-deploy takes an app's image from a private GitHub package (public ones need nothing).",
     "id": "private_images",
     "missing": [
      {
       "cap": "pull",
-      "label": "Pull private images by digest",
+      "label": "Take the images of push-to-deploy from private packages",
       "provider": "ghcr",
       "provider_name": "GitHub Container Registry"
      }
     ],
-    "name": "Private images",
+    "name": "Private images from GitHub",
     "ready": false
    },
    {
@@ -154,46 +133,36 @@
     "ready": false
    },
    {
-    "benefit": "Every preview gets its own copy-on-write Postgres branch, deleted with the preview.",
-    "id": "preview_db",
+    "benefit": "Faster, stronger answers in Ask Bridge; the questions and the data they need leave the server.",
+    "id": "ask_cloud",
     "missing": [
      {
-      "cap": "branches",
-      "label": "Create and delete database branches for previews",
-      "provider": "neon",
-      "provider_name": "Neon"
+      "cap": "chat",
+      "label": "Answer Ask Bridge questions with tools (a one-token test call when you save or check)",
+      "provider": "ai",
+      "provider_name": "AI provider (Ask Bridge)"
      }
     ],
-    "name": "A database per preview",
+    "name": "Ask Bridge on a cloud model",
     "ready": false
    },
    {
-    "benefit": "Database health and pooler settings next to the apps that use them.",
-    "id": "managed_pg",
-    "missing": [
-     {
-      "cap": "health",
-      "label": "Read project health",
-      "provider": "supabase",
-      "provider_name": "Supabase"
-     }
-    ],
-    "name": "Managed Postgres health",
-    "ready": false
+    "benefit": "A preview gets an empty database of its own, or a copy of another environment's, on this server; it goes with the preview.",
+    "id": "preview_db",
+    "missing": [],
+    "name": "A database per preview",
+    "ready": true
    }
   ],
   "providers": [
    {
     "caps": {
-     "actions.read": "Read build (Actions) status",
-     "deployments.write": "Show each deploy on GitHub (Deployments: queued, live, failed, waiting)",
-     "events": "Receive push events (needs a public tunnel)",
-     "repo.read": "Read the repositories you select"
+     "deployments.write": "Show each deploy on GitHub (Deployments: queued, live, failed, waiting)"
     },
     "check": null,
     "connected": false,
     "connected_at": null,
-    "credential": "GitHub App (read, plus deploy status; created in one click)",
+    "credential": "GitHub App (shows deploys on GitHub; created in one click)",
     "docs": "https://docs.github.com/en/apps/sharing-github-apps/registering-a-github-app-from-a-manifest",
     "fields": [
      {
@@ -221,6 +190,7 @@
     "meta": {},
     "name": "GitHub",
     "never": [
+     "read your code",
      "push, merge or open pull requests",
      "change workflows or settings",
      "read Actions secrets",
@@ -233,7 +203,7 @@
    },
    {
     "caps": {
-     "pull": "Pull private images by digest"
+     "pull": "Take the images of push-to-deploy from private packages"
     },
     "check": null,
     "connected": false,
@@ -445,74 +415,73 @@
    },
    {
     "caps": {
-     "branches": "Create and delete database branches for previews",
-     "project": "Read the project"
+     "chat": "Answer Ask Bridge questions with tools (a one-token test call when you save or check)"
     },
-    "check": null,
+    "check": "sends one tiny test request",
     "connected": false,
     "connected_at": null,
-    "credential": "Project-scoped API key",
+    "credential": "An API key from Claude, Gemini or ChatGPT, or any OpenAI-compatible endpoint",
     "docs": null,
     "fields": [
      {
-      "key": "project_id",
-      "label": "Project ID"
+      "choices": [
+       [
+        "claude",
+        "Claude (Anthropic)"
+       ],
+       [
+        "gemini",
+        "Gemini (Google)"
+       ],
+       [
+        "openai",
+        "ChatGPT (OpenAI)"
+       ],
+       [
+        "custom",
+        "Other OpenAI-compatible endpoint"
+       ]
+      ],
+      "key": "provider",
+      "label": "Provider"
      },
      {
       "key": "api_key",
-      "label": "Project-scoped API key",
+      "label": "API key",
       "secret": true
-     }
-    ],
-    "group": "Databases",
-    "id": "neon",
-    "link": "https://console.neon.tech/app/settings/api-keys",
-    "meta": {},
-    "name": "Neon",
-    "never": [
-     "delete the project",
-     "manage members or other projects"
-    ],
-    "setup": "token",
-    "status": null,
-    "steps": [
-     "In Neon: Organization settings > API keys > create a key scoped to one project (Editor on that project only)."
-    ]
-   },
-   {
-    "caps": {
-     "health": "Read project health",
-     "pooler": "Read pooler connection settings"
-    },
-    "check": null,
-    "connected": false,
-    "connected_at": null,
-    "credential": "Scoped access token",
-    "docs": null,
-    "fields": [
-     {
-      "key": "project_ref",
-      "label": "Project ref"
      },
      {
-      "key": "access_token",
-      "label": "Scoped access token",
-      "secret": true
+      "key": "model",
+      "label": "Model",
+      "optional": true,
+      "placeholder": "Leave empty for the provider's current fast model"
+     },
+     {
+      "key": "base_url",
+      "label": "Endpoint",
+      "only": {
+       "provider": "custom"
+      },
+      "optional": true,
+      "placeholder": "https://openrouter.ai/api/v1, or http://127.0.0.1:11434/v1 for Ollama"
      }
     ],
-    "group": "Databases",
-    "id": "supabase",
-    "link": "https://supabase.com/dashboard/account/tokens",
+    "group": "Assistant",
+    "id": "ai",
+    "link": "",
     "meta": {},
-    "name": "Supabase",
+    "name": "AI provider (Ask Bridge)",
     "never": [
-     "read data in your database",
-     "change project settings"
+     "change anything on this server (a rollback it prepares waits for your confirmation)",
+     "see your secret values (every tool result is redacted before it is sent)"
     ],
     "setup": "token",
     "status": null,
     "steps": [
-     "Create a scoped access token limited to this project with read access to project health and connection pooling. Apps connect with their own Postgres role, never postgres or service_role."
+     "Your questions and the server data Ask Bridge reads for them (app names, health, errors, recent activity) are sent to this provider. Keep that in mind for servers that hold personal data.",
+     "Free plans may use what you send to improve the provider's products and may have people read it: check its terms. Google's free Gemini API tier is one of these, and Google allows only its paid service for users in the EEA, Switzerland and the UK.",
+     "Create a key at the provider (Anthropic Console, Google AI Studio or the OpenAI platform) and paste it here.",
+     "To keep everything on your own machines, pick Other and point it at a model server you run, such as Ollama on another machine or on 127.0.0.1."
     ]
    }
   ]

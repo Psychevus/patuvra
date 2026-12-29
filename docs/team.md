@@ -61,7 +61,7 @@ example a contractor who deploys `shop` and only looks at `blog`:
 sudo pctl users apps kim@example.com shop=deploy blog=read
 ```
 
-A limited account sees those apps and nothing else of the server: no other app's name, no Server, Data,
+A limited account sees those apps and nothing else of the server: no other app's name, no Platform, Data,
 Doctor, Recovery or Activity pages, no platform settings, no Ask, no AI-client grants. Its overview lists its
 apps, and live traffic shows their rows only. On each listed app it can do what its role there allows
 (roll back, approve, run a job, steer a canary), never more than the account's own role. Admins are never
@@ -73,10 +73,28 @@ until it is placed on that list on purpose. Changing the limit ends the account'
 file cannot be read, the session is refused rather than let through unlimited.
 
 Each person manages their own sign-in under **Access > Your account**: add or remove passkeys, change
-the password, and sign out their other sessions. Adding a passkey needs a sign-in less than 10 minutes old
-(sign out and in again first): a passkey outlasts the session that adds it, so an older session, or someone
-who got hold of one, cannot turn it into a lasting way in. Removing a passkey or changing the password ends
-every other session of the account.
+the password, and sign out their other sessions. Removing a passkey or changing the password ends every other
+session of the account.
+
+## It is you, once more
+
+A session is a key that whoever holds it can use until it ends. So before something that outlives the session,
+Bridge asks for you: a dialog names what you are about to do, and your passkey signs it, or your authenticator app
+gives its next code (the code you signed in with is used up; wait for the next one). It asks each time, for:
+
+- adding a passkey, inviting someone, resetting someone's sign-in, setting up single sign-on;
+- giving an account a higher role or more apps, or turning it on again;
+- making an MCP connection key and letting an MCP client in;
+- connecting or disconnecting a service (GitHub, Cloudflare and the others) and changing the platform's settings.
+
+The passkey signs that one request with those fields: a page that shows one thing and sends another gets nowhere, and
+the answer works once. Lowering, turning off, removing, declining and ending sessions never ask. **Not now** changes
+nothing and leaves what you typed. Every answer is in Activity ("It was you: inviting someone"), and so is a wrong
+one. Wrong ones count towards the limits of the sign-in.
+
+An account that signs in with single sign-on alone has neither a passkey nor a code: for what makes a way in it needs a
+sign-in less than 10 minutes old, and Bridge offers to sign in again on the same page. Give such an admin a passkey
+too (**Access > Your account**).
 
 ## Single sign-on
 
@@ -153,24 +171,26 @@ the new link.
 - **Passwords and codes.** At least 12 characters, a code from an authenticator app (RFC 6238) that is
   accepted once per account, and an answer that never says which part was wrong or whether the account
   exists.
-- **Limits.** Every kind of sign-in (passkey, single sign-on, password, invitation) counts towards the same
-  limits: an address is blocked for an hour after 5 failures in 15 minutes, and web sign-in closes for an
-  hour after 20 failures from anywhere. `pctl access web unlock` reopens it. SSH and WireGuard are never
-  affected.
+- **Limits.** For every kind of sign-in (passkey, single sign-on, password, invitation) an address is blocked
+  for an hour after 5 failures in 15 minutes; an IPv6 network of one line (/64) is one address. After 20 wrong passwords
+  or codes in an hour from anywhere, signing in with a password closes for an hour. That keeps out who guesses, not you:
+  passkeys, single sign-on and invitations cannot be guessed and stay open, and a password still works from an
+  address somebody signed in from in the last 30 days. The owner is told; `pctl access web unlock` reopens it. SSH and
+  WireGuard are never affected. A single sign-on provider that does not answer is nobody's failed sign-in: the page says so after
+  at most 20 seconds, and passkeys and passwords work meanwhile.
 - **Sessions.** A session belongs to one account and one role, lasts an hour for admin (4 hours deploy,
   12 hours read) and is checked against the account on every request. Access > Sessions shows who holds each
   session and ends any of them; anyone ends their own other sessions under Your account, and removing a
-  passkey or changing a password does it too (R11-38). Whatever makes a way in that outlives the session
-  needs a web session signed in within the last 10 minutes: adding a passkey (R11-39), inviting someone,
-  resetting someone's sign-in, setting up single sign-on, giving an account a higher role, more apps or
-  turning it on again, making an MCP connection key and letting an MCP client in (R11-40). Bridge offers to
-  sign in again and comes back to the same page. Lowering, turning off, removing, declining and ending
-  sessions never wait. Sessions through WireGuard or Cloudflare Access prove that identity at every
-  request, and SSH sessions are the server's own, so the rule is for web sign-in sessions.
+  passkey or changing a password does it too (R11-38). What outlives a session, or changes what the server is
+  connected to, asks the person again ([It is you, once more](#it-is-you-once-more); R11-39, R11-40).
+  Sessions through WireGuard or Cloudflare Access prove that identity at every request, and SSH sessions
+  are the server's own, so the rule is for web sign-in sessions. A stolen session can still do for its hour
+  what its role does and what can be undone: deploy, roll back, change an app.
 - **Audit.** Every change is an event: `user.invited`, `user.joined`, `user.reset`, `user.changed`,
   `user.removed`, `user.invite_revoked`, `user.passkey_added`, `user.passkey_removed`,
   `user.password_changed`, `access.sso.on`, `access.sso.off`, and every sign-in (`console.session`, with the
-  account and how it signed in) or refusal (`console.signin_failed`).
+  account and how it signed in) or refusal (`console.signin_failed`), and every time a person was asked again
+  (`console.confirmed`, `console.confirm_failed`, with what for).
 - **Standard library only.** WebAuthn, the ES256, RS256 and Ed25519 signature checks, the CBOR and COSE
   parsing and the QR code are implemented in Python's standard library, with no third-party package on the
   sign-in path. The test suite checks them against OpenSSL and a software authenticator.

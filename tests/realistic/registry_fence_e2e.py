@@ -14,12 +14,13 @@ default bridge), pushes two apps' images into it as root, then tries it from eve
   container_app       a container on an app's own network asks the registry's address
   root_pull           dockerd pulls an app image by name (what a deploy does)
   root_catalog        root lists the repositories (the builder's and importers' client)
-  intake_push         the intake's uid starts a blob upload (its uploads)
-  intake_delete       the intake's uid asks the registry to delete an app's manifest (refused: 405, R11-27)
+  intake              the intake's uid lists the repositories, reads another app's image, starts an upload and asks for a
+                      delete: refused, all four (up to 0.26 the first three were let through)
+  delete              the registry refuses a delete also from root (405, R11-27)
   fence_status        `regfence.status` reports the fence as loaded and current
 
-"ok" means the boundary holds: the first five are refused, the next four work, and the intake's delete is refused. With --no-fence (or on a tree
-without pctl/regfence.py, i.e. 0.21.0 and earlier) nothing is loaded, which shows what those releases allow.
+"ok" means the boundary holds: only root's two work. With --no-fence (or on a tree without pctl/regfence.py, i.e. 0.21.0
+and earlier) nothing is loaded, which shows what those releases allow.
 One line of JSON per check; exit 1 on any failure.
 """
 from __future__ import annotations
@@ -87,7 +88,7 @@ def refused(r: dict) -> bool:
 
 
 def cleanup() -> None:
-    sh("docker", "rm", "-f", REG, check_=False)
+    sh("docker", "rm", "-f", "-v", REG, check_=False)
     for app in ("appa", "appb"):          # the pushed tags would make busybox's first RepoDigest the local registry's
         sh("docker", "rmi", f"127.0.0.1:5000/{app}/web:1", check_=False)
     sh("docker", "network", "rm", NET, check_=False)
@@ -122,7 +123,7 @@ def main() -> int:
             out = sh("docker", "push", f"127.0.0.1:5000/{app}/web:1").stdout
             digests[app] = (re.findall(r"digest: (sha256:[0-9a-f]{64})", out) or [""])[-1]
         if fence:
-            print(json.dumps({"fence": regfence.apply([0, INTAKE_UID], bridge)}), flush=True)
+            print(json.dumps({"fence": regfence.apply(bridge=bridge)}), flush=True)
 
         r = as_uid(OTHER_UID, "http://127.0.0.1:5000/v2/_catalog")
         check("other_loopback", refused(r), answer=r)
@@ -144,16 +145,17 @@ def main() -> int:
         check("root_pull", p.returncode == 0, out=(p.stdout or p.stderr).strip().splitlines()[-1:])
         r = as_uid(0, "http://127.0.0.1:5000/v2/_catalog")
         check("root_catalog", r.get("status") == 200 and "appa/web" in r.get("body", ""), answer=r)
-        r = as_uid(INTAKE_UID, "http://127.0.0.1:5000/v2/appb/web/blobs/uploads/", "POST")
-        check("intake_push", r.get("status") == 202, answer={k: v for k, v in r.items() if k != "body"})
-        # the intake gets through the fence for its uploads, but the registry refuses it a delete (R11-27): on 0.23
-        # a taken-over intake removed any app's manifest (202) and with it every release that pulls it
-        r = as_uid(INTAKE_UID, f"http://127.0.0.1:5000/v2/appb/web/manifests/{digests['appb']}", "DELETE")
-        left = as_uid(0, f"http://127.0.0.1:5000/v2/appb/web/manifests/{digests['appb']}", "HEAD")
-        check("intake_delete", r.get("status") == 405 and left.get("status") == 200,
-              answer={k: v for k, v in r.items() if k != "body"}, after=left.get("status"))
+        # CI's uploads wait in the intake's own directory and root brings them in (pctl/outbox.py): the service that
+        # strangers reach has no way to any app's images, neither in nor out
+        manifest = f"http://127.0.0.1:5000/v2/appb/web/manifests/{digests['appb']}"
+        asked = {"list": ("http://127.0.0.1:5000/v2/_catalog", "GET"), "read": (manifest, "GET"), "delete": (manifest, "DELETE"),
+                 "push": ("http://127.0.0.1:5000/v2/appb/web/blobs/uploads/", "POST")}
+        got = {k: as_uid(INTAKE_UID, *v) for k, v in asked.items()}
+        check("intake", all(refused(r) for r in got.values()), answers={k: r.get("status", r.get("error")) for k, r in got.items()})
+        r, left = as_uid(0, manifest, "DELETE"), as_uid(0, manifest, "HEAD")
+        check("delete", r.get("status") == 405 and left.get("status") == 200, answer=r.get("status"), after=left.get("status"))
         if regfence:
-            st = regfence.status([0, INTAKE_UID], bridge)
+            st = regfence.status(bridge=bridge)
             check("fence_status", bool(st["current"]) == fence, status=st)
     finally:
         if not a.keep:

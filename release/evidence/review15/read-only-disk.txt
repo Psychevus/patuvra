@@ -1,0 +1,12 @@
+# The state's disk goes read-only on a running server (R14-73)
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-22, tree 0e6069251945 of 0.26.0
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+#
+# "Outbound HTTPS over IPv4 fails" is this container's: it has no way out but a proxy.
+
+== the alert, the doctor, the app
+20:53:43 read-only
+20:53:44 Ubuntu: The platform cannot write to its disk b'Read-only file system: .watchdog.json.7ccf5dbcdf3a. Nothing that runs was touched'
+[critical] Outbound HTTPS over IPv4 fails  (platform)
+[critical] The disk of /var/lib/paas is read-only  (disk)
+the app answers 200

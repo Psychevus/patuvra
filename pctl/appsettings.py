@@ -9,6 +9,7 @@ import difflib
 import hashlib
 import json
 import math
+import os
 import re
 import secrets as _secrets
 import shutil
@@ -16,8 +17,9 @@ import tempfile
 import tomllib
 from pathlib import Path
 
+import hostclaims
 from product import PRODUCT
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 EDITABLE = ("memory", "cpus", "hosts", "private", "variables")
 MAX_HOSTS = 20
@@ -85,6 +87,9 @@ def clean(pctl, changes: dict) -> dict:
 
 
 # ------------------------------------------------------------------------------------------ the file
+BARE_RE = re.compile(r"[A-Za-z0-9_-]+")
+
+
 def _toml(v) -> str:
     if isinstance(v, bool):
         return "true" if v else "false"
@@ -95,7 +100,7 @@ def _toml(v) -> str:
     if isinstance(v, list):
         return "[" + ", ".join(_toml(x) for x in v) + "]"
     if isinstance(v, dict):
-        return "{ " + ", ".join(f"{k} = {_toml(x)}" for k, x in v.items()) + " }" if v else "{}"
+        return "{ " + ", ".join(f"{k if BARE_RE.fullmatch(k) else json.dumps(k)} = {_toml(x)}" for k, x in v.items()) + " }" if v else "{}"
     raise SettingsError(f"cannot write {type(v).__name__}")
 
 
@@ -134,7 +139,7 @@ def edit_text(text: str, env: str, changes: dict) -> str:
             end -= 1
         return end
 
-    for key in ("memory", "cpus", "hosts", "private"):
+    for key in ("memory", "cpus", "hosts", "private", "secrets", "secrets_env"):
         if key not in changes:
             continue
         start, end = _bounds(lines, table) or (None, None)
@@ -144,10 +149,12 @@ def edit_text(text: str, env: str, changes: dict) -> str:
         new = f"{key} = {_toml(changes[key])}"
         if at is None:
             lines.insert(body_end(start, end), new)
-        elif _single_line(lines[at]):
-            lines[at] = new
-        else:
+        elif not _single_line(lines[at]):
             raise SettingsError(f"{key} spans several lines in paas.toml: edit it in the state repository")
+        elif changes[key] == {} and not (old.get("defaults") or {}).get(key):       # the last one went: a table without a line in it is none
+            del lines[at]
+        else:
+            lines[at] = new
     if "variables" in changes:
         want = changes["variables"]
         sub = _bounds(lines, f"{table}.variables")
@@ -184,6 +191,8 @@ def edit_text(text: str, env: str, changes: dict) -> str:
     envt = expect["env"][env]
     for k, v in changes.items():
         envt[k] = v
+    if changes.get("secrets_env") == {} and not (old.get("defaults") or {}).get("secrets_env"):
+        envt.pop("secrets_env")
     if "variables" in changes and not changes["variables"] and not (old.get("defaults") or {}).get("variables"):
         envt.pop("variables", None)
     try:
@@ -261,7 +270,7 @@ def propose(pctl, ctx, app: str, env: str, changes: dict) -> dict:
     try:
         old_spec = _spec(pctl, ctx, app, env, text)
         new_spec = _spec(pctl, ctx, app, env, new)
-        valid["errors"] = [str(v) for v in new_spec.get("violations", [])]
+        valid["errors"] = [str(v) for v in new_spec.get("violations", [])] + hostclaims.refusals(pctl, ctx, app, env, want.get("hosts"))
         valid["ok"] = not valid["errors"]
     except pctl.PctlError as e:
         valid = {"ok": False, "errors": [str(e)]}
@@ -322,11 +331,31 @@ def apply(pctl, ctx, app: str, env: str, changes: dict, base: str, who: str) -> 
     return {"app": app, "env": env, "commit": sha, "unit": unit, "since": pctl.iso(), "changes": pr["changes"]}
 
 
-def commit_and_reconcile(pctl, ctx, files: dict, base: tuple[str, str | None], message: str, what: str,
+def hand_over(files: dict, out: Path) -> None:
+    """Files that a person takes away to commit. None is secret as it is, so the account that used sudo can read them too:
+    under root's umask it could not copy to its own computer what it had been told to."""
+    before = os.umask(0o022)
+    try:
+        out.mkdir(parents=True, exist_ok=True)
+        for name, content in files.items():
+            (out / name).write_bytes(content if isinstance(content, bytes) else content.encode())
+    finally:
+        os.umask(before)
+
+
+def write_out(files: dict, out: Path) -> str:
+    """The files of a change, for a state repository this server does not sign, and what their owner does with them."""
+    hand_over({rel.rpartition("/")[2]: content for rel, content in files.items()}, out)
+    app = next(iter(files)).rpartition("/")[0]                             # all of them are one app's
+    return (f"not committed. Next: copy {' and '.join(f'{out}/' + rel.rpartition('/')[2] for rel in sorted(files))} to {app}/ in your state "
+            "repository, commit signed, push")
+
+
+def commit_and_reconcile(pctl, ctx, files: dict, base: tuple[str, str | None] | list, message: str, what: str,
                          unit_prefix: str) -> tuple[str, str]:
     """Standalone servers: write `files` (path in the state repository -> text or bytes) in a fresh clone, commit them
-    signed with this host's key, push, and start reconcile. `base` = (path, sha256 its text must still have; None:
-    the file must not exist yet). Returns (commit, reconcile unit)."""
+    signed with this host's key, push, and start reconcile. `base` = (path, sha256 it must still have; None:
+    the file must not exist yet), or a list of them. Returns (commit, reconcile unit)."""
     go = pctl.gitops_status(ctx)
     if go["reconcile_paused"]:
         raise SettingsError(f"automatic deploys are paused by the owner: resume them first "
@@ -335,13 +364,14 @@ def commit_and_reconcile(pctl, ctx, files: dict, base: tuple[str, str | None], m
     with tempfile.TemporaryDirectory(prefix="paas-settings-", dir=__import__("gittrust").tmp_base(ctx)) as tmp:
         wd = Path(tmp) / "state"
         pctl.git(ctx, "clone", "--quiet", "--branch", ctx.p["repo_branch"], ctx.p["repo_url"], str(wd))
-        bf = wd / base[0]
-        if base[1] is None:
-            if bf.exists() or bf.is_symlink():
-                raise SettingsError(f"the state repository already has {base[0]}: review the change again")
-        elif not bf.is_file() or bf.is_symlink() or _sha(safefs.read_text(bf)) != base[1]:
-            raise SettingsError(f"the state repository has a newer {base[0]} than this server has applied: wait for "
-                                "the next reconcile, then review the change again")
+        for path, sha in base if isinstance(base, list) else [base]:
+            bf = wd / path
+            if sha is None:
+                if bf.exists() or bf.is_symlink():
+                    raise SettingsError(f"the state repository already has {path}: review the change again")
+            elif not bf.is_file() or bf.is_symlink() or hashlib.sha256(safefs.read_bytes(bf)).hexdigest() != sha:
+                raise SettingsError(f"the state repository has a newer {path} than this server has applied: wait for "
+                                    "the next reconcile, then review the change again")
         for rel, content in files.items():
             dst = wd / rel
             if not str(dst.resolve()).startswith(str(wd.resolve()) + "/") or dst.is_symlink():

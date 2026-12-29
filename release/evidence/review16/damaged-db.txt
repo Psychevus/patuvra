@@ -1,0 +1,40 @@
+Putting a damaged or lost database back — run on an installed lab host (upg-dr2), real PostgreSQL 17 and Valkey 8
+tests/realistic/service_restore_e2e.py --image postgres:17-alpine --valkey-image valkey/valkey:8-alpine
+
+Each line is one check the test made and the engine's own answer; the test fails if any is false.
+
+  [ok] pg-refuses
+        | restpg: its volume paas-svc-restpg-data exists, and a restore never writes over data by itself.
+        |   to its backup of 2026-12-23T21:48:50Z, without what was writte
+  [ok] pg-restored [19.2s, logins=[True, True]]
+  [ok] pg-drill [6.4s]
+  [ok] pg-earlier
+  [ok] pg-cut-off
+        | restpg: its restore was cut off, so its volume holds half of its data: pctl service restore restpg
+  [ok] pg-kept
+  [ok] pg-purged [18.1s, logins=[True, True]]
+  [ok] pg-differs
+        | restpg: what was restored is not what the backup recorded, so it was removed again and nothing was started: shop_production (different tables: public.orders). Try an earlier backup (--from), or keep t
+  [ok] pitr-asks
+        | restpitr: one of two ways.
+        |   to the end of its archive, with every write until 2026-12-23T21:51:39Z:
+        |     pctl service restore restpitr --to latest
+        |   to its backup of 2026-12-23T21:51:39Z, without what was written after 2
+  [ok] pitr-to-latest
+  [ok] pitr-replace-damaged
+  [ok] pitr-former-archive
+  [ok] pitr-kept
+  [ok] vk-restored [14.3s, users=['default', 'paas-admin', 'shop_production'], keys=3001]
+
+result: 14 checks passed, failed: none
+
+An app that is bound to the damaged database (upg-dr2, dbapp/production bound to upg), 2026-12-23 22:36 to 22:39 UTC. The login is made in the running
+app's own network with the credential it was started with. PG_VERSION in the volume was overwritten while the engine was down.
+
+before:  login ok as dbapp_production, tables: 1
+backup rc=0
+damaged: 	Is the server running on that host and accepting TCP/IP connections?
+plain replace rc=0
+  "seconds": 20.3,
+after:   login ok as dbapp_production, tables: 1
+same app container, not restarted

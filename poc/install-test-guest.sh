@@ -9,7 +9,7 @@ P=${PAAS_REPO:-/opt/platform}
 DOMAIN=install-test.example
 APP_HOST=hello.$DOMAIN
 REG=127.0.0.1:5000
-OUT=/var/lib/paas-test/install; mkdir -p "$OUT"
+OUT=/srv/install-test; mkdir -p "$OUT"        # not under /var/lib/paas-*: a step here removes all of that ("uninstall with its data")
 CA=/var/lib/private/paas-ingress/pki/authorities/local/root.crt
 FAILS=0; N=0
 export DEBIAN_FRONTEND=noninteractive
@@ -65,6 +65,7 @@ installer_run() {
   cd "$P"; ./install.sh --domain "$DOMAIN" --name "Install Test" --yes
   pctl version
   grep -q "^domain = \"$DOMAIN\"" /etc/paas/platform.toml
+  grep -q '^instance_name = "Install Test"' /etc/paas/platform.toml                # it said "Ubuntu" up to 0.25 (UPG-15)
   systemctl is-active -q docker
   [[ $(systemctl is-enabled paas-reconcile.timer 2>/dev/null) != enabled ]]      # automation waits for --finish
   ufw status | seen -q "Status: active"
@@ -170,12 +171,12 @@ footprint_bridge_open() {
   return "$rc"
 }
 deploy_latency() { # a signed commit pushed to the new release answering, five times (tools/bench/deploy_latency.py):
-  # measured, not judged (P-BENCH); pctl reconcile is started at once, so a timer's wait is not in it
+  # judged by its median (P-BENCH); pctl reconcile is started at once, so a timer's wait is not in it
   local rc=0
   python3 -I "$P/tools/bench/deploy_latency.py" --state /root/state --app hello --host "$APP_HOST" --registry "$REG" \
-    --testapp "$P/poc/testapp" --runs 5 --label "fresh install, one app, $(guest_os)" --out "$OUT/deploy-latency.json" \
-    >/dev/null || rc=$?
-  brief "$OUT/deploy-latency.json" 'completed' 'of' 'median_s' 'slowest_s'
+    --testapp "$P/poc/testapp" --runs 5 --label "fresh install, one app, $(guest_os)" --budget "$P/release/routine-budget.json" \
+    --out "$OUT/deploy-latency.json" >/dev/null || rc=$?
+  brief "$OUT/deploy-latency.json" 'completed' 'of' 'median_s' 'slowest_s' 'done_median_s' 'limit_s=budget.limit_s'
   return "$rc"
 }
 unit_memory() {    # each platform unit's memory peak over everything this run did (tools/bench/unit_memory.py): measured,
@@ -183,10 +184,33 @@ unit_memory() {    # each platform unit's memory peak over everything this run d
   python3 -I "$P/tools/bench/unit_memory.py" --out "$OUT/unit-memory.json" >/dev/null
   brief "$OUT/unit-memory.json" 'systemd' 'logged_peaks' 'largest'
 }
-startup_cost() {   # what starting a command costs on this OS's Python (tools/bench/startup.py), measured, not judged
-  python3 -I "$P/tools/bench/startup.py" --tree "$P" --runs 5 --label "$(guest_os)" --out "$OUT/startup.json" >/dev/null
-  brief "$OUT/startup.json" 'pctl=trees.0.pctl' 'bridge_pss_mb=trees.0.resident.bridge_pss_mb' \
-    'helpers_pss_mb=trees.0.resident.helpers_pss_mb'
+routine_cost() {   # CPU of every timer's command and their share of a core, judged (tools/bench/routine.py)
+  local rc=0
+  python3 -I "$P/tools/bench/routine.py" --runs 5 --label "fresh install, one app, $(guest_os)" \
+    --budget "$P/release/routine-budget.json" --out "$OUT/routine.json" >/dev/null || rc=$?
+  brief "$OUT/routine.json" 'core_pct' 'start=start.cpu_s' 'over=budget.over' 'failed=budget.failed' 'checks=budget.checks'
+  return "$rc"
+}
+startup_cost() {   # what starting a command costs on this OS's Python (tools/bench/startup.py), measured, not judged: with the last release's
+  # files, where they are here (poc/install-test.sh --compare-with), and then with this one's
+  local last=(); [[ -d /opt/previous/pctl ]] && last=(--tree /opt/previous)
+  python3 -I "$P/tools/bench/startup.py" ${last[@]+"${last[@]}"} --tree "$P" --runs 9 --label "$(guest_os)" --out "$OUT/startup.json" >/dev/null
+  brief "$OUT/startup.json" 'pctl=trees.-1.pctl' 'bridge_pss_mb=trees.-1.resident.bridge_pss_mb' \
+    'helpers_pss_mb=trees.-1.resident.helpers_pss_mb'
+}
+
+guard_cost() {     # what the Docker guard adds to an API call, judged (tools/bench/guard_overhead.py)
+  python3 -I "$P/tools/bench/guard_overhead.py" --rounds 200 --runs 5 --budget "$P/release/routine-budget.json" --out "$OUT/guard.json"
+}
+pitr_time() {      # a point-in-time restore of 64 and 320 MiB, from WAL and from a base, judged (tools/bench/pitr_restore.py)
+  docker image inspect mirror.gcr.io/library/postgres:17-alpine >/dev/null 2>&1 || docker pull -q mirror.gcr.io/library/postgres:17-alpine
+  python3 -I "$P/tools/bench/pitr_restore.py" --sizes 64,256 --budget "$P/release/routine-budget.json" --out "$OUT/pitr.json"
+}
+against_the_last_release() {   # the figures above against the last release: memory as its evidence has it, times as its own files took them just now;
+  # what a deploy and the timers take is compared in the upgrade test, which has that release installed (tools/bench/regress.py)
+  local v; v=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "$P/pctl/pctl.py" | head -1)
+  python3 -I "$P/tools/bench/regress.py" --evidence "$P/release/evidence" --version "$v" --percent 15 \
+    "$OUT"/{footprint,footprint-bridge,routine,startup,deploy-latency}.json
 }
 
 # ---------------------------------------------------------------- direct HTTPS
@@ -377,6 +401,9 @@ build_ctr_deploy() {    # as Bridge > Launch writes it: "not built yet" until th
   local s; s=$(pctl --json build status); echo "$s"
   [[ $(json '[a["last"]["state"] + " " + a["last"]["isolation"] for a in d["apps"] if a["app"] == "built"][0]' <<<"$s") == "ok container" ]]
   pctl build log built | seen -q "rootless BuildKit"
+  # and Bridge's own user reads both: builds were turned on after the install here, as on every new server
+  [[ $(runuser -u paas-broker -- cat /var/lib/paas-build/records/built.json | json 'd[0]["state"]') == ok ]]
+  runuser -u paas-broker -- sh -c 'cat /var/lib/paas-build/logs/built/*.log' | seen -q "rootless BuildKit"
   [[ -z $(docker ps -aq --filter name=^paas-build$) ]]                  # thrown away after the build
   docker volume ls -q | seen -qx paas-build-cache-built                    # the app's own cache stays
 }
@@ -491,7 +518,10 @@ release_repo() {    # this tree as a repository: signed releases v0.12.0 < v0.12
 installed() { pctl --json version | json "d['version'] + ' ' + str((d.get('installed') or {}).get('release'))"; }
 install_from_checkout() {      # installing from a checkout trusts its release keys and records where it came from
   rm -f /etc/paas/release_signers
-  cd "$REL"; ./install.sh --yes
+  cd "$REL"; local out; git checkout -q --detach v0.12.3; git commit -q --allow-empty -m "no release"
+  if out=$(./install.sh --yes 2>&1); then echo "$out"; echo "another version was installed over this one without a word"; return 1; fi
+  echo "$out"; grep -q "sudo ./install.sh --upgrade --to" <<<"$out"      # an untagged tree over another version (UPG-14)
+  git checkout -q v0.12.0; ./install.sh --repair --yes
   grep -q "^release@install-test ssh-ed25519 " /etc/paas/release_signers
   [[ $(installed) == "0.12.0 v0.12.0" ]] || { installed; return 1; }
   pctl version | seen -q "installed from v0.12.0"
@@ -509,7 +539,7 @@ upgrade_refuses_without_keys() {
   echo "$out"; [[ $rc != 0 ]] && grep -q "no release keys are trusted" <<<"$out"
 }
 upgrade_signed() {
-  cd "$REL"; ./install.sh --upgrade --to v0.12.1 --yes
+  cd "$REL"; git checkout -q v0.12.1; ./install.sh --yes      # what get.sh runs: a tagged release over an older one is an upgrade
   [[ $(installed) == "0.12.1 v0.12.1" ]] || { installed; return 1; }
   curl -fsS -H "Host: $APP_HOST" http://127.0.0.1:8080/ >/dev/null
   grep -q '"upgrade.succeeded"' /var/lib/paas/events.jsonl
@@ -531,6 +561,17 @@ upgrade_to_newest() {
   curl -fsS --max-time 20 --cacert "$CA" --resolve "$APP_HOST:443:127.0.0.1" "https://$APP_HOST/" >/dev/null   # direct HTTPS kept
 }
 
+checkpoint_whole() {     # what docs/runbooks/patching.md goes back with: the installed release's own scripts, from any directory
+  local h=/usr/local/lib/patuvra/current/host b; cd /
+  "$h/maintenance.sh" status
+  b=$("$h/checkpoint.sh" install-test); du -sm "$b"
+  "$h/checkpoint.sh" list | seen -q install-test
+  [[ $(awk -F'\t' '$1=="docker-ce" {print $2}' "$b/packages.txt") == "$(dpkg-query -W -f '${Version}' docker-ce)" ]]
+  (cd "$b" && sha256sum --quiet -c SHA256SUMS)
+  tar -tzf "$b/control-plane.tar.gz" | seen -qE 'lib/patuvra/current$'
+  [[ $(stat -c %a "$b") == 700 && $(du -sm "$b" | cut -f1) -le 20 ]]
+}
+
 # ---------------------------------------------------------------- notifications and alerts
 HOOK=/root/hook; HOOK_PORT=47380
 receiver() {   # a webhook receiver on this machine: every POST body becomes one line of $HOOK/got
@@ -543,9 +584,16 @@ class H(http.server.BaseHTTPRequestHandler):
         with open(sys.argv[2], "a") as f:
             f.write(body.replace("\n", " ") + "\n")
         self.send_response(200); self.end_headers()
+    def do_GET(self):
+        with open(sys.argv[2], "a") as f:
+            f.write("called " + self.path + "\n")
+        self.send_response(200); self.end_headers()
     def log_message(self, *a): pass
 http.server.HTTPServer(("127.0.0.1", int(sys.argv[1])), H).serve_forever()
 PY
+  receiver_on
+}
+receiver_on() {
   setsid python3 -I "$HOOK/srv.py" "$HOOK_PORT" "$HOOK/got" >/dev/null 2>&1 < /dev/null &
   echo $! >"$HOOK/pid"; touch "$HOOK/got"
   wait_for 10 bash -c "ss -Htln 'sport = :$HOOK_PORT' | grep -q ."
@@ -561,6 +609,9 @@ notify_test() {
 edge() { grep -E '^proxy_container *=' /etc/paas/platform.toml | sed -E 's/.*= *"(.*)"/\1/' || true; }
 alert_on_a_serious_finding() {     # the hourly audit tells the owner once, and again when it is over
   local c; c=$(edge); c=${c:-paas-edge-caddy-1}
+  # the watchdog would start the proxy again before the audit looks (0.26.0 gate round 5: in the same second)
+  trap 'systemctl start paas-watchdog.timer' EXIT; systemctl stop paas-watchdog.timer
+  for _ in $(seq 120); do [[ $(systemctl show -p ActiveState --value paas-watchdog.service) == activating ]] || break; sleep 1; done
   docker stop "$c" >/dev/null
   pctl audit >"$HOOK/audit.out" 2>&1 || true
   pctl edge up >/dev/null                                                          # the doctor's own next step
@@ -569,10 +620,25 @@ alert_on_a_serious_finding() {     # the hourly audit tells the owner once, and 
     echo "alerts.json: $(head -c 600 /var/lib/paas/alerts.json 2>/dev/null)"; return 1; }
   got 'Edge proxy is down'
   pctl audit >/dev/null || true                                                    # once, not every hour
-  [[ $(grep -c '"event": "doctor.finding"' "$HOOK/got") == 1 ]] || { cat "$HOOK/got"; return 1; }
+  [[ $(grep '"event": "doctor.finding"' "$HOOK/got" | grep -c 'Edge proxy is down') == 1 ]] || { cat "$HOOK/got"; return 1; }
   wait_for 30 curl -fsS -H "Host: $APP_HOST" http://127.0.0.1:8080/
   pctl audit >/dev/null || true
   got '"event": "doctor.resolved"'
+}
+notify_late() {      # the address is away while the server has something to say: it waits, and comes once the address answers
+  kill "$(cat "$HOOK/pid")"; wait_for 10 bash -c "! ss -Htln 'sport = :$HOOK_PORT' | grep -q ."
+  local c; c=$(edge); c=${c:-paas-edge-caddy-1}
+  trap 'systemctl start paas-watchdog.timer' EXIT; systemctl stop paas-watchdog.timer
+  for _ in $(seq 120); do [[ $(systemctl show -p ActiveState --value paas-watchdog.service) == activating ]] || break; sleep 1; done
+  docker stop "$c" >/dev/null; pctl audit >/dev/null 2>&1 || true; pctl edge up >/dev/null
+  pctl notify | seen -q "NOT ARRIVING since"
+  ! grep -q '"late": true' "$HOOK/got" || return 1
+  receiver_on; sleep 50; systemctl start paas-watchdog.service                      # the next pass but one
+  got '"late": true'; grep '"late": true' "$HOOK/got" | seen -q 'Edge proxy is down'
+  ! pctl notify | seen -q "NOT ARRIVING" || return 1
+  pctl notify --alive "http://127.0.0.1:$HOOK_PORT/still-here" | seen -q "every 5 minutes"; got 'called /still-here'
+  pctl notify --alive off
+  wait_for 30 curl -fsS -H "Host: $APP_HOST" http://127.0.0.1:8080/; pctl audit >/dev/null || true
 }
 notify_bridge() {    # an address connected in Bridge (Integrations > Notifications) is used when platform.toml has none
   pctl notify --off
@@ -586,6 +652,148 @@ notify_off() {
   pctl notify --off
   ! grep -q '^notify_url *= *"http' /etc/paas/platform.toml || return 1
   kill "$(cat "$HOOK/pid")" 2>/dev/null || true
+}
+
+registry_kept() {    # this server's own (pctl setup): up to 0.26 nothing brought it back, and nothing said so (R14-217)
+  local c=paas-registry held; held=$(curl -fsS "http://$REG/v2/_catalog"); [[ $held == *testapp* ]]
+  trap 'systemctl start paas-watchdog.timer' EXIT; systemctl stop paas-watchdog.timer
+  for _ in $(seq 120); do [[ $(systemctl show -p ActiveState --value paas-watchdog.service) == activating ]] || break; sleep 1; done
+  back() {   # with every image, and the next pass has nothing to do
+    wait_for 20 curl -fsS -m 5 -o /dev/null "http://$REG/v2/"; [[ $(curl -fsS "http://$REG/v2/_catalog") == "$held" ]]
+    local did; did=$(pctl watchdog); [[ $did != *registry:* ]] || { echo "$did"; return 1; }
+  }
+  docker stop -t 5 $c >/dev/null; pctl watchdog | seen -q "$c: it did not run"; back
+  docker rm -f $c >/dev/null; pctl watchdog | seen -q "$c: its container was gone"; back
+  docker pause $c >/dev/null; pctl watchdog >/dev/null; pctl watchdog | seen -q "$c: it runs and does not answer"; back
+  regfence=$(pctl audit 2>&1 || true); [[ $regfence != *registry_open* ]] || { echo "$regfence"; return 1; }
+}
+
+by_hand() {    # what people do with Docker's own commands before some work on a server, or because its disk is full: one pass makes it all again
+  trap realistic_resume EXIT; realistic_pause
+  pctl service create postgres byhand | seen -q '"byhand"'
+  db() { docker exec paas-svc-byhand psql -U postgres -Atc "$1"; }
+  db "create table kept as select generate_series(1, 1000) as n" >/dev/null; db checkpoint >/dev/null
+  stay() { docker ps -q | xargs -r docker inspect -f '{{if ne .HostConfig.RestartPolicy.Name "no"}}{{.Name}}{{end}}' 2>/dev/null | sed '/^$/d' | sort; }   # a job's ends by itself
+  as_before() { [[ $(stay || true) == "$was" && -z $(docker ps -q --filter health=starting; docker ps -q --filter health=unhealthy) ]]; }
+  local round was; was=$(stay || true); has "$was" paas-registry; has "$was" caddy; has "$was" "-production-"; has "$was" paas-svc-byhand
+  for round in containers networks; do      # Docker starts a container only on the network it was made with, and a prune takes that of a stopped one
+    docker stop -t 10 $(docker ps -q) >/dev/null
+    if [[ $round == containers ]]; then
+      docker container prune -f
+      docker images -a --format '{{.Repository}} {{.ID}}' | awk -v r="$REG/" 'index($1, r) == 1 { print $2 }' | sort -u | xargs -r docker rmi -f      # in the registry only
+      [[ -z $(docker ps -aq) ]]
+    fi
+    docker network prune -f
+    pctl watchdog
+    wait_for 90 as_before || { echo "$round, before: $was"; docker ps -a; return 1; }
+    [[ $(db "select count(*) from kept") == 1000 ]]
+  done
+  # one that is stopped keeps its address, and starts again after a new one was made meanwhile
+  docker stop -t 10 paas-svc-byhand >/dev/null; docker network prune -f
+  pctl service create valkey beside >/dev/null
+  pctl service start byhand >/dev/null; [[ $(db "select count(*) from kept") == 1000 ]]
+  [[ $(docker inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}} {{end}}' paas-svc-byhand paas-svc-beside | sort -u | wc -l) == 2 ]]
+  for round in byhand beside; do
+    pctl service delete "$round" --confirm "$round" >/dev/null; docker volume rm "paas-svc-$round-data"; rm -r "/etc/paas/services/$round"
+  done
+}
+
+out_of_its_network() {    # healthy from the inside, and 502 for everybody: until 0.27 only a visitor could tell
+  trap realistic_resume EXIT; realistic_pause
+  local app=${OUT_APP:-hello} host=${OUT_HOST:-$APP_HOST} b c net was
+  code_is() { [[ $(curl -s -o /dev/null -w '%{http_code}' -m 10 -H "Host: $host" http://127.0.0.1:8080/) == "$1" ]]; }
+  out_of_reach() { ! code_is 200; }
+  net=paas.$app.production; c=$(docker ps --filter "label=paas.app=$app" --filter label=paas.env=production --format '{{.Names}}' | head -n 1)
+  was=$(docker inspect -f '{{.State.StartedAt}}' "$c"); code_is 200
+  docker network disconnect "$net" "$c"; wait_for 30 out_of_reach
+  pctl watchdog | seen -q "back in its network $net"; wait_for 20 code_is 200
+  [[ $(docker inspect -f '{{.State.StartedAt}}' "$c") == "$was" ]]      # nothing was restarted for that
+  # Docker started without its own list of networks while containers run: it makes none, and nothing can be started, found or reached
+  systemctl stop docker.socket docker.service
+  rm -f /var/lib/docker/network/files/local-kv.db /var/lib/docker/*/network/files/local-kv.db; systemctl start docker.service
+  if [[ -z $(docker network ls -q) ]]; then
+    pctl watchdog || true                                               # one look is not enough to stop every container
+    pctl watchdog; pctl events -n 100 | seen -q host.docker_networks_lost
+  else echo "this Docker made its own networks again"; pctl watchdog; fi
+  wait_for 60 code_is 200; [[ -n $(docker network ls -q) ]]
+  for b in $(iptables -t raw -S | grep -oE 'br-[0-9a-f]{12}' | sort -u); do [[ -e /sys/class/net/$b ]]; done      # no rule of the old ones is left
+}
+
+firewall_taken() {    # another program's set of rules, loaded over Docker's: Docker writes its own only when it starts (R14-244)
+  trap realistic_resume EXIT; realistic_pause
+  local app=${OUT_APP:-hello} host=${OUT_HOST:-$APP_HOST} c out was
+  code_is() { [[ $(curl -s -o /dev/null -w '%{http_code}' -m 10 -H "Host: $host" http://127.0.0.1:8080/) == "$1" ]]; }
+  docker_has() { iptables -S FORWARD | seen -q -- ' -j DOCKER-USER$' && iptables -t nat -S PREROUTING | seen -q -- ' -j DOCKER$'; }
+  c=$(docker ps --filter "label=paas.app=$app" --filter label=paas.env=production --format '{{.Names}}' | head -n 1)
+  was=$(docker inspect -f '{{.State.StartedAt}}' "$c"); code_is 200; docker_has
+  local how; for how in "iptables -F FORWARD" "nft flush ruleset"; do                # `nft flush ruleset`: the first line of Debian's /etc/nftables.conf
+    $how; ! docker_has || return 1
+    pctl watchdog | seen -q "Docker's own rules are gone from this server's firewall"; ! docker_has || return 1     # one look: they may be put back
+    pctl watchdog | seen -q "Docker was started again and wrote them"; docker_has; wait_for 20 code_is 200
+  done
+  [[ $(docker inspect -f '{{.State.StartedAt}}' "$c") == "$was" ]]                    # the containers went on
+  pctl events -n 100 | seen -q host.docker_rules_lost
+  out=$(pctl audit 2>&1 || true); [[ $out != *registry_open* ]] || { echo "$out"; return 1; }        # the platform's own table came back too
+  ! grep -qs '^ENABLED=yes' /etc/ufw/ufw.conf || ufw reload      # its rules went too, and `ufw status` says "inactive" of that
+}
+
+no_way_out() {    # a guide for hardened servers, made to count on one that runs: apps reach nothing outside, and every check is green (R14-325)
+  trap 'rm -f /etc/sysctl.d/99-a-guide.conf; docker network rm a-guide >/dev/null 2>&1 || true; realistic_resume' EXIT; realistic_pause
+  local app=${OUT_APP:-hello} k=/proc/sys/net/ipv4 pid b out
+  pid=$(docker inspect -f '{{.State.Pid}}' "$(docker ps --filter "label=paas.app=$app" --filter label=paas.env=production --format '{{.Names}}' | head -n 1)")
+  outside() { nsenter -t "$pid" -n timeout 5 bash -c 'exec 3<>/dev/tcp/1.1.1.1/443'; }
+  outside
+  printf 'net.ipv4.ip_forward = 0\nnet.ipv4.conf.default.forwarding = 0\n' > /etc/sysctl.d/99-a-guide.conf; sysctl --system >/dev/null
+  ! outside || return 1
+  systemctl start paas-watchdog.service; outside                                      # its own unit: in the sandbox of the others these files are read-only
+  pctl events -n 100 | seen -q host.forwarding_off
+  out=$(pctl doctor || true); [[ $out == *"/etc/sysctl.d/99-a-guide.conf switches net.ipv4.ip_forward off"* ]] || { echo "$out"; return 1; }
+  # the first switch on, and the one for new networks off: Docker finds nothing to do, also when it starts
+  echo 0 > $k/conf/default/forwarding; docker network create a-guide >/dev/null
+  b=br-$(docker network inspect -f '{{.Id}}' a-guide | cut -c1-12); [[ $(<$k/conf/$b/forwarding) == 0 ]]
+  systemctl start paas-watchdog.service; [[ $(<$k/conf/$b/forwarding)$(<$k/conf/default/forwarding) == 11 ]]
+  no_user_range
+}
+
+no_user_range() {    # `user.max_user_namespaces = 0`: Docker's words for it are "No space left on device" (R14-327)
+  if systemd-detect-virt -cq; then echo "in a container: this switch is the whole machine's, and stays"; return; fi
+  local n=/proc/sys/user/max_user_namespaces was out said; was=$(<$n); echo 0 > $n
+  out=$(docker run --rm --entrypoint true "$(docker inspect -f '{{.Image}}' "$(docker ps -q --filter label=paas.app | head -n 1)")" 2>&1) && said=started || said=refused
+  local found; found=$(pctl doctor || true); echo "$was" > $n; echo "$out"
+  [[ $out == *"user namespace: "[Nn]"o space left on device"* ]] || echo "NOTE: Docker says it in other words now (pctl/diagnose.py, no_user_range)"
+  [[ $said == refused && $found == *"This server lets no container start"* ]] || { echo "$found"; return 1; }
+}
+
+nobody_gets_through() {    # somebody's own table that drops what is forwarded: each health check asks from the inside, and is green (R14-244)
+  trap 'nft delete table inet mine 2>/dev/null || true; realistic_resume' EXIT; realistic_pause
+  local app=${OUT_APP:-hello} host=${OUT_HOST:-$APP_HOST} out
+  code_is() { [[ $(curl -s -o /dev/null -w '%{http_code}' -m 10 -H "Host: $host" http://127.0.0.1:8080/) == "$1" ]]; }
+  out_of_reach() { ! code_is 200; }
+  look() { sed -i 's/"at": [0-9.]*/"at": 0/' /var/lib/paas/reach.json; pctl watchdog; }              # it looks once a minute
+  well() { [[ -n $(docker ps -q --filter "label=paas.app=$app" --filter label=paas.env=production --filter health=healthy) ]]; }
+  wait_for 60 well; pctl watchdog >/dev/null; code_is 200      # "starting" for a while after Docker was started again, and of such an app nothing is said
+  nft add table inet mine; nft add chain inet mine forward '{ type filter hook forward priority 0; policy drop; }'
+  wait_for 10 out_of_reach
+  look; look; look | seen -q "$app/production: its containers run, and what the proxy sends to them does not arrive"
+  pctl events -n 100 | seen -q app.unreached
+  pctl status | seen -q "nobody gets through to it"
+  out=$(pctl doctor || true); has "$out" "Nobody gets through"
+  # the same chain as docs/runbooks/troubleshooting.md writes it
+  nft add rule inet mine forward ct state established,related accept
+  nft add rule inet mine forward iifname '{ "br-*", "docker0" }' accept; nft add rule inet mine forward oifname '{ "br-*", "docker0" }' accept
+  wait_for 20 code_is 200; look >/dev/null; pctl events -n 100 | seen -q app.reached
+  out=$(pctl status); [[ $out != *"nobody gets through to it"* ]] || { echo "$out"; return 1; }
+}
+
+started_again() {    # `pctl restart`: the release that serves, in new containers (R14-242)
+  local app=${OUT_APP:-hello} host=${OUT_HOST:-$APP_HOST} was now rel
+  mine() { docker ps -q --filter "label=paas.app=$app" --filter label=paas.env=production | sort | xargs; }
+  serves() { curl -fsS -m 10 -o /dev/null -D - -H "Host: $host" http://127.0.0.1:8080/ | tr -d '\r' | awk 'tolower($1) == "x-paas-release:" { print $2 }'; }
+  was=$(mine); rel=$(serves); [[ -n $was && -n $rel ]]
+  pctl restart "$app" production | seen -q "was started again and is healthy"
+  now=$(mine); [[ -n $now && $now != "$was" && $(serves) == "$rel" ]]
+  pctl events -n 20 | seen -q app.restarted
+  ! pctl restart "$app" nowhere || return 1
 }
 
 # ---------------------------------------------------------------- the Docker guard on a real host (0.19)
@@ -604,9 +812,9 @@ realistic_pause() {
   local t; t=$(systemctl list-units 'paas-*.timer' --state=active --plain --no-legend | awk '{print $1}' | xargs)
   echo "$t" > "$OUT/realistic-paused-timers"
   [[ -z $t ]] || systemctl stop $t
-  for _ in $(seq 120); do      # a run already going finishes first
-    systemctl is-active -q paas-reconcile.service paas-watchdog.service paas-metrics.service paas-backup.service \
-      paas-audit.service paas-jobs.service paas-image-gc.service || break
+  for _ in $(seq 120); do      # a run already going finishes first ("activating": is-active says no of it)
+    systemctl show -p ActiveState --value paas-reconcile.service paas-watchdog.service paas-metrics.service paas-backup.service \
+      paas-audit.service paas-jobs.service paas-image-gc.service paas-proof.service | grep -q activating || break
     sleep 1
   done
   echo "timers paused: ${t:-none}"
@@ -622,22 +830,141 @@ mapfile -t REALISTIC < <(cd "$P" && python3 -I tests/realistic/run_gate.py --lis
 # ---------------------------------------------------------------- the unit tests on a real host, then removal
 unit_tests() {
   cd "$P"; local out rc=0        # all of the output first: under set -e a failing run must still show why
-  # the differential signature tests need the reference implementation: test-only, on this throw-away guest
-  python3 -c 'import cryptography' 2>/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-cryptography >/dev/null
-  out=$(PAAS_CRYPTO_DIFFERENTIAL=1 PAAS_TEST_CADDY=/usr/local/lib/paas/caddy python3 -m unittest discover -s tests/unit 2>&1) || rc=$?
-  grep -E '^(FAIL|ERROR):' <<<"$out" || true
+  # the reference implementations some tests compare with: test-only, on this throw-away guest
+  python3 -c 'import cryptography, prometheus_client' 2>/dev/null \
+    || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq python3-cryptography python3-prometheus-client >/dev/null
+  # what the standby copies with (`pctl standby` asks for it on a server that has one): Debian's image comes without
+  command -v rsync >/dev/null || DEBIAN_FRONTEND=noninteractive apt-get install -y -qq rsync >/dev/null
+  # a PostgreSQL to dump and restore with. The package starts a server of its own, which this host was not asked for.
+  [[ -n $(ls -d /usr/lib/postgresql/*/bin/initdb 2>/dev/null) ]] || {
+    DEBIAN_FRONTEND=noninteractive apt-get install -y -qq postgresql >/dev/null
+    systemctl disable -q --now postgresql
+  }
+  # a skip or a text-only test that is not on the list fails it (TST-08, TST-10): what "OK" stands for is counted
+  out=$(PAAS_CRYPTO_DIFFERENTIAL=1 PAAS_TEST_CADDY=/usr/local/lib/paas/caddy python3 tools/unittest_clean.py --env guest --jobs "$(nproc)" 2>&1) || rc=$?
+  grep -E '^(FAIL|ERROR|---- .*: exit)' <<<"$out" || true
+  [[ $rc == 0 ]] || awk '/^=+$/ {p = 1} /^Ran [0-9]+ test/ {p = 0} p' <<<"$out" | head -n 400       # why: the last lines are another module's
   tail -n 60 <<<"$out"
-  [[ $rc == 0 ]] && grep -q "^OK" <<<"$out"
+  [[ $rc == 0 ]] && grep -qE '^[0-9]+ tests ran, ' <<<"$out"
 }
 doctor_quiet() {      # a new single-host install has open medium items (no backup yet, key on the host); nothing high
   pctl status; local d; d=$(pctl doctor || true); echo "$d"
-  if grep -q '^\[high\]' <<<"$d"; then echo "doctor reports a high finding"; return 1; fi
+  if grep -qE '^\[(high|critical)\]' <<<"$d"; then echo "doctor reports:"; grep -E '^\[(high|critical)\]' <<<"$d"; return 1; fi
 }
-uninstall() {
-  cd "$P"; host/uninstall.sh
-  [[ ! -e /usr/local/sbin/pctl && ! -e /etc/systemd/system/paas-ingress.service ]]
-  ! systemctl is-active -q paas-ingress.service || return 1
+uninstall() {      # with somebody else's Compose project on the host: it keeps running, everything of the platform goes
+  cd "$P"; local o=/tmp/other-stack
+  mkdir -p "$o"; printf 'services:\n  web:\n    image: %s\n    command: ["sleep", "infinity"]\n    entrypoint: []\n' \
+    "$(docker inspect -f '{{.Config.Image}}' paas-edge-caddy-1)" > "$o/compose.yaml"
+  docker compose -p other-stack -f "$o/compose.yaml" up -d >/dev/null 2>&1
+  if host/uninstall.sh </dev/null; then echo "it did not ask"; return 1; fi
+  systemctl is-active -q paas-edge.socket || { echo "it changed something before it was confirmed"; return 1; }
+  host/uninstall.sh --yes
+  [[ $(docker ps --format '{{.Names}}') == other-stack-web-1 ]] || { echo "running after it:"; docker ps; return 1; }
+  [[ ! -e /usr/local/sbin/pctl && ! -e /etc/sudoers.d/patuvra && -d /var/lib/paas && -f /etc/paas/keys/host.agekey ]]
+  [[ -z $(ls -d /etc/systemd/system/paas-* 2>/dev/null) && -z $(systemctl list-units --no-legend 'paas-*' --state=active) ]]
+  ! ss -tlnH | seen -Eq '127\.0\.0\.1:(7070|8080)' || return 1
   ! ufw status | seen -Eq '^(80|443)/tcp +ALLOW' || return 1
+}
+reinstall() {      # the data that stayed is used: the same installer, then boot starts the services and the apps again
+  cd "$P"; ./install.sh --yes; pctl setup --apply; systemctl start paas-boot
+  pctl --json status | python3 -c 'import json, sys
+apps = json.load(sys.stdin)["apps"]; bad = [a["app"] for a in apps if not a["containers"] or any(c["state"] != "running" for c in a["containers"])]
+print(len(apps), "app environment(s), not running:", bad); sys.exit(1 if bad or not apps else 0)'
+}
+purge() {
+  cd "$P"; if host/uninstall.sh --purge-data --yes </dev/null; then echo "it deleted the data without the host's name"; return 1; fi
+  host/uninstall.sh --purge-data --confirm "$(hostname)"
+  [[ $(docker ps --format '{{.Names}}') == other-stack-web-1 ]] || { docker ps; return 1; }     # Docker stays for the other stack
+  [[ ! -e /etc/paas && ! -e /var/lib/paas && -z $(ls -d /var/lib/paas-* 2>/dev/null) ]]
+  ! docker volume ls -q | seen -E '^(paas|patuvra|poc-registry)' || return 1
+}
+trial() {      # a server with nothing of the platform on it: one command, no domain, then a page over HTTPS (CMP-4)
+  mv /srv/git "/srv/git.before-trial-$$" 2>/dev/null || true
+  cd "$P"; local t0 url out; t0=$(date +%s)
+  out=$(./install.sh --trial --yes); echo "$out"
+  url=$(grep -oE 'https://welcome\.[a-z0-9.-]+/' <<<"$out" | head -1); [[ -n $url ]]
+  echo "measured: $(($(date +%s) - t0)) s from the command to the first app served"
+  local host=${url#https://}; host=${host%/}
+  curl -fsS --cacert "$CA" --resolve "$host:443:127.0.0.1" "$url" | seen -q 'Your server serves this page'
+  { pctl doctor || true; } | seen -q 'on trial'; pctl guide | seen -q 'a domain of its own'
+}
+trial_ends() {      # every name moves in one signed commit, once DNS leads here
+  cd "$P"; local ip; ip=$(ip -4 route get 1.1.1.1 | sed -n 's/.* src \([0-9.]*\).*/\1/p')
+  if pctl setup --domain "$DOMAIN" --apply; then echo "it went ahead without DNS"; return 1; fi
+  echo "$ip welcome.$DOMAIN" >>/etc/hosts
+  pctl setup --domain "$DOMAIN" --apply
+  wait_for 60 curl -fsS -o /dev/null --cacert "$CA" --resolve "welcome.$DOMAIN:443:127.0.0.1" "https://welcome.$DOMAIN/"
+  ! { pctl doctor || true; } | seen -q 'on trial' || return 1
+  pctl reconcile; pctl ingress --check
+  host/uninstall.sh --purge-data --confirm "$(hostname)"
+}
+# ---------------------------------------------------------------- a server that is not empty
+docker_goes_too() {      # nobody else uses it any more: the packages, their entry for apt and /var/lib/docker go with the platform's data
+  cd "$P"; docker compose -p other-stack down
+  host/uninstall.sh --purge-data --confirm "$(hostname)"
+  if [[ -x /usr/bin/docker ]]; then echo "docker is still there"; return 1; fi
+  [[ -z $(ls -A /var/lib/docker 2>/dev/null) && ! -e /etc/docker/daemon.json && ! -e /etc/apt/sources.list.d/docker.sources ]]
+  apt-get check -qq
+}
+older_docker() {      # as Docker's older instructions put it there: one line in docker.list, the key in a place of its own
+  local id name key=/usr/share/keyrings/docker-archive-keyring.gpg; . /etc/os-release; id=$ID name=$VERSION_CODENAME
+  . "$P/host/os.sh"; apt_get install -y -qq curl gpg ca-certificates
+  curl -fsSL "https://download.docker.com/linux/$id/gpg" | gpg --batch --yes --dearmor -o "$key"
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=$key] https://download.docker.com/linux/$id $name stable" >/etc/apt/sources.list.d/docker.list
+  apt_get update -qq; apt_get install -y -qq docker-ce docker-ce-cli containerd.io
+  systemctl reset-failed docker; systemctl start docker
+}
+stops_before() {      # stops_before WORD... -- OPTION...: the installer names each word, ends with an error and has changed nothing
+  local words=() out changed w
+  while [[ $1 != -- ]]; do words+=("$1"); shift; done; shift
+  touch "$OUT/before"; sleep 1
+  if out=$(./install.sh "$@" 2>&1); then echo "$out"; echo "install.sh $* went ahead"; return 1; fi
+  for w in "${words[@]}"; do has "$out" "$w"; done
+  changed=$(find /etc/apt /etc/docker /etc/ssh /etc/systemd /etc/ufw /usr/local -newer "$OUT/before" ! -type d 2>/dev/null || true)
+  [[ -z $changed && ! -e /etc/paas && ! -e /usr/local/sbin/pctl ]] || { echo "changed all the same: $changed"; return 1; }
+  ! ufw status | seen -q "Status: active" || return 1
+}
+server_in_use() {      # R14-314, R14-317: its owner's containers would be out of sight and the web server shut off, and nobody said so
+  cd "$P"; local image out; image=$(sed -nE 's/^ *image: *//p' edge/compose.yaml | head -n 1)
+  older_docker; ufw --force disable
+  docker run -d --name owners-shop --restart unless-stopped -v owners-files:/files -p 127.0.0.1:8099:8080 "$image" caddy respond --listen :8080 "the owner's shop"
+  systemd-run -q --unit owners-web --collect python3 -m http.server 80 --directory /usr/share/doc
+  wait_for 30 curl -fsS -o /dev/null http://127.0.0.1:8099/; wait_for 10 curl -fsS -o /dev/null http://127.0.0.1/
+  stops_before owners-shop owners-files -- --check
+  stops_before owners-shop owners-files -- --domain "$DOMAIN" --yes
+  curl -fsS http://127.0.0.1:8099/ | seen -q "the owner's shop"
+  docker rm -f owners-shop; docker volume rm owners-files                                   # their owner takes them elsewhere
+  out=$(./install.sh --check); echo "$out"; has "$out" "This host is ready"; has "$out" "80/tcp (python3)"
+  stops_before "80/tcp (python3)" -- --domain "$DOMAIN" --yes
+  stops_before "ports 80 and 443, and on this server python3 has them" -- --trial --yes
+  curl -fsS -o /dev/null http://127.0.0.1/
+}
+speaks_german() {      # R14-322: `ufw status` says "Status: Aktiv" then, which was read as a firewall that is off
+  . /etc/os-release; [[ $ID != ubuntu ]] || apt_get install -y -qq language-pack-de      # Debian's packages bring their languages
+  export LANG=de_DE.UTF-8 LANGUAGE=de_DE:de
+  [[ $(ufw status) == "Status: Inaktiv"* ]] || { echo "ufw does not speak German here ($(ufw status | head -n 1)): this step says nothing of it"; [[ $ID != ubuntu ]]; }
+}
+as_su() { (umask 077; PATH=/usr/local/bin:/usr/bin:/bin:/usr/games exec "$@"); }      # R14-323: what `su` without its dash leaves root on Debian
+beside_older_docker() {      # R14-313: a second entry for one repository, and apt read none of its lists from then on
+  cd "$P"; local said out ours=/etc/apt/sources.list.d/docker.sources; . /etc/os-release; . host/os.sh
+  speaks_german
+  SUDO_FORCE_REMOVE=yes DEBIAN_FRONTEND=noninteractive apt_get remove -y -qq sudo; [[ ! -e /usr/bin/sudo ]]      # R14-324: as Debian's own installer leaves it out
+  # R14-321: at this moment the system fetches its own updates, as a new server does
+  systemd-run -q --unit owners-updates --collect python3 -I -c 'import fcntl, time
+f = open("/var/lib/apt/lists/lock", "r+b"); fcntl.lockf(f, fcntl.LOCK_EX); time.sleep(20)'
+  wait_for 10 bash -c '. host/os.sh; ! apt_idle 0'
+  ufw allow 80/tcp; said=$(as_su ./install.sh --domain "$DOMAIN" --yes 2>&1) || { echo "$said"; apt_get install -y -qq sudo; return 1; }
+  echo "$said"; has "$said" "has the package manager: waiting for it"
+  export LC_ALL=C.UTF-8 LANGUAGE=; ufw status | seen -q "Status: active"; ufw status | seen -qE '^80/tcp +ALLOW'
+  export LC_ALL=de_DE.UTF-8 LANGUAGE=de_DE:de; out=$(pctl audit || true); echo "$out"; ! seen -q "ufw not active" <<<"$out" || return 1
+  [[ ! -e $ours ]]; apt-get check -qq
+  curl -fsSL "https://download.docker.com/linux/$ID/gpg" -o /etc/apt/keyrings/docker.asc                   # what an installation up to 0.26 added
+  printf 'Types: deb\nURIs: https://download.docker.com/linux/%s\nSuites: %s\nComponents: stable\nSigned-By: /etc/apt/keyrings/docker.asc\n' "$ID" "$VERSION_CODENAME" >"$ours"
+  if apt-get check -qq; then echo "two entries with two keys are no fault here: this step says nothing"; return 1; fi
+  ./install.sh --domain "$DOMAIN" --yes
+  [[ ! -e $ours ]]; apt-get check -qq
+  out=$(as_su /usr/local/sbin/pctl doctor || true); ! seen -q "firewall inactive" <<<"$out" || return 1
+  systemctl stop owners-web; as_su host/uninstall.sh --purge-data --confirm "$(hostname)"
 }
 
 step "ssh on a second port ($SSH2)"                 ssh_second_port
@@ -656,8 +983,12 @@ step "Bridge answers on loopback (front as paas-console)" bridge_answers
 step "first app from a signed commit"               first_app
 step "footprint at rest, within its budget"          footprint_at_rest
 step "footprint with Bridge open, within its budget" footprint_bridge_open
+step "what the timers cost while nothing happens, within its budget" routine_cost
 step "starting a command: memory and CPU (measured)"  startup_cost
-step "deploy latency, push to serving (measured)"      deploy_latency
+step "deploy latency, push to serving (within its budget)" deploy_latency
+step "docker guard: what it adds to a request, within its budget" guard_cost
+step "point-in-time restore of 320 MiB, within its budget" pitr_time
+step "not slower or larger than the last release"      against_the_last_release
 step "ingress plan"                                 ingress_plan
 step "ingress --apply (own CA)"                     ingress_apply
 step "ingress serves HTTPS and redirects HTTP"      https_served
@@ -690,10 +1021,19 @@ step "upgrade: refuses when no release key is trusted" upgrade_refuses_without_k
 step "upgrade: to a signed release, apps keep serving" upgrade_signed
 step "upgrade: goes back by itself when health fails" upgrade_rolls_back
 step "upgrade: newest release by default, then nothing to do" upgrade_to_newest
+step "checkpoint: the versions and files a way back needs" checkpoint_whole
 step "notify: --set and --test reach the address"    notify_test
 step "notify: a serious finding is told once, then resolved" alert_on_a_serious_finding
+step "notify: what could not be delivered arrives later" notify_late
 step "notify: an address connected in Bridge"        notify_bridge
 step "notify: --off"                                 notify_off
+step "image registry: stopped, removed or hung, it comes back" registry_kept
+step "everything stopped and removed by hand: one pass of the watchdog makes it again" by_hand
+step "out of its network by hand, or with all of them lost: the watchdog brings every app back" out_of_its_network
+step "Docker's firewall rules taken out: the watchdog brings them back, and no container stops" firewall_taken
+step "the apps' way out switched off by a hardening guide's settings: back within a pass, and told" no_way_out
+step "a firewall that lets nobody through to the apps is told, and the end of it" nobody_gets_through
+step "pctl restart: the release that serves, in new containers" started_again
 step "docker guard: nothing of the platform refused" guard_check_clean
 step "realistic: what the tests need (PowerShell)"    realistic_needs
 step "realistic: the host's timers paused"            realistic_pause
@@ -702,7 +1042,17 @@ step "realistic: the host's timers started again"     realistic_resume
 step "unit tests on the installed host"             unit_tests
 step "platform units' memory peaks (measured)"      unit_memory
 step "doctor after everything"                      doctor_quiet
-[[ ${INSTALL_TEST_KEEP:-0} == 1 ]] || step "uninstall" uninstall
+python3 -I "$P/poc/guest-versions.py" >"$OUT/ran-on.json" || true      # for the evidence: the steps from here on take Docker away
+if [[ ${INSTALL_TEST_KEEP:-0} != 1 ]]; then
+  step "uninstall"                                    uninstall
+  step "installer again after uninstall, data kept"   reinstall
+  step "uninstall with its data"                      purge
+  step "trial: no domain, one command, a first app over HTTPS" trial
+  step "trial: a domain of its own, then removed"     trial_ends
+  step "uninstall with its data, and Docker with nobody else on it" docker_goes_too
+  step "a server in use: the installer stops and says what it would hide or shut" server_in_use
+  step "a server in use: installed beside an older Docker, apt goes on" beside_older_docker
+fi
 
 echo
 echo "install test: $((N - FAILS)) of $N steps passed; logs in $OUT"

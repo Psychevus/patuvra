@@ -62,8 +62,8 @@ class TestOpenItems(unittest.TestCase):
 
     def test_open_items_are_the_listed_ones(self):
         self.assertEqual(self.marked(), OPEN, "an item was opened or closed: update OPEN and docs/licensing.md")
-        table = text("docs/licensing.md").split("## Before publication", 1)[1].split("\n## ", 1)[0]
-        for f in sorted(OPEN) + ["pctl/product.py"]:
+        table = text("docs/licensing.md").split("## What is still open", 1)[1].split("\n## ", 1)[0]
+        for f in sorted(OPEN):
             self.assertIn(f"`{f}`", table, f"docs/licensing.md does not list {f}")
 
     def test_the_source_link_is_public_or_absent(self):

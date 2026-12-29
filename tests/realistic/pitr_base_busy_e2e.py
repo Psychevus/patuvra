@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -118,7 +119,10 @@ def main() -> int:
     a = ap.parse_args()
     if a.skip_streamed_wal:
         pitr.unpack_base_sh = lambda bdir, data: f"tar -xzf {bdir}/base.tar.gz -C {data}"
-    digest = sh("docker", "image", "inspect", a.image, "--format", "{{index .RepoDigests 0}}").stdout.strip()
+    if sh("docker", "image", "inspect", a.image).returncode:
+        sh("docker", "pull", "-q", a.image, check=True)
+    names = json.loads(sh("docker", "image", "inspect", a.image, "--format", "{{json .RepoDigests}}", check=True).stdout)
+    digest = next(n for n in names if n.startswith(re.split("[:@]", a.image)[0] + "@"))       # not the name that an import gave it in the server's own registry
     svc.IMAGE_REPOS["postgres"] = digest.split("@")[0]
     image = a.image if "@" in a.image else f"{a.image}@{digest.split('@')[1]}"
     tmp = Path(tempfile.mkdtemp(prefix="paas-pitr-busy-"))

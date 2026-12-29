@@ -7,6 +7,7 @@ One line of JSON per check, exit 1 on any failure. Each refusal is checked twice
 dockerd never created the container (no container with the test's label exists afterwards).
 
   ordinary    a hardened container, an allowed bind, a loopback port, stdin, exec, logs: all work
+  update      a running container's memory and its restart policy are changed (`pctl service resize`, a standby's fence)
   compose     a Compose project with a read-only root, a file secret, a health check, an internal network and a
               named volume comes up healthy, runs a one-off command and goes down
   privileged  --privileged, --cap-add SYS_ADMIN, --device, seccomp/apparmor unconfined: refused
@@ -81,6 +82,11 @@ def main() -> int:
     r4 = d("logs", "guard-e2e-c")
     report("ordinary", r1.stdout == "s3cret\n" and r2.stdout == "through stdin\n" and r3.stdout == "exec ok\n"
            and "started" in r4.stdout, run=r1.stderr[-200:], stdin=r2.stdout, exec=r3.stdout, logs=r4.stdout)
+
+    up1 = d("update", "--memory", "48m", "--memory-swap", "48m", "guard-e2e-c")
+    up2 = d("update", "--restart", "no", "guard-e2e-c")
+    now = d("inspect", "-f", "{{.HostConfig.Memory}} {{.HostConfig.RestartPolicy.Name}}", "guard-e2e-c").stdout.split()
+    report("update", up1.returncode == up2.returncode == 0 and now == [str(48 << 20), "no"], answer=(up1.stderr + up2.stderr).strip()[:300], now=now)
 
     proj = tmp / "proj"
     proj.mkdir()

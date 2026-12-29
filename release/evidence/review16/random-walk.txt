@@ -1,0 +1,19 @@
+Random operations on installed lab servers (Ubuntu 24.04 in containers with systemd, the platform installed by install.sh with its timers
+running, Docker 29, PostgreSQL 17, Valkey 8, the proxy and the registry as on a server)
+
+One step is one thing that a person, a crash or a machine does: commits to one, two or all apps, one that does not start, one that is
+not signed, a paas.toml that cannot be read, a commit that is taken back, an app or an environment that leaves Git for a while, names that move
+between apps, an app that is closed to strangers or opened; rollbacks, holds and their end; canaries, promoted, left alone and broken off;
+replicas, limits, secrets, a second service, a copied environment; databases that are stopped, killed, frozen, backed up, restored and put back
+to a moment; the platform's own commands cut off by a signal, by a kill and by a closed terminal, five at the same time, and one of them
+while a deploy runs; Docker, the proxy, the registry and the relay killed, networks taken away, `docker system prune`, reboots; upgrades.
+
+After each step a model that was written from the guides, not from the code, says what every environment has to serve, on which names, and
+whether strangers may see it; since the second day also what `pctl status` has to say about it. Whatever waits for a person's yes gets it. Five requests a second go to every name all the
+time, with the app's pass and without: where the guides promise that nobody notices, no request may fail. The rows of the database, the runs of a job that
+is due every minute, containers, networks, volumes and secret files that are left over are counted. What does not fit is printed, and was then looked
+into: a fault of the platform became an item of the register, a gap in the model was closed.
+
+Runs 1 to 34, 24 and 25 December 2026, found R14-217, 218, 219, 221, 228, 231, 251 and 259. A second model, of what a release does to its
+data (schema changes, canaries, restores, a deploy that is cut off), found R14-235 to R14-245 in ten runs. Both are tools of the lab and not
+part of the repository.

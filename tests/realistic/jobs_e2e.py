@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import importlib.util
 import json
+import re
 import subprocess
 import sys
 import tempfile
@@ -54,12 +55,11 @@ def main() -> int:
     ap.add_argument("--image", default="mirror.gcr.io/library/busybox:1.37")
     ap.add_argument("--keep", action="store_true")
     a = ap.parse_args()
-    image = subprocess.run(["docker", "image", "inspect", a.image, "--format", "{{index .RepoDigests 0}}"],
-                           capture_output=True, text=True).stdout.strip()
-    if not image:
+    if subprocess.run(["docker", "image", "inspect", a.image], capture_output=True).returncode:
         subprocess.run(["docker", "pull", "-q", a.image], check=True)
-        image = subprocess.run(["docker", "image", "inspect", a.image, "--format", "{{index .RepoDigests 0}}"],
-                               capture_output=True, text=True, check=True).stdout.strip()
+    names = json.loads(subprocess.run(["docker", "image", "inspect", a.image, "--format", "{{json .RepoDigests}}"],
+                                      capture_output=True, text=True, check=True).stdout)
+    image = next(n for n in names if n.startswith(re.split("[:@]", a.image)[0] + "@"))       # not the name that an import gave it in the server's own registry
     tmp = Path(tempfile.mkdtemp(prefix="paas-jobs-e2e-"))
     conf = tmp / "platform.toml"
     conf.write_text(f'[platform]\nstate_dir = "{tmp}/state"\nrun_dir = "{tmp}/run"\nrepo_dir = "{tmp}/repo"\n'
@@ -199,7 +199,7 @@ def main() -> int:
         (ctx.state / "jobs").mkdir(parents=True, exist_ok=True)
         (ctx.state / "jobs" / "tick.json").write_text(json.dumps({"minute": now_min - 1}))
         launch = lambda p, ap_, en, jb, slot, trig, to: started.append(jb) or "unit"   # noqa: E731
-        first = jobs.tick(pctl, ctx, now=now_min * 60 + 1, launch=launch)
+        jobs.tick(pctl, ctx, now=now_min * 60 + 1, launch=launch)
         again = jobs.tick(pctl, ctx, now=now_min * 60 + 30, launch=launch)
         check("tick", sorted(started) == ["argv", "inspect"] and again.get("already") is True, started=started)
 

@@ -26,14 +26,22 @@ import json
 import os
 import re
 import secrets
-import shlex
 import sys
 import tempfile
 import time
 from pathlib import Path
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import clock
+import fetching
+import lostdata
+import making
+import redaction
+import resticcmd  # noqa: E402
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
+import schemaproof  # noqa: E402
+import svcrecord  # noqa: E402
+import unittime  # noqa: E402
 
-CATALOG = {   # pinned engines: (image by digest, version string); minor updates change only this table
+CATALOG = {   # pinned engines: (image by digest, version string); a minor update changes this table, and svcupdate.py brings it to the services there are
     "postgres": {"image": "docker.io/library/postgres:17-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73",
                  "version": "17.12", "major": 17, "uid": 70, "port": 5432, "data": "/var/lib/postgresql/data",
                  "default_memory": "256m", "min_memory": "96m"},
@@ -54,6 +62,7 @@ CHECK_RE = re.compile(r"^\s*(SELECT|WITH)\b[^;]{1,494}$", re.I | re.S)
 # can (environment names have no separators). Backups and the scheduled-job runner leave them out.
 PREVIEW_DB_RE = re.compile(r"_pr_[0-9]{1,6}$")
 SEED_ENV_RE = re.compile(r"^[a-z][a-z0-9]{0,15}$")
+SCHEMES = ("postgres", "postgresql")
 SUBNET_BASE = "172.30"          # service networks are carved from the top of the platform's pool (255 down)
 
 
@@ -139,9 +148,11 @@ def parse_bindings(raw, app: str, env: str, preview: bool, env_seed: str | None 
         if not isinstance(b, dict) or not NAME_RE.match(str(b.get("service", ""))):
             bad.append(f"binding {name}: 'service' must name a stateful service")
             continue
-        extra = set(b) - {"service", "kind", "database", "inject", "checks", "outputs", "seed"}
+        extra = set(b) - {"service", "kind", "database", "inject", "checks", "outputs", "seed", "scheme"}
         if extra:
             bad.append(f"binding {name}: unknown keys {sorted(extra)}")
+        if "scheme" in b and (b["scheme"] not in SCHEMES or b.get("kind") == "valkey"):
+            bad.append(f"binding {name}: scheme is how the address of a PostgreSQL database begins: {' or '.join(SCHEMES)}")
         if preview and b.get("kind") != "postgres":
             bad.append(f"binding {name}: a preview binds PostgreSQL only (kind = \"postgres\"), in a database of its own")
             continue
@@ -167,6 +178,8 @@ def parse_bindings(raw, app: str, env: str, preview: bool, env_seed: str | None 
                      "database": f"{db}_{re.sub(r'[^a-z0-9_]', '_', env)}"[:60], "role": role_name(app, env)}
         if checks:                                     # only when declared: keeps existing release ids unchanged
             out[name]["checks"] = checks
+        if "scheme" in b:
+            out[name]["scheme"] = b["scheme"]
         if seed:
             out[name]["seed"] = f"{db}_{seed}"[:60]
         elif env_seed and not preview and b.get("kind") in (None, "postgres"):
@@ -185,6 +198,13 @@ def connection_url(kind: str, ip: str, role: str, password: str, database: str) 
     return f"redis://{role}:{password}@{ip}:6379/0"
 
 
+def begins_with(url: str, binding: dict) -> str:
+    """The address as its binding wants it to begin. Both spellings are PostgreSQL's own, but SQLAlchemy has refused `postgres://` since 1.4; and apps
+    that turn that one into another themselves would no longer do it, so it stays what a binding without a word about it gets (R14-361)."""
+    old, new = SCHEMES
+    return new + url[len(old):] if binding.get("scheme") == new and url.startswith(f"{old}://") else url
+
+
 def valkey_acl(users: dict[str, str]) -> str:
     """users: name -> password. Hashed (sha256) in the file; the default user is disabled."""
     lines = ["user default off"]
@@ -200,6 +220,13 @@ def used_subnets(p) -> set[str]:
         info = json.loads(p.run(["docker", "network", "inspect", n]).stdout)[0]
         used |= {c.get("Subnet") for c in (info.get("IPAM", {}).get("Config") or [])}
     return used
+
+
+def taken_subnets(p, ctx, but: str = "") -> set[str]:
+    """What another service may not get: the networks there are, and those that a record names. `docker network prune` takes that of a
+    service that is stopped; up to 0.26 a new one got its addresses then, and it could never be started again."""
+    named = {n for s in all_services(ctx) if s["name"] != but for n in (s.get("subnet"), (s.get("public") or {}).get("subnet")) if n}
+    return used_subnets(p) | named
 
 
 def pick_subnet(used: set[str]) -> str:
@@ -295,7 +322,7 @@ def valkey_numbers(p, ctx, svc) -> dict:
 
 def valkey_info(p, ctx, svc) -> dict:
     """What a Valkey service's health shows of its memory, keys and persistence. The broker cannot open the admin
-    password (its unit hides the host's age identity, A-BROKER-UID), so it shows root's reading, taken every minute
+    password (its unit hides the host's age identity), so it shows root's reading, taken every minute
     by `pctl metrics collect`, with its time; none fresh: the numbers are unknown, and say so."""
     if p.in_broker():
         rec = p.read_json(state_dir(ctx) / svc["name"] / VK_INFO, {}) or {}
@@ -351,11 +378,10 @@ def secret_dir(ctx) -> Path:
 # A service record lives in the state tree, which the broker may write, and root turns it into `docker run` arguments
 # (boot, start, resize, drills). What can be derived from the name is derived and compared, the image must be the
 # engine's own repository pinned by digest, and the address must sit in the platform's service range: a record changed
-# outside pctl is refused instead of run (Review #7, R7-3). `pctl service check` lists what a server would refuse.
+# outside pctl is refused instead of run. `pctl service check` lists what a server would refuse.
 IMAGE_REPOS = {"postgres": "docker.io/library/postgres", "valkey": "docker.io/valkey/valkey",
                "supabase": "docker.io/supabase/postgres"}
 IMAGE_RE = re.compile(r"^(?P<repo>[a-z0-9./-]+):[A-Za-z0-9._-]{1,64}@sha256:[0-9a-f]{64}$")
-REFUSED: dict[str, list[str]] = {}          # name -> problems, for Doctor (filled by all_services)
 
 
 def record_problems(svc, name: str) -> list[str]:
@@ -395,13 +421,11 @@ def record_problems(svc, name: str) -> list[str]:
     return out
 
 
-def _read(f: Path, name: str) -> dict:
-    svc = safefs.load_json(f)
+def _read(f: Path, name: str, ctx=None) -> dict:
+    svc = svcrecord.read(ctx, f, name) if ctx is not None else safefs.load_json(f)
     bad = record_problems(svc, name)
     if bad:
-        REFUSED[name] = bad
         raise ServiceError(f"service {name}: its record was changed outside pctl, refusing to use it: " + "; ".join(bad))
-    REFUSED.pop(name, None)
     return svc
 
 
@@ -409,21 +433,26 @@ def load(ctx, name: str) -> dict | None:
     if not NAME_RE.match(name or ""):
         return None
     p = state_dir(ctx) / name / "service.json"
-    return _read(p, name) if p.exists() else None
+    return _read(p, name, ctx) if p.exists() else None
 
 
 def all_services(ctx) -> list[dict]:
+    """Those whose record can be used; svcrecord.unusable() names the others."""
     d = state_dir(ctx)
     out = []
     # pathlib's glob DOES match hidden directories: retired services (.retired-*) must not count anywhere
     for f in sorted(d.glob("*/service.json")) if d.is_dir() else []:
         if f.parent.name.startswith("."):
             continue
-        try:
-            out.append(_read(f, f.parent.name))
-        except (ServiceError, ValueError, OSError):
-            REFUSED.setdefault(f.parent.name, ["unreadable record"])
+        with contextlib.suppress(ServiceError, ValueError, OSError):
+            out.append(_read(f, f.parent.name, ctx))
     return out
+
+
+def docker_away(p, ctx) -> dict | None:
+    """Docker's directory without what was in it (lostdata.py), as it is now. With the platform's lock."""
+    import svcrestore
+    return lostdata.look(p, ctx, lambda: [v for s in all_services(ctx) for v in svcrestore.data_volumes(s)])
 
 
 def check_records(ctx) -> dict:
@@ -446,20 +475,12 @@ def _seal(p, ctx, path: Path, value: str) -> None:
     if not rcp.exists():
         rcp = Path(ctx.p["age_identity"]).parent / "host.recipient"
     ct = p.run(["age", "-r", safefs.read_text(rcp).strip(), "-a"], input=value).stdout
-    p.ensure_dir(path.parent, 0o700)       # a directory the broker writes: no link followed (R11-11)
+    p.ensure_dir(path.parent, 0o700)       # a directory the broker writes: no link followed
     p.write_atomic(path, ct, mode=0o600)
 
 
 def _open(p, ctx, path: Path) -> str:
     return p.run(["age", "-d", "-i", ctx.p["age_identity"], str(path)]).stdout
-
-
-def _epoch(iso: str | None) -> float:
-    import datetime as dt
-    try:
-        return dt.datetime.fromisoformat(str(iso).replace("Z", "+00:00")).timestamp()
-    except ValueError:
-        return 0.0
 
 
 def counts_match(expected: int, got: int | None) -> bool:
@@ -488,8 +509,15 @@ def create(p, ctx, kind: str, name: str, memory: str | None = None, cpus: float 
         raise ServiceError(f"unknown kind {kind!r} (supported: {', '.join(CATALOG)})")
     if not NAME_RE.match(name or ""):
         raise ServiceError("service names: lowercase letters, digits and '-', starting with a letter")
-    if load(ctx, name):
-        raise ServiceError(f"service {name!r} already exists")
+    import standbyrole
+    if why := standbyrole.not_here(p, ctx, "databases"):
+        raise ServiceError(f"{name}: {why}")
+    if away := lostdata.known(p, ctx):
+        raise ServiceError(f"{name}: {lostdata.said(away)}. No service is made until it is there again (pctl doctor)")
+    if svc := load(ctx, name):
+        if making.unfinished(ctx, "create", name) is None or svc["kind"] != kind:
+            raise ServiceError(f"service {name!r} already exists")
+        return _created(p, ctx, svc)               # cut off once its data directory was ready: what was left is its start
     cat = CATALOG[kind]
     memory = memory or cat["default_memory"]
     mem_b = p.parse_size(memory)
@@ -501,98 +529,139 @@ def create(p, ctx, kind: str, name: str, memory: str | None = None, cpus: float 
     if committed + mem_b > budget:
         raise ServiceError(f"memory budget exceeded: {p.fmt_bytes(committed)} committed + {p.fmt_bytes(mem_b)} "
                            f"> {p.fmt_bytes(budget)} (platform.memory_budget)")
-    vol, net, cname = _volume(name), f"paas-svc-{name}", container(name)
-    if p.run(["docker", "volume", "inspect", vol], check=False).returncode == 0:
-        raise ServiceError(f"volume {vol} already exists (a retired service's data?) - refusing to reuse it silently")
-    used = used_subnets(p)
-    subnet = pick_subnet(used)
-    ip = subnet.replace(".0/24", ".10")
+    vol, net = _volume(name), f"paas-svc-{name}"
+    vols, parts, nets, comps, opts = [vol], [container(name)], [net], [], {}
+    if kind == "supabase":
+        import supabase as _sb
+        comps = list(components) if components is not None else list(_sb.DEFAULT_COMPONENTS)
+        comps = [c for c in _sb.ORDER if c in comps]
+        if not set(components or comps) <= set(_sb.ORDER) or not {"rest", "gw", "tls"} <= set(comps):
+            raise ServiceError(f"supabase components: rest, gw and tls are required; auth, storage, functions and egress are "
+                               f"optional (got {components})")
+        _sb.memory_split(p, memory, comps)
+        vols += [f"paas-svc-{name}-config", f"paas-svc-{name}-tls"] + [f"paas-svc-{name}-{c}" for c in ("storage", "functions") if c in comps]
+        parts += [f"paas-svcinit-{name}", *(f"{container(name)}-{c}" for c in _sb.ORDER)]
+        nets += [f"{net}-egress", f"{net}-pub"]
+        opts = supabase_options(options or {}, comps, allowed_domains(ctx))
+        _own_name(p, ctx, name, opts)
+    _undo(p, ctx, "create", name)                      # what a create of this name left when it was cut off
+    for v in vols:
+        if p.run(["docker", "volume", "inspect", v], check=False).returncode == 0:
+            import svcrestore
+            raise ServiceError(f"volume {v} already exists, and nothing here writes over data. " + (
+                f"It is of a service that was deleted. To bring that one back: pctl service restore {name} --kept" if svcrestore._retired(sys.modules[__name__], ctx, name)
+                else f"If nobody needs it: docker volume rm {v}. Or take another name"))
     labels = ["--label", "paas.platform=true", "--label", f"paas.stateful={kind}", "--label", f"paas.service-name={name}"]
     if p.run(["docker", "network", "inspect", net], check=False).returncode == 0:
-        if not _remove_network(p, net):                # a leftover from an interrupted create/delete
+        if not _remove_network(p, net):                # a leftover from an interrupted delete
             raise ServiceError(f"network {net} exists and is in use; refusing to share it")
-    p.run(["docker", "pull", "-q", cat["image"]], timeout=900)
-    made: list[list[str]] = []
+    used = taken_subnets(p, ctx)
+    subnet = pick_subnet(used)
+    ip = subnet.replace(".0/24", ".10")
+    if opts.get("public"):
+        opts["public"]["subnet"] = pick_subnet(used | {subnet})
+    fetching.need(p, cat["image"])
+    _former_keys(ctx, name)
+    record = state_dir(ctx) / name / "service.json"
+    making.begin(p, ctx, "create", name, "services", unless=str(record), containers=parts, volumes=vols, networks=nets,
+                 dirs=[str(state_dir(ctx) / name), str(secret_dir(ctx) / name), str(ctx.run / "svc" / name)])
     try:
-        p.run(["docker", "network", "create", "--internal", "--subnet", subnet, "--gateway", subnet.replace(".0/24", ".1"),
-               *labels, net])
-        made.append(["docker", "network", "rm", net])
-        p.run(["docker", "volume", "create", *labels, vol])
-        made.append(["docker", "volume", "rm", vol])
+        p.run(["docker", "network", "create", "--internal", *making.subnet(subnet), *labels, net])
+        for v in vols:
+            # Storage's files (and function bundles) ride the nightly host backup (restic keeps xattrs)
+            p.run(["docker", "volume", "create", *labels,
+                   *(["--label", "paas.backup=true"] if v.endswith(("-storage", "-functions")) else []), v])
         if kind == "supabase":
-            import supabase as _sb
-            comps = list(components) if components is not None else list(_sb.DEFAULT_COMPONENTS)
-            comps = [c for c in _sb.ORDER if c in comps]
-            if not set(components or comps) <= set(_sb.ORDER) or not {"rest", "gw", "tls"} <= set(comps):
-                raise ServiceError(f"supabase components: rest, gw and tls are required; auth, storage, functions and egress are "
-                                   f"optional (got {components})")
-            _sb.memory_split(p, memory, comps)
-            extras = [f"paas-svc-{name}-config", f"paas-svc-{name}-tls"] + \
-                [f"paas-svc-{name}-{c}" for c in ("storage", "functions") if c in comps]
-            for extra in extras:
-                if p.run(["docker", "volume", "inspect", extra], check=False).returncode == 0:
-                    raise ServiceError(f"volume {extra} already exists - refusing to reuse it silently")
-                # Storage's files (and function bundles) ride the nightly host backup (restic keeps xattrs)
-                p.run(["docker", "volume", "create", *labels,
-                       *(["--label", "paas.backup=true"] if extra.endswith(("-storage", "-functions")) else []), extra])
-                made.append(["docker", "volume", "rm", extra])
-            opts = supabase_options(options or {}, comps, allowed_domains(ctx))
-            if opts.get("public"):
-                opts["public"]["subnet"] = pick_subnet(used_subnets(p) | {subnet})
             return _create_supabase(p, ctx, name, cat, memory, cpus, who, vol, net, subnet, ip, comps, opts)
         return _create_rest(p, ctx, kind, name, cat, memory, cpus, who, vol, net, subnet, ip, labels)
-    except Exception:
-        p.run(["docker", "rm", "-f", container(name)], check=False)
-        if kind == "supabase":
-            for comp in _sb.ORDER:
-                p.run(["docker", "rm", "-f", f"{container(name)}-{comp}"], check=False)
-            p.run(["docker", "network", "rm", f"{net}-egress"], check=False)
-            p.run(["docker", "network", "rm", f"{net}-pub"], check=False)
-            p.run(["docker", "rm", "-f", f"paas-svcinit-{name}"], check=False)
-            shutil_rm = __import__("shutil").rmtree
-            shutil_rm(ctx.run / "svc" / name, ignore_errors=True)
-        for undo in reversed(made):                    # nothing of a failed create stays behind (no data yet)
-            p.run(undo, check=False)
-        import shutil
-        shutil.rmtree(state_dir(ctx) / name, ignore_errors=True)
-        shutil.rmtree(secret_dir(ctx) / name, ignore_errors=True)
+    except BaseException:                              # nothing of a failed create stays behind (no data yet)
+        record.unlink(missing_ok=True)
+        with contextlib.suppress(ServiceError):        # what could not be removed is written down, and tried again
+            _undo(p, ctx, "create", name)
         raise
 
 
+def _undo(p, ctx, what: str, name: str) -> list[str]:
+    try:
+        return making.undo(p, ctx, what, name)
+    except making.Stays as e:
+        raise ServiceError(f"{name}: what a run that was cut off left cannot be taken away: {e}") from e
+
+
+def _created(p, ctx, svc: dict) -> dict:
+    """A service whose data directory is ready and whose record is written: it starts, and is told what every new one is told."""
+    name, kind = svc["name"], svc["kind"]
+    start(p, ctx, name, wait=180 if kind == "supabase" else 90)
+    if kind == "postgres":   # app roles may connect to their own database only, never to the maintenance ones
+        close_own_databases(p, svc)
+    svc = load(ctx, name)
+    if svc.get("public") and hasattr(p, "publish_planes"):
+        p.publish_planes(ctx)
+    ctx.event("service.created", service=name, kind=kind, version=svc["version"], memory=svc["memory"], by=svc.get("by"),
+              **({"components": svc["components"]} if kind == "supabase" else {}))
+    making.settle(p)
+    making.done(ctx, "create", name)
+    return svc
+
+
+def _former_keys(ctx, name: str) -> None:
+    """The sealed credentials of a deleted service of this name go to its record, as a purge does it: its backups are put back with them. The
+    new one wrote over them, and took them along when its creation was cut off."""
+    import svcrestore
+    old, here = svcrestore._retired(sys.modules[__name__], ctx, name), secret_dir(ctx) / name
+    if old and here.is_dir() and not (secret_dir(ctx) / old[0].name).exists():
+        here.rename(secret_dir(ctx) / old[0].name)
+
+
 def _create_rest(p, ctx, kind, name, cat, memory, cpus, who, vol, net, subnet, ip, labels) -> dict:
-    cname = container(name)
-    # the data directory belongs to the engine's uid; only CAP_CHOWN for this one step, no network
-    p.run(["docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{vol}:/d",
-           "--entrypoint", "chown", cat["image"], f"{cat['uid']}:{cat['uid']}", "/d"])
     admin = _password()
     _seal(p, ctx, secret_dir(ctx) / name / "admin.age", admin)
     svc = {"name": name, "kind": kind, "image": cat["image"], "version": cat["version"], "major": cat["major"],
            "memory": memory, "cpus": float(cpus), "network": net, "subnet": subnet, "ip": ip, "volume": vol,
-           "container": cname, "protected": True, "created": p.iso(), "by": who, "databases": {}, "mode": "store"}
+           "container": container(name), "protected": True, "created": p.iso(), "by": who, "databases": {}, "mode": "store"}
     if kind == "postgres":
         # planner settings from the measured host (pinned in the record: a re-profile never changes a running
         # service behind the operator's back; `pctl host` shows when a service's settings differ from the host)
         svc["planner"] = p.host_pg_hints(ctx)
+    init_data(p, svc, admin)
+    save(p, ctx, svc)
+    return _created(p, ctx, svc)
+
+
+def init_data(p, svc: dict, admin: str, acl: str | None = None) -> None:
+    """An empty data volume made ready for its engine: owned by the engine's uid; PostgreSQL's cluster with the platform's
+    options and access rules, or Valkey's users (`acl`, the administrator alone by default)."""
+    cat, vol = CATALOG[svc["kind"]], svc["volume"]
+    user = f"{cat['uid']}:{cat['uid']}"
+    # only CAP_CHOWN for this one step, no network
+    p.run(["docker", "run", "--rm", "--label", "paas.step=true", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{vol}:/d",
+           "--entrypoint", "chown", svc["image"], user, "/d"])
+    run = ["docker", "run", "--rm", "--label", "paas.step=true", "-i", "--network", "none", "--user", user, "--cap-drop", "ALL"]
+    if svc["kind"] == "postgres":
         init = ("set -e; initdb -D /var/lib/postgresql/data -U postgres --auth-local=trust --auth-host=scram-sha-256 "
                 "--pwfile=/dev/stdin -E UTF8 --no-locale --data-checksums >/dev/null; "   # C locale: immune to libc drift
                 "printf '%s' \"$HBA\" > /var/lib/postgresql/data/pg_hba.conf")
-        p.run(["docker", "run", "--rm", "-i", "--network", "none", "--user", f"{cat['uid']}:{cat['uid']}", "--cap-drop", "ALL",
-               "-e", f"HBA={PG_HBA}", "-v", f"{vol}:{cat['data']}", "--entrypoint", "sh", cat["image"], "-c", init],
+        p.run([*run, "-e", f"HBA={PG_HBA}", "-v", f"{vol}:{cat['data']}", "--entrypoint", "sh", svc["image"], "-c", init],
               input=admin + "\n", timeout=300)
     else:
-        acl = valkey_acl({"paas-admin": admin})
-        p.run(["docker", "run", "--rm", "-i", "--network", "none", "--user", f"{cat['uid']}:{cat['uid']}", "--cap-drop", "ALL",
-               "-v", f"{vol}:/data", "--entrypoint", "sh", cat["image"], "-c", "cat > /data/users.acl"], input=acl)
-    save(p, ctx, svc)
-    start(p, ctx, name)
-    if kind == "postgres":   # app roles may connect to their own database only, never to the maintenance ones
-        _exec(p, svc, "REVOKE CONNECT ON DATABASE postgres FROM PUBLIC; REVOKE CONNECT ON DATABASE template1 FROM PUBLIC;")
-    ctx.event("service.created", service=name, kind=kind, version=cat["version"], memory=memory, by=who)
-    return svc
+        p.run([*run, "-v", f"{vol}:/data", "--entrypoint", "sh", svc["image"], "-c", "cat > /data/users.acl"],
+              input=acl or valkey_acl({"paas-admin": admin}))
+
+
+def volume_labels(svc: dict) -> list[str]:
+    return ["--label", "paas.platform=true", "--label", f"paas.stateful={svc['kind']}", "--label", f"paas.service-name={svc['name']}"]
 
 
 def allowed_domains(ctx) -> list[str]:
     return [d.lower() for d in (ctx.p.get("allowed_domains") or [ctx.p["domain"]])]
+
+
+def _own_name(p, ctx, name: str, opts: dict) -> None:
+    """The front door gives an app's name to the app: a plane that was given one answered nowhere."""
+    import hostclaims
+    host = (opts.get("public") or {}).get("host")
+    if host and (who := hostclaims.owner(p, ctx, host, but=f"the service {name}")):
+        raise ServiceError(f"public host {host} already belongs to {who}: a name has one owner")
 
 
 def supabase_options(opts: dict, comps: list[str], domains: list[str] | None = None) -> dict:
@@ -638,29 +707,19 @@ def _create_supabase(p, ctx, name, cat, memory, cpus, who, vol, net, subnet, ip,
            "components": comps, "planner": p.host_pg_hints(ctx),
            "component_versions": {c: _sb.COMPONENTS[c]["version"] for c in comps}, **(opts or {})}
     vols = _sb.volumes(svc)
-    p.run(["docker", "pull", "-q", _sb.ENGINE["image"]], timeout=900)
-    for c in comps:
-        p.run(["docker", "pull", "-q", _sb.COMPONENTS[c]["image"]], timeout=900)
+    for img in (_sb.ENGINE["image"], *(_sb.COMPONENTS[c]["image"] for c in comps)):
+        fetching.need(p, img)
     _sb.init_engine(p, svc, vols, admin, name=f"paas-svcinit-{name}")
     # the engine generated a root key for Vault/pgsodium on its config volume: sealed here as well, so losing
     # that volume never makes Vault data unreadable
-    key = p.run(["docker", "run", "--rm", "--network", "none", "--user", f"{_sb.ENGINE['uid']}:{_sb.ENGINE['gid']}",
-                 "--cap-drop", "ALL", "-v", f"{vols['config']}:/c:ro", "--entrypoint", "cat", _sb.ENGINE["image"],
-                 "/c/pgsodium_root.key"], check=False).stdout.strip()
-    if key:
-        _seal(p, ctx, secret_dir(ctx) / name / "pgsodium_root.key.age", key)
+    _sb.seal_root_key(sys.modules[__name__], p, ctx, svc)
     for comp in ("tls", "storage"):                               # each part owns its own volume, nothing else
         if comp in comps:
             t = _sb.COMPONENTS[comp]["uid"]
-            p.run(["docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{vols[comp]}:/d",
+            p.run(["docker", "run", "--rm", "--label", "paas.step=true", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{vols[comp]}:/d",
                    "--entrypoint", "chown", _sb.COMPONENTS["tls"]["image"], f"{t}:{t}", "/d"])
     save(p, ctx, svc)
-    start(p, ctx, name, wait=180)
-    svc = load(ctx, name)
-    if svc.get("public") and hasattr(p, "publish_planes"):
-        p.publish_planes(ctx)
-    ctx.event("service.created", service=name, kind="supabase", version=cat["version"], memory=memory, components=comps, by=who)
-    return svc
+    return _created(p, ctx, svc)
 
 
 def configure(p, ctx, name: str, egress_allow: list | None = None, public_host: str | None = None,
@@ -704,8 +763,10 @@ def configure(p, ctx, name: str, egress_allow: list | None = None, public_host: 
         opts["public"] = {"host": public_host or svc["public"]["host"],
                           "paths": public_paths or (svc.get("public") or {}).get("paths") or None}
     new = supabase_options(opts, comps, allowed_domains(ctx))
+    if public_host:
+        _own_name(p, ctx, name, new)
     if new.get("public"):
-        new["public"]["subnet"] = (svc.get("public") or {}).get("subnet") or pick_subnet(used_subnets(p))
+        new["public"]["subnet"] = (svc.get("public") or {}).get("subnet") or pick_subnet(taken_subnets(p, ctx))
     svc.update(new)
     if site_url is not None or redirect_urls is not None:
         try:
@@ -805,7 +866,7 @@ def functions_deploy(p, ctx, name: str, manifest: Path, bundles: Path, who: str 
     root = Path(json.loads(p.run(["docker", "volume", "inspect", _sb.volumes(svc)["functions"]]).stdout)[0]["Mountpoint"])
     for fn, data in blobs.items():
         # a fresh name (O_EXCL | O_NOFOLLOW), not a fixed one opened by name: the volume is mounted read-only in the
-        # functions container today, and a link left in it must still not be written through (R9-5)
+        # functions container today, and a link left in it must still not be written through
         fd, tmp = tempfile.mkstemp(dir=root, prefix=f".{fn}.eszip.")
         with os.fdopen(fd, "wb") as fh:
             fh.write(data)
@@ -825,7 +886,8 @@ def functions_deploy(p, ctx, name: str, manifest: Path, bundles: Path, who: str 
         _sb.start_components(sys.modules[__name__], p, ctx, svc, only=["functions"])
     except _sb.SupabaseError as e:
         raise ServiceError(str(e))
-    report = {fn: _sb.probe_function(svc, fn) for fn in out}
+    visitor = _sb.keys_of(sys.modules[__name__], p, ctx, svc)["anon_key_asymmetric"]
+    report = {fn: _sb.probe_function(svc, fn, visitor) for fn in out}
     ctx.event("service.functions", service=name, functions={fn: out[fn]["sha256"] for fn in out}, by=who,
               booted=all(r["booted"] for r in report.values()))
     return {"service": name, "functions": {fn: {"sha256": out[fn]["sha256"], "verify_jwt": out[fn]["verify_jwt"],
@@ -900,6 +962,7 @@ def save(p, ctx, svc: dict) -> None:
     d = state_dir(ctx) / svc["name"]
     d.mkdir(parents=True, exist_ok=True)
     p.write_atomic(d / "service.json", json.dumps(svc, indent=1))
+    __import__("svcrecord").keep(p, ctx, svc)
 
 
 def run_args(p, svc: dict, ctx=None) -> list[str]:
@@ -926,11 +989,11 @@ def run_args(p, svc: dict, ctx=None) -> list[str]:
             args += ["-c", f"{k}={v}"]
         return base + ["--tmpfs", f"/var/run/postgresql:uid={cat['uid']},gid={cat['uid']},mode=0700", "--tmpfs", "/tmp",
                        "--shm-size", "64m", "--health-cmd", "pg_isready -q -U postgres -h /var/run/postgresql",
-                       "--health-interval", "10s", "--health-retries", "6", svc["image"], "postgres", *args]
+                       "--health-interval", "10s", *making.SOON, "--health-retries", "6", svc["image"], "postgres", *args]
     maxmem = int(mb(p, svc["memory"]) * 0.75)
     policy = "allkeys-lru" if svc.get("mode") == "cache" else "noeviction"
     return base + ["--tmpfs", "/tmp", "--health-cmd", "valkey-cli ping 2>&1 | grep -qE 'PONG|NOAUTH'",
-                   "--health-interval", "10s", svc["image"], "valkey-server", "--dir", "/data", "--port", "6379",
+                   "--health-interval", "10s", *making.SOON, svc["image"], "valkey-server", "--dir", "/data", "--port", "6379",
                    "--aclfile", "/data/users.acl", "--protected-mode", "no", "--appendonly", "yes",
                    "--appendfsync", "everysec", "--save", "900 1 300 10", "--maxmemory", f"{maxmem}mb",
                    "--maxmemory-policy", policy]
@@ -950,6 +1013,13 @@ def start(p, ctx, name: str, wait: int = 90) -> dict:
     svc = load(ctx, name)
     if not svc:
         raise ServiceError(f"no service {name!r}")
+    if fence := p.fenced_now(ctx):               # it would write beside the server that took over, until the next check stops it
+        raise ServiceError(f"{name}: this server is fenced ({fence.get('why')}): it starts nothing (pctl standby status)")
+    import svcrestore
+    if not (svcrestore.unfinished(ctx, name) or {"whole": True}).get("whole"):
+        raise ServiceError(f"{name}: its restore was cut off, so its volume holds half of its data: pctl service restore {name}")
+    if svc.get("purging"):
+        raise ServiceError(f"{name}: its deletion was cut off. To end it: pctl service delete {name} --purge --confirm {name}")
     if svc.get("stopped"):           # stopped on purpose: its memory went back to the budget, so it is admitted again
         budget, need, used = p.parse_size(ctx.p["memory_budget"]), p.parse_size(svc["memory"]), p.committed_memory(ctx)
         if used + need > budget:
@@ -958,10 +1028,20 @@ def start(p, ctx, name: str, wait: int = 90) -> dict:
                                f"memory_budget in /etc/paas/platform.toml if the machine has the room")
     single_writer_check(p, svc)
     st = p.run(["docker", "inspect", "-f", "{{.State.Running}}", svc["container"]], check=False)
-    if st.returncode != 0:
-        p.run(run_args(p, svc, ctx))
-    elif st.stdout.strip() != "true":
-        p.run(["docker", "start", svc["container"]])
+    fresh = st.returncode != 0 or st.stdout.strip() != "true"
+    if fresh and (why := svcrestore.lost(p, svc)):   # Docker would make an empty one, for an engine that never comes up
+        away = lostdata.known(p, ctx)
+        raise ServiceError(f"{name}: {why}. " + (f"{lostdata.said(away)} (pctl doctor)" if away else
+                                                 f"Its data comes back from its backup: pctl service restore {name}"))
+    import planeparts
+    import supabase as _sb
+    if missing := planeparts.gone(_sb, p, ctx, svc):
+        raise ServiceError(planeparts.say(svc, missing))
+    if fresh:
+        with making.way(p, svc["container"], {svc["network"]: svc["ip"]}):
+            if st.returncode != 0 or not making.started(p, svc["container"]):
+                ensure_network(p, ctx, svc)
+                p.run(run_args(p, svc, ctx))
     deadline = time.time() + wait
     while time.time() < deadline:
         h = p.run(["docker", "inspect", "-f", "{{.State.Health.Status}}", svc["container"]], check=False).stdout.strip()
@@ -973,6 +1053,10 @@ def start(p, ctx, name: str, wait: int = 90) -> dict:
                     _sb.start_components(sys.modules[__name__], p, ctx, svc)
                 except _sb.SupabaseError as e:
                     raise ServiceError(str(e))
+            if fresh and (svc.get("pitr") or {}).get("on"):
+                # PostgreSQL looks at archive_timeout only after its first checkpoint since the start, which comes up to
+                # five minutes later (measured on 17.12): until then nothing would reach the archive
+                _exec(p, svc, "CHECKPOINT;", timeout=300)
             cur = load(ctx, name) or svc
             if cur.pop("stopped", None):
                 save(p, ctx, cur)
@@ -981,26 +1065,40 @@ def start(p, ctx, name: str, wait: int = 90) -> dict:
                     p.publish_planes(ctx)                   # its public name reaches the gateway again
             return cur
         time.sleep(1)
-    raise ServiceError(f"{name}: not healthy after {wait} s (see: journalctl CONTAINER_TAG=paas/svc/{name})")
+    raise ServiceError(f"{name}: not healthy after {wait} s (see: journalctl CONTAINER_TAG=paas/svc/{name})" + (
+        f". It says: {said}" if (said := engine_says(p, svc["container"])) else ""))
 
 
-def stop(p, ctx, name: str, who: str = "cli") -> dict:
+SAYS = re.compile(r"\b(?:FATAL|PANIC|ERROR|Error):|\bFatal error\b|\bBad file format\b")
+
+
+def engine_says(p, container: str) -> str | None:
+    """The last error in an engine's own log: why it does not come up. Not that it is on its way."""
+    r = p.run(["docker", "logs", "--tail", "40", container], check=False, timeout=20)
+    said = [ln.strip() for ln in f"{r.stdout or ''}\n{r.stderr or ''}".splitlines() if SAYS.search(ln) and "the database system is " not in ln]
+    return redaction.redact(said[-1])[:240] if r.returncode == 0 and said else None
+
+
+def stop(p, ctx, name: str, who: str = "cli", confirm: str = "") -> dict:
     """Stop a service on purpose and keep it stopped: a fresh backup first, then a clean shutdown. The data volume,
     keys and backups stay; boot leaves it alone, backups skip it (nothing changes while it is down), the doctor
-    reports it as stopped instead of down, and its memory goes back to the budget until `start` admits it again."""
+    reports it as stopped instead of down, and its memory goes back to the budget until `start` admits it again. With its name
+    typed (`confirm`) also under its apps, and one that no backup can be made of: a damaged database could not be stopped at all."""
     svc = load(ctx, name) or {}
     if not svc:
         raise ServiceError(f"no service {name!r}")
-    users = bound_apps(ctx, name, p)
-    if users:
-        raise ServiceError(f"{name} is in use by {', '.join(users)}: stop those first (pctl destroy APP ENV keeps "
-                           f"their releases), or they lose their data mid-request")
+    users, sure = bound_apps(ctx, name, p), confirm == name
+    if users and not sure:
+        raise ServiceError(f"{name} is in use by {', '.join(users)}: stop those first (pctl destroy APP ENV keeps their releases), or they "
+                           f"lose their data mid-request. To stop it under them: pctl service stop {name} --confirm {name}")
     bk = None
     if p.container_running(svc["container"]):
         try:
             bk = backup(p, ctx, name)
-        except Exception as e:  # noqa: BLE001 - a plane stops only with a backup of its last state
-            raise ServiceError(f"{name}: not stopped, the backup before stopping failed: {e}")
+        except Exception as e:  # noqa: BLE001 - it stops only with a backup of its last state, or when its owner says so
+            if not sure:
+                raise ServiceError(f"{name}: not stopped, the backup before stopping failed: {e}. To stop it without one: pctl service stop {name} "
+                                   f"--confirm {name}. If its data is damaged: pctl service restore {name} --replace") from e
     if svc["kind"] == "supabase":
         import supabase as _sb
         _sb.stop_components(p, svc)
@@ -1020,8 +1118,8 @@ def bound_apps(ctx, name: str, p) -> list[str]:
     for app, env in p.all_active(ctx):
         act = ctx.active(app, env)
         spec = p.stored_spec(ctx, app, env, act["release"]) if act else None
-        if act and spec is None and (ctx.release_dir(app, env, act["release"]) / "spec.json").exists():
-            out.append(f"{app}/{env} (its release is refused, so what it binds is unknown: pctl doctor)")   # fail closed
+        if spec is None and (ctx.env_dir(app, env) / "active.json").exists():
+            out.append(f"{app}/{env} (its release's files cannot be used, so what it binds is unknown: pctl doctor)")   # fail closed
         for b in ((spec or {}).get("meta", {}).get("bindings") or {}).values():
             if b.get("service") == name:
                 out.append(f"{app}/{env}")
@@ -1036,12 +1134,36 @@ def plane_owners(ctx, name: str, p) -> list[str]:
     for app, env in p.all_active(ctx):
         act = ctx.active(app, env)
         spec = p.stored_spec(ctx, app, env, act["release"]) if act else None
-        if act and spec is None and (ctx.release_dir(app, env, act["release"]) / "spec.json").exists():
+        if spec is None and (ctx.env_dir(app, env) / "active.json").exists():
             out.append(role_name(app, env))   # a refused release keeps what it held until someone looks (fail closed)
         for b in ((spec or {}).get("meta", {}).get("bindings") or {}).values():
             if b.get("service") == name and _sb.privileged_outputs(b.get("outputs")):
                 out.append(b.get("role") or role_name(app, env))
     return sorted(set(out))
+
+
+def _drop_volume(p, name: str) -> None:
+    """Gone afterwards, whether this run removed it or the one before that was cut off."""
+    if p.run(["docker", "volume", "inspect", name], check=False).returncode == 0:
+        p.run(["docker", "volume", "rm", name])
+
+
+def not_in_repository(p, ctx, name: str) -> str | None:
+    """Why the last backup's snapshots cannot be counted on, asked of the repository itself; None when all are there."""
+    man = last_backup_manifest(ctx, name)
+    ids = {str(x) for it in (man or {}).get("items") or [] for x in (it.get("snapshot"), *[v.get("snapshot") for v in (it.get("parts") or {}).values()]) if x}
+    ids |= {str(x) for x in [(man or {}).get("roles_snapshot")] if x}         # all there is of an engine nobody used yet
+    if not ids:
+        return "its last backup names no snapshot"
+    try:
+        r = p.run(["restic", "snapshots", "--json", "--no-lock", *sorted(ids)], env=stored_in(p, ctx, man), check=False, timeout=300)
+        got = [str(s.get("id")) for s in json.loads(r.stdout or "[]") or []] if r.returncode == 0 else None
+    except Exception as e:  # noqa: BLE001 - a repository that does not answer proves nothing
+        return f"the repository could not be asked for its last backup ({p.redact(str(e))[:160]})"
+    if got is None:
+        return f"the repository could not be asked for its last backup ({p.redact((r.stderr or '').strip())[-160:]})"
+    lost = [i[:8] for i in sorted(ids) if not any(g.startswith(i) for g in got)]
+    return f"the repository does not hold its last backup ({', '.join(lost)})" if lost else None
 
 
 def reset(p, ctx, name: str, confirm: str, who: str = "cli") -> dict:
@@ -1059,9 +1181,14 @@ def reset(p, ctx, name: str, confirm: str, who: str = "cli") -> dict:
     if users:
         raise ServiceError(f"still bound by {', '.join(users)}: a reset would empty a database in use")
     t0 = time.time()
-    bk = backup(p, ctx, name)
-    if not bk.get("ok"):
-        raise ServiceError("reset refused: the backup taken first did not succeed")
+    bk = svc.get("resetting")
+    if not isinstance(bk, dict):
+        bk = backup(p, ctx, name)
+        if not bk.get("ok"):
+            raise ServiceError("reset refused: the backup taken first did not succeed")
+        svc = load(ctx, name)
+        svc["resetting"] = {k: bk.get(k) for k in ("ts", "ok", "seconds")}      # cut off after this, the engine that could be backed
+        save(p, ctx, svc)                                                   # up again may be gone: the same command goes on
     comps = svc.get("components") or []
     _sb.stop_components(p, svc)
     _sb.remove_components(p, svc)
@@ -1070,21 +1197,18 @@ def reset(p, ctx, name: str, confirm: str, who: str = "cli") -> dict:
     vols = _sb.volumes(svc)
     labels = ["--label", "paas.platform=true", "--label", "paas.stateful=supabase", "--label", f"paas.service-name={name}"]
     for key in ("data", "config") + (("storage",) if "storage" in comps else ()):
-        p.run(["docker", "volume", "rm", vols[key]])
+        _drop_volume(p, vols[key])
         p.run(["docker", "volume", "create", *labels, *(["--label", "paas.backup=true"] if key == "storage" else []), vols[key]])
     admin = _open(p, ctx, secret_dir(ctx) / name / "admin.age").strip()
     _sb.init_engine(p, svc, vols, admin, name=f"paas-svcinit-{name}")
-    key = p.run(["docker", "run", "--rm", "--network", "none", "--user", f"{_sb.ENGINE['uid']}:{_sb.ENGINE['gid']}",
-                 "--cap-drop", "ALL", "-v", f"{vols['config']}:/c:ro", "--entrypoint", "cat", _sb.ENGINE["image"],
-                 "/c/pgsodium_root.key"], check=False).stdout.strip()
-    if key:                                            # the fresh engine's Vault root key, sealed like at create
-        _seal(p, ctx, secret_dir(ctx) / name / "pgsodium_root.key.age", key)
+    _sb.seal_root_key(sys.modules[__name__], p, ctx, svc)
     if "storage" in comps:
         t = _sb.COMPONENTS["storage"]["uid"]
-        p.run(["docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{vols['storage']}:/d",
+        p.run(["docker", "run", "--rm", "--label", "paas.step=true", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{vols['storage']}:/d",
                "--entrypoint", "chown", _sb.COMPONENTS["tls"]["image"], f"{t}:{t}", "/d"])
     (state_dir(ctx) / name / "catchup-baseline.json").unlink(missing_ok=True)    # it described the rows just removed
     svc = load(ctx, name)
+    svc.pop("resetting", None)
     svc["last_reset"] = {"ts": p.iso(), "by": who, "backup_ts": bk.get("ts")}
     save(p, ctx, svc)
     start(p, ctx, name, wait=180)
@@ -1095,22 +1219,42 @@ def reset(p, ctx, name: str, confirm: str, who: str = "cli") -> dict:
             "tls root", "functions"], "seconds": round(time.time() - t0, 1)}
 
 
+def volumes_of(p, name: str) -> list[str]:
+    """All that holds something of a service: its data, a plane's files, keys and certificate, the archive of its WAL, what it held before a
+    restore. Up to 0.26 the first one was named and the others stayed on the disk without a word, the files of a plane's users among them."""
+    return sorted((p.run(["docker", "volume", "ls", "-q", "--filter", f"label=paas.service-name={name}"], check=False).stdout or "").split())
+
+
 def delete(p, ctx, name: str, confirm: str, purge: bool = False, who: str = "cli") -> dict:
     """Stops and removes the container and network; the data volume is KEPT unless purge. Purge needs the
-    typed name, no bound apps, and a backup of every database in the last 24 h (verified by restic)."""
+    typed name, no bound apps, and a backup of every database in the last 24 h that the repository holds now (asked,
+    not taken from the record: DR-23). A purge that was cut off goes on where it was."""
     svc = load(ctx, name)
     if not svc:
         raise ServiceError(f"no service {name!r}")
     if confirm != name:
-        raise ServiceError("type the service name to confirm")
+        raise ServiceError(f"type the service's name to confirm: pctl service delete {name} --confirm {name}" + (
+            " --purge" if purge else f"  (its data is kept, in {', '.join(volumes_of(p, name))}; with --purge it goes too)"))
     users = bound_apps(ctx, name, p)
     if users:
         raise ServiceError(f"still bound by {', '.join(users)}: remove the bindings and deploy first")
-    if purge:
+    if purge and not svc.get("purging"):
         last = (svc.get("last_backup") or {})
-        if not last.get("ok") or time.time() - _epoch(last.get("ts")) > 86400:
-            raise ServiceError("purge refused: no successful backup in the last 24 h (run: pctl service backup "
-                               f"{name}); the data volume would be the only copy")
+        if not last.get("ok") or not clock.within(last.get("ts"), 86400):
+            here = f"run: pctl service backup {name}" if Path(ctx.p["backup_env"]).exists() else "none is configured here"
+            raise ServiceError(f"purge refused: no successful backup in the last 24 h ({here}); the data volume would be the only copy. When nobody "
+                               f"needs it: pctl service delete {name} --confirm {name}, then docker volume rm {' '.join(volumes_of(p, name))}")
+        if last.get("skipped"):
+            raise ServiceError(f"purge refused: {', '.join(last['skipped'])} (kept by a point-in-time replace) is in no "
+                               f"backup: check it and drop it first (pctl service pitr {name} drop COPY), or keep the volume")
+        if gone := not_in_repository(p, ctx, name):
+            raise ServiceError(f"purge refused: {gone}; the data volume would be the only copy")
+        import formerdata
+        if old := [v for x in formerdata.kept(p, name) for v in x["volumes"].values()]:
+            raise ServiceError(f"purge refused: what {name} held before a restore is still kept, and it is in no backup. Once nobody needs it: "
+                               f"docker volume rm {' '.join(sorted(old))}")
+        svc["purging"] = p.iso()                   # from here on it is decided: the engine that could make a backup goes first
+        save(p, ctx, svc)
     if svc["kind"] == "supabase":
         import supabase as _sb
         _sb.stop_components(p, svc)
@@ -1123,20 +1267,41 @@ def delete(p, ctx, name: str, confirm: str, purge: bool = False, who: str = "cli
     if svc["kind"] == "supabase" and svc.get("public"):
         _remove_network(p, f"{svc['network']}-pub")
     if purge:
-        p.run(["docker", "volume", "rm", svc["volume"]])
+        _drop_volume(p, svc["volume"])
         p.run(["docker", "volume", "rm", f"paas-svc-{name}-wal"], check=False)     # its point-in-time archive
         if svc["kind"] == "supabase":
             for extra in (f"{svc['container']}-config", f"{svc['container']}-tls", f"{svc['container']}-storage",
                           f"{svc['container']}-functions"):
                 p.run(["docker", "volume", "rm", extra], check=False)
-        import shutil                                  # the data is gone: its credentials must not outlive it
-        shutil.rmtree(secret_dir(ctx) / name, ignore_errors=True)
-    retired = state_dir(ctx) / f".retired-{name}-{int(time.time())}"
+        import svcrestore                              # so is what a restore that was cut off had made of it
+        svcrestore.note_path(ctx, name).unlink(missing_ok=True)
+    making.done(ctx, "create", name)
+    # a purge has one time however often it was cut off: its sealed credentials, without which its backups cannot be put back,
+    # stay beside its record under the same name (`pctl service restore NAME`)
+    at = clock.epoch(svc.get("purging")) if purge else None
+    retired = state_dir(ctx) / f".retired-{name}-{int(at or time.time())}"
+    if purge and (secret_dir(ctx) / name).is_dir():
+        (secret_dir(ctx) / name).rename(secret_dir(ctx) / retired.name)
     (state_dir(ctx) / name).rename(retired)
+    __import__("svcrecord").forget(ctx, name)
     if svc["kind"] == "supabase" and svc.get("public") and hasattr(p, "publish_planes"):
         p.publish_planes(ctx)                       # the front door forgets the public name
     ctx.event("service.deleted", service=name, purge=purge, volume_kept=not purge, network_removed=net_ok, by=who)
-    return {"deleted": name, "volume": None if purge else svc["volume"], "record": str(retired), "network_removed": net_ok}
+    kept = [] if purge else volumes_of(p, name)
+    return {"deleted": name, "volume": None if purge else svc["volume"], "record": str(retired), "network_removed": net_ok, **({"next": [
+        f"pctl service restore {name} --kept  (brings it back)", f"docker volume rm {' '.join(kept)}  (its data, once nobody needs it)"]} if kept else {})}
+
+
+def ensure_network(p, ctx, svc: dict) -> bool:
+    """The service's own network, as create made it, made again from its record when it is gone: a machine that takes
+    over, an installation that was removed with its data kept (host/uninstall.sh), `docker network prune`. True when it was made now."""
+    if p.run(["docker", "network", "inspect", svc["network"]], check=False).returncode == 0:
+        return False
+    import svcrestore
+    svcrestore.own_subnet(sys.modules[__name__], p, ctx, svc)
+    p.run(["docker", "network", "create", "--internal", *making.subnet(svc["subnet"]), "--label", "paas.platform=true", "--label",
+           f"paas.stateful={svc['kind']}", "--label", f"paas.service-name={svc['name']}", svc["network"]])
+    return True
 
 
 def _remove_network(p, net: str) -> bool:
@@ -1192,6 +1357,18 @@ def database_owner(p, svc: dict, db: str) -> str | None:
     return _exec(p, svc, f"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '{db}'").strip() or None
 
 
+def databases_since(ctx, bindings: dict) -> dict[str, str | None]:
+    """{binding: since when its database is there, None where that is not known}: what was done before is not in it. A cache is no database."""
+    out: dict[str, str | None] = {}
+    for name, b in bindings.items():
+        svc = load(ctx, b["service"]) or {}
+        if svc.get("kind") == "supabase":
+            out[name] = svc.get("created")
+        elif svc.get("kind") == "postgres":
+            out[name] = ((svc.get("databases") or {}).get(b.get("database")) or {}).get("made")
+    return out
+
+
 def ensure_binding(p, ctx, b: dict, who: str = "deploy") -> dict:
     """Idempotent: database + role for one app environment; credentials generated once, sealed on disk."""
     svc = load(ctx, b["service"])
@@ -1225,7 +1402,7 @@ def ensure_binding(p, ctx, b: dict, who: str = "deploy") -> dict:
         role, db = _q(b["role"]), _q(b["database"])
         # An app's paas.toml names its databases (`database`), so a name says nothing about whose a database is: an
         # existing database is bound only by the role that owns it, and a seed comes only from a database one of the
-        # same app's environments owns (R11-19). Asked of PostgreSQL before anything is created or granted.
+        # same app's environments owns. Asked of PostgreSQL before anything is created or granted.
         owner = database_owner(p, svc, b["database"])
         if owner is not None and owner != b["role"]:
             raise ServiceError(f"database {b['database']} in {svc['name']} belongs to {owner}, not to {b['role']}: an app "
@@ -1245,20 +1422,14 @@ END $$;
 ALTER ROLE {role} PASSWORD '{pw}';
 """)
         fresh = not _exec(p, svc, f"SELECT 1 FROM pg_database WHERE datname = '{b['database']}'").strip()
-        if fresh:
-            _exec(p, svc, f"CREATE DATABASE {db} OWNER {role}")
-        _exec(p, svc, f"REVOKE ALL ON DATABASE {db} FROM PUBLIC; GRANT CONNECT, TEMPORARY ON DATABASE {db} TO {role};")
-        if fresh and b.get("seed"):
-            try:
-                seeded = seed_copy(p, svc, b["seed"], b["database"], b["role"], fresh=True)
-            except Exception:
-                # half a copy is worse than none: the next deploy starts again from an empty database
-                _exec(p, svc, f"DROP DATABASE IF EXISTS {db} WITH (FORCE)")
-                raise
+        import seeding
+        if fresh and (seeded := seeding.database(sys.modules[__name__], p, svc, b)):
             p.log("info", "database seeded", service=svc["name"], database=b["database"], **seeded)
+        _exec(p, svc, f"REVOKE ALL ON DATABASE {db} FROM PUBLIC; GRANT CONNECT, TEMPORARY ON DATABASE {db} TO {role};")
         _exec(p, svc, "CREATE EXTENSION IF NOT EXISTS pg_stat_statements;", db=b["database"])
-        svc["databases"][b["database"]] = {"role": b["role"], "created": svc["databases"].get(b["database"], {}).get("created") or p.iso(),
-                                           "checks": b.get("checks") or []}
+        was = svc["databases"].get(b["database"], {})
+        made = p.iso() if fresh else was.get("made")               # only where it is known: this is what databases_since goes by
+        svc["databases"][b["database"]] = {"role": b["role"], "created": was.get("created") or p.iso(), "checks": b.get("checks") or [], **({"made": made} if made else {})}
     else:
         roles = {f.stem: _open(p, ctx, f).strip() for f in (secret_dir(ctx) / svc["name"] / "roles").glob("*.age")}
         roles["paas-admin"] = _open(p, ctx, secret_dir(ctx) / svc["name"] / "admin.age").strip()
@@ -1278,7 +1449,7 @@ def binding_secrets(p, ctx, bindings: dict) -> tuple[dict, dict]:
         if svc and svc["kind"] == "supabase":
             import supabase as _sb
             outs = b.get("outputs") or _sb.parse_outputs(name, None)[0]
-            vals = _sb.bind_outputs(sys.modules[__name__], p, ctx, svc, outs)
+            vals = {n: begins_with(v, b) for n, v in _sb.bind_outputs(sys.modules[__name__], p, ctx, svc, outs).items()}
             (envs if b.get("inject") == "env" else files).update(vals)
             ca = _sb.ca_cert(sys.modules[__name__], ctx, svc)
             if not ca:
@@ -1288,7 +1459,7 @@ def binding_secrets(p, ctx, bindings: dict) -> tuple[dict, dict]:
         cred = secret_dir(ctx) / b["service"] / "roles" / f"{b['role']}.age"
         if not svc or not cred.exists():
             raise ServiceError(f"binding {name}: service {b['service']} or its credentials are missing")
-        url = connection_url(svc["kind"], svc["ip"], b["role"], _open(p, ctx, cred).strip(), b["database"])
+        url = begins_with(connection_url(svc["kind"], svc["ip"], b["role"], _open(p, ctx, cred).strip(), b["database"]), b)
         (envs if b.get("inject") == "env" else files)[name] = url
     if cas:                       # one bundle for NODE_EXTRA_CA_CERTS (or the runtime's equivalent): public data
         import supabase as _sb
@@ -1322,62 +1493,33 @@ def seed_lines(stream, role: str):
         yield line
 
 
-def seed_copy(p, svc: dict, src: str, dst: str, role: str, timeout: int = 1800, fresh: bool = False) -> dict:
+def seed_copy(p, svc: dict, src: str, dst: str, role: str, timeout: int = 1800, fresh: bool = False, into: dict | None = None) -> dict:
     """Fill a new preview database with a copy of another environment's database (schema and rows), in one
     transaction: owned by the preview's role, without the source's owners or grants, and with the copied scheduled
-    jobs (cron.job rows, run by paas-db-jobs) switched off, so a preview never sends what production schedules."""
-    import subprocess
-    import threading
+    jobs (cron.job rows, run by paas-db-jobs) switched off, so a preview never sends what production schedules.
+    `into`: another engine that holds `dst` (a rehearsal's own)."""
     for ident in (src, dst, role):
         _q(ident)                                        # identifiers only: they reach SQL and a command line
     if not fresh and (not PREVIEW_DB_RE.search(dst) or not PREVIEW_DB_RE.search(role)):
         raise ServiceError(f"seed_copy writes preview databases or databases created just now only, not {dst!r}")
-    if src == dst:
+    if src == dst and into is None:
         raise ServiceError("seed: a database cannot be copied into itself")
-    if _exec(p, svc, "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN "
+    to = into or svc
+    if _exec(p, to, "SELECT count(*) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace WHERE c.relkind IN "
                      "('r','p','v','m','S') AND n.nspname NOT IN ('pg_catalog','information_schema') AND "
                      "n.nspname NOT LIKE 'pg_toast%'", db=dst).strip() not in ("", "0"):
         raise ServiceError(f"seed: {dst} already holds tables; a seed only fills a new, empty database")
     if not _exec(p, svc, f"SELECT 1 FROM pg_database WHERE datname = '{src}'").strip():
         raise ServiceError(f"seed: there is no database {src} in {svc['name']} to copy")
     t0 = time.time()
-    dump = subprocess.Popen(["docker", "exec", svc["container"], *SEED_DUMP, "-d", src],
-                            stdout=subprocess.PIPE, stderr=subprocess.PIPE)
-    load = subprocess.Popen(["docker", "exec", "-i", svc["container"], "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1",
-                             "--single-transaction", "-U", "postgres", "-d", dst],
-                            stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
-    errs = {}
-
-    def drain(name, stream):
-        errs[name] = stream.read()
-    threads = [threading.Thread(target=drain, args=("dump", dump.stderr), daemon=True),
-               threading.Thread(target=drain, args=("load", load.stderr), daemon=True)]
-    for t in threads:
-        t.start()
-    n = 0
-    try:
-        for line in seed_lines(dump.stdout, role):
-            n += len(line)
-            load.stdin.write(line)
-    except BrokenPipeError:
-        pass                                             # psql stopped at an error: its exit code says why
-    finally:
-        with contextlib.suppress(BrokenPipeError):
-            load.stdin.close()
-    try:
-        dump.wait(timeout=timeout)
-        load.wait(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        dump.kill()
-        load.kill()
-        raise ServiceError(f"seed: copying {src} took longer than {timeout} s")
-    for t in threads:
-        t.join(timeout=30)
-    if dump.returncode != 0 or load.returncode != 0:
-        raise ServiceError(f"seed: copying {src} into {dst} failed: pg_dump rc={dump.returncode} "
-                           f"{errs.get('dump', b'')[-300:].decode(errors='replace')} | psql rc={load.returncode} "
-                           f"{errs.get('load', b'')[-300:].decode(errors='replace')}")
-    _exec(p, svc, """DO $$ BEGIN
+    try:                                                 # one transaction: nothing of a copy that failed is there
+        _, n, _ = _pipe(["docker", "exec", svc["container"], *SEED_DUMP, "-d", src],
+                        ["docker", "exec", "-i", to["container"], "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1",
+                         "--single-transaction", "-U", "postgres", "-d", dst],
+                        timeout=timeout, through=lambda dump: seed_lines(dump, role))
+    except ServiceError as e:
+        raise ServiceError(f"seed: copying {src} into {dst} failed: {e}") from None
+    _exec(p, to, """DO $$ BEGIN
   IF to_regclass('cron.job') IS NOT NULL THEN
     BEGIN EXECUTE 'UPDATE cron.job SET active = false'; EXCEPTION WHEN undefined_column THEN NULL; END;
   END IF;
@@ -1401,8 +1543,10 @@ def drop_env_databases(p, ctx, app: str, env: str) -> list[str]:
         dbs = sorted(d for d, info in (svc.get("databases") or {}).items() if (info or {}).get("role") == role)
         if not dbs and not cred.exists():
             continue
+        # and what its deploy had made when it was cut off, before the record named it
+        dbs += sorted(set(_exec(p, svc, f"SELECT datname FROM pg_database WHERE pg_get_userbyid(datdba) = '{role}'").split()) - set(dbs))
         for d in dbs:
-            if not PREVIEW_DB_RE.search(d):
+            if not PREVIEW_DB_RE.search(d) and not d.startswith("seeding_"):
                 continue                                 # never anything but the preview's own copies
             _exec(p, svc, f"DROP DATABASE IF EXISTS {_q(d)} WITH (FORCE)", timeout=120)
             svc["databases"].pop(d, None)
@@ -1415,14 +1559,15 @@ def drop_env_databases(p, ctx, app: str, env: str) -> list[str]:
 
 # --------------------------------------------------------------------------- backups and drills
 
-def _pipe(src: list[str], dst: list[str], src_env=None, dst_env=None, timeout: int = 7200) -> tuple[str, int, bytes]:
-    """Stream src's stdout into dst's stdin in 1 MiB chunks (constant memory, any database size).
-    dst's stdout/stderr and src's stderr are drained by threads, so neither side can block the other.
-    Returns (sha256 of the stream, bytes, dst stdout); raises if either side fails."""
+def _pipe(src: list[str], dst: list[str], src_env=None, dst_env=None, timeout: int = 7200, through=None) -> tuple[str, int, bytes]:
+    """Stream src's stdout into dst's stdin in 1 MiB chunks (constant memory, any database size), or in the pieces that
+    through(stdout) makes of it. dst's stdout/stderr and src's stderr are drained by threads, so neither side can block the other.
+    Returns (sha256 of the stream, bytes, dst stdout); raises if either side fails. A source that failed, or gave
+    nothing, is not allowed to look complete: dst is stopped before its input ends, so restic stores no snapshot of half
+    a dump under the tags of a whole one (0.26)."""
     import subprocess
     import threading
-    import pctl as _p
-    src, dst = _p.restic_argv(src), _p.restic_argv(dst)
+    src, dst = resticcmd.argv(src, src_env), resticcmd.argv(dst, dst_env)
     a = subprocess.Popen(src, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=src_env)
     b = subprocess.Popen(dst, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=dst_env)
     bufs = {"out": b"", "berr": b"", "aerr": b""}
@@ -1434,41 +1579,67 @@ def _pipe(src: list[str], dst: list[str], src_env=None, dst_env=None, timeout: i
                threading.Thread(target=drain, args=(a.stderr, "aerr"), daemon=True)]
     for t in threads:
         t.start()
-    h, n = hashlib.sha256(), 0
+    h, n, gone = hashlib.sha256(), 0, False
     try:
-        for chunk in iter(lambda: a.stdout.read(1 << 20), b""):
+        for chunk in through(a.stdout) if through else iter(lambda: a.stdout.read(1 << 20), b""):
+            unittime.going_on()
             h.update(chunk)
             n += len(chunk)
             b.stdin.write(chunk)
-    except BrokenPipeError:
-        pass                                           # dst died early: its exit code says why
+        unittime.allow(timeout)                        # for what is still to do: PostgreSQL makes the indexes last
+        a.wait(timeout=timeout)
+        if a.returncode != 0 or not n:
+            b.terminate()                              # restic removes its lock and ends without a snapshot, once its
+            time.sleep(0.2)                            # input has ended too: with that open it was waited for in vain
+    except BrokenPipeError:                            # dst died early: its exit code says why
+        gone = True
+        a.stdout.close()                               # nobody reads src any more: left alone it waited on a full pipe
+        a.terminate()                                  # until the unit's timeout (0.26)
     finally:
         try:
             b.stdin.close()
         except BrokenPipeError:
             pass
-    a.wait(timeout=timeout)
-    b.wait(timeout=timeout)
+    try:
+        a.wait(timeout=timeout)
+        b.wait(timeout=timeout)
+    finally:
+        for x in (a, b):
+            if x.poll() is None:
+                x.kill()
     for t in threads:
         t.join(timeout=30)
-    if a.returncode != 0 or b.returncode != 0:
-        raise ServiceError(f"stream failed: {src[0]} rc={a.returncode} {bufs['aerr'][-200:].decode(errors='replace')} | "
-                           f"{dst[0]} rc={b.returncode} {bufs['berr'][-200:].decode(errors='replace')}")
+    for f in (a.stdout, a.stderr, b.stdout, b.stderr):
+        f.close()
+    if not n and a.returncode == 0:
+        raise ServiceError(f"stream failed: {src[0]} ended without an error and gave nothing: {_cause(bufs['aerr'])}")
+    if a.returncode != 0 or b.returncode != 0:         # the side that failed, not the one that was stopped for it
+        cmd, rc, err = (dst, b.returncode, bufs["berr"]) if gone or a.returncode == 0 else (src, a.returncode, bufs["aerr"])
+        raise ServiceError(f"stream failed: {cmd[0]} rc={rc}: {_cause(err)}")
     return h.hexdigest(), n, bufs["out"]
 
 
-def _restic(p, ctx, args: list[str], input=None, binary=False, timeout=3600):
-    return p.run(["restic", *args], env=p.backup_env(ctx), input=input, binary=binary, timeout=timeout)
+def _cause(err: bytes) -> str:
+    """The lines of a program's stderr that say why it failed. pg_dump writes the query and its details after them,
+    restic its progress: the end of the text alone left the cause out."""
+    lines = [x.strip() for x in err.decode(errors="replace").replace("\r", "\n").splitlines() if x.strip()]
+    said = [x for x in lines if re.search(r"error|fatal|panic", x, re.IGNORECASE)]
+    return " | ".join(said or lines[-3:])[:240]
+
+
+def _restic(p, ctx, args: list[str], input=None, binary=False, timeout=3600, env=None):
+    return p.run(["restic", *args], env=env or p.backup_env(ctx), input=input, binary=binary, timeout=timeout)
 
 
 def table_counts(p, svc, db: str) -> dict:
     sql = ("SELECT format('%I.%I', n.nspname, c.relname) FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
            "WHERE c.relkind IN ('r','p') AND n.nspname NOT IN ('pg_catalog','information_schema') ORDER BY 1")
     tables = [t for t in _exec(p, svc, sql, db=db).split("\n") if t]
-    if not tables:
-        return {}
-    q = " UNION ALL ".join(f"SELECT '{t}', count(*) FROM {t}" for t in tables[:500])
-    return {r.split("\t")[0]: int(r.split("\t")[1]) for r in _exec(p, svc, q, db=db, timeout=600).split("\n") if r}
+    counts: dict = {}
+    for i in range(0, len(tables), 500):                  # every table, in chunks: a restore's proof reads all of them
+        q = " UNION ALL ".join(f"SELECT '{t}', count(*) FROM {t}" for t in tables[i:i + 500])
+        counts.update({r.split("\t")[0]: int(r.split("\t")[1]) for r in _exec(p, svc, q, db=db, timeout=600).split("\n") if r})
+    return counts
 
 
 # --------------------------------------------------------------------------- recovery proofs
@@ -1535,7 +1706,7 @@ PG_SCHEMA_SECTIONS = {
     "database": """SELECT format('owner=%s acl=%s encoding=%s collate=%s ctype=%s', pg_get_userbyid(datdba), coalesce(datacl::text, 'default'),
         pg_encoding_to_char(encoding), datcollate, datctype) AS x FROM pg_database WHERE datname = current_database()""",
 }
-FP_SCHEMA = "SELECT jsonb_build_object(" + ", ".join(f"'{k}', {_section(v)}" for k, v in PG_SCHEMA_SECTIONS.items()) + ")::text"
+FP_SCHEMA = "SELECT jsonb_build_object(" + ", ".join(f"'{k}', {_section(v)}" for k, v in PG_SCHEMA_SECTIONS.items()) + ")::text"      # datastate's
 # The same items, each as a short digest (datastate.expand_consistent, 0.25): whether everything one release ran with
 # is still there, which a section's count and digest cannot say (an added column and a dropped one keep the count).
 FP_ITEMS = "SELECT jsonb_build_object(" + ", ".join(
@@ -1678,16 +1849,34 @@ class _PgSession:
             self.proc.wait(timeout=30)
         except Exception:
             self.proc.kill()
+            self.proc.wait()
+        finally:
+            self.proc.stdout.close()
+            self.proc.stderr.close()
 
 
-def pg_fp_definition() -> dict:
-    return fp_definition(PG_SCHEMA_SECTIONS, FP_DATA, FP_SEQUENCES)
+# What a backup's schema is compared by. The sections above are also what an app's releases are compared by, in one and the
+# same database (datastate); between a database and its restored copy PostgreSQL writes the same expression in two ways.
+PG_PROOF_SECTIONS = schemaproof.loosened(PG_SCHEMA_SECTIONS)
+# Which database this is, and those of its sections as they are before and after a dump and a restore: what an app's release is
+# compared by once its database was put back from a backup (datastate.compare, R14-240).
+FP_COPY = ("SELECT jsonb_build_object('id', (SELECT system_identifier FROM pg_control_system()) || '/' || (SELECT oid FROM pg_database WHERE "
+           "datname = current_database()), 'alike', jsonb_build_object(" +
+           ", ".join(f"'{k}', {_section(v)}" for k, v in PG_PROOF_SECTIONS.items() if v != PG_SCHEMA_SECTIONS[k]) + "))::text")
 
 
-def fingerprint(q) -> dict:
+def pg_fp_definition(sections: dict | None = None) -> dict:
+    return fp_definition(sections or PG_PROOF_SECTIONS, FP_DATA, FP_SEQUENCES)
+
+
+def fp_schema(sections: dict) -> str:
+    return "SELECT jsonb_build_object(" + ", ".join(f"'{k}', {_section(v)}" for k, v in sections.items()) + ")::text"
+
+
+def fingerprint(q, sections: dict | None = None) -> dict:
     """{data, sequences, schema} of one database, through q(sql) -> one line (a snapshot session at backup,
     or the restored instance in a drill). Same queries, same settings, same engine image on both sides."""
-    return {"data": json.loads(q(FP_DATA)), "sequences": json.loads(q(FP_SEQUENCES)), "schema": json.loads(q(FP_SCHEMA))}
+    return {"data": json.loads(q(FP_DATA)), "sequences": json.loads(q(FP_SEQUENCES)), "schema": json.loads(q(fp_schema(sections or PG_PROOF_SECTIONS)))}
 
 
 def compare_fingerprints(want: dict, got: dict) -> dict:
@@ -1707,53 +1896,111 @@ def compare_fingerprints(want: dict, got: dict) -> dict:
             "schema_identical": not sch_bad, "different_schema_sections": sch_bad}
 
 
+# something a person made in the engine's own database `postgres`: a relation that is no extension's
+OWN_DB_USED = """SELECT EXISTS (SELECT 1 FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
+ WHERE n.nspname <> 'information_schema' AND n.nspname !~ '^pg_' AND NOT EXISTS (SELECT 1 FROM pg_depend d
+ WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid AND d.deptype = 'e'))::int"""
+
+
+def databases_of(p, svc: dict) -> tuple[list[str], list[str]]:
+    """(the databases of a PostgreSQL service a dump takes, those that accept no connections). The second kind is what a
+    point-in-time replace keeps beside the recovered database (pitr.py): pg_dump cannot open it, and until 0.25 it
+    ended every later backup, stop and export of the whole service. A preview's copy is disposable. The
+    engine's own database `postgres` is taken once somebody has put something there: until 0.25 it never was, and a
+    person who worked in the database every client opens first had no backup of it, with every backup "ok"."""
+    rows = [r.partition(" ") for r in _exec(p, svc, "SELECT datallowconn::int || ' ' || datname FROM pg_database WHERE NOT "
+                                                    "datistemplate AND datname <> 'postgres' ORDER BY datname").split("\n") if r]
+    own = ["postgres"] if _exec(p, svc, OWN_DB_USED).strip() == "1" else []
+    return own + [d for on, _, d in rows if on == "1" and not PREVIEW_DB_RE.search(d)], [d for on, _, d in rows if on != "1"]
+
+
+def rdb_stream(container: str) -> list[str]:
+    """The command that writes a Valkey dataset (RDB) to its stdout. The engine sends it over the replication protocol;
+    until 0.25 valkey-cli wrote it to /tmp first, a tmpfs inside the engine's own memory limit, so a store about two
+    thirds full was killed by its backup every night. REDISCLI_AUTH comes from the caller's environment."""
+    return ["docker", "exec", "-e", "REDISCLI_AUTH", container, "valkey-cli", "--no-auth-warning", "--user", "paas-admin",
+            "--rdb", "-"]
+
+
+def _snapshot_id(out: bytes | str) -> str | None:
+    text = out.decode() if isinstance(out, bytes) else out
+    return next((json.loads(l)["snapshot_id"] for l in text.splitlines() if '"summary"' in l), None)
+
+
 def backup(p, ctx, name: str) -> dict:
     """Consistent logical backup of every database (pg_dump snapshot) or the Valkey dataset (RDB),
-    streamed into the encrypted restic repository; the manifest (tables, row counts, sizes) is kept for drills."""
+    streamed into the encrypted restic repository; the manifest (tables, row counts, sizes) is kept for drills.
+
+    One database that cannot be dumped does not stop the others; the backup of the service then fails all the same,
+    with its name: `last_backup` is the last complete one, `backup_failed` the failure since (0.26)."""
     svc = load(ctx, name)
     if not svc:
         raise ServiceError(f"no service {name!r}")
-    t0, items = time.time(), []
+    try:
+        env = {**os.environ, **p.backup_env(ctx)}
+        resticcmd.ensure_repository(p, env)       # on the first of a month this one may be its first use
+        return _backup(p, ctx, name, svc, env)
+    except Exception as e:
+        svc = load(ctx, name)
+        if svc:
+            svc["backup_failed"] = {"ts": p.iso(), "error": p.redact(str(e) or type(e).__name__)[-400:]}
+            save(p, ctx, svc)
+        raise
+
+
+def _backup(p, ctx, name: str, svc: dict, env: dict) -> dict:
+    t0, items, failed, skipped = time.time(), [], {}, []
     if svc["kind"] == "supabase":
         import supabase as _sb
         try:
-            items.append(_sb.backup(sys.modules[__name__], p, ctx, svc))
+            items.append(_sb.backup(sys.modules[__name__], p, ctx, svc, env))
         except _sb.SupabaseError as e:
             raise ServiceError(str(e))
         roles_snap, roles_fp = items[0]["parts"]["roles"]["snapshot"], None
     elif svc["kind"] == "postgres":
-        dbs = [d for d in _exec(p, svc, "SELECT datname FROM pg_database WHERE NOT datistemplate AND datname <> 'postgres'").split("\n")
-               if d and not PREVIEW_DB_RE.search(d)]      # a preview's copy is disposable: never backed up
+        dbs, shut = databases_of(p, svc)
+        skipped = [d for d in shut if d not in (svc.get("databases") or {})]
+        failed = {d: "it accepts no connections (an interrupted pctl service pitr --replace? pctl service pitr "
+                     f"{name} resume)" for d in shut if d not in skipped}
         roles = p.run(["docker", "exec", svc["container"], "pg_dumpall", "-U", "postgres", "--roles-only"], timeout=300).stdout
         rout = _restic(p, ctx, ["backup", "--stdin", "--stdin-filename", f"services/{name}/roles.sql", "--tag", f"svc:{name}",
-                                "--json"], input=roles)
-        roles_snap = next((json.loads(l)["snapshot_id"] for l in rout.stdout.splitlines() if '"summary"' in l), None)
-        env = {**os.environ, **p.backup_env(ctx)}
+                                "--json"], input=roles, env=env)
+        roles_snap = _snapshot_id(rout.stdout)
         try:
             roles_fp = json.loads(_exec(p, svc, FP_SET + FP_ROLES).strip().splitlines()[-1])
         except Exception as e:                         # a proof that cannot be taken is recorded, never faked
             roles_fp = {"error": f"{type(e).__name__}: {str(e)[:160]}"}
         for db in dbs:
-            items.append(_backup_pg_db(p, ctx, svc, name, db, env))
+            try:
+                items.append(_backup_pg_db(p, ctx, svc, name, db, env))
+            except Exception as e:  # noqa: BLE001 - the others are dumped; the failure is raised below, by name
+                failed[db] = p.redact(str(e) or type(e).__name__)[-300:]
     else:
-        rdb = p.run(["docker", "exec", "-e", "REDISCLI_AUTH",
-                     svc["container"], "sh", "-c", "valkey-cli --no-auth-warning --user paas-admin --rdb /tmp/dump.rdb >/dev/null && cat /tmp/dump.rdb && rm -f /tmp/dump.rdb"],
-                    binary=True, timeout=1800, env=_with(REDISCLI_AUTH=_open(p, ctx, secret_dir(ctx) / name / "admin.age").strip())).stdout
+        digest, size, out = _pipe(
+            rdb_stream(svc["container"]),
+            ["restic", "backup", "--stdin", "--stdin-filename", f"services/{name}/dump.rdb", "--tag", f"svc:{name}", "--json"],
+            src_env={**os.environ, "REDISCLI_AUTH": _open(p, ctx, secret_dir(ctx) / name / "admin.age").strip()},
+            dst_env=env, timeout=1800)
         keys = int((_vk(p, ctx, svc, "DBSIZE").strip() or "0"))
-        out = _restic(p, ctx, ["backup", "--stdin", "--stdin-filename", f"services/{name}/dump.rdb", "--tag", f"svc:{name}", "--json"],
-                      input=rdb, binary=True)
-        snap = next((json.loads(l)["snapshot_id"] for l in out.stdout.decode().splitlines() if '"summary"' in l), None)
-        items.append({"database": "dataset", "bytes": len(rdb), "snapshot": snap, "keys": keys,
-                      "sha256": hashlib.sha256(rdb).hexdigest()})
-    res = {"ts": p.iso(), "ok": True, "seconds": round(time.time() - t0, 1), "items": items,
+        items.append({"database": "dataset", "bytes": size, "snapshot": _snapshot_id(out), "keys": keys, "sha256": digest})
+    res = {"ts": p.iso(), "ok": not failed, "seconds": round(time.time() - t0, 1), "items": items,
+           **({"epoch": env["RESTIC_REPOSITORY"].rsplit("/", 1)[-1]} if env.get("RESTIC_EPOCH") == "monthly" else {}),
            "roles_snapshot": roles_snap if svc["kind"] in ("postgres", "supabase") else None,
-           "roles_fingerprint": roles_fp if svc["kind"] == "postgres" else None}
-    svc["last_backup"] = {k: res[k] for k in ("ts", "ok", "seconds")} | {"databases": len(items),
-                                                                          "bytes": sum(i["bytes"] for i in items)}
-    save(p, ctx, svc)
+           "roles_fingerprint": roles_fp if svc["kind"] == "postgres" else None,
+           **({"failed": failed} if failed else {}), **({"skipped": skipped} if skipped else {})}
+    size = sum(i["bytes"] for i in items)
+    if not failed:
+        svc["last_backup"] = {k: res[k] for k in ("ts", "ok", "seconds")} | {"databases": len(items), "bytes": size} | \
+            ({"skipped": skipped} if skipped else {}) | ({"files_gone": g} if (g := ((items or [{}])[0].get("files") or {}).get("gone")) else {})
+        svc.pop("backup_failed", None)
+        save(p, ctx, svc)
     p.rotate_history(state_dir(ctx) / name / "backups.jsonl", max_bytes=4 * 1024 * 1024, keep_lines=500)
     p.append_jsonl(state_dir(ctx) / name / "backups.jsonl", res)
-    ctx.event("service.backup", service=name, databases=len(items), bytes=svc["last_backup"]["bytes"], seconds=res["seconds"])
+    if failed:
+        raise ServiceError(f"{name}: {len(failed)} of {len(failed) + len(items)} databases not dumped: " +
+                           "; ".join(f"{d}: {e}" for d, e in list(failed.items())[:3]))
+    ctx.event("service.backup", service=name, databases=len(items), bytes=size, seconds=res["seconds"],
+              **({"skipped": skipped} if skipped else {}))
     return res
 
 
@@ -1762,10 +2009,11 @@ def _backup_pg_db(p, ctx, svc: dict, name: str, db: str, env: dict) -> dict:
     that snapshot into restic while the same transaction computes the content and schema fingerprint.
     If the proof cannot be taken, the dump is still made (and the manifest says the proof is missing)."""
     import threading
-    base = ["docker", "exec", svc["container"], "pg_dump", "-U", "postgres", "-Fc", "-Z", "6"]
+    # not compressed here: restic compresses, and tonight's dump then shares most of its blocks with last night's
+    base = ["docker", "exec", svc["container"], "pg_dump", "-U", "postgres", "-Fc", "-Z", "0"]
     dump_cmd = list(base)
     dst = ["restic", "backup", "--stdin", "--stdin-filename", f"services/{name}/{db}.dump", "--tag", f"svc:{name}", "--tag", f"db:{db}", "--json"]
-    sess, fp, fp_err, result = None, None, None, {}
+    sess, fp, fp_err, result, at = None, None, None, {}, p.iso()     # a change after `at` may not be in the dump
     try:
         sess = _PgSession(svc["container"], db)
         sess.send(FP_SET + " BEGIN ISOLATION LEVEL REPEATABLE READ, READ ONLY;")
@@ -1792,39 +2040,160 @@ def _backup_pg_db(p, ctx, svc: dict, name: str, db: str, env: dict) -> dict:
         if sess:
             sess.close()
     if "pipe" not in result:
-        if "error" in result:
+        if "error" in result and not fp_err:
             raise result["error"]
-        result["pipe"] = _pipe(base + [db], dst, dst_env=env)    # no snapshot session: plain (still consistent) dump
+        # no snapshot session, or a proof that failed and took its snapshot away before pg_dump had read it: a plain
+        # dump, consistent in itself. If the database cannot be read at all, this one says why.
+        result["pipe"] = _pipe(base + [db], dst, dst_env=env)
     digest, size, out = result["pipe"]
-    snap = next((json.loads(l)["snapshot_id"] for l in out.decode().splitlines() if '"summary"' in l), None)
+    snap = _snapshot_id(out)
     counts = {t: int(v.split(":")[0]) for t, v in (fp or {}).get("data", {}).items()} if fp else table_counts(p, svc, db)
-    return {"database": db, "bytes": size, "snapshot": snap, "tables": counts, "sha256": digest,
+    return {"database": db, "at": at, "bytes": size, "snapshot": snap, "tables": counts, "sha256": digest,
             "fingerprint": fp, "fingerprint_def": pg_fp_definition() if fp else None, "fingerprint_error": fp_err,
             "consistent": fp is not None}
 
 
-def last_backup_manifest(ctx, name: str) -> dict | None:
+def backup_manifests(ctx, name: str) -> list[dict]:
+    """The records of a service's complete backups, newest first (a run that could not dump every database is passed
+    over: it proves nothing whole)."""
     f = state_dir(ctx) / name / "backups.jsonl"
-    # only its end is read, through safefs (no link, no FIFO); a torn or foreign line is skipped (B-EXHAUST)
-    import safefs
+    # only its end is read, through safefs (no link, no FIFO); a torn or foreign line is skipped
     try:
-        lines = [b.decode("utf-8", "replace")             # root keeps 500 (R11-13: never every line of 4 MiB)
+        lines = [b.decode("utf-8", "replace")             # root keeps 500 (never every line of 4 MiB)
                  for b in safefs.last_lines(safefs.read_tail(f, 4 * 1024 * 1024, {state_dir(ctx)}), 1000)]
     except FileNotFoundError:
-        return None
+        return []
     except OSError as e:
         raise ServiceError(f"{name}: its backup records cannot be read ({e.strerror or e})") from e
+    out = []
     for line in reversed(lines):
         with contextlib.suppress(ValueError, RecursionError):
             rec = json.loads(line)
-            if isinstance(rec, dict):
-                return rec
-    return None
+            if isinstance(rec, dict) and rec.get("ok") is not False:
+                out.append(rec)
+    return out
 
 
-def drill(p, ctx, name: str, who: str = "cli") -> dict:
+def last_backup_manifest(ctx, name: str) -> dict | None:
+    """What the last complete backup of a service holds."""
+    return next(iter(backup_manifests(ctx, name)), None)
+
+
+def stored_in(p, ctx, man: dict) -> dict:
+    """The environment for restic that opens the repository a backup was written to: with one repository a month
+    (backup-restore.md) that is not always this month's. Until 0.25 a drill in the first hours of a month looked for last
+    night's dumps in a repository that did not exist yet."""
+    env = {**os.environ, **p.backup_env(ctx)}
+    base, epoch = env.get("RESTIC_REPOSITORY_BASE"), str(man.get("epoch") or "epoch-" + str(man.get("ts") or "")[:7])
+    if env.get("RESTIC_EPOCH") == "monthly" and base and re.fullmatch(r"epoch-[0-9]{4}-[0-9]{2}", epoch):
+        env["RESTIC_REPOSITORY"] = f"{base.rstrip('/')}/{epoch}"
+    return env
+
+
+def close_own_databases(p, svc: dict) -> None:
+    """An app's login may open its own database and none of the engine's. No dump holds this for both, so an
+    engine that is filled from a backup is told first."""
+    _exec(p, svc, "REVOKE CONNECT ON DATABASE postgres FROM PUBLIC; REVOKE CONNECT ON DATABASE template1 FROM PUBLIC;")
+
+
+def load_pg(p, ctx, svc: dict, man: dict, tag: str, env: dict, host: str = "/var/run/postgresql") -> list[dict]:
+    """Put a backup of a PostgreSQL service into the empty engine `tag` and compare what is there with what was recorded
+    inside the backup's snapshot: one check for each database, then the cluster's roles. The drill and `service restore`
+    are this same function, so the drill proves the way back that is really taken. `host`: where the app's own login
+    is tried (the engine must ask for its password there)."""
+    name, checks, fake = svc["name"], [], {"container": tag}
+    close_own_databases(p, fake)
+    roles = _restic(p, ctx, ["dump", man.get("roles_snapshot") or "latest", f"/services/{name}/roles.sql"], env=env).stdout
+    p.run(["docker", "exec", "-i", tag, "psql", "-X", "-q", "-U", "postgres"], input=roles, check=False)
+    # roles first: later recovery steps (a credential re-sync) must not influence this proof
+    want_roles, roles_chk = man.get("roles_fingerprint"), None
+    if want_roles and "error" not in want_roles:
+        got_roles = json.loads(_exec(p, fake, FP_SET + FP_ROLES).strip().splitlines()[-1])
+        bad = sorted(k for k in want_roles if want_roles[k] != got_roles.get(k))
+        detail = {}
+        if "roles" in bad:
+            w, g = want_roles["roles"], got_roles.get("roles") or {}
+            detail = {"missing_roles": sorted(set(w) - set(g))[:10],
+                      "different_roles": sorted(r for r in w if r in g and w[r] != g[r])[:10]}
+        roles_chk = {"check": "roles", "roles": len(want_roles.get("roles") or {}), "identical": not bad,
+                     "different": bad, **detail, "ok": not bad}
+    for it in man["items"]:
+        try:
+            checks.append(_load_pg_db(p, ctx, svc, it, tag, env, host))
+        except Exception as e:  # noqa: BLE001 - one database that cannot be put back does not hide what the others hold
+            checks.append({"database": it.get("database"), "error": f"{type(e).__name__}: {p.redact(str(e))[:300]}", "ok": False})
+    if roles_chk:                               # proven before any recovery step, listed after the databases
+        checks.append(roles_chk)
+    return checks
+
+
+def _load_pg_db(p, ctx, svc: dict, it: dict, tag: str, env: dict, host: str) -> dict:
+    name, db, fake = svc["name"], it["database"], {"container": tag}
+    digest, _n, _ = _pipe(["restic", "dump", it["snapshot"] or "latest", f"/services/{name}/{db}.dump"],
+                          ["docker", "exec", "-i", tag, "pg_restore", "-U", "postgres",
+                           *(["--create"] if db != "postgres" else []), "-d", "postgres",      # its own is there already
+                           "--exit-on-error"], src_env=env)
+    if not it.get("unrecorded") and digest != it["sha256"]:      # what was restored is byte-for-byte what was backed up
+        return {"database": db, "check": "dump integrity", "ok": False}
+    if it.get("unrecorded"):        # known by its snapshot alone (hostrestore._last_dumps): restic has compared its bytes
+        got, good = table_counts(p, fake, db), True
+        chk = {"database": db, "proof": "read", "tables": len(got), "rows_restored": sum(got.values())}
+    elif it.get("fingerprint"):       # content, sequences and schema: exact, from the dump's own snapshot
+        one = (lambda q, d=db: _exec(p, fake, FP_SET + q, db=d, timeout=1800).strip().splitlines()[-1])
+        used = schemaproof.as_measured(it.get("fingerprint_def"), PG_PROOF_SECTIONS, PG_SCHEMA_SECTIONS)
+        got = fingerprint(one, used)
+        cmp = schemaproof.judge(apply_comparability(compare_fingerprints(it["fingerprint"], got),
+                                                    comparable(it.get("fingerprint_def"), pg_fp_definition(used))), used, PG_PROOF_SECTIONS)
+        behind = sequences_behind(json.loads(one(SEQ_AHEAD)))
+        cmp["sequences_safe"] = not behind
+        cmp["sequences_behind"] = behind[:10]
+        if not cmp["sequences_identical"] and not behind:
+            cmp["sequences_note"] = "values moved while the backup ran (sequences are not transactional); all are ahead of their data"
+        good = cmp["content_identical"] and cmp["sequences_safe"]
+        chk = {"database": db, "proof": "content", **cmp,
+               "rows_restored": sum(int(v.split(":")[0]) for v in (got.get("data") or {}).values())}
+    else:                           # older backups: tables and row counts only
+        got = table_counts(p, fake, db)
+        missing = sorted(set(it["tables"]) - set(got))
+        diff = {t: (it["tables"][t], got.get(t)) for t in it["tables"] if t in got and got[t] != it["tables"][t]}
+        outside = {t: v for t, v in diff.items() if not counts_match(*v)}
+        good = not missing and not outside
+        chk = {"database": db, "proof": "counts", "tables": len(it["tables"]), "rows": sum(it["tables"].values()),
+               "rows_restored": sum(got.values()), "exact": not diff, "missing": missing[:5],
+               "mismatched": dict(list(outside.items())[:5]),
+               "note": "backup taken before content proofs: only row counts can be compared"}
+    app = _app_access(p, ctx, svc, tag, db, host)
+    if app:
+        chk["app"] = app
+        good = good and app["ok"]
+    return schemaproof.verdict(chk, good)
+
+
+def load_valkey(p, svc: dict, man: dict, volume: str, tag: str, env: dict, args: tuple = ()) -> dict:
+    """A backed-up Valkey dataset in `volume`, served by the isolated engine `tag` without its append-only file (an
+    engine that finds none starts empty, whatever dump.rdb holds): the dump's bytes and its number of keys."""
+    cat, it = CATALOG["valkey"], man["items"][0]
+    run = ["docker", "run", "--label", "paas.step=true", "--network", "none", "--user", f"{cat['uid']}:{cat['uid']}", "--cap-drop", "ALL", "-v", f"{volume}:/data"]
+    digest, _n, _ = _pipe(["restic", "dump", it["snapshot"] or "latest", f"/services/{svc['name']}/dump.rdb"],
+                          [*run[:2], "--rm", "-i", *run[2:], "--entrypoint", "sh", svc["image"], "-c", "cat > /data/dump.rdb"],
+                          src_env=env)
+    p.run([*run[:2], "-d", "--name", tag, *run[2:], "--label", "paas.drill=true", svc["image"], "valkey-server",
+           "--dir", "/data", "--appendonly", "no", "--port", "6379", *args])
+    keys = None
+    for _ in range(60):
+        r = p.run(["docker", "exec", tag, "valkey-cli", "DBSIZE"], check=False)
+        if r.returncode == 0 and r.stdout.strip().isdigit():
+            keys = int(r.stdout.strip())
+            break
+        time.sleep(1)
+    same = digest == it.get("sha256") if it.get("sha256") else None
+    return {"database": "dataset", "keys_expected": it.get("keys"), "keys_restored": keys, "bytes_identical": same,
+            "ok": keys is not None if it.get("unrecorded") else same is not False and counts_match(it.get("keys") or 0, keys)}
+
+
+def drill(p, ctx, name: str, who: str = "cli", image: str | None = None) -> dict:
     """Restore the latest backup into an isolated, throw-away instance (no network, its own volume, same
-    engine digest) and prove it. PostgreSQL: the dump's bytes, then every table's content fingerprint, the
+    engine digest, or `image`: the one an update is about to move to) and prove it. PostgreSQL: the dump's bytes, then every table's content fingerprint, the
     schema (12 sections), sequences, the cluster's roles and the bound app's own login, table access and
     declared checks, all compared with what was recorded inside the backup's snapshot. Older manifests and
     Valkey: row/key counts only (and the result says so). The live service is never touched."""
@@ -1832,27 +2201,29 @@ def drill(p, ctx, name: str, who: str = "cli") -> dict:
     man = last_backup_manifest(ctx, name)
     if not svc or not man:
         raise ServiceError(f"{name}: no backup to drill (run: pctl service backup {name})")
-    cat = CATALOG[svc["kind"]]
+    cat, env = CATALOG[svc["kind"]], stored_in(p, ctx, man)
+    svc = {**svc, "image": image or svc["image"]}          # in here only: the record is read again at the end
     tag = f"paas-drill-{name}-{secrets.token_hex(3)}"
     t0, checks, ok = time.time(), [], True
-    p.run(["docker", "volume", "create", "--label", "paas.drill=true", tag])
-    cleanup: list[str] = []
+    _undo(p, ctx, "drill", name)
+    making.begin(p, ctx, "drill", name, f"service-{name}", containers=[tag, f"{tag}-init"], volumes=[tag, f"{tag}-config", f"{tag}-restore"],
+                 dirs=[f"{os.environ.get('PAAS_DRILL_TMP', '/var/tmp')}/{tag}-files-*"])
     try:
-        p.run(["docker", "run", "--rm", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{tag}:/d",
+        p.run(["docker", "volume", "create", "--label", "paas.drill=true", tag])
+        p.run(["docker", "run", "--rm", "--label", "paas.step=true", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{tag}:/d",
                "--entrypoint", "chown", svc["image"], f"{cat['uid']}:{cat['uid']}", "/d"])
         if svc["kind"] == "supabase":
             import supabase as _sb
             item = man["items"][0]
             if item.get("format") != "supabase":
                 raise ServiceError("the latest backup is not in the Supabase format")
-            chk = _sb.drill(sys.modules[__name__], p, ctx, svc, item, tag)
-            cleanup += chk.pop("_cleanup", [])
+            chk = _sb.drill(sys.modules[__name__], p, ctx, svc, item, tag, env)
             ok &= chk["ok"]
             checks.append(chk)
         elif svc["kind"] == "postgres":
             # same engine image, same initdb options as the service; the app roles must log in with passwords
             hba = "local all postgres trust\\nlocal all all scram-sha-256\\n"
-            p.run(["docker", "run", "--rm", "-i", "--network", "none", "--user", f"{cat['uid']}:{cat['uid']}", "--cap-drop", "ALL",
+            p.run(["docker", "run", "--rm", "--label", "paas.step=true", "-i", "--network", "none", "--user", f"{cat['uid']}:{cat['uid']}", "--cap-drop", "ALL",
                    "-v", f"{tag}:{cat['data']}", "--entrypoint", "sh", svc["image"], "-c",
                    "initdb -D /var/lib/postgresql/data -U postgres --auth-local=trust --no-locale -E UTF8 --data-checksums >/dev/null"
                    f" && printf '{hba}' > /var/lib/postgresql/data/pg_hba.conf"])
@@ -1864,86 +2235,17 @@ def drill(p, ctx, name: str, who: str = "cli") -> dict:
                 if p.run(["docker", "exec", tag, "pg_isready", "-q", "-U", "postgres", "-h", "/var/run/postgresql"], check=False).returncode == 0:
                     break
                 time.sleep(1)
-            fake = {"container": tag}
-            roles = _restic(p, ctx, ["dump", man.get("roles_snapshot") or "latest", f"/services/{name}/roles.sql"]).stdout
-            p.run(["docker", "exec", "-i", tag, "psql", "-X", "-q", "-U", "postgres"], input=roles, check=False)
-            # roles first: later recovery steps (a credential re-sync) must not influence this proof
-            want_roles, roles_chk = man.get("roles_fingerprint"), None
-            if want_roles and "error" not in want_roles:
-                got_roles = json.loads(_exec(p, fake, FP_SET + FP_ROLES).strip().splitlines()[-1])
-                bad = sorted(k for k in want_roles if want_roles[k] != got_roles.get(k))
-                detail = {}
-                if "roles" in bad:
-                    w, g = want_roles["roles"], got_roles.get("roles") or {}
-                    detail = {"missing_roles": sorted(set(w) - set(g))[:10],
-                              "different_roles": sorted(r for r in w if r in g and w[r] != g[r])[:10]}
-                roles_chk = {"check": "roles", "roles": len(want_roles.get("roles") or {}), "identical": not bad,
-                             "different": bad, **detail, "ok": not bad}
-                ok &= not bad
-            for it in man["items"]:
-                db = it["database"]
-                digest, _n, _ = _pipe(["restic", "dump", it["snapshot"] or "latest", f"/services/{name}/{db}.dump"],
-                                      ["docker", "exec", "-i", tag, "pg_restore", "-U", "postgres", "--create", "-d", "postgres",
-                                       "--exit-on-error"], src_env={**os.environ, **p.backup_env(ctx)})
-                if digest != it["sha256"]:      # what was restored is byte-for-byte what was backed up
-                    checks.append({"database": db, "check": "dump integrity", "ok": False}); ok = False
-                    continue
-                if it.get("fingerprint"):       # content, sequences and schema: exact, from the dump's own snapshot
-                    one = (lambda q, d=db: _exec(p, fake, FP_SET + q, db=d, timeout=1800).strip().splitlines()[-1])
-                    got = fingerprint(one)
-                    cmp = apply_comparability(compare_fingerprints(it["fingerprint"], got),
-                                              comparable(it.get("fingerprint_def"), pg_fp_definition()))
-                    behind = sequences_behind(json.loads(one(SEQ_AHEAD)))
-                    cmp["sequences_safe"] = not behind
-                    cmp["sequences_behind"] = behind[:10]
-                    if not cmp["sequences_identical"] and not behind:
-                        cmp["sequences_note"] = "values moved while the backup ran (sequences are not transactional); all are ahead of their data"
-                    good = cmp["content_identical"] and cmp["schema_identical"] and cmp["sequences_safe"]
-                    chk = {"database": db, "proof": "content", **cmp,
-                           "rows_restored": sum(int(v.split(":")[0]) for v in (got.get("data") or {}).values())}
-                else:                           # older backups: tables and row counts only
-                    got = table_counts(p, fake, db)
-                    missing = sorted(set(it["tables"]) - set(got))
-                    diff = {t: (it["tables"][t], got.get(t)) for t in it["tables"] if t in got and got[t] != it["tables"][t]}
-                    outside = {t: v for t, v in diff.items() if not counts_match(*v)}
-                    good = not missing and not outside
-                    chk = {"database": db, "proof": "counts", "tables": len(it["tables"]), "rows": sum(it["tables"].values()),
-                           "rows_restored": sum(got.values()), "exact": not diff, "missing": missing[:5],
-                           "mismatched": dict(list(outside.items())[:5]),
-                           "note": "backup taken before content proofs: only row counts can be compared"}
-                app = _app_access(p, ctx, svc, tag, db)
-                if app:
-                    chk["app"] = app
-                    good = good and app["ok"]
-                chk["ok"] = good
-                ok &= good
-                checks.append(chk)
-            if roles_chk:                       # proven before any recovery step, listed after the databases
-                checks.append(roles_chk)
+            checks = load_pg(p, ctx, svc, man, tag, env)
+            ok = all(c["ok"] for c in checks)
         else:
-            rdb = _restic(p, ctx, ["dump", man["items"][0]["snapshot"] or "latest", f"/services/{name}/dump.rdb"], binary=True).stdout
-            p.run(["docker", "run", "--rm", "-i", "--network", "none", "--user", f"{cat['uid']}:{cat['uid']}", "--cap-drop", "ALL",
-                   "-v", f"{tag}:/data", "--entrypoint", "sh", svc["image"], "-c", "cat > /data/dump.rdb"], input=rdb, binary=True)
-            p.run(["docker", "run", "-d", "--name", tag, "--network", "none", "--user", f"{cat['uid']}:{cat['uid']}",
-                   "--cap-drop", "ALL", "--label", "paas.drill=true", "-v", f"{tag}:/data", svc["image"], "valkey-server",
-                   "--dir", "/data", "--appendonly", "no", "--port", "6379"])
-            keys = None
-            for _ in range(30):
-                r = p.run(["docker", "exec", tag, "valkey-cli", "DBSIZE"], check=False)
-                if r.returncode == 0 and r.stdout.strip().isdigit():
-                    keys = int(r.stdout.strip())
-                    break
-                time.sleep(1)
-            good = counts_match(man["items"][0].get("keys") or 0, keys)
-            ok &= good
-            checks.append({"database": "dataset", "keys_expected": man["items"][0].get("keys"), "keys_restored": keys, "ok": good})
+            checks.append(load_valkey(p, svc, man, tag, tag, env))
+            ok &= checks[-1]["ok"]
     except Exception as e:  # a failed drill is a result, not a crash
         ok = False
         checks.append({"error": f"{type(e).__name__}: {str(e)[:200]}", "ok": False})
     finally:
-        p.run(["docker", "rm", "-f", tag, f"{tag}-init"], check=False)
-        for v in [tag, f"{tag}-config", f"{tag}-restore", *cleanup]:
-            p.run(["docker", "volume", "rm", "-f", v], check=False)
+        with contextlib.suppress(ServiceError):        # written down, and tried again at the next reconcile
+            _undo(p, ctx, "drill", name)
     res = {"ts": p.iso(), "ok": bool(ok), "seconds": round(time.time() - t0, 1), "backup": man["ts"], "checks": checks}
     res["proved"] = proof_levels(res)
     svc = load(ctx, name)
@@ -1956,7 +2258,26 @@ def drill(p, ctx, name: str, who: str = "cli") -> dict:
     return res
 
 
-def _app_access(p, ctx, svc: dict, tag: str, db: str) -> dict | None:
+DRILL_MEMORY = {"postgres": "512m", "valkey": "256m", "supabase": "1g"}
+
+
+def drill_room(p, ctx, svc: dict) -> str | None:
+    """Why a drill of this service should wait: the throw-away engine runs beside everything else, outside the
+    memory budget. None: there is room."""
+    import shutil
+    need = max(p.parse_size(DRILL_MEMORY.get(svc["kind"], "512m")), p.parse_size(svc["memory"]) if svc["kind"] == "valkey" else 0)
+    with contextlib.suppress(OSError, ValueError, StopIteration):
+        free = next(int(ln.split()[1]) * 1024 for ln in safefs.read_text(Path("/proc/meminfo")).splitlines() if ln.startswith("MemAvailable"))
+        if free < need * 5 // 4:
+            return f"a drill needs {p.fmt_bytes(need * 5 // 4)} of free memory, {p.fmt_bytes(free)} are free"
+    data = int((svc.get("last_backup") or {}).get("bytes") or 0) * 3
+    root = p.run(["docker", "info", "-f", "{{.DockerRootDir}}"], check=False).stdout.strip()
+    if root.startswith("/") and Path(root).is_dir() and data > (free := shutil.disk_usage(root).free) * 0.8:
+        return f"a drill needs about {p.fmt_bytes(data)} on the disk, {p.fmt_bytes(free)} are free"
+    return None
+
+
+def _app_access(p, ctx, svc: dict, tag: str, db: str, host: str = "/var/run/postgresql") -> dict | None:
     """The bound app's role logs in to the restored copy with its own sealed password (scram, like the app)
     and reads every table it is granted; then the app's declared restore checks run as that role."""
     info = (svc.get("databases") or {}).get(db) or {}
@@ -1966,7 +2287,7 @@ def _app_access(p, ctx, svc: dict, tag: str, db: str) -> dict | None:
         return None
     pw = _open(p, ctx, cred).strip()
     base = ["docker", "exec", "-i", "-e", "PGPASSWORD", tag, "psql", "-X", "-q", "-At", "-v", "ON_ERROR_STOP=1",
-            "-h", "/var/run/postgresql", "-U", role, "-d", db]
+            "-h", host, "-U", role, "-d", db]
     env = _with(PGPASSWORD=pw)
     r = p.run(base, input=APP_ACCESS, check=False, timeout=600, env=env)
     resynced = False
@@ -2075,7 +2396,8 @@ def health(p, ctx, name: str) -> dict:
                    svc["container"]], check=False).stdout.split()
     out = {"service": name, "kind": svc["kind"], "version": svc["version"], "state": state[0] if state else "missing",
            "health": state[1] if len(state) > 1 else None, "restarts": int(state[2]) if len(state) > 2 else 0,
-           "memory_limit": p.parse_size(svc["memory"]), "last_backup": svc.get("last_backup"), "last_drill": svc.get("last_drill"),
+           "memory_limit": p.parse_size(svc["memory"]), "last_backup": svc.get("last_backup"),
+           "backup_failed": svc.get("backup_failed"), "last_drill": svc.get("last_drill"),
            "bound_by": bound_apps(ctx, name, p), "findings": []}
     if svc.get("stopped") and out["state"] != "running":
         out.update(stopped=svc["stopped"], memory_used=None)
@@ -2092,14 +2414,25 @@ def health(p, ctx, name: str) -> dict:
         out["memory_used"] = with_mem.split("/")[0].strip() if with_mem else None
     else:
         out["memory_used"] = f"{used / 2**20:.1f}MiB" if used < 2**30 else f"{used / 2**30:.2f}GiB"
-    if out["health"] != "healthy":
-        out["findings"].append({"severity": "high", "title": f"{name} is {out['state']}/{out['health']}",
-                                "observations": [f"restarts: {out['restarts']}"], "why": "Bound apps cannot reach their data.",
-                                "action": f"pctl service start {name}; journalctl CONTAINER_TAG=paas/svc/{name}"})
+    import svcrestore
+    if out["health"] != "healthy" and (why := svcrestore.lost(p, svc)):
+        out["findings"].append({"severity": "high", "title": why, "observations": [f"last backup: {(svc.get('last_backup') or {}).get('ts') or 'never'}"],
+                                "why": "There is nothing to start. Bound apps cannot reach their data until it is " + ("put back." if not (
+                                    away := lostdata.known(p, ctx)) else f"there again: {lostdata.said(away)}."),
+                                "action": "pctl doctor" if away else f"pctl service restore {name}"})
+        return out
+    import planeparts
+    import supabase as _sb
+    if (missing := planeparts.missing_finding(_sb, p, ctx, svc)) or out["health"] != "healthy":
+        said = engine_says(p, svc["container"])
+        out["findings"].append(missing or {"severity": "high", "title": f"{name} is {out['state']}/{out['health']}",
+                                "observations": [f"restarts: {out['restarts']}", *([f"it says: {said}"] if said else [])], "why": "Bound apps cannot reach their data.",
+                                "action": f"journalctl CONTAINER_TAG=paas/svc/{name}; pctl service start {name}. If its data is damaged: "
+                                          f"pctl service restore {name} (without --replace it tells what it can go back to: its last backup, or "
+                                          "every write up to now with --to latest; what is there now is kept)"})
         return out
     try:
         if svc["kind"] == "supabase":
-            import supabase as _sb
             comps = {}
             for c in svc.get("components") or []:
                 st = p.run(["docker", "inspect", "-f", "{{.State.Status}} {{.RestartCount}}",
@@ -2122,6 +2455,7 @@ def health(p, ctx, name: str) -> dict:
                                         "action": f"at the cutover: pctl service jobs {name} --resume"})
             out["bound_to"] = (svc.get("bound_to") or {}).get("scope")
             out["readers"] = svc.get("readers") or []
+            out["findings"] += [f] if (f := planeparts.finding(svc)) else []
         if svc["kind"] in ("postgres", "supabase"):
             h = json.loads(_exec(p, svc, PG_HEALTH_SQL).strip())
             per = {}
@@ -2164,17 +2498,27 @@ def health(p, ctx, name: str) -> dict:
         out["findings"].append({"severity": "medium", "title": "Statistics unavailable", "observations": [str(e)[:160]],
                                 "why": "The engine did not answer the statistics query.", "action": f"pctl service show {name}"})
     if svc["kind"] == "postgres" and (svc.get("pitr") or {}).get("on"):
-        with contextlib.suppress(Exception):
-            import pitr as _pitr
-            st = _pitr.status(sys.modules[__name__], p, ctx, name)
-            out["pitr"] = {k: st.get(k) for k in ("window", "archiver", "keep_days")}
-            out["findings"] += st.get("findings") or []
+        import pitr as _pitr
+        st = _pitr.status(sys.modules[__name__], p, ctx, name)          # what it cannot read, it says
+        out["pitr"] = {k: st.get(k) for k in ("window", "archiver", "keep_days", "unread")}
+        out["findings"] += st["findings"]
     if not svc.get("last_backup"):
         out["findings"].append({"severity": "medium", "title": "Never backed up", "observations": ["no backup recorded"],
                                 "why": "Until a backup exists the volume is the only copy.",
                                 "action": f"pctl service backup {name} (the nightly job does it automatically)"})
-    elif not (svc.get("last_drill") or {}).get("ok"):
+    else:
+        h_, err = svcrecord.dump_age_h(p, svc), (svc.get("backup_failed") or {}).get("error")
+        if (h_ is not None and h_ > svcrecord.DUMP_STALE_H) or err:       # it stayed "backed up" for ever
+            out["findings"].append({"severity": "high", "about": "backup",         # the doctor: backuprun.findings
+                                    "title": "The last backup did not complete" if err else f"The last complete backup is {h_:.0f} h old",
+                                    "observations": [f"last complete backup: {svc['last_backup'].get('ts')}",
+                                                     *([f"the last try failed ({svc['backup_failed'].get('ts')}): {str(err)[:200]}"] if err else [])],
+                                    "why": "What changed since then exists once, in this service's volume.",
+                                    "action": f"pctl service backup {name}"})
+    if svc.get("last_backup") and not (svc.get("last_drill") or {}).get("ok"):
         out["findings"].append({"severity": "low", "title": "Restore not proven yet", "observations": ["no successful drill"],
                                 "why": "A backup that was never restored is a hope, not a plan.",
                                 "action": f"pctl service drill {name}"})
+    import formerdata
+    out["findings"] += formerdata.findings(p, svc)
     return out

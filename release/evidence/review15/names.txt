@@ -1,0 +1,51 @@
+# Long names with task-, desk-, disk- or risk- in them, before and after R14-96
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd). This is not the VM release gate (docs/release-gate.md).
+
+== before
+/root/state
+hello
+other
+{"ts": "2026-12-23T03:51:28Z", "level": "info", "msg": "deploy.succeeded", "app": "ta[REDACTED]", "env": "production", "release": "fc36183cd3a63272c1bd52f17d41ec175900b5e8dc2bbe3b55ff79bd6937909a", "seconds": 4.46, "reason": "deploy", "risk": "medium", "secrets": 0}
+    "ta[REDACTED]/production"
+-- status
+automation: on (11/11 timers)  console: listening on loopback
+hello/production   4caabe0575d4  healthy            0 B  hello.poc.test
+hello/staging      e8a9e8982e12  healthy            0 B  hello-staging.poc.test
+other/production   c08266ad6c66  healthy            0 B  other.poc.test
+ta[REDACTED]/production   fc36183cd3a6  healthy            0 B  ta[REDACTED].poc.test
+-- json
+      1 "app": "ta[REDACTED]"
+      1 "name": "ta[REDACTED]"
+-- answers
+200
+-- audit
+{"ts": "2026-12-23T03:51:30Z", "level": "info", "msg": "doctor.finding", "severity": "high", "title": "The disk of /var/lib/docker is almost full", "subject": "platform", "detail": "16.1 GiB free of 252 GiB (6%)", "next": "pctl capacity", "first": "2026-12-23T03:51:30Z"}
+{"ts": "2026-12-23T03:51:30Z", "level": "info", "msg": "audit.violation", "severity": "high", "kind": "secret_pattern_in_repo", "detail": "apps/ta[REDACTED]/paas.toml"}
+{"ts": "2026-12-23T03:51:30Z", "level": "info", "msg": "audit.violation", "severity": "high", "kind": "secret_in_release_override", "detail": "ta[REDACTED]/production/releases/fc36183cd3a63272c1bd52f17d41ec175900b5e8dc2bbe3b55ff79bd6937909a/override.json (web): move it to file or env_file injection,
+{
+  "ts": "2026-12-23T03:51:30Z",
+--
+    {
+      "severity": "high",
+      "kind": "secret_in_release_override",
+      "detail": "ta[REDACTED]/production/releases/fc36183cd3a63272c1bd52f17d41ec175900b5e8dc2bbe3b55ff79bd6937909a/override.json (web): move it to file or env_file injection, then rotate it"
+    }
+-- event log
+5
+
+== after
+    "task-management-dashboard/production"
+-- status
+automation: on (11/11 timers)  console: listening on loopback
+hello/production   4caabe0575d4  healthy            0 B  hello.poc.test
+hello/staging      e8a9e8982e12  healthy            0 B  hello-staging.poc.test
+other/production   c08266ad6c66  healthy            0 B  other.poc.test
+task-management-dashboard/production   fc36183cd3a6  healthy            0 B  task-management-dashboard.poc.test
+-- json
+      1 "app": "task-management-dashboard"
+      1 "name": "task-management-dashboard-production-fc36183cd3a6-web-1"
+-- answers
+200
+-- audit
+-- event log
+5

@@ -23,6 +23,7 @@ spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 sys.modules["pctl"] = pctl
 spec.loader.exec_module(pctl)
+import manifest  # noqa: E402
 
 UNIT = ROOT / "host" / "systemd" / "paas-console-broker.service"
 
@@ -116,7 +117,7 @@ class RootsParseDirectory(unittest.TestCase):
         target = Path(self.tmp.name) / "elsewhere"
         target.mkdir(mode=0o700)
         os.symlink(target, link)
-        with mock.patch.object(pctl, "SANDBOX_ROOT", link), mock.patch.object(pctl, "run", fake_run):
+        with mock.patch.object(manifest, "SANDBOX_ROOT", link), mock.patch.object(pctl, "run", fake_run):
             with self.assertRaises(pctl.PctlError):
                 pctl.sandboxed(["docker", "compose", "config"], self.src)
         self.assertEqual(stat.S_IMODE(target.stat().st_mode), 0o700, "the link's target was chmodded")
@@ -124,7 +125,7 @@ class RootsParseDirectory(unittest.TestCase):
         os.unlink(link)
         link.mkdir()
         os.chown(link, 65534, 65534)
-        with mock.patch.object(pctl, "SANDBOX_ROOT", link), mock.patch.object(pctl, "run", fake_run):
+        with mock.patch.object(manifest, "SANDBOX_ROOT", link), mock.patch.object(pctl, "run", fake_run):
             with self.assertRaises(pctl.PctlError):
                 pctl.sandboxed(["docker", "compose", "config"], self.src)
 
@@ -150,11 +151,12 @@ class RootsParseDirectory(unittest.TestCase):
 # own /tmp: private in every unit.
 GT = "__import__('gittrust').tmp_base(ctx)"
 TMP_REVIEWED = {
-    ("pctl.py", "_sandbox_work"): ("base; base = Path(os.environ['PAAS_SANDBOX_DIR']); base = SANDBOX_BROKER; "
+    ("manifest.py", "_sandbox_work"): ("base; base = Path(os.environ['PAAS_SANDBOX_DIR']); base = SANDBOX_BROKER; "
                                    "base = SANDBOX_ROOT",
                                    "root's own /run/paas-parse (a real directory of root's, checked on its descriptor), "
                                    "the broker's own unit directory in the broker, or PAAS_SANDBOX_DIR (tests)"),
     ("appsettings.py", "commit_and_reconcile"): (GT, "gittrust.tmp_base: the run tree only inside the broker, else /tmp"),
+    ("newrelease.py", "judge"): ("gittrust.tmp_base(ctx)", "gittrust.tmp_base: the run tree only inside the broker, else /tmp"),
     ("autodeploy.py", "bring_in"): (f"str(base) if base else None; base = {GT}", "gittrust.tmp_base"),
     ("autodeploy.py", "commit_state"): (f"str(base) if base else None; base = {GT}", "gittrust.tmp_base"),
     ("autodeploy.py", "commit_files"): (f"str(base) if base else None; base = {GT}", "gittrust.tmp_base"),

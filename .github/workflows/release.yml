@@ -1,0 +1,38 @@
+# What a pushed release tag must be: signed by a key in release-signers, on main, with the release gate's proof of this
+# very tree and with GitHub's rulesets in place. tools/release/publish.sh checks all of it before it makes the tag; this
+# is where anybody can see that it holds (TST-07: up to 0.26 no workflow ran the publication test).
+name: release
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  proof:
+    name: the release is what it says
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: the tag is signed by a release key and names a commit of main
+        if: github.ref_type == 'tag'
+        run: |
+          git fetch --force --no-tags origin "refs/tags/$GITHUB_REF_NAME:refs/tags/$GITHUB_REF_NAME" main:refs/remotes/origin/main
+          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=release-signers verify-tag "$GITHUB_REF_NAME"
+          git merge-base --is-ancestor "$GITHUB_REF_NAME^{commit}" refs/remotes/origin/main
+          test "$GITHUB_REF_NAME" = "v$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' pctl/pctl.py | head -1)"
+      - name: the release gate proved this very tree, and nothing is open before publication
+        run: |
+          python3 -I tools/release/evidence.py check
+          PAAS_RELEASE=1 python3 -m unittest -v tests/unit/test_publication.py
+      - name: the release files are the ones anybody makes from the tag
+        if: github.ref_type == 'tag'
+        run: python3 -I tools/release/attest.py --tag "$GITHUB_REF_NAME" --out "$RUNNER_TEMP/release" && cat "$RUNNER_TEMP/release/SHA256SUMS"
+      - name: main and the release tags are protected
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: python3 -I tools/release/rulesets.py check "$GITHUB_REPOSITORY"

@@ -1,4 +1,4 @@
-"""Images no release needs leave this server's registry and Docker's image store (B-GC, `pctl image-gc`).
+"""Images no release needs leave this server's registry and Docker's image store (`pctl image-gc`).
 
 Up to 0.23 nothing removed an image: every upload, build, import and ready-made app stayed in the loopback registry,
 and every image a deploy pulled stayed in Docker's store, so a server that deploys often fills its disk. Measured
@@ -24,7 +24,7 @@ What is kept, whatever its age:
 How: under the deploy lock and the registry's push locks (intake.registry_lock: every push holds it shared, from
 its first blob to its manifest), the registry's manifests are listed from its storage and the unwanted ones removed
 there (their revision link and the tags that point to them: what the API's DELETE does; the API itself refuses
-deletes from every client, R11-27), then `registry garbage-collect` removes the layers no manifest names any more
+deletes from every client), then `registry garbage-collect` removes the layers no manifest names any more
 and the registry is restarted. The restart is needed: a running registry keeps answering for the layers it just
 removed (its in-memory descriptor cache), so the next push that reuses one skips sending it and stores a manifest
 whose layer is gone, which no pull can complete (measured, the same evidence). Only the registry `pctl setup`
@@ -43,6 +43,9 @@ import os
 import re
 import time
 from pathlib import Path
+
+import clock as clockmod
+from words import plural
 
 LOCAL = "127.0.0.1:5000"
 REPO = r"[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*(?:/[a-z0-9]+(?:(?:[._]|__|-+)[a-z0-9]+)*)*"
@@ -65,6 +68,7 @@ RECORD_MAX = 8 << 20
 FILE_MAX = 1 << 20                         # a release's file read for references: larger ones are not a release's
 RELEASES_MAX = 20000
 GRACE_DAYS = 7
+LEFT_DAYS = 30                             # what a Compose import copied and nothing names (`left_over`)
 INDEX_TYPES = ("application/vnd.oci.image.index.v1+json", "application/vnd.docker.distribution.manifest.list.v2+json")
 ACCEPT = INDEX_TYPES + ("application/vnd.oci.image.manifest.v1+json",
                         "application/vnd.docker.distribution.manifest.v2+json")
@@ -94,20 +98,22 @@ def load_record(p, ctx) -> dict:
         return {}
     except (OSError, ValueError) as e:
         raise GcError(f"root's image record cannot be read: {e}") from e
-    return r if isinstance(r, dict) else {}
+    ran = r.get("ran", {}) if isinstance(r, dict) else None
+    if not isinstance(ran, dict) or not all(isinstance(v, list) and all(isinstance(x, dict) for x in v) for v in ran.values()) or \
+            not isinstance(r.get("seen", {}), dict):
+        raise GcError(f"root's image record cannot be read: {record_path(p, ctx)} does not hold what it should")     # not "nothing ran"
+    return r
 
 
 def save_record(p, ctx, rec: dict) -> None:
-    path = record_path(p, ctx)
-    path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    p.write_atomic(path, json.dumps(rec, indent=1, sort_keys=True))
+    import jobs
+    jobs.make_ledger(ctx)
+    p.write_atomic(record_path(p, ctx), json.dumps(rec, indent=1, sort_keys=True))
 
 
 def _lock(ctx) -> Path:
     import jobs
-    d = jobs.mirror_dir(ctx)
-    d.mkdir(mode=0o700, parents=True, exist_ok=True)
-    return d / ".images.lock"
+    return jobs.make_ledger(ctx) / ".images.lock"
 
 
 def ran_kept(ctx) -> int:
@@ -128,7 +134,8 @@ def note_active(p, ctx, spec: dict) -> None:
     the deploy that calls it; outside root (the broker) there is nothing to note."""
     if os.geteuid() != 0 or p.in_broker():
         return
-    with contextlib.suppress(Exception):
+    import aside
+    with aside.part(p, ctx, "the record of which images ran"):
         with p.flocked(_lock(ctx)):
             rec = load_record(p, ctx)
             key = f"{spec['app']}/{spec['env']}"
@@ -215,29 +222,15 @@ def container_images(p) -> tuple[set[str], set[str]]:
     return used, names
 
 
-def _intake_json(path: Path, tree: Path, limit: int):
-    """A JSON file of the intake's (an unprivileged service's directory): no link followed, bounded, parse cost too."""
-    import safefs
-    fd = safefs.open_read(path, trees={tree})
-    with os.fdopen(fd, "rb") as f:
-        data = f.read(limit + 1)
-    if len(data) > limit or safefs.json_values_over(data):
-        raise ValueError(f"{path}: too large")
-    return safefs.loads(data, str(path))
-
-
 def session_blobs(p, ctx, state: Path | None = None) -> set[str]:
-    """The layers the intake's uploads in progress reuse from the registry (their begin() did not ask for them)."""
-    import intake, safefs
+    """The layers that uploads count on and did not send: those in progress, and those root has not taken yet."""
+    import intake
+    import outbox
+    import safefs
     out: set[str] = set()
-    state = Path(state or intake.STATE)
-    sroot = state / "sessions"
-    if not sroot.is_dir() or sroot.is_symlink():
-        return out
-    for d in sorted(sroot.iterdir())[:intake.SESSIONS_MAX * 4]:
-        with contextlib.suppress(OSError, ValueError, KeyError, TypeError, AttributeError):
-            meta = _intake_json(d / "session.json", state, 4 << 20)
-            if time.time() - float(meta.get("t", 0)) > intake.SESSION_TTL:
+    for meta in outbox.held(Path(state or intake.STATE)):
+        with contextlib.suppress(ValueError, KeyError, TypeError, AttributeError):
+            if not meta["delivered"] and time.time() - float(meta.get("t", 0)) > intake.SESSION_TTL:
                 continue
             m = safefs.loads(meta["manifest"])
             blobs = [m["config"]["digest"], *[b["digest"] for b in m.get("layers") or []]]
@@ -267,7 +260,7 @@ def container(ctx, p=None) -> str:
     """The registry's container: registry_container in platform.toml, else the one found on this server
     (standalone.registry_name: paas-registry, or poc/seed.sh's poc-registry), else paas-registry. 0.24 read only the
     setting, which a server installed by the PoC path before 0.24 does not have and an upgrade never adds: the
-    collection and the settle skipped its registry, which kept accepting deletes (R11-56)."""
+    collection and the settle skipped its registry, which kept accepting deletes."""
     name = ctx.p.get("registry_container")
     if name:
         name = str(name)
@@ -284,7 +277,7 @@ def ours(p, c: str = CONTAINER) -> tuple[bool, str]:
     """Is the loopback registry this server's own: the container `pctl setup` started (paas.platform, the pinned
     image)? Only that one is collected."""
     import standalone
-    r = p.run(["docker", "inspect", "--type", "container", c], check=False)     # not its volume (R11-29)
+    r = p.run(["docker", "inspect", "--type", "container", c], check=False)     # not its volume
     if r.returncode != 0:
         return False, f"no registry container of this server's own ({c})"
     try:
@@ -406,6 +399,13 @@ def wait_ready(reg, seconds: int = 60) -> bool:
 
 
 # ------------------------------------------------------------------------------------------- the plan, the run
+def left_over(repo: str, age: float, asked: bool) -> bool:
+    """The newest image of a repository stays though nothing names it, for somebody may be about to deploy it. Where only a Compose import writes
+    (import/APP/SERVICE) the commit follows the copy at once, or by hand within days (`--out`): one that failed or was only tried left its images here
+    for ever, and so did a service that its app no longer has (R14-283). `asked`: a person named this repository."""
+    return repo.startswith("import/") and (asked or age >= LEFT_DAYS * 86400)
+
+
 def plan(p, ctx, reg=None, clock=None, rec: dict | None = None, only: set[str] | None = None,
          grace_days: float | None = None) -> dict:
     """What a collection would remove now, and why the rest stays. Changes nothing but root's first-seen times in
@@ -421,7 +421,7 @@ def plan(p, ctx, reg=None, clock=None, rec: dict | None = None, only: set[str] |
     used, names = container_images(p)
     want, tags = wanted(p, ctx, rec, names)
     out = {"registry": None, "local": None, "kept": {}, "remove": [], "local_remove": [], "grace_days": grace / 86400}
-    seen = rec.setdefault("seen", {})
+    seen = rec["seen"] = {k: v for k, v in (rec.get("seen") or {}).items() if not clockmod.ahead(v, t)}
     ok, why = ours(p, c)
     keys_now = set()
     if ok:
@@ -453,7 +453,7 @@ def plan(p, ctx, reg=None, clock=None, rec: dict | None = None, only: set[str] |
                 out["kept"][k] = "not one of the repositories asked for"
             elif t - float(seen[k]) < grace:
                 out["kept"][k] = "first seen less than the grace period ago"
-            elif float(seen[k]) >= newest[repo]:
+            elif float(seen[k]) >= newest[repo] and not left_over(repo, t - float(seen[k]), only is not None):
                 out["kept"][k] = "the newest of its repository"
             else:
                 out["remove"].append({"repo": repo, "digest": digest, "first_seen": p.iso(float(seen[k]))})
@@ -503,7 +503,7 @@ def plan(p, ctx, reg=None, clock=None, rec: dict | None = None, only: set[str] |
 
 @contextlib.contextmanager
 def _registry_quiet(p, ctx):
-    """The deploy lock (no deploy pulls while the registry restarts) and both push locks, exclusive."""
+    """The deploy lock (no deploy pulls while the registry restarts), root's push lock and the intake's, exclusive."""
     import intake
     with p.locked(ctx), intake.registry_lock(exclusive=True, root=True, wait=LOCK_WAIT), \
             intake.registry_lock(exclusive=True, root=False, wait=LOCK_WAIT):
@@ -511,7 +511,7 @@ def _registry_quiet(p, ctx):
 
 
 def _settle(p, ctx, reg) -> dict:
-    """The registry `pctl setup` started refuses deletes (standalone.REGISTRY_ENV, R11-27); one started before 0.24
+    """The registry `pctl setup` started refuses deletes (standalone.REGISTRY_ENV); one started before 0.24
     is created again on its volume. The caller holds _registry_quiet."""
     import standalone
     c = container(ctx, p)
@@ -550,14 +550,14 @@ def settle(p, ctx, reg=None) -> dict:
 
 def note_settled(p, ctx, r: dict) -> None:
     """Root's record of the last settle, published for the doctor: a registry left with its old settings (it may
-    still accept deletes) is a finding, not a line in the upgrade's log that nobody reads (R11-56)."""
+    still accept deletes) is a finding, not a line in the upgrade's log that nobody reads."""
     try:
         with p.flocked(_lock(ctx)):
             rec = load_record(p, ctx)
             rec["settled"] = {**{k: str(v)[:300] if isinstance(v, str) else v for k, v in r.items()}, "ts": p.iso()}
             save_record(p, ctx, rec)
             publish_status(p, ctx, rec.get("last") or {}, rec["settled"])
-    except Exception as e:  # noqa: BLE001 - the settle itself is done; the doctor's record of it is not (§14: said)
+    except Exception as e:  # noqa: BLE001 - the settle itself is done; the doctor's record of it is not (said)
         with contextlib.suppress(Exception):
             p.log("error", "images: the record of the registry's settle was not written; the doctor cannot judge it",
                   error=f"{type(e).__name__}: {str(e)[:200]}")
@@ -568,6 +568,7 @@ def collect(p, ctx, apply: bool = False, reg=None, clock=None, only: set[str] | 
     """`pctl image-gc [--apply] [--repository NAME] [--grace-days N]`. Without apply: the plan. With it: remove,
     record the outcome."""
     import intake
+    import outbox
     if p.in_broker():
         raise GcError("pctl image-gc runs as root, outside the broker")
     if only is not None and not all(REPO_RE.match(r) for r in only):
@@ -576,6 +577,8 @@ def collect(p, ctx, apply: bool = False, reg=None, clock=None, only: set[str] | 
         return plan(p, ctx, reg=reg, clock=clock, rec=load_record(p, ctx), only=only, grace_days=grace_days)
     if not ctx.p.get("image_gc", True):
         return {"skipped": "image_gc = false in platform.toml"}
+    if why := clockmod.doubt(p, ctx):                # every image would have been without a user for long enough
+        return {"skipped": why}
     reg = reg or intake.Registry(LOCAL)
     t0 = time.time()
     res: dict = {"ts": p.iso(), "ok": False}
@@ -602,6 +605,7 @@ def collect(p, ctx, apply: bool = False, reg=None, clock=None, only: set[str] | 
                 p.run(["docker", "restart", "-t", "10", c], check=False, timeout=120)
                 if not wait_ready(reg):
                     raise GcError(f"{c} did not answer after its restart")
+                outbox.refresh(Path(ctx.p.get("intake_feed_dir") or intake.FEED), reg)
                 after = registry_bytes(p, c)
                 if before is not None and after is not None:
                     res["registry"]["freed_bytes"] = max(before - after, 0)
@@ -656,6 +660,33 @@ def status(p, ctx) -> dict:
             import safefs
             r = safefs.load_json(ctx.state / STATUS, limit=4096)
             return r if isinstance(r, dict) else {}
-        rec = load_record(p, ctx)
+        try:
+            rec = load_record(p, ctx)
+        except GcError as e:                     # every collection stops on it, and none can write that down
+            return {"error": str(e), "ts": p.iso()}
         return {**(rec.get("last") or {}), **({"settled": rec["settled"]} if isinstance(rec.get("settled"), dict) else {})}
     return {}
+
+
+def said(r: dict, what: str, caches: dict | None = None) -> str:
+    """`pctl image-gc` at a terminal: what was done, or what would go and why each image that stays does."""
+    reg, mib = r.get("registry") or {}, lambda n: f"{n / 1048576:.1f} MiB"
+    if what == "settle":
+        return "image-gc: the registry " + ("was created again: it refuses deletes now" if r.get("recreated") else "refuses deletes" if r.get("current") else
+                                            f"is left as it is ({r.get('skipped')})")
+    if what == "apply":
+        if r.get("skipped"):
+            return r["skipped"]
+        return (f"image-gc: {plural(len(r['removed']), 'image')} removed from the registry"
+                + (f", {mib(reg['freed_bytes'])} freed" if reg.get("freed_bytes") is not None else "") + (f" ({reg['skipped']})" if reg.get("skipped") else "")
+                + f"; {plural(len(r['local_removed']), 'image')} removed from Docker's store, {mib(r['local']['freed_bytes'])}"
+                + (f"; {plural(len(caches['removed']), 'build cache')}, {mib(caches['freed_bytes'])}" if caches and caches.get("removed") else ""))
+    kept = sorted(r["kept"].items())
+    short = lambda name: name[:name.find("@") + 20] if "@" in name else name[:80]                  # noqa: E731 - repository@sha256:abcdefabcdef
+    return "\n".join([
+        "image-gc (plan; --apply removes): registry: " + (reg.get("skipped") or f"{plural(reg['manifests'], 'image')}, {len(r['remove'])} would go"),
+        f"Docker's store: {plural(r['local']['images'], 'image')}, {r['local']['remove']} would go",
+        *(f"  remove {v['repo']}@{v['digest'][:19]} (first seen {v['first_seen']})" for v in r["remove"][:50]),
+        *(f"  remove local {', '.join(v['names'])[:120]}" for v in r["local_remove"][:50]),
+        *(f"  keep {short(name)}: {why}" for name, why in kept[:50]),
+        *([f"  and {len(kept) - 50} more that stay (--json shows all)"] if len(kept) > 50 else [])])

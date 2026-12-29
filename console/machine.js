@@ -141,7 +141,7 @@ function noticedPanel(events) {
   const say = (e) => e.msg === "host.changed" ? `The machine changed: ${(e.changes || []).join("; ")}`
     : e.msg === "host.profiled" ? "Measured the machine" : e.msg === "host.degraded" ? `Drift: ${e.detail || e.kind}`
       : e.msg === "network.changed" ? `The network changed: ${(e.changes || []).join("; ")}` : e.msg === "network.degraded" ? `Network: ${e.title}`
-        : e.msg === "network.recovered" ? "Network recovered" : e.msg;
+        : e.msg === "network.recovered" ? (e.title ? `Over: ${e.title}` : "Network recovered") : e.msg;
   return [h("h2", null, "What the platform noticed"), h("ol", { class: "noticed" }, events.slice().reverse().map((e) =>
     h("li", null, h("time", { datetime: e.ts, title: e.ts }, ago(e.ts)), h("span", null, say(e)))))];
 }

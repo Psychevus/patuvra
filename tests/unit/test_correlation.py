@@ -17,6 +17,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import relfix  # noqa: E402
 import pctl  # noqa: E402
 import auditlog  # noqa: E402
+import cmd_apps  # noqa: E402
 
 INV = "0123456789abcdef0123456789abcdef"
 
@@ -56,7 +57,7 @@ class Events(unittest.TestCase):
         self.assertEqual({r.get("run") for r in recs}, {auditlog.RUN}, recs)
 
     def test_the_list_shows_it_and_the_command_selects_it(self):
-        line = pctl._human("events", [{"ts": "t", "event": "deploy.started", "run": INV}])
+        line = cmd_apps._human("events", [{"ts": "t", "event": "deploy.started", "run": INV}])
         self.assertIn("run " + INV[:12], line)
         args = pctl.build_parser().parse_args(["events", "--run", INV[:12]])
         self.assertEqual(args.run, INV[:12])

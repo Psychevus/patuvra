@@ -32,7 +32,7 @@ import re
 import subprocess
 import time
 from pathlib import Path
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 IFACE = "paas-wg"
 STATE = Path("/etc/paas/access/wireguard.json")
@@ -44,7 +44,9 @@ TLS_DIR = Path("/etc/paas/keys/tls")
 UNIT_DIR = Path("/etc/systemd/system")
 WG_UNIT = UNIT_DIR / "paas-wg.service"
 SOCKET_UNIT = UNIT_DIR / "paas-console-wg.socket"
+WANTED = UNIT_DIR / "multi-user.target.wants" / WG_UNIT.name     # systemd's own mark of an enabled unit
 TLS_DROPIN = UNIT_DIR / "paas-console.service.d" / "tls.conf"
+NET = Path("/sys/class/net")
 NFT_TABLE = "paas_wg"
 DEFAULT_NET = "10.147.83.0/24"
 DEFAULT_PORT = 51820
@@ -71,6 +73,12 @@ def load(path: Path = STATE) -> dict:
         return safefs.load_json(Path(path))
     except FileNotFoundError:
         return {}
+
+
+def on() -> bool:
+    """Switched on, as opposed to only set up: the devices and settings stay after `pctl access disable`, and come
+    with a recovery kit to a server where nobody has switched it on yet."""
+    return WANTED.is_symlink()
 
 
 def configure(st: dict, *, host: str, net: str | None = None, port: int | None = None,
@@ -185,14 +193,27 @@ def forward_nft() -> str:
             f"    iifname \"{IFACE}\" counter drop\n    oifname \"{IFACE}\" counter drop\n  }}\n}}\n")
 
 
+def fence_again(p) -> None:
+    """wg-quick loads this table when the interface comes up, and never again: for whoever finds that somebody took the firewall's rules out."""
+    f = KEY_DIR / "forward.nft"
+    if f.is_file() and Path("/sys/class/net", IFACE).exists():
+        p.run(["nft", "-f", str(f)], check=False)
+
+
+def endpoint(st: dict) -> str:
+    """The public address devices connect to."""
+    if ep := st.get("endpoint_v4") or st.get("endpoint_v6"):
+        return ep
+    raise AccessError(f"this server has no public address of its own: pctl access enable --endpoint-v4 ADDRESS names the one "
+                      f"devices reach it at (its router forwards UDP {st.get('port') or DEFAULT_PORT} to it)")
+
+
 def client_conf(st: dict, server_pub: str, name: str, private_key: str | None = None) -> str:
     """The device's tunnel. Split tunnel: only the host's private address goes through it, so the device's
     other traffic, DNS and VPNs are unchanged. Without private_key it is a template for a device that
     generated its own key (WireGuard app: Add empty tunnel)."""
     d = st["devices"][name]
-    ep = st.get("endpoint_v4") or st.get("endpoint_v6")
-    if not ep:
-        raise AccessError("no public endpoint known (pctl access enable --endpoint-v4 ...)")
+    ep = endpoint(st)
     ep_s = f"[{ep}]" if ":" in ep else ep
     out = [f"# {st['bridge_host']} for device {name} ({d['role']}); open https://{st['bridge_host']}/ when connected",
            *(["[Interface]", f"PrivateKey = {private_key}"] if private_key else
@@ -276,19 +297,14 @@ def _write(path: Path, text: str, mode: int) -> bool:
     path.parent.mkdir(parents=True, exist_ok=True)
     if path.exists() and safefs.read_text(path) == text and (path.stat().st_mode & 0o777) == mode:
         return False
-    tmp = path.with_name(f".{path.name}.tmp")
-    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode)
-    with os.fdopen(fd, "w") as f:
-        f.write(text)
-    os.chmod(tmp, mode)
-    os.replace(tmp, path)
+    safefs.replace_in_dir(path, text, mode)
     _share(path)
     return True
 
 
 def _share(path: Path) -> None:
     """The broker reads the access state (the device list and the Bridge name) as its own user: the file and its
-    directory, made after bootstrap, get the entries its plan gives them (R11-31). Nothing for the keys."""
+    directory, made after bootstrap, get the entries its plan gives them. Nothing for the keys."""
     if os.geteuid() != 0:
         return
     import brokeraccess
@@ -331,12 +347,33 @@ def ufw_rules(st: dict) -> list[str]:
             f"allow in on {IFACE} to {st['host_ip']} port 443 proto tcp comment '{UFW_TAG}: Bridge'"]
 
 
-def apply(st: dict) -> list[str]:
+def enable(old: dict, st: dict) -> list[str]:
+    """Switch it on with these settings. What does not come up leaves nothing open behind it: no firewall rule for an
+    interface that is not there, and the settings that worked before."""
+    was = on()
+    moved = was and any(old.get(k) != st.get(k) for k in ("net", "host_ip", "port"))
+    if moved:                     # the address, the listener and the firewall rules are the old ones': all of them again
+        disable(old)
+    try:
+        done = apply(st, start=True)
+    except AccessError:
+        if moved or not was:
+            disable(st)
+        if moved:
+            with contextlib.suppress(AccessError):
+                apply(old, start=True)
+        raise
+    save(st)
+    return done
+
+
+def apply(st: dict, start: bool = False) -> list[str]:
     """Render and (re)load everything for the current state. Idempotent; device changes are live
-    (wg syncconf: no interface restart, connected devices stay connected)."""
+    (wg syncconf: no interface restart, connected devices stay connected). A server on which private access is
+    off gets the files only: removing a device there must not open it again."""
     done = []
     if not Path("/usr/bin/wg-quick").exists():
-        raise AccessError("wireguard-tools is not installed (host/bootstrap.sh installs it)")
+        raise AccessError("wireguard-tools is not installed: sudo apt-get install wireguard-tools")
     priv, _pub = server_keys()
     changed_conf = _write(WG_CONF, server_conf(st, priv, device_psks(st)), 0o600)
     _write(KEY_DIR / "forward.nft", forward_nft(), 0o600)
@@ -344,29 +381,50 @@ def apply(st: dict) -> list[str]:
     if units:
         _run(["systemctl", "daemon-reload"])
         done.append("units written")
+    if not start and not on():
+        return [*done, "private access is off, so nothing was started (pctl access enable)"]
     if _run(["ufw", "status"], check=False).stdout.startswith("Status: active"):
         have = _run(["ufw", "status"], check=False).stdout
         for rule in ufw_rules(st):
             if rule.split(" comment ")[1].strip("'") not in have:
                 _run(["ufw", *rule.split(" comment ")[0].split(), "comment", rule.split(" comment ")[1].strip("'")])
                 done.append(f"ufw: {rule.split(' comment ')[0]}")
-    active = _run(["systemctl", "is-active", "paas-wg.service"], check=False).stdout.strip() == "active"
-    if not active:
-        _run(["systemctl", "enable", "--now", "paas-wg.service"])
-        _run(["systemctl", "enable", "--now", "paas-console-wg.socket"])
+    if interface() != "active":
+        _run(["systemctl", "enable", "paas-wg.service", "paas-console-wg.socket"])
+        # on its own: `systemctl enable --now` answers 0 for a unit that it could not start
+        if _run(["systemctl", "restart", "paas-wg.service"], check=False).returncode:
+            raise AccessError(f"WireGuard does not start here: {_why()}")
         _run(["systemctl", "stop", "paas-console.service"], check=False)   # the front picks up the new listener next time
         done.append(f"{IFACE} up on {st['host_ip']}, UDP {st['port']}")
     elif changed_conf:
         _run(["systemctl", "reload", "paas-wg.service"])
         done.append("peers synced (no restart)")
-    _run(["systemctl", "start", "paas-console-wg.socket"], check=False)
+    if _run(["systemctl", "start", "paas-console-wg.socket"], check=False).returncode:
+        raise AccessError(f"{IFACE} is up, but Bridge does not listen on it: journalctl -u paas-console-wg.socket -n 20")
     return done
+
+
+def interface() -> str:
+    """The unit's state, or "gone": it stays "active" when somebody deletes the interface it made."""
+    unit = _run(["systemctl", "is-active", "paas-wg.service"], check=False).stdout.strip()
+    return "gone" if unit == "active" and not (NET / IFACE).exists() else unit
+
+
+def _why() -> str:
+    """What wg-quick itself said of its last start."""
+    log = _run(["journalctl", "-q", "-o", "cat", "-n", "40", "-u", "paas-wg.service"], check=False).stdout
+    said = [x.strip().rstrip(".") for x in log.rpartition("Starting paas-wg.service")[2].splitlines()[1:]
+            if x.strip() and not x.startswith(("[#]", "[!]", "paas-wg.service", "Failed to start", "Cannot find device"))]
+    why = "; ".join(said[:2])[:300] or "journalctl -u paas-wg.service -n 40 says why"
+    return why + (" (this kernel has no WireGuard: `modprobe wireguard` must work)" if "Unknown device type" in why else "")
 
 
 def disable(st: dict) -> list[str]:
     done = []
-    for u in ("paas-console-wg.socket", "paas-wg.service"):
+    units = ("paas-console-wg.socket", "paas-wg.service")
+    for u in units:
         _run(["systemctl", "disable", "--now", u], check=False)
+    _run(["systemctl", "reset-failed", *units], check=False)      # one that never came up is not a fault any more
     done.append("interface down, listener closed")
     if st.get("port") and _run(["ufw", "status"], check=False).stdout.startswith("Status: active"):
         for rule in ufw_rules(st):
@@ -376,7 +434,7 @@ def disable(st: dict) -> list[str]:
 
 
 def status(st: dict) -> dict:
-    up = _run(["systemctl", "is-active", "paas-wg.service"], check=False).stdout.strip()
+    up = interface()
     sock = _run(["systemctl", "is-active", "paas-console-wg.socket"], check=False).stdout.strip()
     peers = parse_dump(_run(["wg", "show", IFACE, "dump"], check=False).stdout, st) if up == "active" else []
     seen = {p["device"]: p for p in peers}
@@ -385,7 +443,7 @@ def status(st: dict) -> dict:
     if tls:
         r = _run(["openssl", "x509", "-noout", "-enddate", "-in", str(TLS_DIR / "bridge.crt")], check=False)
         exp = r.stdout.strip().removeprefix("notAfter=") or None
-    return {"enabled": bool(st.get("net")), "interface": up, "listener": sock, "bridge_host": st.get("bridge_host"),
+    return {"enabled": bool(st.get("net")) and on(), "interface": up, "listener": sock, "bridge_host": st.get("bridge_host"),
             "host_ip": st.get("host_ip"), "port": st.get("port"), "tls": tls, "tls_expires": exp,
             "endpoints": {k: st[k] for k in ("endpoint_v4", "endpoint_v6") if st.get(k)},
             "devices": [{"name": n, "ip": d["ip"], "role": d["role"], "added": d["added"], "preshared_key": d.get("psk"),

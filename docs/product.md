@@ -9,7 +9,7 @@ platforms: deploys from signed commits, health-gated blue/green releases, instan
 rollback, previews, encrypted secrets, and an operator experience that explains itself.
 It has no database of its own and no third-party Python dependencies; its control plane is a set of systemd
 units. Its memory is measured, not estimated: at rest 283 MB including the Docker engine and 131 MB without it on a fresh
-Ubuntu 24.04 install with one app, 326 MB and 176 MB with Bridge open (release evidence for 0.24.0;
+Ubuntu 24.04 install with one app, 327 MB and 176 MB with Bridge open (release evidence for 0.25.0;
 [footprint.md](footprint.md) has the method).
 
 ## Product principles

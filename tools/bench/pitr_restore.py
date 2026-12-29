@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """How long a point-in-time recovery takes as the data grows, with a real PostgreSQL and real WAL (P-BENCH).
 
-    sudo python3 tools/bench/pitr_restore.py [--sizes 64,256,1024] [--memory 512m] [--image REF] [--out FILE]
+    sudo python3 tools/bench/pitr_restore.py [--sizes 64,256,1024] [--memory 512m] [--image REF] [--budget FILE] [--out FILE]
 
 The service is laid out as tests/realistic/pitr_e2e.py lays it out (as `pctl service create postgres` does). The
 sizes add up: for each size S, S more MiB of table data are written (about 1 KiB per row, hex text that compresses
@@ -14,7 +14,8 @@ about 2:1), so the table holds total_mib after the step:
 
 One JSON line per restore: {"case", "mib", "seconds", "wal_mib", "base_mib", "rows"}; then one line about the
 machine. The restored row count is checked against the rows written, so a fast wrong restore cannot pass. Numbers
-are from the machine it runs on (a sandbox is not the production server); the file says where it was taken.
+are from the machine it runs on (a sandbox is not the production server); the file says where it was taken. With --budget a restore that took longer
+than pitr_restore_s fails (release/routine-budget.json; the limit is for --sizes 64,256).
 """
 from __future__ import annotations
 
@@ -69,11 +70,17 @@ def du_mib(path: str) -> float:
     return round(int(sh("du", "-sb", path).stdout.split()[0]) / 2**20, 1)
 
 
+def judge(lines: list[dict], budget: dict) -> dict:
+    limit, got = budget["pitr_restore_s"], [x["seconds"] for x in lines if "case" in x]
+    return {"limit_s": limit, "slowest_s": max(got, default=None), "ok": bool(got) and max(got) <= limit}
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--sizes", default="64,256,1024")
     ap.add_argument("--memory", default="512m")
     ap.add_argument("--image", default="mirror.gcr.io/library/postgres:17-alpine")
+    ap.add_argument("--budget")
     ap.add_argument("--out")
     a = ap.parse_args()
     sizes = [int(x) for x in a.sizes.split(",")]
@@ -166,9 +173,13 @@ def main() -> int:
         print(json.dumps(lines[-1]), flush=True)
     finally:
         cleanup()
+    if a.budget:
+        lines.append({"budget": judge(lines, json.loads(Path(a.budget).read_text()))})
+        print(json.dumps(lines[-1]), flush=True)
     if a.out:
-        Path(a.out).write_text("".join(json.dumps(x) + "\n" for x in lines))
-    return 0 if all(x.get("rows_ok", True) for x in lines) else 1
+        one = json.dumps({"tool": "tools/bench/pitr_restore.py", "lines": lines}, indent=1) + "\n"          # for the gate's evidence
+        Path(a.out).write_text(one if a.out.endswith(".json") else "".join(json.dumps(x) + "\n" for x in lines))
+    return 0 if all(x.get("rows_ok", True) for x in lines) and (not a.budget or lines[-1]["budget"]["ok"]) else 1
 
 
 if __name__ == "__main__":

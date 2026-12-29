@@ -1,4 +1,4 @@
-"""One export of what this server keeps for its operator, in open formats (L-SOVEREIGNTY, docs/export.md).
+"""One export of what this server keeps for its operator, in open formats (docs/export.md).
 
     pctl export --to DIR [--no-volumes]
 
@@ -12,14 +12,14 @@ DIR must not exist yet: it is made for root alone (0700) and every file in it is
   services/NAME/roles.sql        PostgreSQL roles (with their password hashes)
   services/NAME/DB.sql           one plain-SQL dump per database (pg_dump, readable by any PostgreSQL)
   services/NAME/dump.rdb         a Valkey snapshot (RDB, readable by Valkey and Redis)
-  volumes/VOLUME.tar             every volume the backups cover (label paas.backup=true), as a tar
+  volumes/VOLUME.tar             every volume the backups cover, as a tar
 
 What is not in it, on purpose: the keys. Secrets stay encrypted inside the state repository; the keys that open them
 and the backups are in the recovery kit (`pctl recovery-kit`), which is made and kept apart. A Supabase stack is listed,
 not exported: its own parts need their own tools (docs/export.md).
 
-The export is a copy taken while the apps run. Each database dump is consistent on its own (pg_dump's snapshot); the
-volumes are read file by file and are not a snapshot.
+The export is a copy taken while the apps run. Each database dump is consistent on its own (pg_dump's snapshot), and so is
+each SQLite file in a volume; the other files are read one after another and are not a snapshot.
 """
 from __future__ import annotations
 
@@ -28,10 +28,13 @@ import hashlib
 import json
 import os
 import socket
+import stat
 import subprocess
 import tarfile
 import time
 from pathlib import Path
+
+import safefs
 
 PG_DUMP_TIMEOUT = 6 * 3600
 
@@ -77,16 +80,74 @@ def environments(ctx) -> list[tuple[str, str]]:
     return out
 
 
-def _volumes(p) -> list[str]:
-    return sorted(p.run(["docker", "volume", "ls", "-q", "--filter", "label=paas.backup=true"]).stdout.split())
+def _volumes(p, ctx) -> list[str]:
+    import backuprun
+    return sorted(backuprun.volumes(p, ctx))
 
 
-def _volume_tar(p, name: str, dest: Path) -> int:
-    """The volume's files as a tar, links stored as links (never followed), owners and modes kept."""
+class _Sized:
+    """A file that may be written while it is read: as many bytes as its entry in the tar says, zeros for what it lost."""
+    def __init__(self, f, size: int):
+        self.f, self.left, self.short = f, size, False
+
+    def read(self, n: int = -1) -> bytes:
+        n = self.left if n < 0 else min(n, self.left)
+        b = self.f.read(n)
+        if len(b) < n:
+            self.short, b = True, b + bytes(n - len(b))
+        self.left -= n
+        return b
+
+
+def _volume_tar(p, name: str, dest: Path) -> list[str]:
+    """The volume's files as a tar: links as links (never followed), owners and modes kept, and a SQLite file as SQLite
+    copies it, without its journals: its app goes on writing. Returns what is not whole in it. A file that is gone by the
+    time it would be read was a temporary one."""
+    import livecopy
+    import sqlitecopy
     mp = json.loads(p.run(["docker", "volume", "inspect", name]).stdout)[0]["Mountpoint"]
-    with _create(dest) as f, tarfile.open(fileobj=f, mode="w", format=tarfile.PAX_FORMAT) as tar:
-        tar.add(mp, arcname=".", recursive=True)    # tarfile lstat()s every entry: a link is archived, not followed
-    return dest.stat().st_size
+    stage, odd = dest.with_name(".sqlite"), []
+    lite = sqlitecopy.copy_all(p, [mp], stage)
+    plain = {x["path"]: livecopy.state(x["path"]) for x in lite["failed"]}
+    whole = {c["path"]: c["copy"] for c in lite["copies"]}
+    beside = {path + x for path in whole for x in ("-wal", "-shm", "-journal")}
+    try:
+        with _create(dest) as f, tarfile.open(fileobj=f, mode="w", format=tarfile.PAX_FORMAT) as tar:
+            for root, dirs, files, at in os.fwalk(mp, follow_symlinks=False):
+                if root == mp:
+                    tar.addfile(tar.gettarinfo(mp, "."))
+                for n in sorted({*dirs, *files}):
+                    path = os.path.join(root, n)
+                    if path not in beside and (why := _member(tar, at, n, path, os.path.join(".", os.path.relpath(path, mp)), whole.get(path))):
+                        odd.append(f"{os.path.relpath(path, mp)}: {why}")
+    finally:
+        sqlitecopy.discard(stage)
+    return odd + [f"{os.path.relpath(x['path'], mp)}: written while it was read, and SQLite could not copy it: {x['error']}"
+                  for x in lite["failed"] if livecopy.state(x["path"]) != plain[x["path"]]]
+
+
+def _member(tar, at: int, n: str, path: str, arc: str, whole: str | None) -> str:
+    """One entry of the directory `at`; what is wrong with it, or ''. A file is opened there, and never through a link: the
+    app may put one in its place at any moment."""
+    try:
+        if not stat.S_ISREG(os.stat(n, dir_fd=at, follow_symlinks=False).st_mode):
+            if (ti := tar.gettarinfo(path, arc)) is not None:         # a socket is nothing a tar can hold
+                tar.addfile(ti)
+            return ""
+        with os.fdopen(os.open(n, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=at), "rb") as f:
+            ti = tar.gettarinfo(arcname=arc, fileobj=f)
+            if not whole or not ti.isreg():                           # a second name of a file is a link to the first
+                body = _Sized(f, ti.size)
+                tar.addfile(ti, body if ti.isreg() else None)
+                return "it became shorter while it was read" if body.short else ""
+        with safefs.ropen(whole, "rb") as f:
+            ti.size = os.fstat(f.fileno()).st_size
+            tar.addfile(ti, f)
+        return ""
+    except FileNotFoundError:
+        return ""
+    except OSError as e:
+        return f"could not be read: {e.strerror or e}"
 
 
 def estimate(p, ctx, volumes: bool) -> int:
@@ -99,7 +160,7 @@ def estimate(p, ctx, volumes: bool) -> int:
             with contextlib.suppress(Exception):
                 total += int(sv._exec(p, svc, "SELECT coalesce(sum(pg_database_size(datname)), 0) FROM pg_database").strip())
     if volumes:
-        for v in _volumes(p):
+        for v in _volumes(p, ctx):
             with contextlib.suppress(Exception):
                 mp = json.loads(p.run(["docker", "volume", "inspect", v]).stdout)[0]["Mountpoint"]
                 for root, _, names in os.walk(mp):
@@ -107,28 +168,34 @@ def estimate(p, ctx, volumes: bool) -> int:
     return total
 
 
-def residency(p, ctx) -> list[str]:
-    """Where this server's data lives and where copies of it go, from its own configuration."""
-    lines = [f"* Live data: on this server ({socket.gethostname()}): the state tree {ctx.state}, the configuration in "
-             "/etc/paas, and Docker volumes. Nothing in this export came from anywhere else."]
-    st = {}
-    with contextlib.suppress(Exception):
-        st = p.backup_status(ctx)
+def _backups_line(p, ctx) -> str:
+    st = p.backup_status(ctx)
     t = st.get("target") or {}
     if st.get("configured") and t:
-        lines.append(f"* Backups: encrypted (restic) to {t.get('provider') or 'a repository'} at "
-                     f"{t.get('endpoint') or '?'} ({t.get('where') or 'location not stated by the provider'}).")
-    else:
-        lines.append("* Backups: none configured, so no copy leaves this server that way.")
-    sb = None
-    with contextlib.suppress(Exception):
-        import standby
-        sb = standby.load_conf(ctx)
+        return (f"* Backups: encrypted (restic) to {t.get('provider') or 'a repository'} at "
+                f"{t.get('endpoint') or '?'} ({t.get('where') or 'location not stated by the provider'}).")
+    return "* Backups: none configured, so no copy leaves this server that way."
+
+
+def _standby_line(p, ctx) -> str:
+    import standby
+    sb = standby.load_conf(ctx)
     if sb and sb.get("host"):
-        lines.append(f"* Warm standby: every database's WAL, the backed-up volumes, configuration and state are shipped "
-                     f"to {sb['host']} (docs/standby.md).")
-    else:
-        lines.append("* Warm standby: not paired.")
+        return (f"* Warm standby: every database's WAL, the backed-up volumes, the directories apps were given, configuration and state are shipped "
+                f"to {sb['host']} (docs/standby.md).")
+    return "* Warm standby: not paired."
+
+
+def residency(p, ctx) -> list[str]:
+    """Where this server's data lives and where copies of it go, from its own configuration. What cannot be found out is
+    said to be unknown: "none" is a claim about people's data."""
+    lines = [f"* Live data: on this server ({socket.gethostname()}): the state tree {ctx.state}, the configuration in "
+             "/etc/paas, and Docker volumes. Nothing in this export came from anywhere else."]
+    for name, line in (("Backups", _backups_line), ("Warm standby", _standby_line)):
+        try:
+            lines.append(line(p, ctx))
+        except Exception as e:                   # noqa: BLE001
+            lines.append(f"* {name}: not known, its settings could not be read ({p.redact(str(e))[:160]}).")
     lines.append("* Visitors reach the apps through this server's edge; the tunnel and the AI provider, when configured, "
                  "see traffic or questions, not this export (`pctl integrations list` names what is connected).")
     return lines
@@ -189,9 +256,8 @@ def export(p, ctx, to: str, volumes: bool = True) -> dict:
         c = svc["container"]
         if kind == "postgres":
             _stream(["docker", "exec", c, "pg_dumpall", "-U", "postgres", "--roles-only"], sd / "roles.sql", timeout=600)
-            dbs = [x for x in sv._exec(p, svc, "SELECT datname FROM pg_database WHERE NOT datistemplate "
-                                                "AND datname <> 'postgres'").split("\n")
-                   if x and not sv.PREVIEW_DB_RE.search(x)]
+            dbs, shut = sv.databases_of(p, svc)
+            skipped += [f"database {name}/{db}: it accepts no connections (kept by a point-in-time replace?)" for db in shut]
             for db in dbs:
                 if "/" in db or db.startswith("."):
                     skipped.append(f"database {name}/{db}: a name that is not a plain file name")
@@ -200,18 +266,20 @@ def export(p, ctx, to: str, volumes: bool = True) -> dict:
                 done["databases"] += 1
         else:
             env = {**os.environ, "REDISCLI_AUTH": sv._open(p, ctx, sv.secret_dir(ctx) / name / "admin.age").strip()}
-            _stream(["docker", "exec", "-e", "REDISCLI_AUTH", c, "sh", "-c",
-                     "valkey-cli --no-auth-warning --user paas-admin --rdb /tmp/export.rdb >/dev/null && "
-                     "cat /tmp/export.rdb && rm -f /tmp/export.rdb"], sd / "dump.rdb", env=env, timeout=1800)
+            _stream(sv.rdb_stream(c), sd / "dump.rdb", env=env, timeout=1800)
             done["datasets"] += 1
 
     if volumes:
+        import backuprun
         _mkdir(dest / "volumes")
-        for v in _volumes(p):
+        for v in _volumes(p, ctx):
             if "/" in v or v.startswith("."):
                 continue
-            _volume_tar(p, v, dest / "volumes" / f"{v}.tar")
+            skipped += [f"volume {v}, {x}" for x in _volume_tar(p, v, dest / "volumes" / f"{v}.tar")]
             done["volumes"] += 1
+        skipped += [f"volume {v} of {app}: in no backup ([backup] volumes in its paas.toml), and not here either"
+                    for app, vols in backuprun.not_backed_up(p, ctx).items() for v in vols]
+        skipped += [f"directory {d}: given to apps ([host_dirs]). It is yours, and not copied here" for d in p.host_dir_paths(ctx)]
     else:
         skipped.append("volumes: left out (--no-volumes)")
 
@@ -251,8 +319,8 @@ def readme(p, ctx, info: dict) -> str:
            "## What this export is not", "",
            "* Not a backup: it is not encrypted, not checked by a restore drill, and holds everything an attacker "
            "would want. Keep it where you keep the server's data, and delete it when you are done.",
-           "* Not a snapshot of the whole server: each database dump is consistent on its own, the volumes are "
-           "copied file by file while the apps run.",
+           "* Not a snapshot of the whole server: each database dump and each SQLite file is consistent on its own, the "
+           "other files of a volume are copied one after another while the apps run.",
            "* Not proof of deletion: deleting it, or data on the server, is only as final as the disk under it.", ""]
     if info["skipped"]:
         out += ["## Left out", "", *[f"* {s}" for s in info["skipped"]], ""]

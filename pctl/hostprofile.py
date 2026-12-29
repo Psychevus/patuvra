@@ -16,6 +16,7 @@ drift()         compares recent samples with the profile and explains what chang
 """
 from __future__ import annotations
 
+import contextlib
 import hashlib
 import mmap
 import os
@@ -23,7 +24,7 @@ import statistics
 import tempfile
 import threading
 import time
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 PAGE = 4096
 
@@ -44,13 +45,27 @@ def _cpu_times() -> tuple[int, int]:
 
 # --------------------------------------------------------------------------- measurements
 
+def _nameless(directory: str, prefix: str) -> int:
+    """A new file on the disk of `directory` that has no name any more (0.27, R14-215): its descriptor. With a name it
+    was there for the seconds of a measurement, up to 256 MiB, root's alone: `pctl broker-access check` called it a file
+    Bridge cannot read, a backup of that moment copied it, and a measurement that was killed left it for good: what an
+    older release left so goes here."""
+    with os.scandir(directory) as names:
+        left = [x.path for x in names if x.name.startswith(prefix) and x.is_file(follow_symlinks=False)]
+    fd, path = tempfile.mkstemp(dir=directory, prefix=prefix)
+    for name in (path, *left):
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(name)
+    return fd
+
+
 def flush_latency(directory: str, seconds: float = 3.0, max_ops: int = 1500) -> dict:
     """8 KiB sequential overwrites of a preallocated file, each followed by fdatasync: exactly what a
     PostgreSQL WAL commit costs (WAL segments are preallocated, so no file-size metadata is flushed)."""
     # a fresh name made with O_EXCL | O_NOFOLLOW: the directory is the state tree, which the console broker writes.
     # Up to 0.21.0 the name was .paas-flush-<pid>, opened with O_TRUNC: a link planted for the next pids made the
-    # hourly audit (root) overwrite whatever it pointed to with 16 MiB, a database file in a volume included (R9-5)
-    fd, path = tempfile.mkstemp(dir=directory, prefix=".paas-flush-")
+    # hourly audit (root) overwrite whatever it pointed to with 16 MiB, a database file in a volume included
+    fd = _nameless(directory, ".paas-flush-")
     lat = []
     try:
         span = 16 << 20
@@ -67,20 +82,22 @@ def flush_latency(directory: str, seconds: float = 3.0, max_ops: int = 1500) -> 
             off = (off + 8192) % span
     finally:
         os.close(fd)
-        os.unlink(path)
     return {"ops": len(lat), "p50_ms": round(_pct(lat, 50), 3), "p99_ms": round(_pct(lat, 99), 3),
             "max_ms": round(max(lat), 3) if lat else None, "mean_ms": round(statistics.mean(lat), 3) if lat else None}
 
 
-def _direct_file(directory: str, size: int) -> tuple[int, str]:
-    """A file of `size` random bytes under a fresh name (O_EXCL | O_NOFOLLOW, R9-5): its descriptor, kept open, and
-    its name. Readers reopen it through /proc/self/fd, never by name: the broker could swap the name for a FIFO."""
-    fd, path = tempfile.mkstemp(dir=directory, prefix=".paas-read-")
+def _direct_file(directory: str, size: int) -> int:
+    """A file of `size` random bytes: its descriptor. Readers reopen it through /proc/self/fd."""
+    fd = _nameless(directory, ".paas-read-")
     chunk = os.urandom(1 << 20)
-    for _ in range(size >> 20):
-        os.write(fd, chunk)
-    os.fsync(fd)
-    return fd, path
+    try:
+        for _ in range(size >> 20):
+            os.write(fd, chunk)
+        os.fsync(fd)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
 
 
 def random_reads(path: str, size: int, seconds: float, threads: int = 1) -> dict:
@@ -195,13 +212,12 @@ def measure(directory: str = "/var/lib/paas", read_mb: int = 256) -> dict:
     c0 = _cpu_times()
     out = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "facts": facts(directory), "directory": directory}
     out["flush"] = flush_latency(directory)
-    fd, path = _direct_file(directory, read_mb << 20)
+    fd = _direct_file(directory, read_mb << 20)
     try:
         out["read_qd1"] = random_reads(f"/proc/self/fd/{fd}", read_mb << 20, 2.0, 1)
         out["read_parallel"] = random_reads(f"/proc/self/fd/{fd}", read_mb << 20, 2.0, 16)
     finally:
         os.close(fd)
-        os.unlink(path)
     n = os.cpu_count() or 1
     one = cpu_throughput(1)
     alln = cpu_throughput(n)
@@ -215,12 +231,11 @@ def measure(directory: str = "/var/lib/paas", read_mb: int = 256) -> dict:
 def quick(directory: str = "/var/lib/paas") -> dict:
     c0 = _cpu_times()
     f = flush_latency(directory, seconds=2.0)
-    fd, path = _direct_file(directory, 64 << 20)
+    fd = _direct_file(directory, 64 << 20)
     try:
         r = random_reads(f"/proc/self/fd/{fd}", 64 << 20, 1.0, 1)
     finally:
         os.close(fd)
-        os.unlink(path)
     c1 = _cpu_times()
     return {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "flush_p50_ms": f["p50_ms"], "flush_p99_ms": f["p99_ms"],
             "read_qd1_p50_ms": r["p50_ms"], "steal_pct": round((c1[1] - c0[1]) * 100 / max(1, c1[0] - c0[0]), 3)}

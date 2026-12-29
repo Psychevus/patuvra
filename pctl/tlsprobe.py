@@ -1,4 +1,4 @@
-"""Which TLS 1.3 key-exchange group a server picks, asked the way a browser asks (docs/crypto.md, C-PQ).
+"""Which TLS 1.3 key-exchange group a server picks, asked the way a browser asks (docs/crypto.md).
 
 Up to 0.21.0 `pctl crypto` measured Bridge's TLS with the host's own `openssl s_client`. Ubuntu 24.04's OpenSSL 3.0
 does not offer X25519MLKEM768, so the answer described that client, not the server: the edge (Caddy, Go's TLS) may

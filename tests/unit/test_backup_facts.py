@@ -22,6 +22,8 @@ sys.path.insert(0, str(ROOT / "pctl"))
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
+import backupstate  # noqa: E402
+import recovery  # noqa: E402
 
 UNIT = ROOT / "host" / "systemd" / "paas-console-broker.service"
 
@@ -103,7 +105,29 @@ class TheBrokerCannotReadThem(Base):
     def test_without_a_record_it_says_nothing_it_cannot_know(self):
         st = self.inside(pctl.backup_status, self.ctx)
         self.assertEqual((st["configured"], st["target"], st["recorded_at"]), (False, None, None))
-        self.assertEqual(self.inside(pctl._snapshots, self.ctx), [])
+        self.assertIsNone(self.inside(pctl._snapshots, self.ctx))              # an empty list would say that there are none
+
+    def test_a_target_that_does_not_answer_is_not_an_empty_one(self):
+        """The list root had stays in the record, and `pctl recovery` says null, not []."""
+        facts = self.ctx.state / "backup" / "facts.json"
+        facts.parent.mkdir()
+        facts.write_text(json.dumps({"snapshots": [{"id": "1a2b3c4d", "time": "2026-12-15T03:15:00Z", "paths": 3}]}))
+        Path(self.ctx.p["backup_env"]).touch()
+        for answer in (subprocess.CompletedProcess([], 1, "", "Fatal: unable to open config file: dial tcp: i/o timeout"),
+                       subprocess.TimeoutExpired("restic", 60)):
+            with mock.patch.object(pctl, "run", side_effect=answer if isinstance(answer, Exception) else lambda *a, **k: answer), \
+                    mock.patch.object(pctl, "in_broker", lambda: False), mock.patch.object(pctl, "backup_env", lambda c: {}):
+                self.assertIsNone(pctl._snapshots(self.ctx))
+                self.assertEqual(pctl.record_backup_facts(self.ctx)["snapshots"][0]["id"], "1a2b3c4d")
+
+    def test_a_server_without_backups_asks_nobody(self):
+        """Each briefing of a server that is not set up yet warned that its snapshots could not be listed."""
+        self.ctx.p["backup_env"] = str(self.ctx.state / "no-backup.env")
+        with mock.patch.object(pctl, "in_broker", lambda: False), mock.patch.object(pctl, "log") as said, \
+                mock.patch.object(pctl, "run", side_effect=AssertionError("restic")):
+            self.assertEqual(pctl._snapshots(self.ctx), [])
+            self.assertEqual(pctl.record_backup_facts(self.ctx)["snapshots"], [])
+        said.assert_not_called()
 
     def test_the_broker_writes_no_record(self):
         with self.assertRaises(pctl.PctlError):
@@ -126,14 +150,55 @@ class RootWritesTheRecord(Base):
             self.assertNotIn(secret, text)
 
 
+    def test_the_newest_snapshots_by_the_time_they_were_made(self):
+        """On a server whose clock shows another zone restic's times carry its offset (R14-212)."""
+        def snap(i, t):
+            return {"short_id": i, "time": t, "paths": []}
+        snaps = [snap("last", "2026-12-15T01:15:00.123Z"), snap("before", "2026-12-15T04:15:00.5+03:30"),
+                 *(snap(f"n{i}", f"2026-12-{i:02}T03:15:00+03:30") for i in range(1, 13))]
+        with mock.patch.object(pctl, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, json.dumps(snaps), "")):
+            got = pctl._snapshots(self.ctx)
+        self.assertEqual([s["id"] for s in got], [*(f"n{i}" for i in range(3, 13)), "before", "last"])
+        self.assertEqual([s["time"] for s in got[-2:]], ["2026-12-15T00:45:00Z", "2026-12-15T01:15:00Z"])
+
+
 class ARestoreOfOnlyThePlatformsPaths(Base):
     def test_a_snapshot_with_other_paths_is_foreign(self):
         with mock.patch.object(pctl, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, "/var/lib/docker\n", "")):
-            f = pctl.foreign_backup_paths(self.ctx, [str(self.ctx.state), "/etc/paas", "/var/lib/docker/volumes/a_b/_data",
+            f = backupstate.foreign_backup_paths(pctl, self.ctx, [str(self.ctx.state), "/etc/paas", "/var/lib/docker/volumes/a_b/_data",
                                                      "/etc/cron.d/planted", "/etc/volumes/x/_data", "/root/.ssh",
                                                      "/var/lib/docker/volumes/../../../etc", "/var/lib/docker/volumes/a/_data/x"])
         self.assertEqual(f, ["/etc/cron.d/planted", "/etc/volumes/x/_data", "/root/.ssh",
                              "/var/lib/docker/volumes/../../../etc", "/var/lib/docker/volumes/a/_data/x"])
+
+    def foreign(self, paths, root="/var/lib/docker/165536.165536", **point):
+        with mock.patch.object(pctl, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 0, root + "\n", "")):
+            return recovery.foreign_paths(pctl, self.ctx, paths, {"v": 1, **point} if point else None)
+
+    def test_a_volume_of_a_server_with_other_user_ids_is_a_volume(self):
+        """Docker keeps its volumes below the first id of the range it was given, which is another one on each server: on a
+        second machine the platform's own backup was "not made by this platform's backup; do not restore it"."""
+        there = ["/var/lib/docker/700000.700000/volumes/paas.shop.production.data/_data", "/var/lib/docker/volumes/a/_data"]
+        for root in ("/var/lib/docker/165536.165536", "/var/lib/docker"):
+            self.assertEqual(self.foreign(there, root), [], root)
+        other = ["/data/docker/1.1/volumes/a/_data", "/var/lib/docker/x.y/volumes/a/_data", "/var/lib/docker/1.1/2.2/volumes/a/_data",
+                 "/var/lib/docker/1.1/volumes/.hidden/_data"]
+        self.assertEqual(self.foreign(other), other)
+
+    def test_what_root_wrote_down_about_that_backup_is_so(self):
+        """A directory whose grant ended this morning, a state repository that lies elsewhere since, a Docker directory that moved."""
+        had = ["/srv/media", "/srv/git/state.git", "/data/docker/1.1/volumes/a/_data"]
+        self.assertEqual(self.foreign(had), had)
+        self.assertEqual(self.foreign([*had, "/etc/cron.d"], files={"paths": had}), ["/etc/cron.d"])
+
+    def test_a_point_out_of_the_repository_is_not_believed_about_the_systems_directories(self):
+        """Whoever holds the repository's password could have written it."""
+        had = ["/srv/media", "/srv/git/state.git", "/data/docker/1.1/volumes/a/_data"]
+        bad = ["/etc/cron.d", "/root/.ssh", "/usr/local/bin", "/", "/srv/../etc", "/etc/volumes/a/_data/x"]
+        self.assertEqual(self.foreign([*had, *bad], adopted=True, files={"paths": [*had, *bad, None], "host_dirs": bad}), bad)
+        self.assertEqual(self.foreign([*had, *bad], adopted=True, files={}), [*had, *bad])
+        # no point at all: the snapshot's own list, which says nothing for itself except where its volumes were
+        self.assertEqual(self.foreign([*had, *bad], v=0, adopted=True, files={"paths": [*had, *bad]}), [*had[:2], *bad])
 
     def test_the_kit_never_restores_a_whole_snapshot_onto_the_root(self):
         with mock.patch.dict(os.environ, {"PAAS_SANDBOXED": "0"}), \
@@ -142,8 +207,11 @@ class ARestoreOfOnlyThePlatformsPaths(Base):
         import io
         import tarfile
         readme = tarfile.open(fileobj=io.BytesIO(data)).extractfile("RECOVERY.md").read().decode()
+        # A by-hand restic restore goes into an empty directory, never onto the live root.
         self.assertNotIn("restore latest --tag paas --target /", readme)
-        self.assertIn("--include /var/lib/paas --include /etc/paas --target /", readme)
+        self.assertNotIn("--target /\n", readme)
+        self.assertIn("--target ./restored", readme)
+        self.assertIn("never onto /", readme)
 
 
 class Bootstrap(unittest.TestCase):

@@ -1,0 +1,22 @@
+host: 9369 MB memory available, 68608 MB disk free; VM ubuntu2404, 4096 MB, 2 vCPU, ssh 127.0.0.1:47222
+Running as unit: paas-install-test-vm.service; invocation ID: e4cc019ee2964d3ea187015ba78e024d
+synced uncommitted -> poc:/opt/platform
+ok     1  the platform is installed and set up (95s)
+ok     2  in use: SQLite, PostgreSQL, a cache, a stopped database, images built here (73s)
+ok     3  backed up while the app writes (19s)
+ok     4  the recovery kit counts after its code came back (2s)
+ok     5  the server is lost (11s)
+ok     6  another machine: the platform and nothing else (31s)
+ok     7  the plan says what comes back and changes nothing (2s)
+ok     8  a restore that is cut off: nothing else changes the server (9s)
+ok     9  the same command goes on to the end (48s)
+ok    10  releases, rows, files, keys and release commands are the same (1s)
+ok    11  the SQLite file that was being written is whole (0s)
+ok    12  users and ids are this machine's; the stopped database starts (6s)
+ok    13  one app's files out of the lost server's backup, beside what it has now (7s)
+ok    14  rollback, deploy and backup work on the new server (46s)
+ok    15  what it loses later comes back from its backups: an app's volume, the images of its registry (31s)
+15 of 15 steps passed
+timings: vm_boot=14s test=385s; guest logs in /var/lib/paas-install-test/logs
+logs kept in /var/log/paas-release-gate/0.27.0-51634832b499/vm-logs
+removed paas-install-test-vm and /var/lib/paas-install-test

@@ -16,7 +16,6 @@ No secret, no environment value, no log line is ever exported.
 from __future__ import annotations
 
 import contextlib
-import json
 import os
 import re
 import socket
@@ -63,12 +62,13 @@ class Doc:
 
 
 def build(p, ctx, now: float | None = None) -> str:
+    import aside
     now = now or time.time()
     d = Doc()
     d.add("paas_build_info", "gauge", "Platform version", 1, {"version": p.VERSION})
     d.add("paas_snapshot_timestamp_seconds", "gauge", "When this snapshot was taken", round(now, 3), unit="seconds")
     st = {}
-    with contextlib.suppress(Exception):
+    with aside.part(p, ctx, "the apps in the metrics"):
         st = p.status(ctx)
     host = st.get("host") or {}
     if host:
@@ -81,7 +81,7 @@ def build(p, ctx, now: float | None = None) -> str:
         d.add("paas_app_memory_committed_bytes", "gauge", "Memory reserved by app limits", host.get("committed_app_memory"),
               unit="bytes")
         d.add("paas_app_memory_budget_bytes", "gauge", "memory_budget of platform.toml", host.get("memory_budget"), unit="bytes")
-    with contextlib.suppress(Exception):
+    with aside.part(p, ctx, "the CPU in the metrics"):
         import metrics as _m
         cpu = _m.host_cpu()
         if cpu:
@@ -108,23 +108,33 @@ def build(p, ctx, now: float | None = None) -> str:
                       unit="seconds")
                 d.add("paas_container_cpu_throttled_seconds", "counter", "Time throttled by the CPU limit",
                       round(cpu.get("throttled_usec", 0) / 1e6, 3), cl, unit="seconds")
+    _up(p, ctx, d, st)
     _signals(p, ctx, d, now)
     _history(p, ctx, d, st)
     _jobs(p, ctx, d)
     _canaries(p, ctx, d)
-    with contextlib.suppress(Exception):
+    with aside.part(p, ctx, "the Docker guard in the metrics"):
         import dockerguard
         d.add("paas_docker_guard_refused", "counter", "Docker requests the guard refused",
               dockerguard.stats(ctx.state).get("refused_total", 0))
         d.add("paas_docker_guard_installed", "gauge", "1 when every Docker request passes the guard",
               1 if dockerguard.installed() else 0)
-    with contextlib.suppress(Exception):
-        bs = p.backup_record(ctx)                 # root's ledger: the state tree's copy is the broker's to write (R11-36)
-        last = (bs.get("run") or {})
-        if last.get("ok") and last.get("ts"):                     # backup_note(ctx, "run", ok=True, ...)
-            d.add("paas_backup_last_success_timestamp_seconds", "gauge", "Last backup that succeeded",
-                  p.dt.datetime.fromisoformat(str(last["ts"]).replace("Z", "+00:00")).timestamp(), unit="seconds")
-    with contextlib.suppress(Exception):
+    with aside.part(p, ctx, "the backups in the metrics"):
+        bs = p.backup_record(ctx)                 # root's ledger: the state tree's copy is the broker's to write
+        import backuprun
+        import clock
+        last, whole = bs.get("run") or {}, backuprun.complete(bs.get("run"))
+        if last:                                                  # one database that fails makes it 0
+            d.add("paas_backup_last_run_complete", "gauge", "1 when the last backup run stored every part", 1 if last.get("ok", True) else 0)
+        if whole:
+            d.add("paas_backup_last_success_timestamp_seconds", "gauge", "Last backup run that stored every part",
+                  clock.epoch(whole["ts"]), unit="seconds")
+        import services
+        for s in services.all_services(ctx):
+            if (s.get("last_backup") or {}).get("ok") and not s.get("stopped"):
+                d.add("paas_service_backup_last_success_timestamp_seconds", "gauge", "Last complete dump of a service",
+                      clock.epoch(s["last_backup"]["ts"]), {"service": s["name"]}, unit="seconds")
+    with aside.part(p, ctx, "the doctor's counts in the metrics"):
         doc = p.read_json(ctx.state / "doctor-counts.json", {}) or {}
         if doc and now - float(doc.get("ts", 0)) < 3 * 3600:      # written by the hourly audit
             for s in ("critical", "high", "medium", "low", "info"):
@@ -133,8 +143,39 @@ def build(p, ctx, now: float | None = None) -> str:
     return d.text()
 
 
+def _up(p, ctx, d: Doc, st: dict) -> None:
+    """Whether each part is there at all. An app that had lost its containers had no container that was unhealthy, and with
+    Docker down nothing had: every alert on the containers stayed silent. What nobody can know now is left out."""
+    import aside
+    if "docker" not in st:
+        return
+    d.add("paas_docker_up", "gauge", "1 when Docker answers", 1 if st["docker"] else 0)
+    if not st["docker"]:
+        return
+    d.add("paas_edge_up", "gauge", "1 when the proxy in front of the apps answers", 1 if st.get("proxy") else 0)
+    for a in st.get("apps") or []:
+        with aside.part(p, ctx, f"{a['app']}/{a['env']} in the metrics"):
+            spec = p.stored_spec(ctx, a["app"], a["env"], a["release"]) or {}
+            want = p.expected_containers(spec) if spec.get("compose") else 1
+            well = sum(c.get("state") == "running" and (c.get("health") or "healthy") == "healthy" for c in a.get("containers") or [])
+            d.add("paas_app_up", "gauge", "1 when every container of the live release runs and is healthy", 1 if well >= want else 0,
+                  {"app": a["app"], "env": a["env"]})
+    with aside.part(p, ctx, "the data services in the metrics"):
+        import services
+        import svcrevive
+        mine = [s for s in services.all_services(ctx) if not s.get("stopped") and not s.get("purging")]
+        r = p.run(["docker", "ps", "--no-trunc", "--format", "{{.Names}} {{.Status}}"], check=False) if mine else None
+        if r and r.returncode == 0:
+            says = dict(line.split(" ", 1) for line in r.stdout.splitlines() if " " in line)
+            for s in mine:
+                well = [says.get(n, "").startswith("Up") and not re.search("unhealthy|starting", says[n]) for n in svcrevive.parts(services, s)]
+                d.add("paas_service_up", "gauge", "1 when every container of a data service that should run does, and is healthy",
+                      1 if all(well) else 0, {"service": s["name"], "kind": s["kind"]})
+
+
 def _signals(p, ctx, d: Doc, now: float) -> None:
-    with contextlib.suppress(Exception):
+    import aside
+    with aside.part(p, ctx, "the requests in the metrics"):
         import intel
         store = p.signals_store(ctx, WINDOW_MIN + 1)
         for key, r in (p.routes_table(ctx) or {}).items():
@@ -151,9 +192,10 @@ def _signals(p, ctx, d: Doc, now: float) -> None:
 
 
 def _history(p, ctx, d: Doc, st: dict) -> None:
+    import aside
     for a in st.get("apps") or []:
         counts: dict[str, int] = {}
-        with contextlib.suppress(Exception):
+        with aside.part(p, ctx, f"the deploys of {a['app']}/{a['env']} in the metrics"):
             for rec in ctx.history(a["app"], a["env"]):
                 r = rec.get("result")
                 if r in ("active", "failed", "blocked", "rolled-back", "canary"):
@@ -164,7 +206,8 @@ def _history(p, ctx, d: Doc, st: dict) -> None:
 
 
 def _jobs(p, ctx, d: Doc) -> None:
-    with contextlib.suppress(Exception):
+    import aside
+    with aside.part(p, ctx, "the scheduled jobs in the metrics"):
         import jobs
         for j in jobs.status(p, ctx, None):
             lab = {"app": j["app"], "env": j["env"], "job": j["job"]}
@@ -182,7 +225,8 @@ def _jobs(p, ctx, d: Doc) -> None:
 
 
 def _canaries(p, ctx, d: Doc) -> None:
-    with contextlib.suppress(Exception):
+    import aside
+    with aside.part(p, ctx, "the canaries in the metrics"):
         import canary
         for app, env, s in canary.all_running(p, ctx):
             d.add("paas_canary_weight_percent", "gauge", "Share of traffic a running canary gets",

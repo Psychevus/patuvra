@@ -74,6 +74,17 @@ class EditText(unittest.TestCase):
         self.assertEqual(tomllib.loads(s.edit_text(inline, "production", {"variables": {"X": "2"}}))["env"]["production"]["variables"],
                          {"X": "2"})
 
+    def test_the_last_variable_of_an_environment_whose_defaults_have_some(self):
+        """A table without a line in it is none. Where [defaults] has one, the environment would get those: `{}` says that it has none."""
+        given = {"secrets_env": {}}
+        self.assertNotIn("secrets_env", tomllib.loads(s.edit_text(PAAS.replace('memory = "256m"\n', 'memory = "256m"\nsecrets_env = { A = "B" }\n'), "production", given))["env"]["production"])
+        text = PAAS.replace("[defaults]\n", '[defaults]\nsecrets_env = { A = "B" }\n')
+        for own in ("", 'secrets_env = { A = "B" }\n'):
+            new = s.edit_text(text.replace('memory = "256m"\n', f'memory = "256m"\n{own}'), "production", given)
+            self.assertEqual(tomllib.loads(new)["env"]["production"]["secrets_env"], {}, own)
+        new = s.edit_text(text, "production", {"secrets_env": {"web.A": "B", "C": "D"}})
+        self.assertEqual(tomllib.loads(new)["env"]["production"]["secrets_env"], {"web.A": "B", "C": "D"}, "a dot is a table to TOML, but in quotes")
+
     def test_private_and_unknown_environments(self):
         new = s.edit_text(PAAS, "staging", {"private": False})
         self.assertIs(tomllib.loads(new)["env"]["staging"]["private"], False)
@@ -96,9 +107,11 @@ class EditText(unittest.TestCase):
                              "variables": {"LOG_LEVEL": "info"}})
         for bad in ({"image": "x"}, {"memory": "lots"}, {"memory": "1t"}, {"cpus": True}, {"cpus": "nan"}, {"cpus": -1},
                     {"hosts": "a.example.net"}, {"private": "yes"}, {"variables": {"PAAS_APP": "x"}},
-                    {"variables": {"A": "line\nbreak"}}, {"variables": {"lower": "x"}}, {"strategy": "recreate"}):
+                    {"variables": {"A": "line\nbreak"}}, {"variables": {"9TH": "x"}}, {"variables": {"A-B": "x"}}, {"variables": {"a.b": "x"}}, {"strategy": "recreate"}):
             with self.assertRaises(s.SettingsError, msg=bad):
                 s.clean(pctl, bad)
+        ghost = {"url": "https://blog.example.net", "database__client": "mysql"}                       # refused up to 0.26: capitals alone
+        self.assertEqual(s.clean(pctl, {"variables": ghost})["variables"], ghost)
 
 
 class ProposeAndApply(unittest.TestCase):

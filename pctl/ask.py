@@ -12,18 +12,23 @@ is connected. Nothing runs on this server for it (docs/ask-bridge.md).
 """
 from __future__ import annotations
 
+import contextlib
 import json
-import os
 import secrets
 import threading
 import time
-import safefs
 import urllib.error
 import urllib.request
 
+import safefs
+import unexpected
+
 ENGINES = ("cloud", "off")
 ACTIONS = {"rollback": "roll an app environment back to its previous healthy release"}
-MAX_ROUNDS, ANSWER_TOKENS, TIMEOUT = 5, 300, 150
+# What a model thinks counts as its answer: with 300 tokens, two of the three presets had thought before they wrote and gave
+# an empty one. The words of SYSTEM keep it short; this only ends one that does not stop.
+MAX_ROUNDS, ANSWER_TOKENS = 5, 4000
+TIMEOUT, QUESTION_S = 90, 240            # one silence of the provider, and all of a question: the next one waits for it
 
 SYSTEM = """You are Ask Bridge, the assistant inside Bridge, the web console of this server.
 - Answer only from what the tools return. Call a tool before you answer a question about the server.
@@ -66,7 +71,16 @@ def settings(ctx) -> dict:
 
 
 def save_settings(ctx, s: dict) -> None:
-    safefs.replace_in_dir(ctx.state / "ask.json", json.dumps(s))                     # the state tree (R9-5)
+    safefs.replace_in_dir(ctx.state / "ask.json", json.dumps(s))                     # the state tree
+
+
+def connected(ctx, pid: str, res: dict) -> dict:
+    """An integration was connected (console and CLI hand every one over). An AI provider is connected to be used: Ask
+    Bridge answers with it from now on."""
+    if pid == "ai" and res.get("saved"):
+        with contextlib.suppress(OSError):
+            save_settings(ctx, {**settings(ctx), "engine": "cloud"})
+    return res
 
 
 def set_engine(ctx, engine: str, who: str = "") -> dict:
@@ -215,8 +229,30 @@ def endpoint(pctl, ctx) -> dict:
             "provider": cfg.get("provider") or "custom"}
 
 
-def stream_chat(ep: dict, messages: list, on_text, timeout: float = TIMEOUT) -> dict:
+def _said(e) -> str:
+    """The provider's own words about what went wrong, in one line."""
+    if isinstance(e, dict):
+        e = e.get("message") or e.get("code") or ""
+    return " ".join(str(e).split())[:200]
+
+
+def _lines(r, until: float):
+    """What the provider streams, for as long as the question may take: one that sends signs of life and never an answer
+    had the assistant busy for everybody."""
+    buf = b""
+    while chunk := r.read1(65536):
+        if time.monotonic() > until:
+            raise AskError(f"the AI provider did not finish within {QUESTION_S // 60} minutes")
+        *lines, buf = (buf + chunk).split(b"\n")
+        if len(buf) > 1 << 20:
+            raise AskError("the AI provider sent something that is no answer")
+        yield from lines
+    yield buf
+
+
+def stream_chat(ep: dict, messages: list, on_text, timeout: float = TIMEOUT, until: float | None = None) -> dict:
     """One streamed chat completion. Calls on_text(chunk) as answer text arrives; returns the whole message."""
+    until = time.monotonic() + QUESTION_S if until is None else until
     import integrations as ig
     body = {"model": ep["model"], "messages": messages, "tools": TOOLS, "stream": True,
             **ig.ai_limits(ep.get("provider"), ANSWER_TOKENS, 0.2)}
@@ -225,13 +261,14 @@ def stream_chat(ep: dict, messages: list, on_text, timeout: float = TIMEOUT) -> 
                                           "User-Agent": "paas-ask"})
     if not ep["base"].startswith(("https://", "http://127.0.0.1")):
         raise AskError("refusing a non-TLS AI endpoint")
-    msg, calls = {"content": ""}, {}
+    msg, calls = {"content": "", "cut": False}, {}
 
     class NoRedirect(urllib.request.HTTPRedirectHandler):     # never resend the key to another address
         def redirect_request(self, *a, **k):
             return None
-    with urllib.request.build_opener(NoRedirect).open(req, timeout=timeout) as r:   # https or loopback, checked above
-        for raw in r:
+    here = [urllib.request.ProxyHandler({})] if ep["base"].startswith("http://127.0.0.1") else []          # whatever http_proxy says
+    with urllib.request.build_opener(NoRedirect, *here).open(req, timeout=timeout) as r:   # https or loopback, checked above
+        for raw in _lines(r, until):
             line = raw.decode("utf-8", "replace").strip()
             if not line.startswith("data:") or line == "data: [DONE]":
                 continue
@@ -239,8 +276,11 @@ def stream_chat(ep: dict, messages: list, on_text, timeout: float = TIMEOUT) -> 
                 ch = json.loads(line[5:])
             except ValueError:
                 continue
+            if ch.get("error"):                      # the answer began with "200 OK", so it can only say it here
+                raise AskError(f"the AI provider gave up: {_said(ch['error']) or 'without a reason'}")
             for c in ch.get("choices") or []:
                 d = c.get("delta") or {}
+                msg["cut"] = c.get("finish_reason") == "length" or msg["cut"]
                 if d.get("content"):
                     msg["content"] += d["content"]
                     on_text(d["content"])
@@ -259,6 +299,11 @@ def stream_chat(ep: dict, messages: list, on_text, timeout: float = TIMEOUT) -> 
 def persian(text: str) -> bool:
     letters = [c for c in text if c.isalpha()]
     return bool(letters) and sum("؀" <= c <= "ۿ" for c in letters) / len(letters) >= 0.5
+
+
+def cut_text(fa: bool) -> str:
+    return ("(پاسخ اینجا بریده شد. درباره یک بخش از آن بپرسید.)" if fa else
+            "(The answer was cut off here. Ask about a part of it.)")
 
 
 def fallback_text(proposal: dict | None, fa: bool) -> str:
@@ -327,7 +372,7 @@ class Conversations:
             used = []
             self._set(cid, status="thinking", engine=eng)
             ep = endpoint(pctl, ctx)
-            text, proposal = "", None
+            text, proposal, until = "", None, time.monotonic() + QUESTION_S
             for _ in range(MAX_ROUNDS):
                 self._set(cid, status="thinking")
 
@@ -336,14 +381,19 @@ class Conversations:
                         self.items[cid]["text"] += chunk
                         self.items[cid]["status"] = "writing"
                 try:
-                    msg = stream_chat(ep, messages, grow)
+                    msg = stream_chat(ep, messages, grow, until=until)
                 except (urllib.error.URLError, TimeoutError, OSError) as e:
-                    code = getattr(e, "code", None)
+                    code, said = getattr(e, "code", None), ""
+                    if code and code != 429:
+                        with contextlib.suppress(OSError, ValueError, AttributeError, RecursionError):
+                            said = _said(json.loads(e.read(65536))["error"])
                     raise AskError("the AI provider did not answer" + (f" (HTTP {code})" if code else "")
-                                   + (": its rate limit is reached, try again in a minute" if code == 429 else "")) from e
+                                   + (": its rate limit is reached, try again in a minute" if code == 429 else f": {said}" if said else "")) from e
                 calls = msg.get("tool_calls") or []
                 if not calls:
                     text = msg.get("content") or ""
+                    if msg["cut"]:
+                        text = f"{text}\n\n{cut_text(fa)}".strip()
                     break
                 messages.append({"role": "assistant", "content": msg.get("content") or "", "tool_calls": calls})
                 for tc in calls:
@@ -378,10 +428,10 @@ class Conversations:
             ctx.event("ask.answered", engine="cloud", provider=ep["provider"], tools=used,
                       seconds=round(time.time() - t0, 1), by=who)
         except AskError as e:
-            self._set(cid, status="error", error=str(e), seconds=round(time.time() - t0, 1))
+            self._set(cid, status="error", error=pctl.redact(str(e)), seconds=round(time.time() - t0, 1))
         except Exception as e:  # noqa: BLE001 - never leave a question hanging
-            pctl.log("error", "ask failed", error=type(e).__name__)
-            self._set(cid, status="error", error="Ask Bridge failed (see journal)", seconds=round(time.time() - t0, 1))
+            why = unexpected.answer(pctl, "ask failed", e)
+            self._set(cid, status="error", error=f"Ask Bridge failed: {why['error']}. {why['hint']}", seconds=round(time.time() - t0, 1))
         finally:
             with self.lock:
                 self.busy = False

@@ -16,6 +16,7 @@ sys.path.insert(0, str(ROOT / "pctl"))
 
 import backuplevels as bl  # noqa: E402
 import integrations as ig  # noqa: E402
+import backupstate  # noqa: E402
 import pctl  # noqa: E402
 
 NOW = dt.datetime(2026, 12, 18, 20, 0, tzinfo=dt.timezone.utc)
@@ -52,6 +53,13 @@ class Ladder(unittest.TestCase):
         r = level(status(R2, run_h=40))
         self.assertIsNone(r["level"])
         self.assertIn("older than 36 h", r["levels"][0]["evidence"])
+
+    def test_a_run_that_left_a_part_out_is_no_level_and_says_which_part(self):
+        st = status(R2, ok=False)
+        st["last_run"].update(status="partial", failed=[{"part": "service:main", "error": "x"}])
+        r = level(st, nightly=GRANTED)
+        self.assertEqual((r["level"], r["label"]), (None, "Last backup incomplete"))
+        self.assertIn("not stored: service:main", r["levels"][0]["evidence"])
 
     def test_a_local_repository_is_local(self):
         self.assertEqual(level(status(LOCAL))["level"], "local")
@@ -104,7 +112,8 @@ class Status(unittest.TestCase):
         conf = t / "platform.toml"
         conf.write_text(f'[platform]\nstate_dir = "{t}/state"\nrun_dir = "{t}/run"\n')
         ctx = pctl.Ctx(conf)
-        res = pctl.backup_protection_levels(ctx, status(R2))
+        # the clock is the test's: judged by the real one, this test failed 36 hours after NOW, on every tree (LEAD-3)
+        res = backupstate.backup_protection_levels(ctx, status(R2), now=NOW)
         self.assertEqual(res["level"], "remote")
         self.assertEqual([r["id"] for r in res["levels"]], list(bl.LEVELS))
 

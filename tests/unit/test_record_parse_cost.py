@@ -21,6 +21,7 @@ import tempfile
 import textwrap
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
@@ -161,7 +162,7 @@ class PlantedRecords(unittest.TestCase):
 # JSON parsed straight from a file without the budget, and why that is not root's: each is (module, what it reads)
 REVIEWED = {
     ("console.py", "path.read_text()"): "the GitHub sign-in state in the run tree, read by the broker itself (its own memory limit)",
-    ("intake.py", "path.read_text()"): "the image intake's own files, as the unprivileged paas-intake (two reads)",
+    ("intake.py", "path.read_text()"): "the image intake's own files, as the unprivileged paas-intake and the feed root writes for it (three reads)",
     ("intel.py", 'safefs.read_text(root / "package.json")'): "a repository under analysis, in the broker's sandbox",
 }
 DIRECT = re.compile(r"json\.loads?\(\s*((?:safefs\.)?(?:read_text|read_bytes|read_bounded|ropen|open)\([^()]*(?:\([^()]*\))?[^()]*\)"
@@ -183,12 +184,16 @@ class NoUnbudgetedParse(unittest.TestCase):
     # it is written; each with why its cost is bounded or not root's
     READS = {"read_text", "read_bytes", "read_bounded", "read", "readline", "_read", "ropen", "extractfile", "_open"}
     NESTED = {
+        "ask.py": {"e.read(65536)": "a provider's error, cut at 64 KiB, in the broker"},
         "access.py": {"r.read(1000000)": "an HTTPS answer cut at 1 MB"},
         "catalog.py": {"r.read(1 << 20)": "an HTTPS answer cut at 1 MiB"},
-        "cli.py": {"sys.stdin.read(65536) or '{}'": "the operator's own input, 64 KiB"},
+        "cmd_platform.py": {"sys.stdin.read(65536) or '{}'": "the operator's own input, 64 KiB"},
         "console.py": {"token_file(run_dir).read_text()": "the broker's own session tokens, read by the broker",
                        "path.read_text()": "the GitHub sign-in state, read by the broker itself",
                        "(ctx.run / 'onboarding' / f'{aid}.json').read_text()": "an onboarding record, read by the broker"},
+        "dockerconf.py": {"Path(argv[1]).read_text(encoding='utf-8-sig')": "Docker's own settings, root's file, in the installer",
+                          "f.read_text(encoding='utf-8')": "what Docker keeps of a container, in a directory that only root enters, in the installer",
+                          "(f.parent / 'hostconfig.json').read_text(encoding='utf-8')": "the same"},
         "images.py": {"r.read(1 << 20)": "a registry's answer cut at 1 MiB"},
         "intake.py": {"r.read(1024 * 1024)": "a registry's answer cut at 1 MiB, as paas-intake",
                       "path.read_text()": "the intake's own files, as paas-intake",
@@ -197,6 +202,7 @@ class NoUnbudgetedParse(unittest.TestCase):
         "netintel.py": {"_read('/etc/docker/daemon.json') or '{}'": "Docker's own settings, root's file"},
         "onboarding.py": {"_read(path) or '{}'": "a repository under analysis, at most MAX_BYTES, in the broker's sandbox"},
         "recipes.py": {"tree.read(path) or '{}'": "an app's repository file, at most MAX_READ (512 KiB)"},
+        "stateformat.py": {"os.read(fd, 1 << 16)": "root's own record, its owner and its size (64 KiB) checked first"},
         "supabase.py": {"S._open(p, ctx, S.secret_dir(ctx) / svc['name'] / 'keys.age')": "root's own encrypted keys",
                         "S._open(p, ctx, f)": "root's own encrypted keys"},
     }
@@ -300,7 +306,7 @@ class AuditJournal(unittest.TestCase):
 
     def test_loads_refuses_depth_as_a_value_error(self):
         with self.assertRaises(ValueError):
-            safefs.loads("[" * 10_000 + "]" * 10_000)
+            safefs.loads("[" * 100_000 + "]" * 100_000)
         self.assertEqual(safefs.loads('{"a": [1]}'), {"a": [1]})
 
 
@@ -325,10 +331,21 @@ class Readers(unittest.TestCase):
         small.write_text(json.dumps({"long": "x" * (3 << 20)}))      # large, few values: read
         self.assertEqual(len(pctl.read_json(small)["long"]), 3 << 20)
 
-    def test_the_signals_store_names_its_budget(self):
-        src = (ROOT / "pctl" / "pctl.py").read_text()
-        body = src[src.index("def signals_store"):src.index("def signals_data")]
-        self.assertIn("read_json(path, {}, values=8_000_000)", body)
+    def test_the_signals_store_may_be_larger_than_other_records(self):
+        """A day of per-minute histograms per host: over the budget every other record has, and still read."""
+        import types
+
+        import intel
+        import pctl
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        (d / "cache").mkdir()
+        (d / "cache" / "signals.json").write_text(json.dumps(
+            {"v": 2, "covered_from": 0, "cursor": {"kept": True}, "m": {"shop.x.test": [0] * 2_100_000}}))
+        seen = []
+        with mock.patch.object(intel, "fold_files", side_effect=lambda store, f, cur, want: seen.append(cur) or cur):
+            pctl.signals_store(types.SimpleNamespace(run=d), 60)
+        self.assertEqual(seen, [{"kept": True}], "the store was thrown away and built again from the log")
 
 
 if __name__ == "__main__":

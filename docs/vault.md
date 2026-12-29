@@ -159,8 +159,9 @@ Within a generation, pushes are incremental: restic files are immutable, so only
 
 ## Scheduling and notifications
 
-- `paas-backup.service` starts `paas-vault.service` after every successful backup (`OnSuccess=`).
-  `paas-vault.timer` retries twice a day (05:40 and 17:40 UTC, randomized by 20 minutes).
+- `paas-backup.service` starts `paas-vault.service` after every complete backup (`OnSuccess=`).
+  `paas-vault.timer` pushes twice a day (05:40 and 17:40 UTC, randomized by 20 minutes), also what an incomplete run
+  stored.
 - A push with nothing new sends nothing. Until a bot and a recipient are configured, and while the
   owner has paused it (`pctl automation pause vault --reason ...`), the service is a no-op.
 - A failure is recorded as the event `vault.failed` (forwarded to `notify_url`) and shown in Bridge

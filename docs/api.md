@@ -20,6 +20,21 @@ types are refused with `400` before any handler runs. Answers are JSON. Secret v
 every response passes the same redaction as the logs. Errors look like
 `{"error": "...", "hint": "..."}`. Requests through Cloudflare must also carry a verified Access token.
 
+### When Bridge asks you again
+What outlives a session, or changes what the server is connected to, needs the person and not only their session. A web
+sign-in session gets `400` with what to answer with:
+
+```json
+{"error": "...", "again": {"what": "inviting someone", "code": true, "key": {"id": "...", "options": {}}, "said": null}}
+```
+
+Send the same request once more with one field added: `"again": {"id": key.id, "credential": {}}`, where the credential
+is WebAuthn's answer to `key.options`, or `"again": {"code": "123456"}` with the next code of the authenticator app. A
+passkey's answer is good for this request with these fields, once, for five minutes. A wrong one is asked again with the
+reason in `said`, and counts towards the limits of the sign-in. An account that has neither (single sign-on alone) gets
+`"sign_in_again": true` when its sign-in is older than 10 minutes. Sessions of `pctl console`, a WireGuard device or
+Cloudflare Access are not asked, so scripts are not either ([team.md](team.md)).
+
 ## Reading (role read)
 | Endpoint | Query | Answer |
 |---|---|---|
@@ -32,8 +47,8 @@ every response passes the same redaction as the logs. Errors look like
 | `GET /api/app` | `app`, `env` | one environment: releases, containers, routes, history |
 | `GET /api/mcp` | | remote MCP: on or off, its address, and the connected AI clients (never their tokens) |
 | `GET /api/mcp/request` | `id` | an AI client's waiting sign-in: its name, who vouches for it, where the browser returns, what this session may grant |
-| `GET /api/diff` | `app`, `env`, `from`, `to` | what changed between two releases |
-| `GET /api/logs` | `app`, `env`, `service`, `n` | the last lines of a service's log, redacted |
+| `GET /api/diff` | `app`, `env`, `from`, `to`, optional `back` | what changed between two releases; with `back=1` what a rollback from the live release `from` to `to` changes now, what `stays` as it is, and why it would be `refused` |
+| `GET /api/logs` | `app`, `env`, `service`, `n` | the last lines of a service's log, redacted; without `service` the one visitors reach |
 | `GET /api/build-log` | `app`, `sha` | the log of a build on this server (latest, or of a commit) |
 | `GET /api/events` | `limit` | the event journal, newest first |
 | `GET /api/signals` | `app`, `env`, `minutes` | traffic per release: requests, errors, latency |
@@ -71,7 +86,7 @@ every response passes the same redaction as the logs. Errors look like
 | `POST /api/jobs/run` | `app`, `env`, `job`, `confirm` (the job's name) | runs a scheduled job now on the live release, as its own unit; the result lands in the job's history |
 | `POST /api/actions/confirm` | `id` | carries out a change an agent prepared (`pctl confirm`) |
 | `POST /api/actions/dismiss` | `id` | drops a prepared change |
-| `POST /api/mcp/decide` | `id`, `allow`, `role` (`read` or `deploy`) | answers an AI client's sign-in; the answer has the address to send the browser back to. Declining works from any session, allowing needs deploy or admin, never grants more than the session has and, from a web session, a sign-in within 10 minutes |
+| `POST /api/mcp/decide` | `id`, `allow`, `role` (`read` or `deploy`) | answers an AI client's sign-in; the answer has the address to send the browser back to. Declining works from any session, allowing needs deploy or admin and never grants more than the session has; [asks you again](#when-bridge-asks-you-again) |
 | `POST /api/mcp/revoke` | `id` (or `all`) | disconnects an AI client: its tokens stop working at once |
 
 ## Asking (role read)
@@ -85,22 +100,22 @@ every response passes the same redaction as the logs. Errors look like
 | `POST /api/repo/connect` | `app`, `url`, `fingerprint` (optional) | one step of connecting a repository: makes the app's deploy key, returns an unknown SSH host's fingerprints to compare (`state: "host"`; send the one that matches as `fingerprint`), the key to add (`state: "key"`) or the branches once it reads (`state: "ok"`) |
 | `POST /api/onboarding/analyze` | `source`: `{"type": "url", "url", "ref", "subdir", "app"}` or `{"type": "catalog", "id"}` | reads a repository (never runs it) or a ready-made app: https from any public host, or SSH with `app`'s deploy key after `/api/repo/connect`; the answer's `id` names it for an hour |
 | `POST /api/onboarding/propose` | `id`, `options` | `compose.yaml` and `paas.toml`, policy check, capacity, risk and the path to production; writes nothing |
-| `POST /api/onboarding/apply` | `id`, `options`, `secrets` | commits and signs the proposal (local state repository only) and starts reconcile |
+| `POST /api/onboarding/apply` | `id`, `options`, `secrets` | commits and signs the proposal (local state repository only) and starts reconcile; `options.without` names the secrets the app starts without |
 | `POST /api/ask/engine` | `engine`: `cloud` or `off` | switches Ask Bridge on or off; `cloud` needs an AI provider in Integrations and sends questions and the data they need to it |
 | `POST /api/catalog/fetch` | `id` | copies a ready-made app's pinned image into this server's registry, in the background |
 | `POST /api/import/propose` | `text`, `options` | reviews a Docker Compose file (up to 64 KB): services, findings, variables, secrets, the two files, the validator's result and memory; writes nothing |
 | `POST /api/import/apply` | `text`, `options` | checks again, seals the secrets and starts `pctl import finish` as its own unit: copy and pin the images, commit signed, deploy (local state repository only) |
 | `POST /api/platform/settings/propose` | `changes` | the checked changes (old and new value, when each takes effect) and notes; writes nothing |
-| `POST /api/platform/settings/apply` | `changes` | writes them to `platform.toml` through `pctl config set` (its own unit: the console cannot write /etc) |
+| `POST /api/platform/settings/apply` | `changes` | writes them to `platform.toml` through `pctl config set` (its own unit: the console cannot write /etc); [asks you again](#when-bridge-asks-you-again) |
 | `POST /api/app/settings/propose` | `app`, `env`, `changes` | the new `paas.toml`, its diff, the validator's findings, risks and memory needed; writes nothing |
 | `POST /api/app/settings/apply` | `app`, `env`, `changes`, `base` | commits and signs that `paas.toml` (standalone servers: state repository and signer on this host) and starts reconcile; refused when `base` is no longer the state repository's version |
 | `POST /api/env/clone/propose` | `app`, `from`, `env`, optional `hosts`, `private` (default true), `secrets` (`none`/`copy`), `data` | the new `paas.toml` with `[env.<env>]` copied from `from`, the files to commit, the validator's findings, risks, memory and what a data copy moves; writes nothing ([environments.md](environments.md)) |
 | `POST /api/env/clone/apply` | the same, plus `base` | admin; standalone servers: commits the clone (and the copied secrets file when asked), signed, and starts reconcile |
-| `POST /api/integrations/connect` | `provider`, `fields` | tests a credential with read-only calls, then stores it encrypted (not R2: the backups' key is root's, in backup.env) |
+| `POST /api/integrations/connect` | `provider`, `fields` | tests a credential with read-only calls, then stores it encrypted (not R2: the backups' key is root's, in backup.env); [asks you again](#when-bridge-asks-you-again) |
 | `POST /api/integrations/check` | `provider` | tests a stored credential again |
-| `POST /api/integrations/disconnect` | `provider`, `confirm` | forgets a credential |
+| `POST /api/integrations/disconnect` | `provider`, `confirm` | forgets a credential; [asks you again](#when-bridge-asks-you-again) |
 | `POST /api/integrations/verify-lock` | | root proves this month's bucket lock of the backups with backup.env's key, in its own unit; Bridge adds whether its Cloudflare token could change the lock rules; answers the R2 card's status |
-| `POST /api/integrations/github/start` | `origin`, `org` | starts creating the read-only GitHub App |
+| `POST /api/integrations/github/start` | `origin`, `org` | starts creating the GitHub App that shows each deploy in the repository: it may write deployment statuses and nothing else |
 | `POST /api/integrations/github/finish` | `state`, `code` | finishes it after GitHub's redirect |
 | `POST /api/domain` | `action`, `domain`, `emails`, `confirm` | plans, applies or verifies the platform domain |
 | `POST /api/backup` | `action` | runs a backup or a restore drill |
@@ -109,13 +124,13 @@ every response passes the same redaction as the logs. Errors look like
 | `POST /api/services/backup` | `name` | backs a service up now |
 | `POST /api/services/drill` | `name` | restores a service's backup into a scratch copy and compares it |
 | `POST /api/sessions/revoke` | `id` | ends a session |
-| `POST /api/mcp/key` | `name`, `role`, `days` | a remote MCP connection key for clients that send a header instead of signing in; shown once (from a web session, a sign-in within 10 minutes) |
-| `POST /api/people/invite` | `email`, `role`, `days`, `name` | an invitation link (shown once; it works once, 1 to 14 days; from a web session, a sign-in within 10 minutes) |
-| `POST /api/people/update` | `id`, `role`, `active`, `apps` | changes an account's role, turns it off (which ends its sessions) or limits it to some apps (`{"shop": "deploy"}`; `{}` lifts it; ends its sessions); never the last active admin, never your own; more access (a higher role, turning it on, more apps) from a web session needs a sign-in within 10 minutes |
+| `POST /api/mcp/key` | `name`, `role`, `days` | a remote MCP connection key for clients that send a header instead of signing in; shown once; [asks you again](#when-bridge-asks-you-again) |
+| `POST /api/people/invite` | `email`, `role`, `days`, `name` | an invitation link (shown once; it works once, 1 to 14 days); [asks you again](#when-bridge-asks-you-again) |
+| `POST /api/people/update` | `id`, `role`, `active`, `apps` | changes an account's role, turns it off (which ends its sessions) or limits it to some apps (`{"shop": "deploy"}`; `{}` lifts it; ends its sessions); never the last active admin, never your own; more access (a higher role, turning it on, more apps) [asks you again](#when-bridge-asks-you-again) |
 | `POST /api/people/remove` | `id` | removes an account and ends its sessions |
-| `POST /api/people/reset` | `id`, `days` | clears every way the account signs in, ends its sessions and returns a link to set new ones (from a web session, a sign-in within 10 minutes) |
+| `POST /api/people/reset` | `id`, `days` | clears every way the account signs in, ends its sessions and returns a link to set new ones; [asks you again](#when-bridge-asks-you-again) |
 | `POST /api/people/revoke-invite` | `id` | the invitation's link stops working |
-| `POST /api/people/sso` | `issuer`, `client_id`, `client_secret`, `label`, `domains`, `join_role`, `allow_unverified_email` | turns single sign-on on after reading the provider's discovery document; an empty `client_secret` keeps the stored one (from a web session, a sign-in within 10 minutes) |
+| `POST /api/people/sso` | `issuer`, `client_id`, `client_secret`, `label`, `domains`, `join_role`, `allow_unverified_email` | turns single sign-on on after reading the provider's discovery document; an empty `client_secret` keeps the stored one; [asks you again](#when-bridge-asks-you-again) |
 | `POST /api/people/sso-off` | | turns single sign-on off |
 | `POST /api/mcp/remote` | `enabled`, `host`, `role`, `bridge` | turns remote MCP on or off, as `pctl mcp remote on/off`; `bridge` must be an address this console answers on and the one the request came in on; routes the host through the tunnel when Cloudflare is connected |
 
@@ -137,7 +152,7 @@ Every sign-in attempt above, including an unknown invitation link, counts toward
 ## Your own account (any role, web sign-in only)
 | Endpoint | Body | Does |
 |---|---|---|
-| `POST /api/account/passkey/begin` | | WebAuthn creation options for one more passkey (a session signed in within 10 minutes only) |
+| `POST /api/account/passkey/begin` | | WebAuthn creation options for one more passkey; [asks you again](#when-bridge-asks-you-again) |
 | `POST /api/account/passkey/finish` | `id`, `credential`, `name` | registers it (the same) |
 | `POST /api/account/passkey/remove` | `id` | removes a passkey (never the account's last way in) and ends the account's other sessions |
 | `POST /api/account/password` | `current`, `password` | changes the password (the code stays the same) and ends the account's other sessions |

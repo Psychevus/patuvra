@@ -44,6 +44,27 @@ class Stories(unittest.TestCase):
         self.assertEqual(bad["tone"], "bad")
         self.assertIn("a/production", bad["text"])
 
+    def test_what_was_lost_and_what_brought_it_back(self):
+        t = "2026-12-25T12:14:00Z"
+        why = "Docker's directory /var/lib/docker has nothing of this server's data: /etc/fstab names a disk for /var/lib/docker, and it is not mounted"
+        shop = {"app": "shop", "env": "production", "volume": "paas.shop.production.data"}
+        for event, tone, subject, title, text in (
+                ({"event": "host.docker_data_away", "error": why}, "bad", "platform", "Docker's data is not on this server", f"{why}. Nothing is started or deployed until it is."),
+                ({"event": "host.docker_data_back", "since": t}, "ok", "platform", "Docker's data is on this server again", f"It was away since {t}. All of it is here."),
+                ({"event": "host.docker_data_back", "since": t, "missing": 1}, "warn", "platform", "Docker's data is on this server again",
+                 f"It was away since {t}. 1 volume of what serves did not come with it: pctl doctor."),
+                ({"event": "volume.lost", **shop}, "bad", "shop/production", "shop/production began on an empty volume",
+                 "The volume paas.shop.production.data was gone from this server, and no backup takes it."),
+                ({"event": "recovery.images_back", "images": 3}, "ok", "platform", "Put images back from the backups",
+                 "3 images that the releases here need had gone from this server's registry."),
+                ({"event": "recovery.volume_new", **shop}, "warn", "shop/production", "Made a new, empty volume for shop/production",
+                 "Its volume paas.shop.production.data was gone, and somebody said that nobody needs what was in it."),
+                ({"event": "recovery.volume_back", "point": "rp-1", **shop}, "ok", "shop/production", "Put a volume of shop/production back from the backups",
+                 "Its volume paas.shop.production.data was gone. It has the files of rp-1 now.")):
+            with self.subTest(event["event"], missing=event.get("missing")):
+                s, = intel.stories([{"ts": t, **event}])
+                self.assertEqual((s["tone"], s["subject"], s["title"], s["text"]), (tone, subject, title, text))
+
     def test_switch_churn_is_one_story(self):
         evs = []
         for i in range(6):

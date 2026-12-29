@@ -4,7 +4,7 @@ platform.toml `notify_url` names it; `notify_format` says what it expects, or is
 address: ntfy (ntfy.sh or a server named ntfy.*: a plain message with title, priority and tags), Slack and
 Mattermost-style incoming webhooks (`text`), Discord webhooks (`content`), and otherwise the event itself as JSON
 with a `Title` header (the format since 0.6). Every body is redacted. Sending never blocks or breaks the operation
-that recorded the event: one attempt, five seconds, a warning in the log when it fails.
+that recorded the event: one attempt, five seconds. What does not arrive is sent again later (unsent.py).
 """
 from __future__ import annotations
 
@@ -19,7 +19,10 @@ FORMATS = ("json", "ntfy", "slack", "discord")
 # what reaches the owner: failures, things waiting for them, and outcomes they asked to hear about
 EVENTS = {
     "deploy.failed": ("Deploy failed", "high"), "rollback.auto": ("Rolled back automatically", "high"),
-    "watchdog.giveup": ("App keeps failing", "urgent"), "backup.failed": ("Backup failed", "high"),
+    "rollback.failed": ("Automatic rollback failed: the release keeps crashing", "urgent"),
+    "watchdog.giveup": ("App keeps failing", "urgent"),
+    "watchdog.revive_refused": ("App is down: this server's rules refuse its release", "urgent"),
+    "watchdog.revive_failed": ("App is down and cannot be started", "urgent"), "backup.failed": ("Backup failed", "high"),
     "vault.failed": ("Vault copy failed", "default"), "audit.violation": ("Security audit finding", "high"),
     "external.down": ("Unreachable from outside", "urgent"), "autodeploy.failed": ("Automatic deploy failed", "high"),
     "autodeploy.ci_failed": ("CI failed", "default"), "autodeploy.build_failed": ("Build failed", "high"),
@@ -32,8 +35,9 @@ EVENTS = {
     "job.uncertain": ("Scheduled job ended in an unknown state", "high"),
     "job.duplicate_refused": ("A scheduled slot was not run twice", "default"), "notify.test": ("Test notification", "low"),
     "doctor.finding": ("Needs attention", "high"), "doctor.resolved": ("Resolved", "low"),
-    "rollback.held": ("Rollback waits for you: the database changed", "urgent"),
+    "rollback.held": ("Automatic rollback waits for you", "urgent"),
     "deploy.schema_changed": ("A failed release changed the database", "urgent"),
+    "data.serving_release_may_not_read_it": ("A failed release may have left data the serving one misreads", "urgent"),
     "deploy.canary_started": ("Canary started", "low"), "deploy.canary_aborted": ("Canary retreated", "high"),
     "deploy.canary_promoted": ("Canary promoted", "low"),
     "teardown.evidence_kept": ("A container was kept: the outcome of what ran in it is not recorded yet", "high"),
@@ -44,10 +48,44 @@ EVENTS = {
     "deploy.migration_contradicted": ("A release's migration did not do what it declared", "high"),
     "edge.routes_not_restored": ("The edge could not be put back to the serving release", "urgent"),
     "deploy.recovered_on_migration": ("An interrupted deploy was undone after its migration ran", "urgent"),
+    "deploy.release_step_interrupted": ("A release command was stopped part way: say what it did", "urgent"),
+    "host.docker_down": ("Docker does not answer", "urgent"), "host.docker_up": ("Docker answers again", "low"),
+    "host.docker_restarted": ("Docker did not answer and was started again", "high"),
+    "host.docker_networks_lost": ("Docker lost its networks: no app could be reached", "urgent"),
+    "host.docker_rules_lost": ("Docker's own rules were gone from this server's firewall", "urgent"),
+    "host.forwarding_off": ("The apps had no way out of this server", "high"),
+    "host.overloaded": ("This server is short of time: health checks fail, and nothing is started again for it", "high"),
+    "host.overload_over": ("This server has its time again", "low"),
+    "host.docker_data_away": ("Docker's data is not on this server: nothing of it can run", "urgent"),
+    "host.docker_data_back": ("Docker's data is on this server again", "low"),
+    "volume.lost": ("A volume was gone, and an app began on a new, empty one", "high"),
+    "app.unreached": ("Nobody gets through to it, though it runs", "urgent"), "app.reached": ("Visitors get through to it again", "low"),
+    "container.out_of_memory": ("Out of memory", "high"), "container.keeps_restarting": ("Keeps being started again", "urgent"),
+    "host.disk_unwritable": ("The platform cannot write to its disk", "urgent"),
+    "external.up": ("Reachable from outside again", "low"), "repo.moved": ("Another state repository is followed now", "default"),
+    "repo.recloned": ("The damaged copy of the state repository was made again", "low"),
+    "autodeploy.cache_remade": ("The damaged copy of an app's repository was fetched again", "low"),
+    "jobs.clock_back": ("The server's clock was ahead; scheduled jobs go on", "default"),
+    "job.interrupted": ("Scheduled job was stopped part way", "high"),
+    "edge.down": ("The edge proxy does not come back: no app can be reached", "urgent"), "edge.up": ("The edge proxy answers again", "low"),
+    "registry.down": ("This server's image registry does not come back: nothing new can be deployed", "high"),
+    "registry.up": ("This server's image registry runs again", "low"),
+    "service.restore_undone": ("A restore was cut off: the service holds what it held before", "high"),
+    "door.closed": ("The public addresses of this server are down", "urgent"), "door.open": ("The public addresses are back", "low"),
     "boot.edge_failed": ("The edge proxy did not start after a reboot", "urgent"),
-    "standby.fenced": ("This server stopped its own writes (standby lease)", "urgent"),
+    "boot.app_failed": ("An app did not start with this server", "high"), "service.failed": ("A data service did not start with this server", "urgent"),
+    "standby.fenced": ("This server stopped its own writes: its standby took over, or cannot be seen", "urgent"),
     "standby.fence_unconfirmed": ("The standby fence could not be confirmed", "urgent"),
     "standby.unsafe_override": ("The standby was promoted past a safety check", "urgent"),
+    "standby.primary_silent": ("The primary server is silent", "urgent"), "standby.primary_back": ("The primary server is back", "low"),
+    "notify.late": ("Messages that could not be delivered before", "high"),
+    # who can get in: what Bridge says of itself (unsent.FROM_BRIDGE), and a device root lets in
+    "console.signin_closed": ("Signing in with a password is closed for an hour: too many wrong attempts", "high"),
+    "mcp.code_reuse": ("An AI client's sign-in was used twice and is ended: somebody may have copied it", "high"),
+    "mcp.refresh_reuse": ("An AI client's access was used twice and is ended: somebody may have copied it", "high"),
+    "mcp.granted": ("An AI client was given access", "default"), "user.joined": ("Somebody joined Bridge", "default"),
+    "user.reset_done": ("An account was set up again", "default"), "user.passkey_added": ("An account has a new passkey", "default"),
+    "user.password_changed": ("An account has a new password", "default"), "access.device.added": ("A device was given access", "default"),
 }
 TAGS = {"urgent": "rotating_light", "high": "warning", "default": "bell", "low": "white_check_mark"}
 
@@ -101,8 +139,12 @@ def message(rec: dict, instance: str | None = None) -> tuple[str, str, str]:
     """(title, one-line text, priority) for a person reading it on a phone."""
     kind = rec.get("event", "")
     title, prio = EVENTS.get(kind, (kind, "default"))
-    target = "/".join(str(rec[k]) for k in ("app", "env") if rec.get(k)) or str(rec.get("service") or rec.get("host") or "")
-    why = str(rec.get("reason") or rec.get("error") or rec.get("detail") or rec.get("why") or "")[:300]
+    target = "/".join(str(rec[k]) for k in ("app", "env") if rec.get(k)) or str(rec.get("service") or rec.get("host") or rec.get("email") or rec.get("client")
+                                                                                         or rec.get("device") or ", ".join(map(str, rec.get("apps") or []))[:200])
+    # what the app said, then its health check, come before what Compose said about it; what happens next after it
+    why = str(rec.get("own") or rec.get("health") or rec.get("reason") or rec.get("error") or rec.get("detail") or rec.get("why") or "")[:300]
+    if rec.get("then"):
+        why = f"{why} - {rec['then']}"[:480]
     extra = str(rec.get("subject") or rec.get("release") or "")[:120]
     text = " - ".join(x for x in (target, why or extra) if x) or kind
     if kind == "notify.test":
@@ -113,6 +155,13 @@ def message(rec: dict, instance: str | None = None) -> tuple[str, str, str]:
         text = (str(rec.get("detail") or "")[:300] + (f" Next: {rec['next']}" if rec.get("next") else "")).strip() \
             if kind == "doctor.finding" else "no longer found by the doctor"
         text = text or "see pctl doctor"
+    if kind == "notify.late":                                    # several that waited (unsent.py), the most urgent first
+        them = [m for m in rec.get("messages") or [] if isinstance(m, dict)]
+        title, prio = f"{rec.get('count')} messages that could not be delivered since {rec.get('since')}", str((them or [{}])[0].get("priority") or prio)
+        lines = [f"{m.get('ts')} {m.get('title')}: {m.get('text')}"[:200] for m in them[:8]]
+        text = "\n".join([*lines, *([f"and {rec['count'] - len(lines)} more: pctl events"] if rec.get("count", 0) > len(lines) else [])])
+    elif rec.get("late"):
+        text = f"(from {rec.get('ts')}, delivered late) {text}"
     prefix = f"{instance}: " if instance else ""
     return prefix + title, text, prio
 
@@ -148,6 +197,15 @@ def send(p: dict, rec: dict, instance: str | None, redact=lambda s: s, timeout: 
         r.close()
 
 
+def tell(ctx, rec: dict, instance: str | None, redact, log) -> None:
+    if wanted(rec["event"]) and rec["event"] != "notify.test":
+        try:
+            if (conf := ctx.notify_conf()).get("notify_url"):
+                send(conf, rec, instance, redact)
+        except Exception as e:  # noqa: BLE001 - alerting must never break deploys
+            log("warn", "notify failed", error=str(e)[:200])
+
+
 def status(p: dict) -> dict:
     url = p.get("notify_url") or ""
     out = {"schema": "paas.notify/v1", "configured": bool(url), "address": shown(url) if url else None,
@@ -161,13 +219,13 @@ def status(p: dict) -> dict:
     return out
 
 
-def edit_conf(text: str, url: str | None, fmt: str | None) -> tuple[str, list[str]]:
-    """platform.toml with notify_url / notify_format set ("" clears), and what changed. Only these keys move."""
+def edit_conf(text: str, url: str | None, fmt: str | None, alive: str | None = None) -> tuple[str, list[str]]:
+    """platform.toml with notify_url / notify_format / alive_url set ("" clears), and what changed. Only these keys move."""
     try:
         before = (tomllib.loads(text).get("platform") or {})
     except tomllib.TOMLDecodeError as e:
         raise NotifyError(f"platform.toml does not parse: {e}") from e
-    want = {k: v for k, v in (("notify_url", url), ("notify_format", fmt)) if v is not None}
+    want = {k: v for k, v in (("notify_url", url), ("notify_format", fmt), ("alive_url", alive)) if v is not None}
     lines, changed = text.splitlines(), []
     start = next((i for i, l in enumerate(lines) if l.strip() == "[platform]"), None)
     if start is None:
@@ -194,9 +252,12 @@ def edit_conf(text: str, url: str | None, fmt: str | None) -> tuple[str, list[st
 
 
 def human(r: dict) -> str:
+    wait = r.get("waiting")
+    late = [f"{r['delivered_late']} that had waited arrived now"] if r.get("delivered_late") else []
+    late += [f"NOT ARRIVING since {wait['since']} ({wait['error']}): {wait['count']} wait, and are sent when the address answers"] if wait else []
     if r.get("sent") is not None:
-        return (f"sent a test notification to {r['address']} ({r['format']}): HTTP {r['sent']}" if r.get("ok") else
-                f"the test notification to {r['address']} failed: {r.get('error')}")
+        return "\n".join([f"sent a test notification to {r['address']} ({r['format']}): HTTP {r['sent']}" if r.get("ok") else
+                          f"the test notification to {r['address']} failed: {r.get('error')}", *late])
     if not r["configured"]:
         return ("Notifications: off. Nothing tells you when a deploy fails, an app keeps crashing or a backup fails.\n"
                 "Set an address you read on your phone, for example a private ntfy topic:\n"
@@ -206,6 +267,7 @@ def human(r: dict) -> str:
     lines = [f"Notifications: on, to {r['address']} ({r.get('format') or 'invalid format'})"]
     if r.get("source") == "Bridge":
         lines.append("  set in Bridge (Integrations > Notifications); `sudo pctl notify --set URL` here would take precedence")
+    lines += [f"  {x}" for x in late]
     if r.get("error"):
         lines.append(f"  problem: {r['error']}")
     if r.get("changed") is not None:

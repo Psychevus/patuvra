@@ -1,54 +1,47 @@
-# Operating model: humans, AI agents and least privilege
+# Operating model: people, agents and least privilege
 
-Security boundaries are enforced by the operating system and by pctl - never by prompts,
+Who may do what is enforced by the operating system and by `pctl`, never by an instruction in a prompt or a rule in a
+document. A role is membership in a Unix group; `pctl` reads it from the user who called `sudo`.
 
 ## Roles
 | Role | Who | How it is enforced | Can |
 |---|---|---|---|
-| **development** | an AI coding agent / humans on app repos and the state repo | no host access at all; changes are PRs; CI runs `pctl validate`; only signed merges deploy | write code, propose manifests |
-| **read** (`paas-ops`) | `patuvra-agent` (AI diagnostics), on-call humans | Unix group + sudo rule for `pctl` only; pctl maps `SUDO_UID` -> role; state 0700, keys 0400, no docker group | status, logs (redacted), doctor, explain, signals, diff, plan, drift, capacity, events, MCP (read tools), **request** a rollback |
-| **deploy** (`paas-deploy`) | humans | same, deploy role | deploy, rollback, approve, reconcile, `confirm` agent requests, console deploy sessions |
-| **admin** (`paas-admin`, full-sudo users, root) | the owner | password sudo / root | bootstrap, secrets, backups, edge, destroy |
+| **development** | people and coding agents, on the apps' repositories and the state repository | no access to the server; changes are pull requests, CI runs `pctl validate`, and only signed commits deploy | write code, propose manifests |
+| **read** (`paas-ops`) | on-call people, an agent for diagnostics (`patuvra-agent`) | a sudo rule for `pctl` alone; `pctl` maps `SUDO_UID` to the role; the state directory is 0700, keys are 0400, nobody is in the `docker` group | status, logs (redacted), doctor, explain, signals, diff, plan, drift, capacity, events, the MCP read tools; **request** a rollback |
+| **deploy** (`paas-deploy`) | people | the same, deploy role | deploy, roll back, resume, approve, reconcile, confirm an agent's request, Bridge sessions with the deploy role |
+| **admin** (`paas-admin`, users with full sudo, root) | the owner | a password for sudo, or root | install, secrets, backups and restores, the edge, destroy |
 
-An AI agent can investigate everything and change nothing on its own: MCP `rollback` creates
-a request (`pctl actions`) that only a human with the deploy role can execute
-(`sudo pctl confirm <id>`, valid 15 min, single use). Verified by acceptance tests T26 and T32.
+An agent can look at everything in the read role and change nothing on its own: the MCP tool `rollback` makes a request
+(`pctl actions`) that a person with the deploy role carries out (`sudo pctl confirm ID`, valid for 15 minutes, once).
+Acceptance tests T26 and T32 check this. People in Bridge have the same three roles: [team.md](team.md).
 
-On the host itself, accountability comes from the operations trail: auditd records every command from login
-sessions and watches the platform's configuration, etckeeper keeps the history of /etc (key material excluded), and
-`host/checkpoint.sh` runs before anything disruptive.
+What a login session does on the server is recorded by auditd, `etckeeper` keeps the history of `/etc` without the keys,
+and `pctl events` is the platform's own record: [audit.md](audit.md).
 
-Approval is still required for:
-* destructive or irreversible operations;
-* anything that could interrupt administrative access;
-* production DNS;
-* financial commitments;
-* real production data or credentials;
-* enabling automatic reconciliation or new persistent services on production.
+## Which commands ask a person
+A command that deletes, that moves traffic to a data state it cannot compare, or that cannot be undone wants more than
+its name: `--confirm` with the name of what goes, a flag that says what was checked (`--schema-changed-ok`), or
+`--yes` after a plan. `pctl COMMAND --help` says which. What the platform holds and leaves to a person is in
+[runbooks/troubleshooting.md](runbooks/troubleshooting.md#what-waits-for-a-person).
 
-The role model below is the production design. It is installed and tested, but not enforced on
-an AI coding agent during development.
+## A key for an agent, and a way to take it back
+[runbooks/ssh-access.md](runbooks/ssh-access.md) gives an agent its own login: key only, no forwarding, member of `paas-ops`
+and of nothing else. `host/ssh-access.sh revoke-agent` ends it. An agent that logs in as root can read every secret on
+the server; never give it that key.
 
-## Current state and migration
-Status 2026-12-01 (Phase 1b started): `patuvra-agent` exists. It is a system account with a locked
-password, member of `paas-ops` only. `/etc/sudoers.d/patuvra` grants the paas-* groups `pctl` and
-nothing else. The guard hook is now a **managed** an AI coding agent setting
-`/usr/local/share/patuvra/docs/`.
+## What runs with privileges
+The `pctl` command itself is not a service: `sudo` starts it, authenticates, logs to `/var/log/auth.log` and clears the
+environment (`sudo -E` is refused), and it runs with `python3 -I`, which ignores `PYTHON*` variables and user packages.
 
-The switch itself is `host/ssh-access.sh`, see [runbooks/ssh-access.md](runbooks/ssh-access.md):
-1. `install-keys ADMIN.pub AGENT.pub`: the owner key goes to root. The agent key goes to a
-   root-owned keys file, and a `Match User patuvra-agent` block allows key login only and turns off
-   agent, X11, tunnel and remote forwarding. Password login stays on.
-2. an AI coding agent connects as `patuvra-agent@host`. Root sessions are kept for break-glass admin work.
-3. `disable-passwords`: key-only login with an automatic revert, then `confirm` from a new key login
-   as root.
-4. Kill switch: `revoke-agent` and `pkill -u patuvra-agent`.
+Four small processes stand between the network and root, because Bridge answers people and must not be root itself. Each
+is started by its socket when somebody opens Bridge, and ends about ten minutes after the last request:
 
-Until step 2 is done, an AI coding agent runs as **root** on this host and could read any secret.
-Nothing real may land on the host before then.
+| Process | Runs as | Why it exists |
+|---|---|---|
+| Bridge's front (`paas-console`) | `paas-console`, no capabilities | answers the browser; no key and no state of its own, it hands every request on |
+| the broker (`paas-console-broker`) | `paas-broker`, no capabilities | reads the state and writes the part of it Bridge may change |
+| the Docker guard (`paas-docker-guard`) | root | passes on only those Docker requests that fit a fixed list; nobody else has the socket |
+| host control (`paas-hostctl`) | root | starts the units on a fixed list for the broker, and nothing else |
 
-## Why sudo + groups (and not a daemon with an API for privilege separation)
-* no long-running privileged process, nothing listening for privileged requests
-* sudo already provides authentication, logging (`/var/log/auth.log`) and environment scrubbing
-  (`env_reset`, `!setenv` - `sudo -E` is refused, verified in T26)
-* pctl runs with `python3 -I` (ignores PYTHON* variables and user site-packages)
+What Bridge asks for that needs root (a deploy, a rollback, a backup) becomes a unit of its own that checks the request
+again. [architecture.md](architecture.md) has the picture, [threat-model.md](threat-model.md) what each of them is trusted with.

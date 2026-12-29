@@ -1,21 +1,27 @@
 """Bridge's side of accounts (docs/team.md): signing in with a password and code, a passkey or single sign-on,
 accepting an invitation, and the People and account screens. The broker (console.py) calls this after it has
-checked the host, the listener, the JSON body and, for everything but signing in, the session and its role.
+checked the host, the listener, the JSON body and, for everything but signing in, the session, its role and, for what
+outlives the session, that it is the person who asks (stepup.py).
 
 Every way of signing in runs under the web sign-in failure limits (weblogin.guarded): a wrong code, a passkey
-that does not verify, an unknown invitation link and a refused single sign-on all count.
+that does not verify, an unknown invitation link and a refused single sign-on all count. A provider that does not
+answer is none of those.
 """
 from __future__ import annotations
 
 import contextlib
+import threading
 import time
 
 import oidc
 import qr
+import redaction
+import safefs
 import users as us
 import webauthn as wa
 import weblogin as wl
 
+DAMAGED = '{}: docs/runbooks/troubleshooting.md, "A record cannot be read", says how to put it back'
 SESSION_PATHS = ("/api/session/login", "/api/session/passkey/begin", "/api/session/passkey/finish",
                  "/api/session/sso/begin", "/api/session/sso/finish", "/api/session/invite",
                  "/api/session/invite/accept")
@@ -24,47 +30,7 @@ PEOPLE_POST = ("/api/people/invite", "/api/people/update", "/api/people/remove",
 ACCOUNT_POST = ("/api/account/passkey/begin", "/api/account/passkey/finish", "/api/account/passkey/remove",
                 "/api/account/password", "/api/account/sessions/end-others")
 SSO_CALLBACK = "/sso/callback"
-# Whatever makes a way in that outlives the session asking (a passkey, an invitation or a reset link, single sign-on,
-# more access for an account, an MCP key or client) needs a web session signed in this recently. Up to 0.24 any web
-# session could, for its whole life (1 to 12 hours), so whoever held one made it a lasting way in: a passkey on its
-# own account (R11-39), or, from an admin's or a deploy session, an account, a provider or an MCP client of their own
-# (R11-40). Sessions bound to a WireGuard device or a Cloudflare Access identity prove that again at every request,
-# and loopback ones are SSH's: the rule is for web sessions, which are a bearer token alone.
-RECENT_SIGN_IN = 600
-RANK = {"read": 1, "deploy": 2, "admin": 3}
-
-
-def recent(meta: dict) -> bool:
-    return not meta.get("web") or time.time() - float(meta.get("created") or 0) <= RECENT_SIGN_IN
-
-
-def not_recent(what: str) -> str:
-    return (f"{what} needs a recent sign-in: sign out, sign in again, and do it within {RECENT_SIGN_IN // 60} minutes "
-            "(it makes a way in that outlives this session)")
-
-
-class NotRecent(us.UserError):
-    """Bridge offers to sign in again (the answer carries sign_in_again)."""
-
-
-def need_recent(meta: dict, what: str) -> None:
-    if not recent(meta):
-        raise NotRecent(not_recent(what))
-
-
-def widens(u: dict, body: dict) -> bool:
-    """Whether a change to an account gives it more than it has: a higher role, turning it on, more apps."""
-    if body.get("role") and RANK.get(str(body["role"]), 0) > RANK.get(u.get("role"), 0):
-        return True
-    if body.get("active") is True and u.get("status", "active") != "active":
-        return True
-    if "apps" in body:
-        old, new = dict(u.get("apps") or {}), dict(body.get("apps") or {})
-        if not new:                                   # {} = every app
-            return bool(old)
-        if old and any(k not in old or RANK.get(str(v), 0) > RANK.get(str(old[k]), 0) for k, v in new.items()):
-            return True
-    return False
+_ASKING = threading.BoundedSemaphore(6)       # sign-ins that wait for the provider at once: one that hangs holds no more of Bridge
 
 
 class Team:
@@ -82,12 +48,23 @@ class Team:
     def _db(self) -> dict:
         return us.load(legacy=self._st())
 
+    @contextlib.contextmanager
     def _edit(self):
-        return us.edit(legacy=self._st())
+        """us.edit, with a damaged list said in words: until 0.26 Bridge's connection just ended."""
+        try:
+            with us.edit(legacy=self._st()) as db:
+                yield db
+        except safefs.Damaged as e:
+            raise us.UserError(DAMAGED.format(e)) from None
 
     def _event(self, name: str, **kw) -> None:
         with contextlib.suppress(Exception):
             self.pctl.Ctx().event(name, **kw)
+
+    def closed(self, res: dict) -> None:
+        """The attempt that closed the sign-in with a password: once, however many come after it."""
+        if res.get("closes"):
+            self._event("console.signin_closed", failures=(res.get("failures") or {}).get("total"))
 
     def _origin(self, host: str) -> str:
         return f"https://{host}"
@@ -121,12 +98,13 @@ class Team:
                       **res.get("failures", {}))
         self._event("console.signin_failed", via="web", how=how, reason=str(res.get("error", ""))[:80],
                     closed=bool(res.get("closed")))
+        self.closed(res)
         out = {"error": res.get("error") or "refused", **({"retry_after": res["retry_after"]} if res.get("retry_after") else {})}
         return self.b.js(429 if res.get("retry_after") else 401, out)
 
     # ------------------------------------------------------------------------------------- signing in
     def methods(self) -> dict:
-        return us.methods(self._db())
+        return {**us.methods(self._db()), **({"unreadable": True} if us.unreadable() else {})}
 
     def session_post(self, path: str, body: dict, headers: dict, claims: dict, via: str, host: str) -> tuple[int, bytes]:
         if not (claims and claims.get("web")):
@@ -135,6 +113,11 @@ class Team:
         if path.startswith("/api/session/invite"):
             return self._invite(path, body, headers, via, host)
         if not wl.ready(st):
+            why = us.unreadable()
+            if why:                       # setting it up again would be the wrong advice: every account is still in the file
+                self.pctl.log("error", "web sign-in: the list of accounts cannot be read", error=why[:300])
+                return self.b.js(503, {"error": "nobody can sign in now: the list of accounts on the server cannot be read. "
+                                                "On the server, over SSH: sudo pctl doctor"})
             return self.b.js(503, {"error": "web sign-in is not set up yet: run `pctl access web setup` over SSH"})
         client = self._client(headers, via)
         if path == "/api/session/login":
@@ -151,7 +134,7 @@ class Team:
             res = wl.guarded(self.b.run_dir, client, check)
             return self._session(found["uid"], "password") if res["ok"] else self._refused(res, "password")
         if path == "/api/session/passkey/begin":
-            cid, ch = wa.new_challenge(self.b.run_dir, "signin")
+            cid, ch = wa.new_challenge(self.b.run_dir, "signin", client=wl.address(client))
             return self.b.js(200, {"id": cid, "options": wa.request_options(host, ch)})
         if path == "/api/session/passkey/finish":
             found = {}
@@ -173,16 +156,16 @@ class Team:
                     return {"ok": True}
                 except wa.WebAuthnError as e:
                     return {"ok": False, "error": str(e)}
-            res = wl.guarded(self.b.run_dir, client, check)
+            res = wl.guarded(self.b.run_dir, client, check, guess=False)
             return self._session(found["uid"], "passkey") if res["ok"] else self._refused(res, "passkey")
         if path == "/api/session/sso/begin":
-            return self._sso_begin(body, host)
+            return self._sso_begin(body, host, client)
         if path == "/api/session/sso/finish":
             return self._sso_finish(body, client, host)
         return self.b.js(404, {"error": "not found"})
 
     # ---------------------------------------------------------------------------------- single sign-on
-    def _sso_begin(self, body: dict, host: str) -> tuple[int, bytes]:
+    def _sso_begin(self, body: dict, host: str, client: str) -> tuple[int, bytes]:
         conf = self._db()["sso"]
         if not conf.get("enabled"):
             return self.b.js(404, {"error": "single sign-on is off"})
@@ -194,29 +177,53 @@ class Team:
                 return self.b.js(400, {"error": str(e)})
             bound["invite"], hint = h, inv["email"]
         verifier, challenge = oidc.pkce()
-        state, nonce = wa.new_challenge(self.b.run_dir, "sso", {**bound, "verifier": verifier})
+        state, nonce = wa.new_challenge(self.b.run_dir, "sso", {**bound, "verifier": verifier}, client=wl.address(client))
         return self.b.js(200, {"url": oidc.authorize_url(conf, self._origin(host) + SSO_CALLBACK, state, nonce,
                                                          challenge, hint)})
 
+    def _sso_who(self, body: dict, host: str) -> tuple[dict, dict, str | None]:
+        """What the provider says about this sign-in: (the settings, who it is, the invitation it was started with)."""
+        rec = wa.take_challenge(self.b.run_dir, str(body.get("state") or ""), "sso")
+        conf = self._db()["sso"]
+        if not conf.get("enabled"):
+            raise oidc.OidcError("single sign-on is off")
+        if not _ASKING.acquire(blocking=False):
+            raise oidc.ProviderAway("it has not answered the sign-ins before this one yet")
+        try:
+            tok = oidc.exchange(conf, str(body.get("code") or ""), self._origin(host) + SSO_CALLBACK, rec["bound"]["verifier"])
+            return conf, oidc.identity(conf, oidc.verify_id_token(conf, tok["id_token"], rec["challenge"])), rec["bound"].get("invite")
+        finally:
+            _ASKING.release()
+
     def _sso_finish(self, body: dict, client: str, host: str) -> tuple[int, bytes]:
-        found = {}
+        """The provider is asked before the attempt is judged, not under the lock every sign-in takes: one that hangs held up
+        passkeys and passwords too. And that it does not answer is nobody's failed sign-in: twenty of those closed the web
+        sign-in for an hour."""
+        found: dict = {}
+        if no := wl.limited(self.b.run_dir, client, guess=False):
+            return self._refused(no, "sso")
+        said, error = None, ""
+        try:
+            said = self._sso_who(body, host)
+        except oidc.ProviderAway as e:
+            self.pctl.log("warn", "console: the single sign-on provider does not answer", error=str(e)[:200])
+            return self.b.js(503, {"error": f"the sign-in provider does not answer now ({e}): try again in a while, or sign in with a "
+                                            "passkey or a password"})
+        except (wa.WebAuthnError, oidc.OidcError) as e:
+            error = str(e)
 
         def check(rt):
+            if not said:
+                return {"ok": False, "error": error}
+            conf, who, invite = said
             try:
-                rec = wa.take_challenge(self.b.run_dir, str(body.get("state") or ""), "sso")
-                conf = self._db()["sso"]
-                if not conf.get("enabled"):
-                    return {"ok": False, "error": "single sign-on is off"}
-                tok = oidc.exchange(conf, str(body.get("code") or ""), self._origin(host) + SSO_CALLBACK,
-                                    rec["bound"]["verifier"])
-                who = oidc.identity(conf, oidc.verify_id_token(conf, tok["id_token"], rec["challenge"]))
                 with self._edit() as db:
-                    u, how = us.sso_user(db, conf, who, rec["bound"].get("invite"))
+                    u, how = us.sso_user(db, conf, who, invite)
                     found.update(uid=u["id"], how=how, email=u.get("email"))
                 return {"ok": True}
-            except (wa.WebAuthnError, oidc.OidcError, us.UserError) as e:
+            except us.UserError as e:
                 return {"ok": False, "error": str(e)}
-        res = wl.guarded(self.b.run_dir, client, check)
+        res = wl.guarded(self.b.run_dir, client, check, guess=False)
         if not res["ok"]:
             return self._refused(res, "sso")
         if found["how"] in ("invited", "joined"):
@@ -252,7 +259,7 @@ class Team:
                     return {"ok": True}
                 except us.UserError as e:
                     return {"ok": False, "error": str(e)}
-            res = wl.guarded(self.b.run_dir, client, check)
+            res = wl.guarded(self.b.run_dir, client, check, guess=False)
             return self.b.js(200, out) if res["ok"] else self._refused(res, "invite")
 
         def accept(rt):
@@ -262,8 +269,7 @@ class Team:
                     h, inv = us.invitation(db, token)
                     if method == "password":
                         u = us.accept_password(db, token, str(body.get("name") or ""), str(body.get("password") or ""),
-                                               str(body.get("code") or ""))
-                        rt["steps"][u["id"]] = int(time.time() // wl.PERIOD) + wl.SKEW   # that code is used
+                                               str(body.get("code") or ""), steps=rt["steps"])
                     elif method == "passkey":
                         rec = wa.take_challenge(self.b.run_dir, str(body.get("id") or ""), "invite")
                         if (rec.get("bound") or {}).get("invite") != h:
@@ -277,7 +283,7 @@ class Team:
                 return {"ok": True}
             except (us.UserError, wa.WebAuthnError) as e:
                 return {"ok": False, "error": str(e)}
-        res = wl.guarded(self.b.run_dir, client, accept)
+        res = wl.guarded(self.b.run_dir, client, accept, guess=False)
         if not res["ok"]:
             return self._refused(res, "invite")
         self._event("user.reset_done" if out["reset"] else "user.joined", user=out["uid"], email=out["email"],
@@ -286,6 +292,9 @@ class Team:
 
     # ------------------------------------------------------------------------------------- People (admin)
     def people(self, meta: dict, host: str) -> dict:
+        why = us.unreadable()
+        if why:                            # not "nobody yet"
+            raise us.UserError(DAMAGED.format(why))
         db, st = self._db(), self._st()
         now = time.time()
         return {"users": sorted((us.public(u) for u in db["users"].values()),
@@ -312,7 +321,6 @@ class Team:
             return sum(revoke_tokens(self.b.run_dir, t["id"]) for t in list_tokens(self.b.run_dir) if t.get("user") == uid)
         me = meta.get("user")
         if path == "/api/people/invite":
-            need_recent(meta, "inviting someone")
             self._link("")                 # refuse early when there is no address to send people to
             with self._edit() as db:
                 token, rec = us.invite(db, str(body.get("email") or ""), str(body.get("role") or "read"), who,
@@ -320,7 +328,6 @@ class Team:
             self._event("user.invited", email=rec["email"], role=rec["role"], expires=rec["exp"], by=who)
             return {"invite": us.public_invite("", rec), "link": self._link(token)}
         if path == "/api/people/reset":
-            need_recent(meta, "resetting someone's sign-in")
             self._link("")
             with self._edit() as db:
                 token, rec, u = us.reset(db, str(body.get("id") or ""), who, int(body.get("days") or us.INVITE_DAYS))
@@ -331,8 +338,6 @@ class Team:
             uid = str(body.get("id") or "")
             if uid == me and (body.get("active") is False or (body.get("role") and body["role"] != "admin")):
                 raise us.UserError("you cannot lower or disable your own account here: ask another admin")
-            if not recent(meta) and widens(self._db()["users"].get(uid) or {}, body):
-                raise NotRecent(not_recent("giving an account more access"))         # lowering never waits
             with self._edit() as db:
                 if body.get("role"):
                     u = us.set_role(db, uid, str(body["role"]))
@@ -362,7 +367,6 @@ class Team:
             self._event("user.invite_revoked", email=inv["email"], by=who)
             return {"revoked": inv["id"]}
         if path == "/api/people/sso":
-            need_recent(meta, "setting up single sign-on")
             cur = self._db()["sso"]
             secret = body.get("client_secret")
             if not secret and cur.get("enabled") and cur.get("issuer", "").rstrip("/") == str(body.get("issuer") or "").rstrip("/") \
@@ -392,7 +396,7 @@ class Team:
         return {"user": us.public(u) if u else None}
 
     def _end_other_sessions(self, uid: str, keep: str | None) -> int:
-        """Every session of this account but the one asking (R11-38)."""
+        """Every session of this account but the one asking."""
         from console import list_tokens, revoke_tokens
         return sum(revoke_tokens(self.b.run_dir, t["id"]) for t in list_tokens(self.b.run_dir)
                    if t.get("web") and t.get("user") == uid and t["id"] != keep)
@@ -401,8 +405,6 @@ class Team:
         uid = meta.get("user") or (us.OWNER if meta.get("web") else None)
         if not uid:
             raise us.UserError("only a person signed in on the web sign-in address has an account")
-        if path in ("/api/account/passkey/begin", "/api/account/passkey/finish"):
-            need_recent({**meta, "web": True}, "adding a passkey")
         if path == "/api/account/sessions/end-others":
             n = self._end_other_sessions(uid, meta.get("id"))
             self._event("console.revoked", sessions=n, actor=who, which="others", user=uid)
@@ -428,7 +430,7 @@ class Team:
                     raise us.UserError("this passkey is already registered")
                 k = us.add_passkey(db["users"][uid], cred, body.get("name"))
             self._event("user.passkey_added", user=uid, passkey=k["name"], synced=bool(k.get("backed_up")), by=who)
-            return {"passkey": {"id": k["id"], "name": k["name"]}}
+            return {"passkey": {"id": redaction.ours(k["id"]), "name": k["name"]}}
         if path == "/api/account/passkey/remove":
             with self._edit() as db:
                 k = us.remove_passkey(db["users"][uid], str(body.get("id") or ""))

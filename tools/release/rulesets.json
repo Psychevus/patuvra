@@ -1,12 +1,23 @@
 {
  "about": "The GitHub rulesets the owner applies to Psychevus/patuvra (REL-PROTECTED, docs/governance.md). Applied with the owner's own token; nothing in this repository can apply them.",
  "main": {
-  "name": "main: no rewrite, no deletion",
+  "name": "main: no rewrite, no deletion, only what passed the checks",
   "target": "branch",
   "enforcement": "active",
   "bypass_actors": [],
   "conditions": {"ref_name": {"include": ["~DEFAULT_BRANCH"], "exclude": []}},
-  "rules": [{"type": "deletion"}, {"type": "non_fast_forward"}]
+  "rules": [{"type": "deletion"}, {"type": "non_fast_forward"},
+            {"type": "required_status_checks", "parameters": {
+             "strict_required_status_checks_policy": false,
+             "required_status_checks": [
+              {"context": "unit tests", "integration_id": 15368},
+              {"context": "publication hygiene", "integration_id": 15368},
+              {"context": "shell scripts", "integration_id": 15368},
+              {"context": "Bridge without a server", "integration_id": 15368},
+              {"context": "upgrade from the last release", "integration_id": 15368},
+              {"context": "analyze (python)", "integration_id": 15368},
+              {"context": "analyze (javascript-typescript)", "integration_id": 15368},
+              {"context": "analyze (actions)", "integration_id": 15368}]}}]
  },
  "tags": {
   "name": "release tags: never moved or deleted",

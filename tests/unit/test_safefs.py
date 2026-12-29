@@ -3,6 +3,7 @@ refused at the moment of the open, not at a check before it, and the build worke
 through it. The builder tests fail on 0.20.0, where the build tree had no check at all."""
 from __future__ import annotations
 
+import itertools
 import os
 import shutil
 import sys
@@ -86,6 +87,36 @@ class Links(Base):
         with self.assertRaises(pctl.PctlError):
             pctl.append_jsonl(self.tree / "apps" / "events.jsonl", {"a": 1})
         self.assertEqual(list(self.outside.iterdir()), [])
+
+
+class WhichTree(unittest.TestCase):
+    """tree_of decides whether links are refused on a path: the same answer as the plain definition, for every path."""
+
+    @staticmethod
+    def plain(path, trees):
+        """The definition: the longest of the trees that is the path or one of its parents."""
+        p = Path(os.path.abspath(path))
+        held = [Path(t) for t in trees if p == Path(t) or Path(t) in p.parents]
+        return max(held, key=lambda t: len(t.parts), default=None)
+
+    def test_the_same_answer_as_the_definition(self):
+        names = ["a", "ab", "a b", "b", "..", ".", "a.b"]
+        paths = [Path("/")] + [Path("/", *c) for n in (1, 2, 3, 4) for c in itertools.product(names, repeat=n)]
+        for trees in ([], ["/"], ["/a"], ["/a", "/a/b"], ["/a/b", "/a"], ["/ab", "/a/ab"], ["/a", "/a/b/a", "/b"]):
+            for p in paths:
+                self.assertEqual(safefs.tree_of(p, {Path(t) for t in trees}), self.plain(p, trees), (p, trees))
+
+    def test_a_name_that_only_begins_like_the_tree_is_outside(self):
+        self.assertIsNone(safefs.tree_of("/srv/paas-old/x", {"/srv/paas"}))
+        self.assertEqual(safefs.tree_of("/srv/paas/x", {"/srv/paas/"}), Path("/srv/paas"))
+
+    def test_two_slashes_at_the_front_are_one(self):
+        """os.path.abspath keeps them, so the path was in no tree and its links were followed."""
+        self.assertEqual(safefs.tree_of("//srv/paas/x", {"/srv/paas"}), Path("/srv/paas"))
+        with tempfile.TemporaryDirectory() as t:
+            os.symlink("/etc", f"{t}/link")
+            with self.assertRaises(safefs.LinkRefused):
+                os.close(safefs.open_dir(f"/{t}/link/x", {t}))
 
 
 class BuildTree(Base):

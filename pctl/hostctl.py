@@ -50,7 +50,7 @@ PROTECTED_UNIT = re.compile(r"^paas-(docker-guard|hostctl)(\.(service|socket))?$
 READ_VERBS = frozenset({"is-active", "is-enabled", "is-failed", "show", "status", "list-timers", "list-units"})
 WRITE_VERBS = frozenset({"start", "stop", "restart", "reload", "try-restart", "enable", "disable", "reset-failed"})
 SYSTEMCTL_FLAGS = re.compile(r"^(-q|--quiet|--no-block|--now|--no-pager|--value|--all|--output=json|--plain|"
-                             r"--no-legend|--property=[A-Za-z,]{1,200}|--lines=\d{1,3})$")
+                             r"--no-legend|--state=failed|--property=[A-Za-z,]{1,200}|--lines=\d{1,3})$")
 SHOW_PROPS = re.compile(r"^[A-Za-z,]{1,200}$")
 UNPRIV_USERS = frozenset({"65534", "nobody", "paas-build"})
 SAFE_GROUPS = frozenset({"65534", "nogroup", "nobody", "paas-build", "kvm"})
@@ -61,9 +61,9 @@ NARROWING = frozenset({"NoNewPrivileges", "PrivateNetwork", "PrivateTmp", "Priva
                        "RestrictAddressFamilies", "ProtectKernelTunables", "ProtectKernelModules",
                        "ProtectControlGroups", "RestrictNamespaces", "LockPersonality", "KillMode",
                        "TimeoutStopSec", "UMask", "After", "Requires"})
-ROOT_PROPS = {"After": {"docker.service"}, "Requires": {"docker.service"}, "NoNewPrivileges": {"yes"},
+ROOT_PROPS = {"After": {"docker.service"}, "Requires": {"docker.service"}, "Wants": {"docker.service"}, "NoNewPrivileges": {"yes"},
               "ProtectHome": {"yes"}, "PrivateTmp": {"yes"}, "UMask": {"0077"}}
-# root's home is its own (R11-14: the state tree was, and the tools root runs read their settings from $HOME); a
+# root's home is its own (the state tree was, and the tools root runs read their settings from $HOME); a
 # Python program root runs (ufw, certbot) loads no user site-packages
 ROOT_HOME = "/var/lib/paas-home"
 ROOT_SETENV = {"DOCKER_CONFIG=/etc/paas/docker", f"HOME={ROOT_HOME}", "PYTHONNOUSERSITE=1"}
@@ -125,7 +125,7 @@ def check_systemctl(argv: list[str]) -> None:
         return
     if verb not in READ_VERBS | WRITE_VERBS:
         raise Refused(f"systemctl {str(verb)[:30]} is not allowed")
-    if verb == "list-timers" and units in ([], ["paas-*.timer"]):
+    if (verb, units) in (("list-timers", []), ("list-timers", ["paas-*.timer"]), ("list-units", ["paas-*"])):
         return
     if not units:
         raise Refused(f"systemctl {verb} needs a unit")
@@ -279,8 +279,11 @@ def call(argv: list[str], *, input=None, timeout: int = 900, env: dict | None = 
         s.connect(path or os.environ.get("PAAS_HOSTCTL") or SOCKET)
         if isinstance(input, bytes):
             input = input.decode(errors="replace")
-        _send(s, {"argv": list(argv), "input": input, "timeout": int(timeout),
-                  "tz": (env or {}).get("TZ") if (env or {}).get("TZ") in ("UTC",) else None})
+        try:
+            _send(s, {"argv": list(argv), "input": input, "timeout": int(timeout),
+                      "tz": (env or {}).get("TZ") if (env or {}).get("TZ") in ("UTC",) else None})
+        except (BrokenPipeError, ConnectionResetError):
+            pass                         # refused before the request was read: the answer that is waiting says why
         r = _recv(s)
     finally:
         s.close()
@@ -309,7 +312,7 @@ def install_client() -> None:
 
 
 def peers() -> frozenset[int]:
-    """Who may ask: root and the broker's own user (A-BROKER-UID step 3b), where it exists."""
+    """Who may ask: root and the broker's own user, where it exists."""
     try:
         return frozenset({0, pwd.getpwnam(BROKER_USER).pw_uid})
     except KeyError:

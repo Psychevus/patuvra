@@ -22,21 +22,25 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import fcntl
 import hashlib
 import hmac
 import http.client
+import io
 import ipaddress
 import json
 import re
 import secrets
 import socket
 import ssl
+import threading
 import time
 import traceback
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import mcptools
+import redaction
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
+import weblogin
 
 HOST_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 MODERN = ("2026-07-28",)
@@ -49,11 +53,16 @@ REFRESH_TTL = 30 * 86400
 CODE_TTL = 60
 PENDING_TTL = 600
 KEY_DAYS = (1, 365)
-MAX_CLIENTS, MAX_PENDING, MAX_GRANTS = 200, 50, 100
+# Anybody can register a client and open a sign-in: beyond these the oldest makes room, nobody is refused. Grants are given
+# by a person, so there the limit is said.
+MAX_CLIENTS, MAX_PENDING, MAX_GRANTS = 200, 200, 100
+PENDING_EACH = 5                                        # sign-ins one address has open
 CALLS_PER_MINUTE = 120
 TOKEN_FAILS = (20, 600)                                 # failed token requests per address per 10 minutes
-REGISTRATIONS = (10, 3600)                              # new clients per hour, from anywhere
-METADATA_MAX = 8192
+REGISTRATIONS = (10, 3600)                              # new clients per address per hour
+DOCUMENTS = (30, 600)                                   # clients' documents read for one address per 10 minutes
+READING, READ_S = 12, 10                                # of those at once, one for each address; and how long one may take
+METADATA_MAX, STATE_MAX = 8192, 4096
 BODY_MAX = {"/mcp": 65536, "/oauth/token": 8192, "/oauth/register": 8192, "/oauth/revoke": 4096}
 VERIFIER_RE = re.compile(r"^[A-Za-z0-9._~-]{43,128}$")
 CHALLENGE_RE = re.compile(r"^[A-Za-z0-9_-]{43}$")
@@ -100,7 +109,7 @@ def issuer(c: dict) -> str:
 def _store(pctl, ctx):
     """The OAuth store, read and written under one lock: clients, pending approvals, codes, grants, token hashes."""
     d = _dir(ctx)
-    with pctl.flocked(d / "oauth.lock"):         # root runs `pctl mcp remote` too: no link, no FIFO (R9-5)
+    with pctl.flocked(d / "oauth.lock"):         # root runs `pctl mcp remote` too: no link, no FIFO
         st = pctl.read_json(d / "oauth.json", {}) or {}
         for k in ("clients", "pending", "codes", "grants", "tokens", "spent"):
             st.setdefault(k, {})
@@ -188,9 +197,36 @@ def _public_addresses(name: str) -> list[str]:
     return addrs
 
 
+class _Said:
+    """What was received, in the form http.client reads an answer from."""
+
+    def __init__(self, got: bytes):
+        self.got = got
+
+    def makefile(self, _mode: str) -> io.BytesIO:
+        return io.BytesIO(self.got)
+
+
+def _all_of(sock, until: float, most: int) -> bytes:
+    """What the other side sends until it is done, within one time limit: a limit on each read alone lets a server that
+    sends a byte every few seconds go on for hours."""
+    got = b""
+    while len(got) < most:
+        sock.settimeout(max(until - time.monotonic(), 0.01))
+        try:
+            part = sock.recv(most - len(got))
+        except TimeoutError:
+            raise McpError(f"its metadata document took longer than {READ_S} seconds") from None
+        if not part:
+            break
+        got += part
+    return got
+
+
 def fetch_metadata(url: str, resolve=_public_addresses, timeout: float = 4.0) -> dict:
     """GET a client's metadata document: https only, public addresses only (checked, then connected to exactly that
-    address, so DNS cannot change in between), no redirects, at most 8 KB of JSON."""
+    address, so DNS cannot change in between), no redirects, at most 8 KB of JSON, READ_S seconds in all."""
+    until = time.monotonic() + READ_S
     u = urlsplit(url)
     if u.scheme != "https" or not u.hostname or u.username or u.password or u.fragment or u.path in ("", "/"):
         raise McpError("a client_id URL must be https with a path")
@@ -199,12 +235,13 @@ def fetch_metadata(url: str, resolve=_public_addresses, timeout: float = 4.0) ->
     addr = resolve(u.hostname)[0]
     raw = socket.create_connection((addr, 443), timeout=timeout)
     ctx = ssl.create_default_context()
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
     sock = ctx.wrap_socket(raw, server_hostname=u.hostname)
     try:
         path = u.path + (f"?{u.query}" if u.query else "")
         sock.sendall((f"GET {path} HTTP/1.1\r\nHost: {u.hostname}\r\nAccept: application/json\r\n"
                       f"User-Agent: mcp-client-metadata-fetch\r\nConnection: close\r\n\r\n").encode())
-        resp = http.client.HTTPResponse(sock)
+        resp = http.client.HTTPResponse(_Said(_all_of(sock, until, 16384 + METADATA_MAX)))
         resp.begin()
         if resp.status != 200:
             raise McpError(f"the client's metadata document answered HTTP {resp.status}")
@@ -215,7 +252,7 @@ def fetch_metadata(url: str, resolve=_public_addresses, timeout: float = 4.0) ->
         raise McpError("the client's metadata document is too large")
     try:
         doc = json.loads(body)
-    except ValueError:
+    except (ValueError, RecursionError):
         raise McpError("the client's metadata document is not JSON")
     if not isinstance(doc, dict) or doc.get("client_id") != url:
         raise McpError("the client's metadata document does not name itself (client_id differs from its URL)")
@@ -262,7 +299,10 @@ class Remote:
         self.pctl, self.fetch = pctl, fetch
         self.calls: dict[str, list[float]] = {}
         self.fails: dict[str, list[float]] = {}
-        self.regs: list[float] = []
+        self.regs: dict[str, list[float]] = {}
+        self.docs: dict[str, list[float]] = {}
+        self.reading: set[str] = set()                  # the addresses a document is being read for
+        self.lock = threading.Lock()
         self.seen: dict[str, float] = {}
         self.counts: dict[str, int] = {}
 
@@ -293,6 +333,9 @@ class Remote:
         t = time.time()
         q = [x for x in book.get(key, []) if t - x < window]
         book[key] = q
+        if len(book) > 1000:                            # addresses that came once
+            for k in [k for k, v in list(book.items()) if k != key and not (v and t - v[-1] < window)]:
+                book.pop(k, None)
         return len(q) >= limit
 
     # ------------------------------------------------------------------------------------------ dispatch
@@ -306,7 +349,7 @@ class Remote:
         if path == "/.well-known/oauth-authorization-server" and method == "GET":
             return self._json(200, authorization_server(c))
         if path == "/oauth/authorize" and method == "GET":
-            return self.authorize(req.get("query") or {}, c)
+            return self.authorize(req.get("query") or {}, c, self._address(req, headers))
         if path == "/mcp":
             if method != "POST":
                 return self._json(405, {"error": "POST only"}, {"Allow": "POST"})
@@ -315,22 +358,35 @@ class Remote:
             raw = str(req.get("body") or "")
             if len(raw.encode()) > BODY_MAX[path]:
                 return self._json(413, {"error": "invalid_request", "error_description": "body too large"})
-            client = headers.get("Cf-Connecting-Ip", "")[:64] if req.get("via") == "tunnel" else "local"
             if path == "/oauth/register":
-                return self.register(raw, headers)
+                return self.register(raw, headers, self._address(req, headers))
             if path == "/oauth/token":
-                return self.token(raw, headers, c, client or "unknown")
+                return self.token(raw, headers, c, self._address(req, headers))
             return self.revoke(raw, headers)
         return self._json(404, {"error": "not found"})
 
+    @staticmethod
+    def _address(req: dict, headers: dict) -> str:
+        return weblogin.address(headers.get("Cf-Connecting-Ip", "")) if req.get("via") == "tunnel" else "local"
+
     # ---------------------------------------------------------------------------------- registration
-    def register(self, raw: str, headers: dict):
+    @staticmethod
+    def _keep(st: dict, cid: str, cl: dict) -> None:
+        """Beyond MAX_CLIENTS, one nobody is connected or signing in with makes room, the oldest first."""
+        used = {v.get("client_id") for k in ("grants", "pending", "codes") for v in st[k].values()}
+        idle = sorted((c for c in st["clients"] if c not in used and c != cid),
+                      key=lambda c: st["clients"][c].get("created") or st["clients"][c].get("fetched") or 0)
+        for c in idle[:max(0, len(idle) - MAX_CLIENTS + 1)]:
+            del st["clients"][c]
+        st["clients"][cid] = cl
+
+    def register(self, raw: str, headers: dict, client: str):
         if headers.get("Content-Type", "").split(";")[0].strip() != "application/json":
             return self._json(400, {"error": "invalid_client_metadata", "error_description": "JSON required"})
         try:
             body = json.loads(raw or "{}")
             assert isinstance(body, dict)
-        except (ValueError, AssertionError):
+        except (ValueError, AssertionError, RecursionError):
             return self._json(400, {"error": "invalid_client_metadata", "error_description": "a JSON object is required"})
         try:
             uris = body.get("redirect_uris")
@@ -346,49 +402,78 @@ class Remote:
         except McpError as e:
             return self._json(400, {"error": "invalid_redirect_uri" if "redirect" in str(e) else "invalid_client_metadata",
                                     "error_description": str(e)})
-        if self._limited({"all": self.regs}, "all", *REGISTRATIONS):
+        if self._limited(self.regs, client, *REGISTRATIONS):
             return self._json(429, {"error": "invalid_client_metadata", "error_description": "too many registrations; try later"})
-        self.regs.append(time.time())
+        self.regs.setdefault(client, []).append(time.time())
         ctx = self.ctx()
-        cid = "pvc_" + secrets.token_urlsafe(18)
+        cid = "pvc_" + redaction.token(18)
         name = _name(body.get("client_name"), "Unnamed client")
         with _store(self.pctl, ctx) as st:
-            if len(st["clients"]) >= MAX_CLIENTS:
-                return self._json(400, {"error": "invalid_client_metadata", "error_description": "too many clients registered"})
-            st["clients"][cid] = {"kind": "registered", "name": name, "redirect_uris": uris, "created": time.time()}
+            self._keep(st, cid, {"kind": "registered", "name": name, "redirect_uris": uris, "created": time.time()})
         return self._json(201, {"client_id": cid, "client_id_issued_at": int(time.time()), "client_name": name,
                                 "redirect_uris": uris, "grant_types": ["authorization_code", "refresh_token"],
                                 "response_types": ["code"], "token_endpoint_auth_method": "none"})
 
-    def _client(self, st: dict, cid: str) -> dict:
+    def _read(self, cid: str, client: str) -> dict:
+        """A client's own document. Anybody can name one, and take their time with it: few at once, one for each address."""
+        if self._limited(self.docs, client, *DOCUMENTS):
+            raise McpError("too many clients were looked up from this address: wait ten minutes")
+        with self.lock:
+            if client in self.reading or len(self.reading) >= READING:
+                raise McpError("another client's document is being read: try again in a few seconds")
+            self.reading.add(client)
+        try:
+            self.docs.setdefault(client, []).append(time.time())
+            return _client_from_doc(cid, self.fetch(cid))
+        finally:
+            with self.lock:
+                self.reading.discard(client)
+
+    def _client(self, ctx, cid: str, client: str) -> dict:
+        """Who asks to sign in. Its document is not read under the store's lock, which every call of every connected client
+        takes: a server that answered slowly held them all."""
         if not isinstance(cid, str) or not cid or len(cid) > 512:
             raise McpError("client_id is missing")
-        if cid.startswith("https://"):
-            have = st["clients"].get(cid)
-            if have and time.time() - have.get("fetched", 0) < 86400:
-                return have
-            cl = _client_from_doc(cid, self.fetch(cid))
-            st["clients"][cid] = cl
+        with _store(self.pctl, ctx) as st:
+            cl = st["clients"].get(cid)
+        if not cid.startswith("https://"):
+            if not cl:
+                raise McpError("unknown client_id (register it first, or use a client ID metadata document)")
             return cl
-        cl = st["clients"].get(cid)
-        if not cl:
-            raise McpError("unknown client_id (register it first, or use a client ID metadata document)")
+        if not cl or time.time() - cl.get("fetched", 0) >= 86400:
+            cl = self._read(cid, client)
+            with _store(self.pctl, ctx) as st:
+                self._keep(st, cid, cl)
         return cl
 
     # ---------------------------------------------------------------------------------- authorization
-    def authorize(self, q: dict, c: dict):
+    @staticmethod
+    def _wait(st: dict, pid: str, p: dict) -> None:
+        """One more sign-in waits for its person. Anybody can open them: one address has PENDING_EACH, and beyond MAX_PENDING
+        the oldest makes room. Refused instead, fifty of a stranger's kept everybody out for ten minutes at a time."""
+        waiting = sorted(st["pending"], key=lambda k: st["pending"][k]["exp"])
+        own = [k for k in waiting if st["pending"][k].get("from") == p["from"]]
+        drop = own[:max(0, len(own) - PENDING_EACH + 1)]
+        rest = [k for k in waiting if k not in drop]
+        for k in drop + rest[:max(0, len(rest) - MAX_PENDING + 1)]:
+            del st["pending"][k]
+        st["pending"][pid] = p
+
+    def authorize(self, q: dict, c: dict, client: str):
         ctx = self.ctx()
         cid, ruri = q.get("client_id", ""), q.get("redirect_uri", "")
+        try:
+            cl = self._client(ctx, cid, client)
+        except (McpError, OSError, ssl.SSLError, http.client.HTTPException) as e:
+            return self._text(400, f"This sign-in request cannot be used: {e}")
         with _store(self.pctl, ctx) as st:
-            try:
-                cl = self._client(st, cid)
-            except (McpError, OSError, ssl.SSLError, http.client.HTTPException) as e:
-                return self._text(400, f"This sign-in request cannot be used: {e}")
             if not ruri and len(cl["redirect_uris"]) == 1:
                 ruri = cl["redirect_uris"][0]
             if not _same_redirect(cl["redirect_uris"], ruri):
                 return self._text(400, "This sign-in request cannot be used: redirect_uri is not one the client registered.")
             state = q.get("state")
+            if len(state or "") > STATE_MAX:            # it is kept, and read with the store at every call
+                return self._text(400, f"This sign-in request cannot be used: its state is longer than {STATE_MAX} characters.")
 
             def back(error: str, desc: str):
                 return self._redirect(ruri, {"error": error, "error_description": desc, **({"state": state} if state else {}),
@@ -402,12 +487,10 @@ class Remote:
             asked = [s for s in (q.get("scope") or "").split() if s]
             if set(asked) - set(SCOPES):
                 return back("invalid_scope", f"scopes are {' and '.join(SCOPES)}")
-            if len(st["pending"]) >= MAX_PENDING:
-                return back("temporarily_unavailable", "too many sign-ins are waiting; try again in a few minutes")
-            pid = secrets.token_urlsafe(18)
-            st["pending"][pid] = {"client_id": cid, "client_name": cl["name"], "verified_host": cl.get("verified_host"),
-                                  "redirect_uri": ruri, "state": state, "challenge": q["code_challenge"],
-                                  "scope": asked or list(SCOPES), "exp": time.time() + PENDING_TTL}
+            pid = redaction.token(18)
+            self._wait(st, pid, {"client_id": cid, "client_name": cl["name"], "verified_host": cl.get("verified_host"),
+                                 "redirect_uri": ruri, "state": state, "challenge": q["code_challenge"],
+                                 "scope": asked or list(SCOPES), "exp": time.time() + PENDING_TTL, "from": client})
         bridge = (c.get("bridge") or "").rstrip("/")
         if not bridge:
             return self._text(503, "Remote MCP has no Bridge address to sign in on: sudo pctl mcp remote on --bridge URL")
@@ -456,7 +539,7 @@ class Remote:
             role = min((role or want, want, session["role"], c.get("role", "deploy"), "deploy"), key=lambda r: RANK.get(r, 0))
             if role not in ("read", "deploy"):
                 raise McpError("role must be read or deploy")
-            code = secrets.token_urlsafe(32)
+            code = redaction.token(32)
             st["codes"][_h(code)] = {"client_id": p["client_id"], "client_name": p["client_name"],
                                      "redirect_uri": p["redirect_uri"], "challenge": p["challenge"], "role": role,
                                      "by": who, "resource": resource(c), "exp": time.time() + CODE_TTL}
@@ -476,7 +559,7 @@ class Remote:
         return out
 
     def _issue(self, st: dict, gid: str, g: dict) -> dict:
-        acc, ref = "pva_" + secrets.token_urlsafe(32), "pvr_" + secrets.token_urlsafe(32)
+        acc, ref = "pva_" + redaction.token(32), "pvr_" + redaction.token(32)
         t = time.time()
         st["tokens"][_h(acc)] = {"grant": gid, "kind": "access", "resource": g["resource"], "exp": t + ACCESS_TTL}
         st["tokens"][_h(ref)] = {"grant": gid, "kind": "refresh", "exp": t + REFRESH_TTL}
@@ -603,7 +686,7 @@ class Remote:
             return self._json(413, {"jsonrpc": "2.0", "error": {"code": -32600, "message": "request too large"}})
         try:
             msg = json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             return self._json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32700, "message": "parse error"}})
         if not isinstance(msg, dict) or msg.get("jsonrpc") != "2.0" or not isinstance(msg.get("method"), str):
             return self._json(400, {"jsonrpc": "2.0", "id": None, "error": {"code": -32600, "message": "one JSON-RPC request per POST"}})
@@ -656,10 +739,8 @@ class Remote:
                 for n, (d, sch, _f) in tools.items()]})
         if method == "tools/call":
             name, args = params.get("name"), params.get("arguments") or {}
-            if name not in tools:
-                return self._rpc_err(200, mid, -32602, f"unknown tool {name}")
-            if not isinstance(args, dict):
-                return self._rpc_err(200, mid, -32602, "arguments must be an object")
+            if why := mcptools.misasked(tools, name, args):
+                return self._rpc_err(200, mid, -32602, why)
             try:
                 data = tools[name][2](args)
                 text = self.pctl.redact(json.dumps(data, default=str, indent=1))
@@ -670,15 +751,15 @@ class Remote:
                     self.pctl.log("error", "mcp.tool_failed", tool=name, grant=g["id"],
                                   error=f"{type(e).__name__}: {str(e)[:300]}",
                                   trace=traceback.format_exc(limit=10)[-3000:])
-                text, err = self.pctl.redact(str(e) if known else "internal error (see the server journal)"), True
+                text, err = self.pctl.redact(mcptools.said(e) if known else "internal error (see the server journal)"), True
             if name == "rollback":
                 self.pctl.Ctx().event("mcp.call", tool=name, grant=g["id"], client=g["client"], error=err)
             return self._rpc_ok(mid, {**done, "content": [{"type": "text", "text": text}], "isError": err})
         return self._rpc_err(404 if modern else 200, mid, -32601, f"Method not found: {method}")
 
     def _tools(self, g: dict) -> dict:
-        tools = self.pctl.mcp_tools(self.ctx(), g["role"], allow_mutations=g["role"] == "deploy",
-                                    by=f"mcp:{g['client']}"[:60])
+        tools = mcptools.tools(self.pctl, self.ctx(), g["role"], allow_mutations=g["role"] == "deploy",
+                               by=f"mcp:{g['client']}"[:60])
         if g["role"] != "deploy":
             tools.pop("rollback", None)
         return tools
@@ -719,7 +800,7 @@ class Remote:
             raise McpError(f"role must be read{' or deploy' if c.get('role', 'deploy') == 'deploy' else ''}")
         if not KEY_DAYS[0] <= int(days) <= KEY_DAYS[1]:
             raise McpError(f"days must be {KEY_DAYS[0]} to {KEY_DAYS[1]}")
-        key = "pvk_" + secrets.token_urlsafe(32)
+        key = "pvk_" + redaction.token(32)
         t = time.time()
         with _store(self.pctl, ctx) as st:
             if len(st["grants"]) >= MAX_GRANTS:
@@ -759,6 +840,9 @@ def configure(pctl, ctx, *, enabled: bool, host_name: str | None, bridge: str | 
             raise McpError("--bridge must be an https address (or http://127.0.0.1:PORT for an SSH tunnel)")
         if u.hostname == name:
             raise McpError("Bridge and MCP need different host names: the MCP name serves nothing else")
+        import hostclaims
+        if who_has := hostclaims.owner(pctl, ctx, name, but="the remote MCP address"):
+            raise McpError(f"{name} already belongs to {who_has}: the MCP name serves nothing else")
         r = role or c.get("role") or "deploy"
         if r not in ("read", "deploy"):
             raise McpError("--role is read (agents only look) or deploy (agents may also propose a rollback)")

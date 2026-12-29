@@ -12,7 +12,7 @@ import re
 import tomllib
 
 from product import PRODUCT
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 
 class ConfigError(Exception):
@@ -25,7 +25,7 @@ def _cpus() -> int:
 
 def _mem_total() -> int:
     try:
-        with safefs.ropen("/proc/meminfo") as f:           # closed on the early return too (§14)
+        with safefs.ropen("/proc/meminfo") as f:           # closed on the early return too
             for line in f:
                 if line.startswith("MemTotal:"):
                     return int(line.split()[1]) * 1024
@@ -63,12 +63,16 @@ FIELDS = {
                           "A build that runs longer is stopped and reported.", "at the next build"),
     "build_cache_keep_gb": ("platform", "int", "Build cache kept per app (GB)",
                             "The cache is pruned to this after each build.", "at the next build"),
+    "build_cache_total_gb": ("platform", "int", "Build cache of all apps together (GB)",
+                             "The cache of the app built longest ago goes first when it is more. 0 means a fifth of the "
+                             "disk, at most 40.", "after the next build"),
     "build_memory_reserve_mb": ("platform", "int", "Memory kept free during builds (MB)",
                                 "A build waits until this much memory stays free beside it.", "at the next build"),
 }
 CHOICES = {"build_isolation": ("vm", "container")}
 INTS = {"keep_releases": (2, 50), "auto_rollback_window": (0, 86400), "auto_apply_max_risk": (0, 12),
-        "build_timeout_min": (5, 240), "build_cache_keep_gb": (1, 1000), "build_memory_reserve_mb": (256, 65536)}
+        "build_timeout_min": (5, 240), "build_cache_keep_gb": (1, 1000), "build_cache_total_gb": (0, 10000),
+        "build_memory_reserve_mb": (256, 65536)}
 TEXT_RE = re.compile(r"^[^\x00-\x1f\x7f\"\\]{0,80}\Z")
 
 
@@ -190,7 +194,7 @@ def edit(text: str, values: dict) -> str:
         at = next((i for i in range(start + 1, end) if re.match(rf"\s*{k}\s*=", lines[i])), None)
         line = f"{k} = {_value(v)}"
         if at is not None:
-            comment = re.search(r"\s+#[^\"]*$", lines[at])           # a trailing comment without quotes in it
+            comment = re.search(r"(?<!\s)\s+#[^\"]*$", lines[at])           # a trailing comment without quotes in it
             lines[at] = line + (comment.group(0) if comment else "")
         else:
             while end > start + 1 and not lines[end - 1].strip():

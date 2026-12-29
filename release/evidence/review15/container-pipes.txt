@@ -1,0 +1,36 @@
+# A look at the containers' output pipes beside starts and execs (R14-98), 2026-12-23
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd). This is not the VM release gate (docs/release-gate.md).
+#
+# Two loops of "docker exec -i C cat", fed with one line, and one of "docker run --rm ... echo", without a pause. An answer other
+# than the line, an exit status, or more than 5 (8) seconds counts as wrong.
+
+looks with O_RDWR, as commit 8f490a8 made them, every 2 ms:    227 execs and starts, 226 wrong (some with exit status 0 and an empty answer)
+looks with O_RDONLY, as commit 937ef68 makes them, every 2 ms: 809 execs and starts, 0 wrong, 378,918 looks
+commit 937ef68 installed on two servers, pctl watchdog 81 times in a row: 1,423 execs and 304 starts, 0 wrong
+before the cause was known, on 8f490a8 with the watchdog's own timer: about 4,700 execs, 17 hung for 30 seconds
+
+== the script of the first two
+# execs and starts without pause beside widen() called again and again, with the open mode given: how many does Docker give up on?
+import subprocess,time,sys,threading,glob,os,fcntl,stat
+c,mode,sec=sys.argv[1],sys.argv[2],float(sys.argv[3]); stop=False; n=[0,0]; hung=[]
+def loop(k,cmd):
+    while not stop:
+        t=time.time(); p=subprocess.run(cmd,capture_output=True,text=True,input="abc\n" if "-i" in cmd else None); n[k]+=1
+        if p.returncode or time.time()-t>5 or p.stdout!="abc\n": hung.append((k,round(time.time()-t,1),p.returncode,p.stdout[:20]))
+I="mirror.gcr.io/library/busybox:1.37"
+T=[threading.Thread(target=loop,args=(0,["docker","exec","-i",c,"cat"])) for _ in range(2)]+[threading.Thread(target=loop,args=(1,["docker","run","--rm","--network","none",I,"echo","abc"]))]
+for t in T: t.start()
+flags={"rdwr":os.O_RDWR,"rdonly":os.O_RDONLY}.get(mode); names=("*-std*",) if mode=="rdwr" else ("*-stdout","*-stderr"); looks=0; end=time.time()+sec
+while time.time()<end:
+    for g in names if flags is not None else ():
+        for path in glob.glob("/run/docker*/containerd*/*/"+g):
+            try: fd=os.open(path,flags|os.O_NONBLOCK|os.O_NOFOLLOW|os.O_CLOEXEC)
+            except OSError: continue
+            try:
+                if stat.S_ISFIFO(os.fstat(fd).st_mode): fcntl.fcntl(fd,fcntl.F_SETPIPE_SZ,1<<20)
+            except OSError: pass
+            os.close(fd); looks+=1
+    time.sleep(0.002)
+stop=True
+for t in T: t.join()
+print(mode,"looked at",looks,"pipes; execs",n[0],"starts",n[1],"gone wrong",len(hung),hung[:4],flush=True)

@@ -1,6 +1,6 @@
 """Fencing for the warm standby (docs/standby.md, "Fencing"): who may write, and what a takeover can prove.
 
-A silent heartbeat proves that shipping stopped, not that the primary stopped writing (Review #8, R8-10). Two
+A silent heartbeat proves that shipping stopped, not that the primary stopped writing. Two
 mechanisms, each opt-in, each with what it actually guarantees:
 
 * **The standby fences the primary itself (STONITH).** `pctl standby fence-command -- ARGV...` on the standby stores a
@@ -8,21 +8,33 @@ mechanisms, each opt-in, each with what it actually guarantees:
   worked. `promote` runs them before anything moves and stops when they fail. Guarantee: as strong as that provider
   call. With it, a promotion does not depend on the old primary's cooperation or clock.
 
-* **The primary fences itself when its lease runs out.** `pctl standby lease 600` on the primary: every successful
-  heartbeat renews a lease; when the primary has not renewed it for that long (measured on CLOCK_BOOTTIME, which a wall
+* **The primary fences itself when the standby says that it took over.** Always on, nothing to configure: a promoted
+  standby keeps the old primary's key for one answer (TOOK_OVER), and the primary, which asks every minute and before
+  it starts anything at boot, stops writing when it hears it. A primary that comes back from the dead does not serve
+  its old data beside the new one. A standby that is off, unreachable or refuses the key says nothing: the primary goes
+  on serving. Guarantee: none while the two cannot reach each other.
+
+* **The primary fences itself when its lease runs out.** `pctl standby lease 600` on the primary, for a server that
+  must rather stop than write beside a standby it cannot see: **a standby that is off for longer than the lease then
+  stops this server too**, which is why it is off by default and not recommended. Every successful
+  heartbeat renews the lease; when the primary has not renewed it for that long (measured on CLOCK_BOOTTIME, which a wall
   clock step cannot move and which keeps counting through a suspend), it stops writing: it kills the containers of its
   apps and services and turns their restart policy off, and nothing starts them again (watchdog, boot, deploy) until a
-  person runs `pctl standby unfence --confirm UNFENCE` on a primary that can ship again. The heartbeat carries the
+  person runs `pctl standby unfence --confirm UNFENCE` on a primary the standby answers, or, when the standby is gone for
+  good, `pctl standby unfence --standby-is-gone --confirm STANDBY-IS-GONE` (which turns the lease off). The heartbeat carries the
   lease, and the standby refuses to promote before it has heard nothing for lease + LEASE_MARGIN by its own clock.
   Guarantee: a split brain lasts at most about LEASE_MARGIN past the lease while the primary's timers run. It is not
   a proof of exclusive write authority: a primary whose host freezes (a paused VM) and resumes can write until its next
   timer run notices (at most a minute), and dockerd may restart containers at daemon start before the platform looks
   (a reboot after the lease ran out without fencing). Both limits are stated in docs/standby.md.
 
-Without either, promote says so: the standby is then a witness, not a fence, and the operator keeps the old primary off.
+Without the first or the third, promote says so: the standby is then a witness, not a fence, and the operator keeps the
+old primary off.
 
-State: the lease and the fenced marker live in /etc/paas/keys/standby (root-only; the Bridge broker cannot write
-there), never in the state tree.
+State: the lease and the fenced marker live in /var/lib/paas-standby (root-only; the Bridge broker cannot write
+there), never in the state tree, which travels to the standby. Up to 0.26 they were below /etc/paas, which is read-only for
+every timer (ProtectSystem=full in its unit): only a person at the shell could fence a server, and a primary whose
+standby had taken over went on serving.
 """
 from __future__ import annotations
 
@@ -32,11 +44,12 @@ import os
 import subprocess
 import time
 from pathlib import Path
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 LEASE_MIN, LEASE_MAX = 300, 86400
 LEASE_MARGIN = 180       # the primary's timer (60 s) + killing its containers + the standby's own observation (60 s)
-UNFENCE = "UNFENCE"
+UNFENCE, GONE = "UNFENCE", "STANDBY-IS-GONE"
+TOOK_OVER = "PAAS-STANDBY-TOOK-OVER"      # all a promoted standby still answers to the old primary's key (standby.revoke_primary)
 FENCE_TIMEOUT = 180
 
 
@@ -56,23 +69,35 @@ def _boottime() -> float:
     return time.monotonic()
 
 
-def _dir(ctx) -> Path:
+def _file(ctx, name: str) -> Path:
+    """Where it is: beside the state tree, or where 0.26 put it."""
     import standby
-    return standby.key_dir(ctx)
+    new, old = Path(f"{ctx.state}-standby") / name, standby.key_dir(ctx) / name
+    return old if not new.exists() and old.exists() else new
 
 
 def lease_path(ctx) -> Path:
-    return _dir(ctx) / "lease.json"
+    return _file(ctx, "lease.json")
 
 
 def fenced_path(ctx) -> Path:
-    return _dir(ctx) / "fenced.json"
+    return _file(ctx, "fenced.json")
 
 
-def _write(p, path: Path, obj: dict) -> None:
-    path.parent.mkdir(parents=True, exist_ok=True)
-    os.chmod(path.parent, 0o700)
-    p.write_atomic(path, json.dumps(obj, indent=1), mode=0o600)
+def _write(p, ctx, name: str, obj: dict) -> None:
+    home = Path(f"{ctx.state}-standby")
+    home.mkdir(mode=0o700, parents=True, exist_ok=True)
+    p.write_atomic(home / name, json.dumps(obj, indent=1), mode=0o600)
+
+
+def _record(p, ctx, rec: dict) -> str | None:
+    """The fence on disk; what kept it from getting there, or None. A full or read-only disk is no reason to go on writing: whoever
+    calls this goes on and stops the containers all the same."""
+    try:
+        _write(p, ctx, "fenced.json", rec)
+    except (OSError, p.PctlError) as e:
+        return f"the fence could not be written down ({str(e)[:160]}): it holds until this server is started again"
+    return None
 
 
 def _read(path: Path) -> dict | None:
@@ -88,7 +113,7 @@ def lease_seconds(conf: dict | None) -> int | None:
     return int(v) if isinstance(v, int) and LEASE_MIN <= v <= LEASE_MAX else None
 
 
-def set_lease(p, ctx, seconds: int | None) -> dict:
+def set_lease(p, ctx, seconds: int | None, ask=None) -> dict:
     import standby
     conf = standby.load_conf(ctx)
     if not conf:
@@ -102,10 +127,19 @@ def set_lease(p, ctx, seconds: int | None) -> dict:
     p.write_atomic(standby.conf_path(ctx), json.dumps(conf, indent=1))
     if seconds is not None:
         renewed(p, ctx)                       # starts from now, not from a renewal days ago
-    return {"lease_seconds": conf.get("lease_seconds"),
-            "note": ("the standby promotes only after hearing nothing for the lease + "
-                     f"{LEASE_MARGIN} s; this server stops its apps and services when it could not renew for the lease")
-            if seconds else "lease off: the standby is a witness, not a fence"}
+    if seconds is not None:
+        return {"lease_seconds": conf["lease_seconds"],
+                "note": f"the standby promotes only after hearing nothing for the lease + {LEASE_MARGIN} s. This server stops "
+                        "its apps and databases when the standby has not answered for that long, also when it is only the "
+                        "standby that is off; `pctl standby lease off` ends that"}
+    note = "lease off: the standby is a witness, not a fence"
+    if fenced(ctx) or fenced_path(ctx).exists():
+        # up to 0.25 the fence stayed, and the only way out was a heartbeat from a standby that may be gone
+        try:
+            note += "; " + unfence(p, ctx, UNFENCE, ask)["note"]
+        except FenceError as e:
+            note += f". This server is still fenced: {e}"
+    return {"lease_seconds": None, "note": note}
 
 
 def renewed(p, ctx, now: float | None = None, sent: tuple[str, float] | None = None) -> None:
@@ -116,7 +150,7 @@ def renewed(p, ctx, now: float | None = None, sent: tuple[str, float] | None = N
     boot, bt = sent if sent else (_boot_id(), _boottime())
     if boot != _boot_id():
         return                                     # sent in an earlier boot: that time is not on this boot's clock
-    _write(p, lease_path(ctx), {"boot": boot, "boottime": bt, "wall": time.time() if now is None else now})
+    _write(p, ctx, "lease.json", {"boot": boot, "boottime": bt, "wall": time.time() if now is None else now})
 
 
 def stamp() -> tuple[str, float]:
@@ -174,45 +208,81 @@ def _ids(p, *extra) -> tuple[set[str], str | None]:
     return ids, None
 
 
-def _restart_policies(p, ids) -> tuple[list[str], str | None]:
-    """The containers among `ids` whose restart policy is not "no", read back from Docker (R11-62), or ([], why)
+def _restart_policies(p, ids, wait: int = 120) -> tuple[dict[str, str], str | None]:
+    """{container: its restart policy} of those among `ids` whose policy is not "no", read back from Docker, or ({}, why)
     when Docker did not answer. A container that is gone since the listing needs no policy."""
     try:
         r = p.run(["docker", "inspect", "--type", "container", "-f", "{{.Id}} {{.HostConfig.RestartPolicy.Name}}",
-                   *sorted(ids)], check=False, timeout=120)
+                   *sorted(ids)], check=False, timeout=wait)
     except Exception as e:  # noqa: BLE001 - unanswered: not known to be off
-        return [], f"docker inspect did not finish: {str(e)[:160]}"
+        return {}, f"docker inspect did not finish: {str(e)[:160]}"
     out = getattr(r, "stdout", "") or ""
-    seen, left = set(), []
+    seen, left = set(), {}
     for line in out.splitlines():
         parts = line.split()
         if not parts:
             continue
         seen.add(parts[0])
         if (parts[1] if len(parts) > 1 else "") not in ("no", ""):
-            left.append(parts[0])
+            left[parts[0]] = parts[1]
     if getattr(r, "returncode", 1) != 0:
         err = (getattr(r, "stderr", "") or "").lower()
         if any(i not in seen for i in ids) and "no such" not in err:     # removed since the listing is fine
-            return [], f"docker inspect exited {getattr(r, 'returncode', '?')}: {err[-160:]}"
+            return {}, f"docker inspect exited {getattr(r, 'returncode', '?')}: {err[-160:]}"
     return left, None
 
 
-def enforce(p, ctx, why: str) -> dict:
+def _start_again_by_themselves(p, policies: dict) -> list[str]:
+    """The fence took the restart policy of every container; the one who lifts it gives them back. Those that are here and
+    did not get theirs. Without it nothing would start them after a crash or a restart of Docker, for as long as they live."""
+    for name in sorted(set(policies.values())):
+        with contextlib.suppress(p.PctlError, OSError, subprocess.SubprocessError):     # what counts is what is read back
+            p.run(["docker", "update", "--restart", name, *sorted(i for i, n in policies.items() if n == name)], check=False, timeout=120)
+    here, err = _ids(p)
+    if err:
+        return sorted(policies)
+    mine = here & set(policies)
+    got, err = _restart_policies(p, mine) if mine else ({}, None)
+    return sorted(mine if err else mine - set(got))
+
+
+TUNNEL = "paas-tunnel.service"
+
+
+def _close_tunnel(p) -> bool:
+    """This server's connection to its Cloudflare Tunnel. The server that took over connects with the same token, and the
+    provider shares the visitors out between the two: every second one would get an error from a server that runs no app."""
+    r = p.run(["systemctl", "show", "-p", "ActiveState", "--value", TUNNEL], check=False, timeout=15)
+    if (r.stdout or "").strip() not in ("active", "activating", "reloading"):
+        return False
+    p.run(["systemctl", "stop", TUNNEL], check=False, timeout=60)
+    return True
+
+
+def enforce(p, ctx, why: str, cause: str = "lease") -> dict:
     """Stop writing now, and say what is known afterwards: every app and service container is killed (no grace: a
     grace period is time to write) and its restart policy turned off, so that dockerd does not bring it back; then
     Docker is asked again what runs. Idempotent: run again by every check while the server is fenced."""
     prev = fenced(ctx)
-    rec = dict(prev or {"at": p.iso(), "why": why})
+    rec = dict(prev or {"at": p.iso(), "why": why, "cause": cause})
+    if cause == "took-over" and rec.get("cause") != cause:      # fenced by the lease, and now it is known: no longer "may have"
+        rec.update(why=why, cause=cause)
     if not prev:
         rec["state"] = "requested"
-        _write(p, fenced_path(ctx), rec)            # the decision first: whatever happens next, nothing starts again
+        _record(p, ctx, rec)                        # the decision first: whatever happens next, nothing starts again
+    with contextlib.suppress(p.PctlError, OSError, subprocess.SubprocessError):          # each time: a restart of the server starts it
+        if _close_tunnel(p):
+            rec["tunnel"] = "stopped"
     every, err = _ids(p)
     killed = 0
     live: set[str] = set()
-    restartable: list[str] = []
+    restartable: dict[str, str] = {}
     if not err:
         if every:
+            had, _ = _restart_policies(p, every, 15)      # what runs writes on meanwhile: not long
+            if had:                              # kept before they go: unfence() gives them back
+                rec["restart_policies"] = {**(rec.get("restart_policies") or {}), **had}
+                _record(p, ctx, rec)
             with contextlib.suppress(Exception):     # what counts is the policy read back below, not this exit code
                 p.run(["docker", "update", "--restart", "no", *sorted(every)], check=False, timeout=120)
             restartable, perr = _restart_policies(p, every)
@@ -259,14 +329,22 @@ def enforce(p, ctx, why: str) -> dict:
     rec["attempts"] = int((prev or {}).get("attempts") or 0) + 1
     if state != "confirmed":
         rec.pop("confirmed_at", None)
-    _write(p, fenced_path(ctx), rec)
-    if state != was or killed:
+    if lost := _record(p, ctx, rec):
+        rec.setdefault("error", lost)
+        if state == "confirmed":                # nothing runs, but nothing remembers that nothing may
+            rec["state"] = state = "attempted"
+    if killed or state != was and not lost:
         if state == "confirmed":
             ctx.event("standby.fenced", why=rec.get("why"), containers=len(every), killed=killed, state=state)
         else:
             ctx.event("standby.fence_unconfirmed", why=rec.get("why"), state=state,
                       detail=(rec.get("error") or f"{len(rec.get('running') or [])} container(s) still run")[:200])
     return rec
+
+
+def taken_over(p, ctx) -> dict:
+    """The standby answered that it was promoted: this server's data is the older copy from now on, lease or not."""
+    return enforce(p, ctx, "the standby answered that it took over", "took-over")
 
 
 def fence_self(p, ctx, why: str) -> dict:
@@ -288,23 +366,40 @@ def check(p, ctx) -> dict | None:
     return None
 
 
-def unfence(p, ctx, confirm: str, ship=None) -> dict:
-    """A person lifts the fence, only on a primary the standby still accepts: one heartbeat must ship now (a standby
-    that was promoted has revoked this server's key, so the ship fails and the fence stays)."""
-    if confirm != UNFENCE:
-        raise FenceError(f"type {UNFENCE} to confirm (--confirm {UNFENCE})")
+def unfence(p, ctx, confirm: str, ship=None, gone: bool = False) -> dict:
+    """A person lifts the fence: on a primary whose standby takes a heartbeat now, or, with `gone`, on one whose standby
+    does not answer at all and never will (its own typed word; the lease goes off, or it would fence again within the
+    minute). Never on one whose standby answers that it took over: that is no longer a question."""
+    want = GONE if gone else UNFENCE
+    if confirm != want:
+        raise FenceError(f"type {want} to confirm (--confirm {want})")
     if not fenced_path(ctx).exists() and lease_state(ctx).get("valid", True):
         return {"fenced": False, "note": "not fenced"}
     import standby
-    r = (ship or (lambda: standby.ship(p, ctx, force=False)))()
-    if not r.get("heartbeat"):
+    r = (ship or (lambda: standby.beat(p, ctx)))()
+    if r.get("took_over"):
+        raise FenceError("the standby answers that it took over: it serves now, and this server's data is the older copy. "
+                         "The fence stays while that server is up (docs/standby.md, \"After a takeover\")")
+    if not r.get("heartbeat") and not gone:
         raise FenceError("the standby did not accept a heartbeat: it may have been promoted. The fence stays; check "
-                         "`pctl standby status` on the standby before anything else")
-    renewed(p, ctx)
-    with contextlib.suppress(FileNotFoundError):
+                         "`pctl standby status` on the standby before anything else. When that server is gone for good and "
+                         f"was not promoted: pctl standby unfence --standby-is-gone --confirm {GONE}")
+    if gone and not r.get("heartbeat"):
+        conf = standby.load_conf(ctx) or {}
+        if conf.pop("lease_seconds", None) is not None:
+            p.write_atomic(standby.conf_path(ctx), json.dumps(conf, indent=1))
+    else:
+        renewed(p, ctx)
+    left = _start_again_by_themselves(p, (fenced(ctx) or {}).get("restart_policies") or {})
+    if (fenced(ctx) or {}).get("tunnel"):
+        p.run(["systemctl", "start", TUNNEL], check=False, timeout=60)
+    while fenced_path(ctx).exists():                # here, and where 0.26 put it
         fenced_path(ctx).unlink()
-    ctx.event("standby.unfenced")
-    return {"fenced": False, "note": "the fence is lifted: `pctl boot` starts the apps and services again"}
+    ctx.event("standby.unfenced", standby="gone" if gone and not r.get("heartbeat") else "answers")
+    return {"fenced": False, "note": "the fence is lifted: `pctl boot` starts the apps and services again"
+            + (f"; {len(left)} container(s) did not get their restart policy back (docker update --restart unless-stopped "
+               + " ".join(i[:12] for i in left) + ")" if left else "")
+            + ("; the lease is off (pctl standby pair HOST pairs another standby)" if gone and not r.get("heartbeat") else "")}
 
 
 # ------------------------------------------------------------------------------------------------- the standby

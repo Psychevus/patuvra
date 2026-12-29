@@ -1,7 +1,7 @@
 """The commands units start directly: every one is a link to pctl/entry.py, starts with the standard library alone,
 and runs its module from cached bytecode.
 
-host/bootstrap.sh links five names into /usr/local/sbin: pctl (the CLI and every timer), the unprivileged console
+host/releases.sh links five names into /usr/local/sbin: pctl (the CLI and every timer), the unprivileged console
 front, the route watcher, the image intake and the metrics export. Their units run them with `python3 -I`, which
 leaves the script's own directory off sys.path (Python 3.11 and later). pctl adds its directory itself; the others
 do not, so a sibling module imported at their top makes the unit fail at start. 0.22.0's freeze did that to the
@@ -37,10 +37,10 @@ def entry():
 
 
 def bootstrap_links() -> list[str]:
-    text = (ROOT / "host" / "bootstrap.sh").read_text()
-    m = re.search(r"^for link in ([^;]+); do\n(.*?)^done", text, re.M | re.S)
-    assert m, "the loop that links the commands is no longer in host/bootstrap.sh"
-    assert 'ln -s "$LIB/entry.py" "/usr/local/sbin/$link"' in m.group(2), "the links no longer point at entry.py"
+    text = (ROOT / "host" / "releases.sh").read_text()
+    m = re.search(r"^COMMANDS=\(([^)]+)\)", text, re.M)
+    assert m, "the list of the commands is no longer in host/releases.sh"
+    assert 'point "$LIB/current/pctl/entry.py" "$SBIN/$c"' in text, "the links no longer point at entry.py"
     return m.group(1).split()
 
 
@@ -78,12 +78,27 @@ class Links(unittest.TestCase):
             self.assertIn(f"/usr/local/sbin/{link}", text)
 
     def test_top_level_imports_are_the_standard_library(self):
-        mods = ["entry"] + [m for m in entry().COMMANDS.values() if m != "pctl"]
+        needs = entry().NEEDS
+        mods = ["entry", *sorted({n for ns in needs.values() for n in ns})] + [m for m in entry().COMMANDS.values() if m != "pctl"]
         for mod in mods:
             with self.subTest(mod=mod):
-                extra = top_level_imports(ROOT / "pctl" / f"{mod}.py") - set(sys.stdlib_module_names) - {"__future__"}
+                extra = top_level_imports(ROOT / "pctl" / f"{mod}.py") - set(sys.stdlib_module_names) - {"__future__", *needs.get(mod, ())}
                 self.assertEqual(extra, set(), f"{mod}.py imports {sorted(extra)} at its top: under python3 -I its "
                                  "directory is not on sys.path; import them where root's side needs them")
+
+    def test_nothing_the_platform_runs_needs_a_package_nobody_installs(self):
+        """R14-90: the intake imported pyca/cryptography where it checks a token. No installer brings it; where the server's
+        image did not either, every upload was answered with 500, and the gate's guests had been given it for the tests."""
+        own = {f.stem for f in (ROOT / "pctl").glob("*.py")} | set(sys.stdlib_module_names) | {"__future__"}
+        foreign = {}
+        for f in sorted((ROOT / "pctl").glob("*.py")):
+            for n in ast.walk(ast.parse(f.read_text())):
+                names = [a.name for a in n.names] if isinstance(n, ast.Import) else \
+                    [n.module] if isinstance(n, ast.ImportFrom) and n.module and not n.level else []
+                for name in names:
+                    if name.split(".")[0] not in own:
+                        foreign.setdefault(f.name, []).append(f"{name} (line {n.lineno})")
+        self.assertEqual(foreign, {})
 
     def test_the_launcher_leaves_sys_path_alone(self):
         tree = ast.parse((ROOT / "pctl" / "entry.py").read_text())
@@ -153,6 +168,50 @@ class Runs(unittest.TestCase):
         finally:
             (self.bin / "paas-other").unlink()
 
+    def test_programs_are_asked_in_english_and_found(self):
+        """On a server that speaks German `ufw status` says "Status: Aktiv", and the audit reads "Status: active" (R14-322)."""
+        with tempfile.TemporaryDirectory() as d:
+            lib, link = Path(d) / "lib", Path(d) / "pctl"
+            lib.mkdir()
+            shutil.copy(ROOT / "pctl" / "entry.py", lib)
+            (lib / "pctl.py").write_text("import subprocess\n\n\ndef main(argv):\n"
+                                         "    return subprocess.run(['sh', '-c', 'echo \"$LC_ALL\" \"${LANGUAGE-none}\" \"$PATH\"']).returncode\n")
+            link.symlink_to(lib / "entry.py")
+            # and as `su` leaves root on Debian: ufw, nft and sshd are in no directory of PATH (R14-323)
+            for path, want in (("/usr/local/bin:/usr/bin:/bin:/usr/games", "/usr/local/bin:/usr/bin:/bin:/usr/games:/usr/local/sbin:/usr/sbin:/sbin"),
+                               (":/x:.:/usr/sbin", "/x:/usr/sbin:/usr/local/sbin:/usr/local/bin:/usr/bin:/sbin:/bin")):      # nothing from wherever one stands
+                r = subprocess.run([sys.executable, "-I", str(link)], capture_output=True, text=True, timeout=60,
+                                   env={"PATH": path, "LANG": "de_DE.UTF-8", "LC_ALL": "de_DE.UTF-8", "LANGUAGE": "de_DE:de"})
+                self.assertEqual(r.stdout, f"C.UTF-8 none {want}\n", r.stderr)
+
+    def test_this_server_s_docker_is_the_one_that_counts(self):
+        """In a shell that names another Docker (a rootless one's DOCKER_HOST, a context) `pctl deploy` started the release there, said "deployed", and
+        the site stayed on the one before (R14-329)."""
+        with tempfile.TemporaryDirectory() as d:
+            lib, link = Path(d) / "lib", Path(d) / "pctl"
+            lib.mkdir()
+            shutil.copy(ROOT / "pctl" / "entry.py", lib)
+            (lib / "pctl.py").write_text("import os\n\n\ndef main(argv):\n"
+                                         "    print({k: v for k, v in os.environ.items() if k.startswith(('DOCKER', 'COMPOSE'))})\n")
+            link.symlink_to(lib / "entry.py")
+            for env, want in (({}, {}), ({"DOCKER_HOST": "unix:///run/user/1000/docker.sock", "DOCKER_TLS_VERIFY": "1", "DOCKER_CONTEXT": "hosting",
+                                          "COMPOSE_FILE": "/root/compose.yaml", "COMPOSE_PROJECT_NAME": "x"}, {}),
+                              ({"DOCKER_CONFIG": "/etc/paas/docker"}, {"DOCKER_CONFIG": "/etc/paas/docker"}),
+                              ({"DOCKER_HOST": "unix:///run/docker.sock"}, {"DOCKER_HOST": "unix:///run/docker.sock"})):     # Bridge's broker
+                with self.subTest(env):
+                    r = subprocess.run([sys.executable, "-I", str(link)], capture_output=True, text=True, timeout=60, env={"PATH": "/usr/bin:/bin", **env})
+                    self.assertEqual(r.stdout, f"{ {**want, 'DOCKER_CONTEXT': 'default'} }\n", r.stderr)
+
+    def test_what_it_starts_does_not_speak_to_the_unit_it_runs_in(self):
+        """Each of systemd's own programs tells NOTIFY_SOCKET how it ended, and a unit that listens to pctl alone wrote a warning for each (R14-338)."""
+        with tempfile.TemporaryDirectory() as d:
+            lib = Path(d)
+            shutil.copy(ROOT / "pctl" / "entry.py", lib / "pctl")
+            (lib / "pctl.py").write_text("import os\n\n\ndef main(argv):\n    print({k: v for k, v in os.environ.items() if 'NOTIFY' in k})\n")
+            for env, want in (({}, {}), ({"NOTIFY_SOCKET": "/run/systemd/notify"}, {"PAAS_NOTIFY_SOCKET": "/run/systemd/notify"})):
+                r = subprocess.run([sys.executable, "-I", str(lib / "pctl")], capture_output=True, text=True, timeout=60, env={"PATH": "/usr/bin:/bin", **env})
+                self.assertEqual(r.stdout, f"{want}\n", r.stderr)
+
     def test_the_unprivileged_commands_see_the_standard_library_alone(self):
         code = ("import importlib.util, sys\n"
                 f"spec = importlib.util.spec_from_file_location('e', {str(self.lib / 'entry.py')!r})\n"
@@ -194,8 +253,8 @@ class Doctor(unittest.TestCase):
     def setUp(self):
         sys.path.insert(0, str(ROOT / "pctl"))
         self.addCleanup(sys.path.remove, str(ROOT / "pctl"))
-        import pctl
-        self.pctl = pctl
+        import installed
+        self.installed = installed
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.lib = Path(self.tmp.name)
@@ -209,19 +268,19 @@ class Doctor(unittest.TestCase):
 
     def test_missing_and_changed_modules_are_named(self):
         self.compile("a.py", "b.py")
-        self.assertEqual(self.pctl.bytecode_stale(self.lib), ["c.py"])
+        self.assertEqual(self.installed.bytecode_stale(self.lib), ["c.py"])
         (self.lib / "b.py").write_text("X = 'changed'\n")
-        self.assertEqual(self.pctl.bytecode_stale(self.lib), ["b.py", "c.py"])
+        self.assertEqual(self.installed.bytecode_stale(self.lib), ["b.py", "c.py"])
 
     def test_a_root_run_s_timestamp_bytecode_counts(self):
         self.compile("a.py", "b.py", "c.py", mode="timestamp")
-        self.assertEqual(self.pctl.bytecode_stale(self.lib), [])
+        self.assertEqual(self.installed.bytecode_stale(self.lib), [])
         st = (self.lib / "a.py").stat()
         os.utime(self.lib / "a.py", (st.st_atime, st.st_mtime + 5))
-        self.assertEqual(self.pctl.bytecode_stale(self.lib), ["a.py"])
+        self.assertEqual(self.installed.bytecode_stale(self.lib), ["a.py"])
 
     def test_a_checkout_is_not_checked(self):
-        self.assertEqual(self.pctl.bytecode_stale(), [])
+        self.assertEqual(self.installed.bytecode_stale(self.lib, installed=False), [])
 
 
 if __name__ == "__main__":

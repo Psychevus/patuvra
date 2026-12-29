@@ -69,7 +69,10 @@ import time
 import urllib.error
 import urllib.request
 from pathlib import Path
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import fetching
+import lostdata
+import safefs  # noqa: E402 - pctl's own modules: safefs reads below the broker's trees
+import unittime
 
 BRANCH_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._/-]{0,99}$")
 IMAGE_RE = re.compile(r"^ghcr\.io/([a-z0-9][a-z0-9-]*)/([a-z0-9][a-z0-9._/-]*)$")
@@ -93,6 +96,7 @@ MANIFEST_TYPES = ", ".join(("application/vnd.oci.image.index.v1+json", "applicat
                             "application/vnd.docker.distribution.manifest.list.v2+json",
                             "application/vnd.docker.distribution.manifest.v2+json"))
 DONE = ("live", "failed")
+POSTED = "github-deployments.json"           # beside the records of the apps
 SETTLED = (*DONE, "build-failed")          # nothing changes for this commit until a push or --retry
 
 
@@ -193,6 +197,7 @@ def _sync(pctl, ctx) -> str:
     """Bring the local state repository to origin under pctl's own lock. reconcile checks the same working tree out
     (from its timer, every minute): two checkouts at once fail on git's index.lock and leave the reconcile unit
     failed, which the hourly audit then reports as a serious finding (install test round 13)."""
+    __import__("desired").look(pctl, ctx)
     with pctl.locked(ctx):
         return pctl.sync_repo(ctx)
 
@@ -200,13 +205,14 @@ def _sync(pctl, ctx) -> str:
 def configs(pctl, ctx) -> list[tuple[str, dict]]:
     out = []
     for app in pctl.list_apps(ctx.repo):
-        with contextlib.suppress(pctl.PctlError):
+        try:
             paas = pctl.load_paas(ctx.repo, app)
-            if "autodeploy" not in paas:
-                continue
-            try:
+            if "autodeploy" in paas:
                 out.append((app, validate(app, paas["autodeploy"], paas)))
-            except AutodeployError as e:
+        except AutodeployError as e:
+            out.append((app, {"error": str(e)}))
+        except pctl.PctlError as e:                    # its file is of no use: one that was connected does not just leave the page
+            if load_record(ctx, app):
                 out.append((app, {"error": str(e)}))
     return out
 
@@ -215,8 +221,8 @@ def configs(pctl, ctx) -> list[tuple[str, dict]]:
 def _dir(ctx) -> Path:
     import safefs
     d = ctx.state / "autodeploy"
-    # on a descriptor (0770 where the broker shares the tree, A-BROKER-UID): root's timer runs this every minute, and
-    # up to 0.23 its chmod by name followed a link the broker left here, to /usr or /etc as well (R11-11)
+    # on a descriptor (0770 where the broker shares the tree): root's timer runs this every minute, and
+    # up to 0.23 its chmod by name followed a link the broker left here, to /usr or /etc as well
     try:
         safefs.ensure_dir(d, 0o700)
     except safefs.LinkRefused as e:
@@ -225,7 +231,7 @@ def _dir(ctx) -> Path:
 
 
 def src_cache(ctx, app: str) -> Path:
-    """An app's bare source cache: root's below its own git home, never in a tree the broker writes (R8-11)."""
+    """An app's bare source cache: root's below its own git home, never in a tree the broker writes."""
     import gittrust
     if not gittrust.sandboxed():
         try:
@@ -235,10 +241,65 @@ def src_cache(ctx, app: str) -> Path:
     return gittrust.src_cache(ctx, app)
 
 
+def cache_of(ctx, app: str):
+    import srccache
+    return srccache.Cache(src_cache(ctx, app), lambda *a, **kw: _git(ctx, *a, **kw), AutodeployError)
+
+
+def whole(ctx, app: str, read):
+    """What `read()` fetched into the app's source cache and read there; once more, from a new cache, when git says that
+    something in the old one is damaged (a power cut, a bad disk). Up to 0.26 an app whose cache had lost one file was never
+    built from Git again."""
+    import gittrust
+    try:
+        return read()
+    except Exception as e:                                       # raised again, unless it is the cache
+        if not gittrust.DAMAGE.search(str(e)):
+            raise
+        cache_of(ctx, app).drop()
+        ctx.event("autodeploy.cache_remade", app=app, why=" ".join(str(e).split())[-200:])
+    return read()
+
+
+def forget(ctx, apps: set[str]) -> None:
+    """What was kept of an app that is not deployed from a repository any more goes: its source, in root's cache and in the one that Bridge's view of a
+    recipe made in the broker's tree, reached without following a link, and what became of its last push. Up to 0.26 all of it stayed for good, and an
+    app that was removed and launched again never started: "this image is already in" (R14-363)."""
+    import gittrust
+    for src in (gittrust.git_home(ctx) / "src", Path(ctx.state) / "autodeploy" / "src"):
+        try:
+            fd = safefs.open_dir(src, safefs.UNTRUSTED, create=False)
+        except OSError:                                          # there is none, or it is a link
+            continue
+        try:
+            for name in sorted(os.listdir(fd)):
+                app, _, what = name.partition(".")
+                if app in apps:
+                    continue
+                if what in ("slow", "turn"):
+                    os.unlink(name, dir_fd=fd)
+                elif what == "git":
+                    shutil.rmtree(name, ignore_errors=True, dir_fd=fd)
+                    if name not in os.listdir(fd):
+                        ctx.event("autodeploy.source_removed", app=app)
+        finally:
+            os.close(fd)
+    with contextlib.suppress(OSError):
+        fd = safefs.open_dir(_dir(ctx), safefs.UNTRUSTED, create=False)
+        try:
+            for name in sorted(os.listdir(fd)):                  # not APP.previews.json, by which its previews are removed, nor last_run.json
+                app, _, what = name.partition(".")
+                if what == "json" and app not in apps and re.fullmatch(r"[a-z][a-z0-9-]{0,30}", app) and name != POSTED:
+                    os.unlink(name, dir_fd=fd)
+        finally:
+            os.close(fd)
+    _builder().forget_failures(ctx, apps)
+
+
 def load_record(ctx, app: str) -> dict:
     """The app's record, {} when it is missing or unreadable. Never through a link: root writes what it read back
     here (save_record merges it), so up to 0.23 a link the broker left at <app>.json had the timer copy a file the
-    broker cannot read (/etc/paas/docker/config.json, the registry token) into the state tree (R11-12)."""
+    broker cannot read (/etc/paas/docker/config.json, the registry token) into the state tree."""
     import safefs
     with contextlib.suppress(OSError, ValueError):
         rec = safefs.load_json(_dir(ctx) / f"{app}.json")
@@ -249,7 +310,7 @@ def load_record(ctx, app: str) -> dict:
 def save_record(pctl, ctx, app: str, rec: dict) -> dict:
     rec = {**rec, "app": app, "updated": pctl.iso()}
     pctl.write_atomic(_dir(ctx) / f"{app}.json", json.dumps(rec, indent=1))
-    # appended as root's other records are: no link, no FIFO (R9-5)
+    # appended as root's other records are: no link, no FIFO
     pctl.append_jsonl(_dir(ctx) / "history.jsonl",
                       {k: rec.get(k) for k in ("updated", "app", "state", "commit", "tree", "digest", "detail")}
                       | {"envs": {e: v.get("state") for e, v in (rec.get("envs") or {}).items()}})
@@ -288,13 +349,23 @@ def _git_env(ctx, remote: dict | None = None) -> dict:
             "GIT_TERMINAL_PROMPT": "0", "LC_ALL": "C", "GIT_SSH_COMMAND": ssh}
 
 
-def _git(ctx, *args: str, timeout: int = 120, remote: dict | None = None, out=None) -> str:
+SILENT: dict[str, float] = {}                  # host -> when it last left a question without an answer, in this process
+AGAIN = 60                                     # seconds until it is asked again
+
+
+def _git(ctx, *args: str, timeout: int = 120, remote: dict | None = None, out=None, keep: int | None = None) -> str:
     """git, hardened. `remote` (cfg["git"]) when the command talks to the app's repository: its deploy key and host
-    key are checked first, and a failure is said as what to do."""
+    key are checked first, and a failure is said as what to do. A server that did not answer for one app is not asked for
+    the next ones of the same run: their turn, and that of every app that lives elsewhere, comes at once. `keep`: a
+    descriptor it inherits (srccache.py)."""
     import gitrepo
+    host = str((remote or {}).get("host") or "")
+    if host and time.monotonic() - SILENT.get(host, -AGAIN) < AGAIN:
+        raise AutodeployError(f"{host} does not answer; the next run asks again")
     base = ["git", "-c", "core.symlinks=false", "-c", "core.hooksPath=/dev/null", "-c", "protocol.allow=never",
             "-c", "protocol.ssh.allow=always", "-c", "protocol.file.allow=always", "-c", "protocol.https.allow=always",
-            "-c", "credential.helper=", "-c", "http.followRedirects=false"]
+            "-c", "credential.helper=", "-c", "http.followRedirects=false", *__import__("gittrust").DURABLE,
+            *__import__("gittrust").PATIENT]
     if remote and remote.get("transport") == "ssh":
         try:
             gitrepo.ready(ctx, remote)
@@ -308,45 +379,50 @@ def _git(ctx, *args: str, timeout: int = 120, remote: dict | None = None, out=No
         gittrust.check(ctx, args)
     except gittrust.GitTrustError as e:
         raise AutodeployError(str(e)) from e
-    if out is not None:                                 # stdout straight into a file root opened (git archive)
-        p = subprocess.run(base + list(args), env=_git_env(ctx, remote), stdout=out, stderr=subprocess.PIPE,
-                           text=True, timeout=timeout)
-        p.stdout = ""
-    else:
-        p = subprocess.run(base + list(args), env=_git_env(ctx, remote), capture_output=True, text=True,
-                           timeout=timeout)
+    unittime.allow(timeout)
+    try:                                                # `out`: straight into a file root opened (git archive)
+        p = subprocess.run(base + list(args), env=_git_env(ctx, remote), stdout=out or subprocess.PIPE, stderr=subprocess.PIPE,
+                           text=True, timeout=timeout, pass_fds=() if keep is None else (keep,))
+    except subprocess.TimeoutExpired as e:
+        if not host or args[0] != "ls-remote":                  # a big fetch that took too long is no silence: the others go on
+            raise AutodeployError(f"git {args[2] if args[0] == '-C' else args[0]} did not end within {timeout} seconds") from e
+        SILENT[host] = time.monotonic()
+        raise AutodeployError(f"{host} does not answer; the next run asks again") from e
     if p.returncode != 0:
         verb = args[2] if args[0] == "-C" else args[0]
         err = (p.stderr or p.stdout).strip()
         raise AutodeployError(f"git {verb} failed: {gitrepo.explain(err, remote) if remote else err[-300:]}")
-    return p.stdout
+    return p.stdout or ""
 
 
 def branch_head(ctx, cfg: dict) -> str:
-    out = _git(ctx, "ls-remote", "--", cfg["repo"], f"refs/heads/{cfg['branch']}", remote=cfg.get("git"))
+    out = _git(ctx, "ls-remote", "--", cfg["repo"], f"refs/heads/{cfg['branch']}", timeout=45, remote=cfg.get("git"))
     sha = out.split()[0] if out.strip() else ""
     if not HEX40.match(sha):
         raise AutodeployError(f"branch {cfg['branch']} not found in {cfg.get('repo_name') or cfg['github']}")
     return sha
 
 
+def head_of(ctx, app: str, cfg: dict, theirs: str, ours: str, commit: str, what: str) -> tuple[str, str, int]:
+    """(tree id, subject, commit time) of `commit`, which is what the repository's `theirs` points at: a shallow fetch into the
+    app's source cache, as `ours`."""
+    def read():
+        cache = str(cache_of(ctx, app).fetch(cfg["repo"], f"+{theirs}:{ours}", cfg.get("git")))
+        got = _git(ctx, "-C", cache, "rev-parse", ours).strip()
+        if got != commit:                                        # moved between ls-remote and fetch: next run
+            raise AutodeployError(f"{what} moved while fetching ({commit[:12]} -> {got[:12]}); next run takes it")
+        tree = _git(ctx, "-C", cache, "rev-parse", f"{commit}^{{tree}}").strip()
+        ct, _, subject = _git(ctx, "-C", cache, "log", "-1", "--format=%ct%x09%s", commit).strip().partition("\t")
+        if not HEX40.match(tree) or not ct.isdigit():
+            raise AutodeployError(f"could not read the head of {what}")
+        return tree, subject[:120], int(ct)
+    return whole(ctx, app, read)
+
+
 def tree_of(ctx, app: str, cfg: dict, commit: str) -> tuple[str, str]:
-    """(tree id, subject) of the branch head, from a shallow fetch into a private cache."""
-    cache = src_cache(ctx, app)
-    if not (cache / "HEAD").exists():
-        cache.mkdir(parents=True, exist_ok=True)
-        _git(ctx, "init", "--quiet", "--bare", str(cache))
-    ref = f"refs/autodeploy/{cfg['branch']}"
-    _git(ctx, "-C", str(cache), "fetch", "--quiet", "--depth=1", "--no-tags", "--", cfg["repo"],
-         f"+refs/heads/{cfg['branch']}:{ref}", timeout=300, remote=cfg.get("git"))
-    got = _git(ctx, "-C", str(cache), "rev-parse", ref).strip()
-    if got != commit:                                        # moved between ls-remote and fetch: next run
-        raise AutodeployError(f"{cfg['branch']} moved while fetching ({commit[:12]} -> {got[:12]}); next run takes it")
-    tree = _git(ctx, "-C", str(cache), "rev-parse", f"{commit}^{{tree}}").strip()
-    subject = _git(ctx, "-C", str(cache), "log", "-1", "--format=%s", commit).strip()[:120]
-    if not HEX40.match(tree):
-        raise AutodeployError("could not read the tree of the branch head")
-    return tree, subject
+    """(tree id, subject) of the branch head."""
+    b = cfg["branch"]
+    return head_of(ctx, app, cfg, f"refs/heads/{b}", f"refs/autodeploy/{b}", commit, b)[:2]
 
 
 # ------------------------------------------------------------------------------------------------ GHCR
@@ -408,6 +484,7 @@ def check_labels(labels: dict, tree: str, cfg: dict) -> str:
 
 
 def _docker(args: list[str], env: dict | None = None, timeout: int = 1800) -> str:
+    unittime.allow(timeout)                             # two large images in one pass were more than its unit's 45 minutes
     p = subprocess.run(["docker", *args], capture_output=True, text=True, timeout=timeout,
                        env={**os.environ, **(env or {})})
     if p.returncode != 0:
@@ -419,7 +496,7 @@ def bring_in(ctx, app: str, cfg: dict, digest: str, tree: str, creds: dict | Non
     """Pull image@digest from GHCR, check platform and labels, copy it into the local registry.
     Returns (local reference pinned by digest, commit the image names)."""
     remote = f"{cfg['image']}@{digest}"
-    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root (R8-11)
+    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root
     tmp = Path(tempfile.mkdtemp(prefix="paas-autodeploy-", dir=str(base) if base else None))
     try:
         os.chmod(tmp, 0o700)
@@ -502,17 +579,20 @@ def audience(ctx) -> str:
     return ""
 
 
-def intake_lookup(ctx, app: str, cfg: dict, commit: str, tree: str) -> tuple[dict | None, dict | None, str, str]:
+def intake_lookup(ctx, app: str, cfg: dict, commit: str, tree: str,
+                  registry=None) -> tuple[dict | None, dict | None, str, str]:
     """(upload, CI mark, wait state, why) for the branch head: its upload by commit, else one with the same tree."""
+    import outbox
+    import uploads
     it = _intake()
-    state, _ = intake_paths(ctx)
-    recs = it.records(app, state)
+    state, feed = intake_paths(ctx)
+    recs = uploads.records(state, app)
     entry = next((r for r in recs if r.get("sha") == commit), None) or next((r for r in recs if r.get("tree") == tree), None)
     if not entry:
         return None, None, "waiting-for-build", f"waiting for GitHub Actions to deliver the image of {commit[:12]}"
     mark = None
     if cfg.get("require_ci"):
-        marks = it.ci_marks(app, state)
+        marks = uploads.ci_marks(state, app)
         key = commit if commit in marks else str(entry.get("sha"))
         mark = {**marks[key], "sha": key} if key in marks else None
         if mark and not it.ci_passed(mark):
@@ -520,37 +600,75 @@ def intake_lookup(ctx, app: str, cfg: dict, commit: str, tree: str) -> tuple[dic
                                              f"a fix. {mark.get('run_url') or ''}").strip()
         if not mark:
             return None, None, "waiting-for-ci", f"image delivered; waiting for CI to pass on {commit[:12]}"
+    gone = outbox.lost(state, feed, registry or it.Registry(LOCAL_REGISTRY), app, str(entry.get("digest") or ""))
+    if gone:                                                       # waiting, not failed: the job's next run is taken up
+        return None, None, "waiting-for-build", gone
     return entry, mark, "", ""
 
 
-def bring_in_intake(ctx, app: str, cfg: dict, entry: dict, mark: dict | None, tree: str, registry=None) -> tuple[str, str]:
-    """Check an upload again as root before it is deployed: GitHub's signature on its stored token and the claims,
-    the manifest digest, linux/amd64, and labels that name this tree, this repository and the token's commit."""
+def bring_in_intake(ctx, app: str, cfg: dict, entry: dict, mark: dict | None, tree: str, registry=None,
+                    keys=None) -> tuple[str, str]:
+    """Check an upload again as root before it is deployed: what GitHub signed (uploads.py: the repository, the branch, the
+    commit and the image itself), the manifest digest, linux/amd64, and labels that name this tree, this repository and
+    that commit. Then it goes into the registry, which only root reaches (outbox.py)."""
+    import outbox
+    import uploads
     it = _intake()
-    state, _ = intake_paths(ctx)
-    aud = audience(ctx)
+    state, feed = intake_paths(ctx)
     try:
-        pin = {k: cfg[k] for k in ("workflow", "events") if cfg.get(k)}            # root checks the pins itself too
-        it.recheck(entry, aud, cfg["github"], cfg["branch"], state, **pin)
-        if cfg.get("require_ci"):
-            it.recheck(mark or {}, aud, cfg["github"], cfg["branch"], state, **pin)    # the CI pass, signed the same way
-        digest = str(entry.get("digest", ""))
-        if not DIGEST_RE.match(digest):
-            raise AutodeployError("the upload record has no usable digest")
+        uploads.judge(ctx, app, cfg, entry, mark, audience(ctx), keys)
+        digest = str(entry["digest"])
         reg = registry or it.Registry(LOCAL_REGISTRY)
-        body, _ = reg.get_manifest(app, digest)
-        if "sha256:" + hashlib.sha256(body).hexdigest() != digest:
-            raise AutodeployError("the registry's manifest does not match the uploaded digest")
-        manifest, _ = it.parse_manifest(body.decode())
-        conf = json.loads(reg.get_blob(app, manifest["config"]["digest"]))
-    except it.Refused as e:
+        here = in_registry(reg, app, digest)                       # an earlier run took it, or deployed it
+        came = None if here else outbox.Delivery(state, app, digest)
+        manifest, raw = here or (came.manifest, came.config())
+        named = check_image(raw, tree, cfg)
+        if named != entry.get("sha"):
+            raise AutodeployError(f"image names commit {named[:12] or '?'}, its upload token {str(entry.get('sha'))[:12]}")
+        if came:                                                   # nothing enters the registry before all of that held
+            came.store(reg, f"ci-{named[:12]}")
+        outbox.drop(state, app, digest)
+        outbox.stored(feed, app, digest, manifest)
+    except (it.Refused, safefs.Damaged) as e:
+        outbox.refresh(feed, registry or it.Registry(LOCAL_REGISTRY), app)     # so that the next run sends what is missing
         raise AutodeployError(f"upload of {str(entry.get('sha'))[:12]} not accepted: {e}") from e
-    if (conf.get("os"), conf.get("architecture")) != ("linux", "amd64"):
-        raise AutodeployError(f"image is {conf.get('os')}/{conf.get('architecture')}, this host runs linux/amd64")
-    named = check_labels((conf.get("config") or {}).get("Labels") or {}, tree, cfg)
-    if named != entry.get("sha"):
-        raise AutodeployError(f"image names commit {named[:12] or '?'}, its upload token {str(entry.get('sha'))[:12]}")
     return f"{LOCAL_REGISTRY}/{app}@{digest}", named
+
+
+def in_registry(reg, app: str, digest: str) -> tuple[dict, bytes] | None:
+    """The image's manifest and config as the registry has them, or None when it does not have it."""
+    it = _intake()
+    try:
+        body, _ = reg.get_manifest(app, digest)
+    except it.Refused as e:
+        if e.code == 404:
+            return None
+        raise
+    if "sha256:" + hashlib.sha256(body).hexdigest() != digest:
+        raise AutodeployError("the registry's manifest does not match the uploaded digest")
+    manifest, _ = it.parse_manifest(body.decode())
+    return manifest, reg.get_blob(app, manifest["config"]["digest"])
+
+
+def _gone(app: str, image: str) -> bool:
+    """This server's registry says that it does not have this image of the app. One that does not answer has not said so."""
+    try:
+        return in_registry(_intake().Registry(LOCAL_REGISTRY), app, str(image).rpartition("@")[2]) is None
+    except Exception:  # noqa: BLE001 - nothing is known: as before
+        return False
+
+
+def check_image(raw: bytes, tree: str, cfg: dict) -> str:
+    """linux/amd64, and labels that name this tree and this repository; the commit they name."""
+    try:
+        conf = safefs.loads(raw, "the image's config")
+        has = (conf.get("os"), conf.get("architecture"))
+        labels = (conf.get("config") or {}).get("Labels") or {}
+    except (ValueError, AttributeError) as e:
+        raise AutodeployError(f"the image's config is not one: {str(e)[:200]}") from e
+    if has != ("linux", "amd64"):
+        raise AutodeployError(f"image is {has[0]}/{has[1]}, this host runs linux/amd64")
+    return check_labels(labels, tree, cfg)
 
 
 def build_env_of(ctx, app: str, cfg: dict) -> dict:
@@ -654,7 +772,7 @@ def commit_state(pctl, ctx, app: str, service: str, ref: str, message: str, also
     """Record the new image in the state repository: a signed commit, pushed (never forced).
     Returns None when the state already names this image."""
     branch = ctx.p["repo_branch"]
-    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root (R8-11)
+    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root
     with tempfile.TemporaryDirectory(prefix="paas-autodeploy-state-", dir=str(base) if base else None) as tmp:
         wd = Path(tmp) / "state"
         pctl.git(ctx, "clone", "--quiet", "--branch", branch, ctx.p["repo_url"], str(wd))
@@ -689,14 +807,32 @@ def _redact(pctl, s: str) -> str:
     return s
 
 
+def _begins_again(pctl, ctx, app: str, cfg: dict) -> bool:
+    """Do the app's files wait for their first image, though its record says that one was brought in? It is the record of an app of that name that was
+    removed a moment ago (`forget`)."""
+    try:
+        if pctl.UNBUILT not in safefs.read_text(ctx.repo / "apps" / app / "compose.yaml"):
+            return False
+        services = pctl.normalize_compose(ctx.repo / "apps" / app).get("services") or {}
+    except (pctl.PctlError, OSError):
+        return False
+    return str((services.get(cfg.get("service")) or {}).get("image")).endswith("@" + pctl.UNBUILT)
+
+
 def check_app(pctl, ctx, app: str, cfg: dict, *, dry_run: bool = False, retry: bool = False) -> dict:
     rec = load_record(ctx, app)
+    if rec.get("image") and _begins_again(pctl, ctx, app, cfg):
+        rec = {}
     commit = branch_head(ctx, cfg)
-    if rec.get("commit") == commit and not retry:
+    if cfg.get("source") == "server":
+        cfg = _builder().with_runs(pctl, ctx, app, cfg)
+    if rec.get("commit") == commit and not retry and not (cfg.get("runs") and _builder().outgrown(ctx, app, cfg, commit)):
         if rec.get("state") in SETTLED:
             return rec                                     # nothing new on the branch: no fetch, no registry call
         if rec.get("state") in ("awaiting-approval", "deploying") and rec.get("image"):
             return rec if dry_run else advance(pctl, ctx, app, cfg, rec)
+    if retry:
+        cache_of(ctx, app).at_once()
     tree, subject = tree_of(ctx, app, cfg, commit)
     entry = mark = creds = None
     if cfg.get("source") == "server":
@@ -712,9 +848,11 @@ def check_app(pctl, ctx, app: str, cfg: dict, *, dry_run: bool = False, retry: b
         wait_state, why = "waiting-for-build", f"waiting for CI to push {cfg['image']}:tree-{tree[:12]}"
     head = {"commit": commit, "tree": tree, "subject": subject, "branch": cfg["branch"], "repo": cfg["github"]}
     action = decide(rec, commit, digest, retry)
+    if retry and action in ("resume", "same") and _gone(app, rec["image"]):
+        action = "deploy"                                      # copied in once more: this server was put back from backups without images
     if action == "wait":
-        if rec.get("commit") == commit and rec.get("state") == wait_state:
-            return rec
+        if rec.get("commit") == commit and rec.get("state") == wait_state:       # what it waits for can have become clear since
+            return rec if dry_run or rec.get("detail") == why else save_record(pctl, ctx, app, {**rec, "detail": why})
         if dry_run:
             return {**head, "state": "would-wait", "detail": why}
         rec = save_record(pctl, ctx, app, {**head, "state": wait_state,
@@ -734,11 +872,12 @@ def check_app(pctl, ctx, app: str, cfg: dict, *, dry_run: bool = False, retry: b
         report(pctl, ctx, cfg, rec)
         return rec
     if action == "resume":
-        return advance(pctl, ctx, app, cfg, {**rec, **head})
+        return advance(pctl, ctx, app, cfg, {**rec, **head}, by_hand=retry)
     rec = save_record(pctl, ctx, app, {**head, "state": "deploying", "digest": digest, "since": pctl.iso(),
                                        "envs": {e: {"state": "queued"} for e in cfg["envs"]},
                                        "detail": "checking the image" if entry else "copying the image in",
                                        **({"run_url": entry.get("run_url"), "actor": entry.get("actor")} if entry else {}),
+                                       **({"image_said": bool(entry.get("proof"))} if cfg.get("source") == "intake" else {}),
                                        **({"build": {k: entry.get(k) for k in ("id", "seconds", "at", "log")}}
                                           if cfg.get("source") == "server" and entry else {})})
     report(pctl, ctx, cfg, rec)
@@ -760,14 +899,14 @@ def check_app(pctl, ctx, app: str, cfg: dict, *, dry_run: bool = False, retry: b
         return _fail(pctl, ctx, app, cfg, rec, None, str(e))
     rec = save_record(pctl, ctx, app, {**rec, "image": local, "state_commit": state_commit,
                                        "built_from": named or commit, "detail": "deploying"})
-    return advance(pctl, ctx, app, cfg, rec)
+    return advance(pctl, ctx, app, cfg, rec, by_hand=retry)
 
 
-def _fail(pctl, ctx, app: str, cfg: dict, rec: dict, env: str | None, why: str) -> dict:
+def _fail(pctl, ctx, app: str, cfg: dict, rec: dict, env: str | None, why: str, release: str | None = None) -> dict:
     why = _redact(pctl, why)[:400]
     envs = rec.get("envs") or {}
     if env:
-        envs[env] = {**envs.get(env, {}), "state": "failed", "detail": why}
+        envs[env] = {**envs.get(env, {}), "state": "failed", "detail": why, **({"release": release} if release else {})}
     rec = save_record(pctl, ctx, app, {**rec, "envs": envs, "state": "failed",
                                        "detail": f"{env}: {why}" if env else why})
     ctx.event("autodeploy.failed", app=app, env=env or "-", commit=str(rec.get("commit"))[:12], reason=why[:200])
@@ -775,8 +914,10 @@ def _fail(pctl, ctx, app: str, cfg: dict, rec: dict, env: str | None, why: str) 
     return rec
 
 
-def advance(pctl, ctx, app: str, cfg: dict, rec: dict) -> dict:
-    """Deploy the recorded image to each listed environment in turn. Stops at the first one that fails or waits."""
+def advance(pctl, ctx, app: str, cfg: dict, rec: dict, by_hand: bool = False) -> dict:
+    """Deploy the recorded image to each listed environment in turn. Stops at the first one that fails or waits, or
+    that a person rolled back from this very release (holds.py); `by_hand`: a person asked for it again."""
+    import holds
     envs = rec.setdefault("envs", {})
     commit = str(rec.get("commit", ""))
     for env in cfg["envs"]:
@@ -784,7 +925,11 @@ def advance(pctl, ctx, app: str, cfg: dict, rec: dict) -> dict:
         if e.get("state") == "live":
             continue
         if e.get("state") == "failed":
-            return rec
+            if not e.get("release") or (ctx.active(app, env) or {}).get("release") != e["release"]:
+                return rec
+            # reconcile tried it again, or a person did, and it went live (failures.py): the delivery goes on from here
+            envs[env] = {**e, "state": "live", "detail": "went live on a later try"}
+            continue
         if e.get("state") == "awaiting-approval":
             rid = e.get("release") or ""
             if rid and (ctx.active(app, env) or {}).get("release") == rid:
@@ -792,20 +937,35 @@ def advance(pctl, ctx, app: str, cfg: dict, rec: dict) -> dict:
                 continue
             if not rid or not (ctx.env_dir(app, env) / "approvals" / rid).exists():
                 return rec                                 # still waiting: nothing to write
+        if e.get("state") == "held" and not by_hand and e.get("release") in holds.left(pctl, ctx, app, env):
+            return rec                                     # still rolled back by a person: nothing to write
         envs[env] = {**e, "state": "deploying"}
+        spec = left = None
         rec = save_record(pctl, ctx, app, {**rec, "state": "deploying", "detail": f"deploying to {env}"})
         report(pctl, ctx, cfg, rec)
         try:
             # the same lock as `pctl deploy`: the watchdog and reconcile run recover() under it, and without it they
             # took this deploy's journal for an interrupted one and tore the new release down mid-health-check
             # (seen 2026-12-04: the app was ready in 105 ms and stopped 0.7 s later)
-            with pctl.locked(ctx):
+            def deploy(ahead) -> str:
+                nonlocal spec, left
                 pctl.recover(ctx)                          # under the lock, a journal left here is a real interruption
                 spec = pctl.build_spec(ctx, app, env)
-                res = pctl.deploy(ctx, spec, source=f"autodeploy:{commit[:12]}",
-                                  reason=f"autodeploy {cfg['branch']} {commit[:12]}")
+                if by_hand:
+                    holds.resume(pctl, ctx, app, env, spec["release"], asked=True)
+                left = holds.hold_of(pctl, ctx, app, env, spec["release"])
+                return "left" if left else pctl.deploy(ctx, spec, source=f"autodeploy:{commit[:12]}", ahead=ahead,
+                                                       reason=f"autodeploy {cfg['branch']} {commit[:12]}")
+            with pctl.locked(ctx) as turn:
+                res = fetching.deployed(pctl, turn, deploy, fetching.SHORT)
         except Exception as ex:  # noqa: BLE001 - health or policy failure: the previous release keeps serving
-            return _fail(pctl, ctx, app, cfg, rec, env, str(ex))
+            return _fail(pctl, ctx, app, cfg, rec, env, str(ex), (spec or {}).get("release"))
+        if res == "left":
+            why = f"{env} stays back: {holds.hold_text(pctl, left)}; pctl resume {app} {env}, or push a change"
+            rec = save_record(pctl, ctx, app, {**rec, "state": "held", "detail": why, "envs": {
+                **envs, env: {"state": "held", "release": spec["release"], "detail": why}}})
+            report(pctl, ctx, cfg, rec)
+            return rec
         if res == "canary-held":
             why = (f"{env} waits: the canary it would replace is held for a person (pctl canary status {app}); "
                    "promote it or abort it, then this release deploys on the next run")
@@ -814,8 +974,7 @@ def advance(pctl, ctx, app: str, cfg: dict, rec: dict) -> dict:
             report(pctl, ctx, cfg, rec)
             return rec
         if res == "awaiting-approval":
-            pend = pctl.read_json(ctx.env_dir(app, env) / "pending.json", {}) or {}
-            why = "; ".join((pend.get("risk") or {}).get("reasons", [])) or "risk above the automatic limit"
+            why = "; ".join((holds.pending(pctl, ctx, app, env) or {}).get("reasons") or []) or "risk above the automatic limit"
             envs[env] = {"state": "awaiting-approval", "release": spec["release"], "detail": why}
             rec = save_record(pctl, ctx, app, {**rec, "state": "awaiting-approval",
                                                "detail": f"{env} waits for approval (Bridge, or pctl approve {app} {env} "
@@ -852,7 +1011,7 @@ def save_previews(pctl, ctx, app: str, recs: dict) -> dict:
 def remote_refs(ctx, cfg: dict) -> dict[str, str]:
     """Every ref of the repository with its commit, in one ls-remote."""
     out = {}
-    for line in _git(ctx, "ls-remote", "--", cfg["repo"], timeout=120, remote=cfg.get("git")).splitlines():
+    for line in _git(ctx, "ls-remote", "--", cfg["repo"], timeout=60, remote=cfg.get("git")).splitlines():
         sha, _, ref = line.partition("\t")
         if HEX40.match(sha) and ref:
             out[ref.strip()] = sha
@@ -873,22 +1032,9 @@ def open_pulls(refs: dict[str, str]) -> dict[int, str]:
 
 
 def pull_head(ctx, app: str, cfg: dict, n: int, commit: str) -> tuple[str, str, int]:
-    """(tree id, subject, commit time) of a pull request's head, from a shallow fetch into the app's private cache."""
-    cache = src_cache(ctx, app)
-    if not (cache / "HEAD").exists():
-        cache.mkdir(parents=True, exist_ok=True)
-        _git(ctx, "init", "--quiet", "--bare", str(cache))
-    ref = f"refs/autodeploy/pr-{int(n)}"
-    _git(ctx, "-C", str(cache), "fetch", "--quiet", "--depth=1", "--no-tags", "--", cfg["repo"],
-         f"+refs/pull/{int(n)}/head:{ref}", timeout=300, remote=cfg.get("git"))
-    got = _git(ctx, "-C", str(cache), "rev-parse", ref).strip()
-    if got != commit:
-        raise AutodeployError(f"pull request #{n} moved while fetching ({commit[:12]} -> {got[:12]}); next run takes it")
-    tree = _git(ctx, "-C", str(cache), "rev-parse", f"{commit}^{{tree}}").strip()
-    ct, _, subject = _git(ctx, "-C", str(cache), "log", "-1", "--format=%ct%x09%s", commit).strip().partition("\t")
-    if not HEX40.match(tree) or not ct.isdigit():
-        raise AutodeployError(f"could not read the head of pull request #{n}")
-    return tree, subject[:120], int(ct)
+    """(tree id, subject, commit time) of a pull request's head."""
+    n = int(n)
+    return head_of(ctx, app, cfg, f"refs/pull/{n}/head", f"refs/autodeploy/pr-{n}", commit, f"pull request #{n}")
 
 
 def preview_toml(app: str, cfg: dict, r: dict, image: str) -> str:
@@ -906,7 +1052,7 @@ def commit_files(pctl, ctx, files: dict[str, str | None], message: str) -> str |
     """Write (text) or remove (None) files of the state repository in one signed commit, pushed (never forced).
     None when the repository already has exactly these files."""
     branch = ctx.p["repo_branch"]
-    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root (R8-11)
+    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root
     with tempfile.TemporaryDirectory(prefix="paas-autodeploy-state-", dir=str(base) if base else None) as tmp:
         wd = Path(tmp) / "state"
         pctl.git(ctx, "clone", "--quiet", "--branch", branch, ctx.p["repo_url"], str(wd))
@@ -970,6 +1116,7 @@ def preview_one(pctl, ctx, app: str, cfg: dict, env: str, r: dict, *, dry_run: b
     """Bring one preview up to its pull request's head: the build, the preview file, the deploy."""
     if r.get("state") in ("live", "failed", "build-failed") and not retry:
         return r                                           # settled for this commit: the next push moves it on
+    cfg = _builder().with_runs(pctl, ctx, app, cfg)
     entry, wait_state, why = _builder().lookup(ctx, app, cfg, r["commit"], r["tree"], subject=r.get("subject", ""),
                                                retry=retry, dry_run=dry_run, queue=f"{app}--{env}",
                                                fetch_ref=f"refs/pull/{r['pr']}/head")
@@ -988,12 +1135,17 @@ def preview_one(pctl, ctx, app: str, cfg: dict, env: str, r: dict, *, dry_run: b
                      f"{r.get('subject', '')}\n\nAutodeploy-Commit: {r['commit']}\nAutodeploy-Tree: {r['tree']}\n"
                      f"Autodeploy-Image: {local}\n")
         _sync(pctl, ctx)
-        with pctl.locked(ctx):                             # the same lock as pctl deploy (see advance)
+        spec: dict = {}
+
+        def deploy(ahead) -> str:
+            nonlocal spec
             pctl.recover(ctx)
             spec = pctl.build_spec(ctx, app, env)
             # a preview has no secrets and its own budget: the risk gate guards production, not these
-            res = pctl.deploy(ctx, spec, source=f"preview:{r['commit'][:12]}", approve=True,
-                              reason=f"preview of pull request #{r['pr']} at {r['commit'][:12]}")
+            return pctl.deploy(ctx, spec, source=f"preview:{r['commit'][:12]}", approve=True, ahead=ahead,
+                               reason=f"preview of pull request #{r['pr']} at {r['commit'][:12]}")
+        with pctl.locked(ctx) as turn:                     # the same lock as pctl deploy (see advance)
+            res = fetching.deployed(pctl, turn, deploy, fetching.SHORT)
     except Exception as e:  # noqa: BLE001 - recorded; the app and its other previews go on
         return {**r, "state": "failed", "detail": _redact(pctl, str(e))[:300]}
     host = (spec["env_config"].get("hosts") or [""])[0]
@@ -1062,7 +1214,8 @@ def report(pctl, ctx, cfg: dict, rec: dict, http=None) -> None:
     """Mirror each environment's state on GitHub as a deployment of that commit, when the GitHub App integration is
     connected and has 'Deployments: write'. Best effort: GitHub being down never blocks or fails a deploy.
     Also publishes the status that CI follows (intake apps)."""
-    with contextlib.suppress(Exception):
+    import aside
+    with aside.part(pctl, ctx, f"the deploy status of {rec.get('app')} that CI follows"):
         publish_status(pctl, ctx, cfg, rec)
     with contextlib.suppress(Exception):
         import integrations
@@ -1070,7 +1223,7 @@ def report(pctl, ctx, cfg: dict, rec: dict, http=None) -> None:
         if not gh or not rec.get("commit"):
             return
         http = http or integrations.jget
-        posted_f = _dir(ctx) / "github-deployments.json"
+        posted_f = _dir(ctx) / POSTED
         posted = pctl.read_json(posted_f, {}) or {}
         todo = [(env, e) for env, e in (rec.get("envs") or {}).items()
                 if e.get("state") in STATE_MAP and posted.get(f"{rec['app']}/{env}/{rec['commit']}", {}).get("state") != e["state"]]
@@ -1146,13 +1299,15 @@ def take_retries(ctx) -> set[str]:
 
 def run(pctl, ctx, *, only: str | None = None, dry_run: bool = False, retry: bool = False) -> dict:
     # the run tree is the broker's to write: "w" through a link it left here truncated any file root can write,
-    # Docker's volumes included, every minute (R9-5)
+    # Docker's volumes included, every minute
     lk = pctl.open_lock(ctx.run / "autodeploy.lock")
     with os.fdopen(lk, "r+b"):
         try:
             fcntl.flock(lk, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
             return {"skipped": "another autodeploy run is in progress"}
+        if away := lostdata.known(pctl, ctx):               # a build would have no registry to go to, and stay failed when all is back
+            return {"skipped": f"{lostdata.said(away)}: nothing is built until it is there again (pctl doctor)"}
         sync_error = None
         try:
             _sync(pctl, ctx)                    # the current config and state; nothing is deployed by this
@@ -1162,6 +1317,8 @@ def run(pctl, ctx, *, only: str | None = None, dry_run: bool = False, retry: boo
         if sync_error:
             out["sync_error"] = sync_error
         cfgs = configs(pctl, ctx)
+        if not dry_run and not sync_error:
+            forget(ctx, {app for app, _ in cfgs})
         asked = set() if dry_run else take_retries(ctx)
         if not dry_run:
             try:
@@ -1207,15 +1364,16 @@ UPLOAD_SHOWN = ("sha", "tree", "at", "size", "uploaded", "run_url", "actor", "ev
 
 def last_upload(ctx, app: str) -> dict | None:
     """An app's newest upload from the intake's own records (root; the broker's user may not read them)."""
-    up = (_intake().records(app, intake_paths(ctx)[0]) or [None])[0]
+    import uploads
+    up = (uploads.records(intake_paths(ctx)[0], app) or [None])[0]
     return {k: up.get(k) for k in UPLOAD_SHOWN} if up else None
 
 
 def intake_facts(ctx, cfgs) -> dict:
     """Root, at each run: what Bridge shows of the image intake. The intake's records are its own user's and root
     publishes its feed for the intake's group only (/var/lib/paas-intake-feed, root:paas-intake 2750): the broker's own
-    user (A-BROKER-UID step 3b) may read neither, and Bridge's deployments page answered 500 on every installed
-    server (release gate 0.23.0 r2, R11-24). Only what the page shows: no token."""
+    user may read neither, and Bridge's deployments page answered 500 on every installed
+    server (release gate 0.23.0 r2). Only what the page shows: no token."""
     uploads = {}
     for app, cfg in cfgs:
         if cfg.get("source") == "intake":
@@ -1238,7 +1396,7 @@ def build_behind(rec: dict, recs: list[dict]) -> dict | None:
 
 def status(pctl, ctx) -> dict:
     """Bridge's deployments page (the broker) and `pctl autodeploy status` (root). The broker's own user reads root's
-    record of the intake (intake_facts, at each run), never the intake's own files (R11-24)."""
+    record of the intake (intake_facts, at each run), never the intake's own files."""
     import integrations
     rows = []
     last = pctl.read_json(_dir(ctx) / "last_run.json", {}) or {}
@@ -1286,12 +1444,12 @@ def status(pctl, ctx) -> dict:
     return {"apps": rows, "ghcr_connected": (sd / "ghcr.json").exists(), "github_connected": (sd / "github.json").exists(),
             "paused": "autodeploy" in pctl.automation_paused(ctx), "audience": audience(ctx),
             "intake_ready": bool(last.get("intake_ready")) if broker else intake_facts(ctx, [])["intake_ready"],
-            "last_run": last.get("ts")}
+            "last_run": last.get("ts"), "held": lostdata.said(away) if (away := lostdata.known(pctl, ctx)) else None}
 
 
 def human(st: dict) -> str:
     ghcr = any(r.get("source") == "ghcr" for r in st["apps"])
-    lines = [f"autodeploy: {'paused' if st.get('paused') else 'on'}"
+    lines = [f"autodeploy: {'paused' if st.get('paused') else 'waits (' + st['held'] + ')' if st.get('held') else 'on'}"
              + (f"; GHCR {'connected' if st['ghcr_connected'] else 'not connected'}" if ghcr else "")
              + (f"; intake {st.get('audience') or 'no public address'}" if any(r.get("source") == "intake" for r in st["apps"]) else "")
              + ("; builds on this server" if any(r.get("source") == "server" for r in st["apps"]) else "")

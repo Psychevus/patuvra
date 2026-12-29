@@ -1,4 +1,4 @@
-"""Integration center against a local mock of GitHub, GHCR, Cloudflare, R2, Neon and Supabase.
+"""Integration center against a local mock of GitHub, GHCR, Cloudflare and R2.
 Nothing leaves the machine: every provider base URL points at 127.0.0.1."""
 import base64
 import datetime as dt
@@ -10,6 +10,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import types
 import unittest
 from unittest import mock
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -21,9 +22,12 @@ sys.path.insert(0, str(ROOT / "pctl"))
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
+import backupstate  # noqa: E402
+import doctor  # noqa: E402
 import integrations as ig  # noqa: E402
 
-STATE = {"r2_locked": True, "cf_can_unlock": False, "objects": {}, "locked_prefixes": None, "keys_seen": []}
+STATE = {"r2_locked": True, "cf_can_unlock": False, "objects": {}, "locked_prefixes": None, "keys_seen": [],
+         "app_permissions": {}, "installed": True}
 
 
 def r2_locked(key: str) -> bool:
@@ -58,10 +62,10 @@ class Mock(BaseHTTPRequestHandler):
                 if not verify_jwt(tok, self.server.pub):
                     return self.reply(401, {"message": "bad jwt"})
                 if p == "/app":
-                    return self.reply(200, {"id": 42, "slug": "patuvra-test", "permissions": {"contents": "read", "metadata": "read", "actions": "read"}})
+                    return self.reply(200, {"id": 42, "slug": "patuvra-test", "permissions": STATE["app_permissions"]})
                 if p == "/app/installations":
                     return self.reply(200, [{"id": 7, "account": {"login": "owner"}, "repository_selection": "selected",
-                                             "permissions": {"contents": "read", "actions": "read", "metadata": "read"}}])
+                                             "permissions": STATE["app_permissions"]}] if STATE["installed"] else [])
                 return self.reply(201, {"token": "ghs_" + "x" * 40})
             if p == "/installation/repositories":
                 return self.reply(200 if self.auth().startswith("Bearer ghs_") else 401, {"total_count": 3})
@@ -99,20 +103,6 @@ class Mock(BaseHTTPRequestHandler):
                 return self.reply(204, raw=b"")
             if method == "HEAD":
                 return self.reply(200 if key in STATE["objects"] else 404, raw=b"")
-        if srv == "neon":
-            if self.auth() != "Bearer neon-good":
-                return self.reply(401, {})
-            if p == "/projects/proj-1":
-                return self.reply(200, {"project": {"name": "shop", "region_id": "aws-eu-central-1", "pg_version": 17}})
-            if p == "/projects/proj-1/branches":
-                return self.reply(200, {"branches": [{"id": "br-main"}]})
-        if srv == "supabase":
-            if self.auth() != "Bearer sbp-good":
-                return self.reply(401, {})
-            if p.endswith("/health"):
-                return self.reply(200, [{"name": "db", "status": "ACTIVE_HEALTHY"}, {"name": "pooler", "status": "ACTIVE_HEALTHY"}])
-            if p.endswith("/pooler"):
-                return self.reply(403, {"message": "forbidden", "missing_permissions": ["database_pooling_config_read"]})
         return self.reply(404, {"message": "not found"})
 
     def do_GET(self): self.route("GET")
@@ -145,7 +135,7 @@ class TestIntegrations(unittest.TestCase):
         subprocess.run(["openssl", "genrsa", "-out", str(t / "app.pem"), "2048"], capture_output=True, check=True)
         pub = subprocess.run(["openssl", "rsa", "-in", str(t / "app.pem"), "-pubout"], capture_output=True, check=True).stdout.decode()
         cls.servers = []
-        for kind in ("github", "ghcr", "cloudflare", "r2", "neon", "supabase"):
+        for kind in ("github", "ghcr", "cloudflare", "r2"):
             srv = ThreadingHTTPServer(("127.0.0.1", 0), Mock); srv.kind = kind
             srv.pem, srv.pub = (t / "app.pem").read_text(), pub
             threading.Thread(target=srv.serve_forever, daemon=True).start()
@@ -173,15 +163,15 @@ class TestIntegrations(unittest.TestCase):
         conf.write_text(f'[platform]\nstate_dir = "{self.t}/state"\nrun_dir = "{self.t}/run"\nage_identity = "{keys}/host.agekey"\n')
         self.ctx = pctl.Ctx(conf)
         ig.SECRET_DIR = self.t / "secrets"
-        STATE.update(r2_locked=True, cf_can_unlock=False, objects={}, locked_prefixes=None, keys_seen=[])
+        STATE.update(r2_locked=True, cf_can_unlock=False, objects={}, locked_prefixes=None, keys_seen=[],
+                     app_permissions={"metadata": "read", "deployments": "write"}, installed=True)
 
     def feature(self, fid):
         return next(f for f in ig.overview(self.ctx)["features"] if f["id"] == fid)
 
     def test_github_manifest_exchange_and_jwt(self):
         m = ig.github_manifest("http://127.0.0.1:17070")
-        self.assertEqual(m["default_permissions"], {"contents": "read", "metadata": "read", "actions": "read",
-                                                   "deployments": "write"})
+        self.assertEqual(m["default_permissions"], {"metadata": "read", "deployments": "write"})      # what it is for, no more
         self.assertEqual(m["redirect_url"], "http://127.0.0.1:17070/github-callback")
         with self.assertRaises(ValueError):
             ig.github_manifest("https://evil.example.com/x")
@@ -189,9 +179,9 @@ class TestIntegrations(unittest.TestCase):
             ig.github_exchange("expiredcode9")
         res = ig.connect(pctl, self.ctx, "github", ig.github_exchange("goodcode123"), "test")
         self.assertTrue(res["saved"])
-        self.assertEqual(res["caps"]["repo.read"]["state"], "granted")
-        self.assertIn("3 repositories", res["caps"]["repo.read"]["detail"])
-        self.assertTrue(self.feature("import")["ready"])
+        self.assertEqual(res["caps"], {"deployments.write": {"state": "granted", "detail": "on 3 repositories (selected) of owner"}})
+        self.assertEqual(res["notes"], [])
+        self.assertTrue(self.feature("deploy_status")["ready"])
         stored = (ig.SECRET_DIR / "github.age").read_bytes()
         self.assertNotIn(b"PRIVATE KEY", stored)                               # encrypted at rest
         meta = json.loads((self.ctx.state / "integrations" / "github.json").read_text())
@@ -242,6 +232,9 @@ class TestIntegrations(unittest.TestCase):
         self.assertIn("Disconnect removes it", r2["status"]["notes"][0])
         ig.disconnect(self.ctx, "r2", "t")
         self.assertFalse(ig.legacy_key(self.ctx))
+        for what in ("r2", "nothing"):               # "disconnected" was the answer for what had never been connected
+            with self.assertRaises(ValueError):
+                ig.disconnect(self.ctx, what, "t")
 
     def test_root_checks_the_lock_with_the_backups_own_key(self):
         """After each backup root probes this month's repository with backup.env's key, not with the integration
@@ -254,12 +247,12 @@ class TestIntegrations(unittest.TestCase):
         acct = "0123456789abcdef0123456789abcdef"
         (t / "backup.env").write_text(f"RESTIC_REPOSITORY_BASE=s3:https://{acct}.r2.cloudflarestorage.com/backups\n"
                                       "RESTIC_EPOCH=monthly\nAWS_ACCESS_KEY_ID=r2key\nAWS_SECRET_ACCESS_KEY=r2secretvalue\n")
-        STATE["locked_prefixes"] = [f"{pctl.backup_epoch()}/lockprobe"]
+        STATE["locked_prefixes"] = [f"{backupstate.backup_epoch()}/lockprobe"]
         rec = pctl.backup_lock_check(ctx)
-        self.assertEqual((rec["state"], rec["epoch"], rec["bucket"]), ("granted", pctl.backup_epoch(), "backups"))
-        self.assertIn(("DELETE", "backups", f"{pctl.backup_epoch()}/lockprobe"), STATE["keys_seen"])
+        self.assertEqual((rec["state"], rec["epoch"], rec["bucket"]), ("granted", backupstate.backup_epoch(), "backups"))
+        self.assertIn(("DELETE", "backups", f"{backupstate.backup_epoch()}/lockprobe"), STATE["keys_seen"])
         self.assertEqual(pctl.backup_ledger_data(ctx)["lock"]["state"], "granted")
-        self.assertEqual(pctl.backup_status(ctx)["lock"]["epoch"], pctl.backup_epoch())
+        self.assertEqual(pctl.backup_status(ctx)["lock"]["epoch"], backupstate.backup_epoch())
         STATE["locked_prefixes"] = ["lockprobe/"]                                 # rules for no month (R11-37)
         self.assertEqual(pctl.backup_lock_check(ctx)["state"], "missing")
         STATE["locked_prefixes"] = []
@@ -275,7 +268,7 @@ class TestIntegrations(unittest.TestCase):
         ig.connect(pctl, self.ctx, "cloudflare", {"account_id": "acct1", "api_token": "cf-good-token", "zone_id": "z1"}, "t")
         acct = "0123456789abcdef0123456789abcdef"
         target = {"provider": "Cloudflare R2", "endpoint": f"{acct}.r2.cloudflarestorage.com", "bucket": "b",
-                  "epoch": pctl.backup_epoch(), "where": "off-server"}
+                  "epoch": backupstate.backup_epoch(), "where": "off-server"}
         self.assertTrue(ig.unlock_check(pctl, self.ctx, target)["unlockable"])
         lock = {"state": "granted", "epoch": target["epoch"], "endpoint": target["endpoint"], "bucket": "b", "ts": "t",
                 "detail": "refused"}
@@ -286,20 +279,67 @@ class TestIntegrations(unittest.TestCase):
         ig.unlock_check(pctl, self.ctx, target)
         self.assertTrue(ig.protection(self.ctx, {"target": target, "lock": lock})["protected"])
 
-    def test_databases(self):
-        res = ig.connect(pctl, self.ctx, "neon", {"project_id": "proj-1", "api_key": "neon-good"}, "t")
-        self.assertEqual(res["identity"], "project shop (aws-eu-central-1)")
-        self.assertTrue(self.feature("preview_db")["ready"])
-        res = ig.connect(pctl, self.ctx, "supabase", {"project_ref": "abcd", "access_token": "sbp-good"}, "t")
-        self.assertEqual(res["caps"]["health"]["state"], "granted")
-        self.assertEqual(res["caps"]["pooler"]["state"], "missing")               # scoped token lacks pooler read
-        self.assertEqual(ig.check(pctl, self.ctx, "neon")["status"], "connected")
+    def test_an_app_of_an_earlier_version_says_what_it_may_do_for_nothing(self):
+        """Up to 0.26 the manifest asked for the code (Contents) and the workflow runs (Actions) "for imports and build
+        status": nothing here ever read either."""
+        STATE["app_permissions"] = {"contents": "read", "actions": "read", "metadata": "read", "deployments": "write"}
+        res = ig.connect(pctl, self.ctx, "github", ig.github_exchange("goodcode123"), "test")
+        self.assertEqual((res["status"], len(res["notes"])), ("connected", 1))
+        self.assertIn("the app may also use: actions, contents. Nothing here does", res["notes"][0])
+        STATE["app_permissions"] = {"contents": "read", "metadata": "read"}
+        res = ig.check(pctl, self.ctx, "github")
+        self.assertEqual((res["status"], res["caps"]["deployments.write"]["state"]), ("needs attention", "missing"))
+        self.assertFalse(self.feature("deploy_status")["ready"])
+        STATE.update(app_permissions={"metadata": "read", "deployments": "write"}, installed=False)
+        res = ig.check(pctl, self.ctx, "github")
+        self.assertEqual(res["caps"]["deployments.write"]["detail"], "install the app on at least one repository")
+        self.assertIn("/apps/patuvra-test/installations/new", res["actions"][0]["link"])
+
+    def test_bridge_promises_only_what_the_code_does(self):
+        """Up to 0.26 it offered "a database per preview" for a Neon key, "database health next to the apps" for a Supabase
+        token and "live build progress" for GitHub's Actions: no code did any of them. What each line stands on is named
+        here, so a new promise needs a place in the code."""
+        proof = {"import": ("onboarding.py", "def analyze"), "deploy_status": ("autodeploy.py", "/deployments"),
+                 "private_images": ("autodeploy.py", "def bring_in("), "domains": ("domains.py", "cfd_tunnel"),
+                 "protected": ("domains.py", "access/apps"), "offsite_backup": ("backupstate.py", "off-server"),
+                 "ransomware": ("integrations.py", "def r2_verify_lock"), "vault": ("vault_restore.py", "sendDocument"),
+                 "alerts": ("notify.py", "def send"), "ask_cloud": ("ask.py", 'load_secret(ctx, "ai")'),
+                 "preview_db": ("builder.py", "preview")}
+        self.assertEqual({f["id"] for f in ig.FEATURES}, set(proof))
+        for what, (module, word) in proof.items():
+            with self.subTest(what):
+                self.assertIn(word, (ROOT / "pctl" / module).read_text())
+        used = {pair for f in ig.FEATURES for pair in f["needs"]}
+        for pid, p in ig.PROVIDERS.items():                          # and no provider is asked for nothing
+            with self.subTest(pid):
+                self.assertTrue(any(pid == u for u, _ in used))
+        self.assertTrue(self.feature("import")["ready"] and self.feature("preview_db")["ready"])       # they need no connection
+
+    def test_a_key_nothing_uses_is_not_taken_and_one_that_is_kept_is_named(self):
+        for pid in ig.RETIRED:
+            for call in (lambda: ig.connect(pctl, self.ctx, pid, {"api_key": "x"}, "t"), lambda: ig.check(pctl, self.ctx, pid)):
+                with self.assertRaises(ValueError) as e:
+                    call()
+                self.assertIn("nothing here would use it", str(e.exception))
+        self.assertEqual((ig.unused(self.ctx), [p["id"] for p in ig.overview(self.ctx)["providers"]]), ([], list(ig.PROVIDERS)))
+        ig.save_secret(self.ctx, "neon", {"project_id": "proj-1", "api_key": "neon-key"})              # what 0.26's connect left
+        self.assertEqual(ig.unused(self.ctx), ["neon"])
+        card = ig.overview(self.ctx)["providers"][-1]
+        self.assertEqual((card["id"], card["connected"], card["setup"], card["status"]["status"]), ("neon", True, "retired", "needs attention"))
+        self.assertIn("revoke it at Neon", card["status"]["notes"][0])
+        self.assertNotIn("neon-key", json.dumps(card))
+        run = types.SimpleNamespace(ctx=self.ctx, said=[])
+        run.say = lambda *a, **kw: run.said.append((a, kw))
+        doctor._legacy_key(run, None, None)
+        self.assertEqual((run.said[0][0][:2], run.said[0][1]["actions"][0]["command"]),
+                         (("low", "Bridge keeps a Neon key that nothing uses"), "sudo pctl integrations disconnect neon"))
         ig.disconnect(self.ctx, "neon", "t")
-        self.assertFalse(self.feature("preview_db")["ready"])
+        self.assertEqual(ig.unused(self.ctx), [])
+        self.assertEqual(list((self.t / "secrets").iterdir()), [])
 
     def test_secrets_are_redacted_from_logs(self):
-        ig.connect(pctl, self.ctx, "neon", {"project_id": "proj-1", "api_key": "neon-good-but-long-enough"}, "t")
-        self.assertNotIn("neon-good-but-long-enough", pctl.redact("leak: neon-good-but-long-enough"))
+        ig.connect(pctl, self.ctx, "ghcr", {"username": "bot", "token": "ghp_goodtoken"}, "t")
+        self.assertNotIn("ghp_goodtoken", pctl.redact("leak: ghp_goodtoken"))
 
     def test_sigv4_matches_aws_reference_vector(self):
         cfg = {"access_key_id": "AKIAIOSFODNN7EXAMPLE", "secret_access_key": "wJalrXUtnFEMI/K7MDENG/bPxRfiCYEXAMPLEKEY"}

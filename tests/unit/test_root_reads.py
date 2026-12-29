@@ -41,7 +41,7 @@ class Planted(unittest.TestCase):
         pctl._UNTRUSTED_TREES.update(trees)                 # as Ctx registers them outside the broker
         self.addCleanup(pctl._UNTRUSTED_TREES.difference_update, trees)
         self.ctx = SimpleNamespace(state=self.state, run=self.run_dir, actor="test", event=lambda *a, **k: None,
-                                   p={})
+                                   p={"build_dir": str(self.tmp / "builds")})
 
     def tearDown(self):
         shutil.rmtree(self.tmp, ignore_errors=True)

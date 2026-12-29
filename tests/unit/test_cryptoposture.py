@@ -43,6 +43,10 @@ class FakeWG:
     def load():
         return {}
 
+    @staticmethod
+    def on():
+        return False
+
 
 SSHD_PQ = "kexalgorithms sntrup761x25519-sha512@openssh.com,curve25519-sha256\nhostkey /etc/ssh/ssh_host_ed25519_key\npasswordauthentication yes\n"
 SSHD_CLASSIC = "kexalgorithms curve25519-sha256,ecdh-sha2-nistp256\nhostkey /etc/ssh/ssh_host_ed25519_key\n"

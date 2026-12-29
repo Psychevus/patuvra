@@ -9,6 +9,8 @@ After=paas-hostctl.socket
 # reads an app's container logs for the broker and redacts them with the app's values before they leave.
 Type=simple
 ExecStart=/usr/local/sbin/pctl hostctl serve --idle 600
+# stopped with SIGTERM pctl ends as a shell would say it, with 143: for a unit that serves that is a clean end, not a failure
+SuccessExitStatus=143
 UMask=0077
 NoNewPrivileges=yes
 ProtectHome=yes

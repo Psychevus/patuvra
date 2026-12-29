@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
 """Release evidence: what the VM release gate (poc/release-gate.sh) proved, bound to the exact tree it ran on.
 
-  evidence.py digest [ROOT]                      the tree's digest (every file but release/evidence/)
+  evidence.py digest [ROOT]                      the tree's digest (every file but release/evidence/, with its executable bit)
   evidence.py record --suite S --rc N --log F    one suite's outcome from its log -> JSON on stdout
-  evidence.py seal --version V --out F [--measure M.json] [--realistic RUN.jsonl] S.json...
-                                                 the evidence file, from the suites' records
+  evidence.py seal --version V --out F [--measure M.json] [--realistic RUN.jsonl] [--guest MACHINE.json]
+                   [--logs DIR] S.json...        the evidence file, from the suites' records; with DIR the suites' logs are
+                                                 kept beside it (release/evidence/<V>/SUITE.log)
   evidence.py check [--version V] [ROOT]          does release/evidence/<V>.json prove this tree? (exit 0/1)
 
 A release is published only when `check` passes (PAAS_RELEASE=1 tests/unit/test_publication.py runs it): every
@@ -13,6 +14,13 @@ tests/realistic/manifest.json places in the gate ran where it says and passed (t
 it: a test that skipped did not pass). Any change to any file afterwards, even
 a comment, makes the evidence stale and the gate has to run again. The evidence names the kind of host (kernel,
 CPUs, memory) and never its address or name.
+
+Since format 3 (0.26, TST-07 of the reassessment of 0.25.0) it also says what the suites ran on (each guest's image,
+kernel, Docker, containerd, runc, Compose, Python and systemd: Docker comes unpinned from its repository, so the same
+tree may be proved on other software a month later), the logs whose digests it holds are published with it and are
+counted again by `check`, and a realistic test must have made the checks tests/realistic/manifest.json asks of it.
+What it cannot do is prove that nobody wrote it by hand: behind it stands the release key's signature, and that anybody
+with KVM and the previous tree can run the gate again.
 """
 from __future__ import annotations
 
@@ -32,12 +40,17 @@ EVIDENCE_DIR = "release/evidence"
 # suite -> what it proves (docs/release-gate.md)
 REQUIRED = {
     "install-ubuntu": "fresh Ubuntu 24.04: installer, setup, first app, HTTPS, builds, upgrades, alerts, uninstall",
-    "acceptance-ubuntu": "acceptance suite T01-T43 on Ubuntu 24.04 (isolation, secrets, backups and restores, crashes)",
+    "acceptance-ubuntu": "acceptance suite T01-T46 on Ubuntu 24.04 (isolation, secrets, backups and restores, crashes)",
     "faults-ubuntu": "fault matrix: Docker, containerd, proxy and app failures against their promises",
     "reboot-ubuntu": "a reboot: every app serves again with its secrets",
     "install-debian": "fresh Debian 12: the same installation path",
     "acceptance-debian": "acceptance suite on Debian 12",
+    "faults-debian": "the same fault matrix on Debian 12",
+    "reboot-debian": "the same reboot on Debian 12",
     "upgrade": "upgrade from the previous release under load, and a failed upgrade going back",
+    "upgrade-debian": "the same upgrade on Debian 12",
+    "lost-server": "a server in use is lost with everything on it, and comes back from its recovery kit and its backups",
+    "lost-server-debian": "the same loss and return on Debian 12",
     "realistic-ubuntu": "realistic tests on the acceptance VM: launch in a browser, release switch under live traffic, "
                         "timers on live workloads, the vault, private access",
 }
@@ -51,7 +64,12 @@ STEP_SKIP = re.compile(r"^(?:SKIP\s+(?:\d+\s+)?)(?P<name>\S.*?)(?:\s+\(\d+s\))?$
 # "PASS T35 - console not enabled on this host (skipped)", and the gate's acceptance VM never enables the console:
 # 0.19.0 to 0.23.0 sealed T35, T37 and T40 (the console broker's boundary) as passed without running them.
 SKIP_WORDS = re.compile(r"\((?:skipped|not run)\b[^)]*\)\s*$", re.I)
-EVIDENCE_FORMAT = 2
+EVIDENCE_FORMAT = 2                # a suite's record
+SEAL_FORMAT = 3                    # the evidence file: modes in the digest, guests, logs
+# each machine the suites ran on (poc/guest-versions.py writes one file per machine), and what has to be known of it
+GUESTS = ("install-ubuntu", "acceptance-ubuntu", "install-debian", "acceptance-debian", "upgrade", "upgrade-debian", "lost-server",
+          "lost-server-debian")
+GUEST_KEYS = ("os", "kernel", "docker", "containerd", "runc", "compose", "python", "systemd", "image", "image_sha256")
 # Skips a required suite may have, each with why it is acceptable and what covers it instead. Empty: the gate runs
 # everything. Adding one is a reviewed change to this file, never a flag.
 ALLOWED_SKIPS: dict[str, dict[str, str]] = {}
@@ -77,12 +95,34 @@ def files(root: Path) -> list[str]:
                   if not n.startswith(EVIDENCE_DIR + "/") and ((root / n).is_symlink() or (root / n).is_file()))
 
 
-def digest(root: Path = ROOT) -> str:
-    h = hashlib.sha256()
+def modes(root: Path) -> dict[str, str] | None:
+    """The index's modes, where the files cannot say theirs: a checkout with core.fileMode off (Git for Windows, a
+    Windows drive in WSL). None: the files on disk say it."""
+    if not (root / ".git").exists():
+        return None
+    git = lambda *a: subprocess.run(["git", "-C", str(root), *a], capture_output=True)
+    if git("config", "--type=bool", "core.fileMode").stdout.strip() != b"false":
+        return None
+    out = {}
+    for one in git("ls-files", "-s", "-z").stdout.decode().split("\0"):
+        if one:
+            meta, name = one.split("\t", 1)
+            out[name] = meta.split(" ", 1)[0]
+    return out
+
+
+def digest(root: Path = ROOT, index: dict[str, str] | None = None) -> str:
+    """Name, kind (a file, an executable one, a link) and content of every file. Up to 0.25 the kind was not in it:
+    `chmod -x host/bootstrap.sh` left the evidence valid (TST-07). index: the modes, from who knows them better than
+    the files here (attest.py, which unpacks the tag's archive, on Windows too)."""
+    h, index = hashlib.sha256(), index if index is not None else modes(root)
     for name in files(root):
         p = root / name
-        data = os.readlink(p).encode() if p.is_symlink() else p.read_bytes()
-        h.update(name.encode() + b"\0" + hashlib.sha256(data).hexdigest().encode() + b"\n")
+        link = p.is_symlink()
+        data = os.readlink(p).encode() if link else p.read_bytes()
+        x = index.get(name) == "100755" if index is not None else bool(p.lstat().st_mode & 0o100)
+        kind = b"link" if link else b"exec" if x else b"file"
+        h.update(name.encode() + b"\0" + kind + b"\0" + hashlib.sha256(data).hexdigest().encode() + b"\n")
     return h.hexdigest()
 
 
@@ -228,13 +268,50 @@ def host() -> dict:
 
 
 def seal(version: str, records: list[dict], root: Path = ROOT, measurements: list[dict] | None = None,
-         realistic: dict[str, list[dict]] | None = None) -> dict:
+         realistic: dict[str, list[dict]] | None = None, guests: dict[str, dict] | None = None) -> dict:
     """Measurements (tools/bench/footprint.py) are recorded as measured, never judged. Realistic results are
     judged by problems()."""
-    return {"version": version, "digest": digest(root), "host": host(),
+    return {"version": version, "format": SEAL_FORMAT, "digest": digest(root), "host": host(),
             "sealed": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "suites": {r["suite"]: r for r in records}, "measurements": measurements or [],
-            "realistic": realistic or {}}
+            "realistic": realistic or {}, "guests": guests or {}}
+
+
+def keep_logs(version: str, records: list[dict], logs: Path, root: Path = ROOT) -> None:
+    """Each suite's log beside the evidence, as the bytes its digest was made of."""
+    to = root / EVIDENCE_DIR / version
+    to.mkdir(parents=True, exist_ok=True)
+    for r in records:
+        f = logs / f"{r['suite']}.log"
+        if f.is_file():
+            (to / f.name).write_bytes(f.read_text(errors="replace").encode(errors="replace"))
+
+
+def log_problems(name: str, s: dict, version: str, root: Path = ROOT) -> list[str]:
+    """Is the suite's log published, is it the one the record was made from, and does it say what the record says?"""
+    f = root / EVIDENCE_DIR / version / f"{name}.log"
+    if not f.is_file():
+        return [f"{name}: its log is not beside the evidence ({EVIDENCE_DIR}/{version}/{name}.log)"]
+    raw = f.read_bytes()
+    if hashlib.sha256(raw).hexdigest() != s.get("log_sha256"):
+        return [f"{name}: {f.name} is not the log the record was made from"]
+    again = record(name, s.get("exit", 1), raw.decode(errors="replace"))
+    diff = [k for k in ("passed", "failed", "skipped", "steps", "failures", "skips") if again[k] != s.get(k)]
+    return [f"{name}: the record does not say what its log says ({', '.join(diff)})"] if diff else []
+
+
+def guest_problems(ev: dict) -> list[str]:
+    got = ev.get("guests")
+    if not isinstance(got, dict):
+        return ["the evidence does not say what the suites ran on (guests)"]
+    out = []
+    for g in GUESTS:
+        one = got.get(g)
+        if not isinstance(one, dict):
+            out.append(f"{g}: what it ran on was not recorded")
+        elif missing := [k for k in GUEST_KEYS if not str(one.get(k) or "").strip()]:
+            out.append(f"{g}: not known of its machine: {', '.join(missing)}")
+    return out
 
 
 def realistic_problems(ev: dict, root: Path = ROOT) -> list[str]:
@@ -245,6 +322,7 @@ def realistic_problems(ev: dict, root: Path = ROOT) -> list[str]:
         return []
     tests = json.loads(mf.read_text())["tests"]
     kinds = {t["name"]: t.get("kind") for t in tests}
+    least = {t["name"]: t.get("checks", 1) for t in tests}
     got = ev.get("realistic") or {}
     out = []
     for place, runs in REALISTIC_RUNS.items():
@@ -267,6 +345,9 @@ def realistic_problems(ev: dict, root: Path = ROOT) -> list[str]:
                         elif not r.get("checks") and kinds.get(t) != "measurement":
                             out.append(f"realistic {run}: {t} made no check (0 verdicts); only a test the manifest "
                                        "calls a measurement may pass without one")
+                        elif kinds.get(t) != "measurement" and r["checks"] < least[t]:
+                            out.append(f"realistic {run}: {t} made {r['checks']} of the {least[t]} checks the manifest "
+                                       "asks of it (it ended early, or lost some)")
     return out
 
 
@@ -274,14 +355,18 @@ def read_jsonl(path: Path) -> list[dict]:
     return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
 
 
-def problems(ev: dict | None, version: str, root: Path = ROOT) -> list[str]:
-    """Why this evidence does not prove this tree (empty: it does)."""
+def problems(ev: dict | None, version: str, root: Path = ROOT, tree: str | None = None) -> list[str]:
+    """Why this evidence does not prove this tree (empty: it does). tree: its digest, when the caller has it."""
     if ev is None:
         return [f"no evidence: run poc/release-gate.sh on a host with KVM and commit {EVIDENCE_DIR}/{version}.json"]
     out = []
     if ev.get("version") != version:
         out.append(f"evidence is for {ev.get('version')}, this tree is {version}")
-    if ev.get("digest") != digest(root):
+    old = not _count(ev.get("format")) or ev["format"] < SEAL_FORMAT
+    if old:
+        out.append(f"evidence sealed by an evidence.py older than format {SEAL_FORMAT} (no file modes, no guests, no logs): "
+                   "run the gate again")
+    if ev.get("digest") != (tree or digest(root)):
         out.append("evidence was made on another tree (a file changed since the gate ran): run the gate again")
     suites = ev.get("suites") or {}
     if not isinstance(suites, dict):
@@ -291,10 +376,11 @@ def problems(ev: dict | None, version: str, root: Path = ROOT) -> list[str]:
         if s is None:
             out.append(f"{name}: did not run")
         else:
-            out += suite_problems(name, s, root)
+            own = suite_problems(name, s, root)
+            out += own or ([] if old else log_problems(name, s, version, root))
     for name in sorted(set(suites) - set(REQUIRED)):
         out.append(f"{name}: a suite the gate does not run (REQUIRED has no {name[:40]})")
-    return out + realistic_problems(ev, root)
+    return out + ([] if old else guest_problems(ev)) + realistic_problems(ev, root)
 
 
 def tree_version(root: Path = ROOT) -> str:
@@ -316,6 +402,8 @@ def main(argv: list[str] | None = None) -> int:
     s = sub.add_parser("seal"); s.add_argument("--version"); s.add_argument("--out", required=True)
     s.add_argument("--root", default=str(ROOT)); s.add_argument("--measure", action="append", default=[])
     s.add_argument("--realistic", action="append", default=[], help="a run's realistic.jsonl, named RUN.jsonl")
+    s.add_argument("--guest", action="append", default=[], help="what a machine ran, named MACHINE.json")
+    s.add_argument("--logs", type=Path, help="the directory with the suites' logs (SUITE.log)")
     s.add_argument("records", nargs="+")
     c = sub.add_parser("check"); c.add_argument("--version"); c.add_argument("root", nargs="?", default=str(ROOT))
     a = ap.parse_args(argv)
@@ -325,9 +413,12 @@ def main(argv: list[str] | None = None) -> int:
         print(json.dumps(record(a.suite, a.rc, Path(a.log).read_text(errors="replace"))))
     elif a.cmd == "seal":
         root = Path(a.root)
-        ev = seal(a.version or tree_version(root), [json.loads(Path(f).read_text()) for f in a.records], root,
-                  [json.loads(Path(f).read_text()) for f in a.measure],
-                  {Path(f).name.removesuffix(".jsonl"): read_jsonl(Path(f)) for f in a.realistic})
+        records = [json.loads(Path(f).read_text()) for f in a.records]
+        ev = seal(a.version or tree_version(root), records, root, [json.loads(Path(f).read_text()) for f in a.measure],
+                  {Path(f).name.removesuffix(".jsonl"): read_jsonl(Path(f)) for f in a.realistic},
+                  {Path(f).name.removesuffix(".json"): json.loads(Path(f).read_text()) for f in a.guest})
+        if a.logs:
+            keep_logs(ev["version"], records, a.logs, root)
         Path(a.out).write_text(json.dumps(ev, indent=1) + "\n")
         bad = problems(ev, ev["version"], root)
         print("\n".join(bad) if bad else f"sealed: {ev['version']}, every required suite and realistic test passed "

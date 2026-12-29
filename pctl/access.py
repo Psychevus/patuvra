@@ -77,7 +77,9 @@ def verify(token: str, team: str, aud: str, now: float | None = None, fetch=fetc
     try:
         header, claims = json.loads(_b64(parts[0])), json.loads(_b64(parts[1]))
         sig = _b64(parts[2])
-    except (ValueError, UnicodeDecodeError):
+    except (ValueError, RecursionError):
+        raise AccessError("malformed Access token")
+    if not isinstance(header, dict) or not isinstance(claims, dict):
         raise AccessError("malformed Access token")
     if header.get("alg") != "RS256" or not isinstance(header.get("kid"), str):
         raise AccessError("unexpected token algorithm")

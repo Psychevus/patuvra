@@ -116,7 +116,8 @@ def components(root: Path) -> list[dict]:
             if isinstance(e, dict) and e.get("image") and str(e.get("digest", "")).startswith("sha256:"):
                 add(e["image"], e.get("tag"), e["digest"].split(":", 1)[1], "templates/catalog/apps.toml")
     out = sorted(found.values(), key=lambda c: (c["properties"][0]["value"], c["name"], c["version"]))
-    boot = (root / "host" / "bootstrap.sh").read_text()
+    pins = root / "host" / "tools.sh"                         # up to 0.25: in host/bootstrap.sh
+    boot = (pins if pins.exists() else root / "host" / "bootstrap.sh").read_text()
     for tool, url in (("RESTIC", "https://github.com/restic/restic/releases"), ("AGE", "https://github.com/FiloSottile/age/releases")):
         v = re.search(rf'^{tool}_VERSION="([^"]+)"', boot, re.M)
         h = re.search(rf'^{tool}_SHA256="([0-9a-f]{{64}})"', boot, re.M)
@@ -125,7 +126,7 @@ def components(root: Path) -> list[dict]:
                         "hashes": [{"alg": "SHA-256", "content": h.group(1)}],
                         "externalReferences": [{"type": "distribution", "url": url}],
                         "properties": [{"name": "patuvra:role", "value": "downloaded and checked by the installer"},
-                                       {"name": "patuvra:pinned-in", "value": "host/bootstrap.sh"}]})
+                                       {"name": "patuvra:pinned-in", "value": pins.relative_to(root).as_posix() if pins.exists() else "host/bootstrap.sh"}]})
     for name, how in (("docker-ce, docker-ce-cli, containerd.io, docker-compose-plugin, docker-buildx-plugin",
                        "Docker's apt repository (download.docker.com), its signing key fingerprint pinned in host/bootstrap.sh; "
                        "the version follows the repository and the weekly maintenance window"),

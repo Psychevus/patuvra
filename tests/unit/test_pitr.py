@@ -1,17 +1,24 @@
 """Point-in-time recovery: the pure parts (times, the archive on disk, pruning, findings). The engine itself is proven
 in tests/realistic/pitr_e2e.py against real PostgreSQL."""
 import datetime as dt
+import gzip
 import json
 import os
 import shutil
+import struct
+import subprocess
 import sys
 import tempfile
 import time
+import types
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import cmd_service  # noqa: E402
+import pctl  # noqa: E402
 import pitr  # noqa: E402
 import services  # noqa: E402
 
@@ -24,13 +31,6 @@ class Times(unittest.TestCase):
             with self.assertRaises(pitr.PitrError):
                 pitr.parse_time(bad)
 
-    def test_the_newest_base_finished_before_the_target(self):
-        bs = [{"id": "a", "done": "2026-12-10T01:00:00Z"}, {"id": "b", "done": "2026-12-11T01:00:00Z"}]
-        self.assertEqual(pitr._pick_base(bs, pitr.parse_time("2026-12-11T05:00:00Z"))["id"], "b")
-        self.assertEqual(pitr._pick_base(bs, pitr.parse_time("2026-12-10T05:00:00Z"))["id"], "a")
-        with self.assertRaisesRegex(pitr.PitrError, "earliest point is 2026-12-10T01:00:00Z"):
-            pitr._pick_base(bs, pitr.parse_time("2026-12-09T05:00:00Z"))
-
 
 class Engine(unittest.TestCase):
     def test_archiving_only_when_on(self):
@@ -41,7 +41,8 @@ class Engine(unittest.TestCase):
         self.assertEqual(mount, ["-v", "paas-svc-main-wal:/wal"])
         self.assertEqual(settings["archive_mode"], "on")
         self.assertEqual(settings["archive_timeout"], "60")
-        self.assertIn("cmp -s %p /wal/archive/%f", settings["archive_command"])     # same bytes again: success
+        self.assertIn("gzip -dc /wal/archive/%f.gz | cmp -s - %p", settings["archive_command"])   # same bytes again: success
+        self.assertIn("cmp -s %p /wal/archive/%f;", settings["archive_command"])                  # also one 0.25 stored
         self.assertIn("sync /wal/archive/.%f.tmp && mv", settings["archive_command"])  # complete before visible
         self.assertEqual(pitr.run_extra({**svc, "kind": "supabase"}), ([], {}))
 
@@ -50,6 +51,46 @@ class Engine(unittest.TestCase):
         repl = [ln for ln in lines if ln[1] == "replication"]
         self.assertEqual(repl, [["local", "replication", "postgres", "trust"]])
         self.assertLess(lines.index(repl[0]), lines.index(["local", "all", "all", "trust"]))
+
+
+class ArchiveCommand(unittest.TestCase):
+    """The two shell commands themselves, on real files (the paths are the test's own)."""
+
+    def setUp(self):
+        self.t = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.t, True)
+        (self.t / "archive").mkdir()
+        self.seg = self.t / "000000010000000000000001"
+        self.seg.write_bytes(b"WAL" * 1000 + bytes(1 << 20))
+
+    def sh(self, cmd, f, p):
+        cmd = cmd.replace("/wal/archive", str(self.t / "archive")).replace("%f", f).replace("%p", str(p))
+        return subprocess.run(["sh", "-c", cmd], capture_output=True).returncode
+
+    def test_a_segment_is_stored_small_once_and_never_overwritten(self):
+        f = self.seg.name
+        self.assertEqual(self.sh(pitr.ARCHIVE_COMMAND, f, self.seg), 0)
+        stored = self.t / "archive" / f"{f}.gz"
+        self.assertLess(stored.stat().st_size, 10_000)
+        self.assertEqual(os.listdir(self.t / "archive"), [stored.name])
+        self.assertEqual(self.sh(pitr.ARCHIVE_COMMAND, f, self.seg), 0)       # the same again: archived already
+        self.seg.write_bytes(b"other")
+        self.assertNotEqual(self.sh(pitr.ARCHIVE_COMMAND, f, self.seg), 0)    # another cluster's segment
+        plain = self.t / "archive" / "000000010000000000000002"
+        plain.write_bytes(b"other")
+        self.assertEqual(self.sh(pitr.ARCHIVE_COMMAND, plain.name, self.seg), 0)
+        self.assertFalse(plain.with_name(plain.name + ".gz").exists())
+
+    def test_a_recovering_engine_reads_both_forms_and_a_missing_one_fails(self):
+        whole = self.seg.read_bytes()
+        self.sh(pitr.ARCHIVE_COMMAND, self.seg.name, self.seg)
+        (self.t / "archive" / "000000010000000000000002").write_bytes(b"plain")
+        cmd, out = pitr.restore_command("/wal/archive"), self.t / "out"
+        self.assertEqual(self.sh(cmd, self.seg.name, out), 0)
+        self.assertEqual(out.read_bytes(), whole)
+        self.assertEqual(self.sh(cmd, "000000010000000000000002", out), 0)
+        self.assertEqual(out.read_bytes(), b"plain")
+        self.assertNotEqual(self.sh(cmd, "000000010000000000000003", out), 0)
 
 
 class Archive(unittest.TestCase):
@@ -96,6 +137,136 @@ class Archive(unittest.TestCase):
         r = pitr.prune(self.root, keep_days=0)
         self.assertEqual(r["bases_removed"], [])
 
+    def test_every_base_that_is_kept_keeps_its_wal(self):
+        self.base("20261209T010000Z", "000000010000000000000002", 2)              # inside the 7 days: a restore may start there
+        self.base("20261210T010000Z", "000000010000000000000005", 1)
+        for i in range(1, 7):
+            self.seg(f"0000000100000000000000{i:02d}")
+        r = pitr.prune(self.root, keep_days=7)
+        self.assertEqual((r["bases_removed"], r["segments_removed"]), ([], 1))
+        self.assertIn("000000010000000000000002", os.listdir(os.path.join(self.root, "archive")))
+
+    def at(self, name, minutes_ago):
+        self.seg(name)
+        t = time.time() - minutes_ago * 60
+        os.utime(Path(self.root, "archive", name), (t, t))
+
+    def test_a_lost_segment_splits_the_window(self):
+        self.base("20261209T010000Z", "0000000100000000000000FE", 2)
+        for i, n in enumerate(("0000000100000000000000FE.gz", "0000000100000000000000FF.gz", "000000010000000100000000.gz",
+                               "000000010000000100000002.gz")):                   # ...00000001 is missing
+            self.at(n, 2 * 1440 - 10 - i)
+        w = pitr.window(self.root)
+        self.assertNotIn("spans", w)                                    # one span: up to the last segment before the hole
+        self.assertAlmostEqual(pitr.spans(self.root)[0]["to_epoch"], time.time() - (2 * 1440 - 12) * 60, delta=5)
+        with self.assertRaisesRegex(pitr.PitrError, "the archive ends at"):
+            pitr.reachable(self.root, dt.datetime.now(dt.timezone.utc))
+        self.base("20261210T010000Z", "000000010000000100000003", 1)
+        self.at("000000010000000100000003.gz", 60)
+        w = pitr.window(self.root)
+        self.assertEqual([s["bases"] for s in w["spans"]], [1, 1])
+        self.assertEqual(w["from"], w["spans"][1]["from"])               # what a restore reaches without a doubt
+        with self.assertRaisesRegex(pitr.PitrError, "the archive has a hole at"):
+            pitr.reachable(self.root, dt.datetime.now(dt.timezone.utc) - dt.timedelta(hours=30))
+        hole = [f for f in pitr.findings({"on": True, "service": "main", "window": w, "keep_days": 7,
+                                          "bases": [{"done": w["to"]}]}) if "hole" in f["title"]]
+        self.assertEqual([f["severity"] for f in hole], ["high"])
+
+    def test_bases_on_one_unbroken_run_are_one_span(self):
+        for i in range(1, 7):
+            self.at(f"0000000100000000000000{i:02d}.gz", 5000 - i * 700)
+        self.base("20261208T010000Z", "000000010000000000000001", 3)
+        self.base("20261209T010000Z", "000000010000000000000004", 2)
+        self.base("20261210T010000Z", "000000010000000000000007", 1)     # its first segment is not archived yet
+        sp = pitr.spans(self.root)
+        self.assertEqual([s["bases"] for s in sp], [3])
+        self.assertAlmostEqual(sp[0]["to_epoch"], time.time() - 800 * 60, delta=5)
+
+    def test_the_bases_a_moment_can_be_reached_from(self):
+        """The nearest first: when it cannot be read, the one before it gives the same after a longer replay."""
+        for i in range(1, 7):
+            self.at(f"0000000100000000000000{i:02d}.gz", 5000 - i * 700)
+        self.base("20261208T010000Z", "000000010000000000000001", 3)
+        self.base("20261209T010000Z", "000000010000000000000004", 2)
+        self.base("20261210T010000Z", "00000001000000000000000C", 1)     # after a hole: no way leads across it
+        old, new = pitr.spans(self.root)
+        self.assertEqual([b["id"] for b in pitr.starts(self.root, new)], ["20261210T010000Z"])
+        ago = lambda days: dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)  # noqa: E731
+        self.assertEqual([b["id"] for b in pitr.starts(self.root, old, ago(1.9))], ["20261209T010000Z", "20261208T010000Z"])
+        self.assertEqual([b["id"] for b in pitr.starts(self.root, old, ago(2.5))], ["20261208T010000Z"])
+        with self.assertRaisesRegex(pitr.PitrError, "the earliest point is"):
+            pitr.reachable(self.root, ago(4))
+
+    def wal(self, folder, name, system, zipped=True):
+        """A segment whose first page names the cluster it is of."""
+        d = Path(self.root, folder, "archive")
+        d.mkdir(parents=True, exist_ok=True)
+        page = b"\x16\xd1" + bytes(22) + struct.pack("<Q", system) + bytes(8160)
+        (d / name).write_bytes(gzip.compress(page) if zipped else page)
+
+    def test_whose_archive_it_is(self):
+        self.assertIsNone(pitr.system_of(self.root))
+        self.wal("", "000000010000000000000001.gz", 7722606377596047371)
+        self.assertEqual(pitr.system_of(self.root), "7722606377596047371")
+        self.wal("", "000000010000000000000002", 7722599666542833675, zipped=False)          # the newest one says it
+        self.assertEqual(pitr.system_of(self.root), "7722599666542833675")
+        Path(self.root, "archive", "000000010000000000000003.gz").write_bytes(b"\x1f\x8b torn")
+        self.assertIsNone(pitr.system_of(self.root))
+        Path(self.root, "archive", "000000010000000000000003.gz").unlink()
+        os.symlink(os.path.join(self.root, "archive", "000000010000000000000002"), os.path.join(self.root, "archive", "000000010000000000000004"))
+        self.assertEqual(pitr.system_of(self.root), "7722599666542833675")                   # a link is nobody's segment
+        self.base("20261210T010000Z", "000000010000000000000001", 1)
+        self.assertEqual(pitr.system_of(self.root), "7722599666542833675")                   # a base of 0.26 does not say
+        rec = Path(self.root, "base", "20261210T010000Z", "backup.json")
+        rec.write_text(json.dumps({**json.loads(rec.read_text()), "system": "42"}))
+        self.assertEqual(pitr.system_of(self.root), "42")
+
+    def before(self, days_ago):
+        """An archive that a restore of the service put aside that long ago, with a base and two segments of its time."""
+        at = dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days_ago)
+        name = f"before-restore-{at.strftime('%Y%m%dT%H%M%SZ')}"
+        here, self.root = self.root, os.path.join(self.root, name)
+        self.base("20261201T010000Z", "000000010000000000000001", days_ago + 2)
+        os.makedirs(os.path.join(self.root, "archive"))
+        self.at("000000010000000000000001.gz", (days_ago + 1) * 1440)
+        self.at("000000010000000000000002.gz", days_ago * 1440 + 30)
+        self.root = here
+        return name
+
+    def test_the_days_before_a_restore_stay_in_reach(self):
+        """Up to 0.26 the archive that a restore put aside stayed for ever, and no command could read it."""
+        old, older = self.before(2), self.before(5)
+        Path(self.root, "before-restore-yesterday").mkdir()                                   # nobody's
+        self.base("20261210T010000Z", "000000010000000000000001", 1)
+        self.at("000000010000000000000001.gz", 60)
+        ago = lambda days: dt.datetime.now(dt.timezone.utc) - dt.timedelta(days=days)  # noqa: E731
+        self.assertEqual([pitr.archive_at(self.root, ago(d)) for d in (6, 3, 0.5)], [older, old, ""])
+        w = pitr.window(self.root)
+        self.assertEqual(([x["from"] for x in w["before"]], w["bases"], w["segments"]), ([pitr.iso(ago(7)), pitr.iso(ago(4))], 1, 1))
+        self.assertEqual(w["bytes"], 5 * 16 + 3 * 10)
+        r = pitr.prune(self.root, keep_days=4)
+        self.assertEqual((r["bases_removed"], [n for n, _ in pitr.formers(self.root)]), ([], [old]), "it goes with the age of everything else here")
+        self.assertTrue(os.path.isdir(os.path.join(self.root, "before-restore-yesterday")))
+
+    def test_the_command_tells_of_both(self):
+        st = {"service": "main", "on": True, "keep_days": 7, "findings": [], "window": {"from": "C", "to": "D", "bases": 1, "segments": 2, "bytes": 0,
+                                                                                        "before": [{"from": "A", "to": "B", "bases": 1}]}}
+        said, args = [], types.SimpleNamespace()
+        with mock.patch.object(cmd_service, "pctl", pctl, create=True), mock.patch.object(pitr, "status", lambda *a: st):
+            cmd_service.do_pitr(types.SimpleNamespace(actor=None), args, lambda d, words: said.append(words), None, None, ["main"], lambda i: "main")
+        self.assertIn("restore reaches C .. D", said[0])
+        self.assertIn("\nand A .. B, from before a restore of the service", said[0])
+
+    def test_an_archive_that_outgrows_the_disk_is_a_finding(self):
+        st = {"on": True, "service": "main", "keep_days": 7, "bases": [{"done": pitr.iso(dt.datetime.now(dt.timezone.utc))}],
+              "disk": {"total": 80 << 30, "free": 30 << 30}, "compressing": False,
+              "window": {"from": "a", "to": "b", "bases": 1, "bytes": 22 << 30, "bytes_a_day": 22 << 30, "plain": 1400}}
+        got = {f["title"]: f for f in pitr.findings(st)}
+        self.assertEqual(got["The point-in-time archive will take much of the disk"]["severity"], "high")
+        self.assertIn("on --keep-days 7", got["The engine still archives without compression"]["action"])
+        st.update(compressing=True, window={**st["window"], "bytes": 100 << 20, "bytes_a_day": 60 << 20, "plain": 0})
+        self.assertEqual(pitr.findings(st), [])
+
     def test_window_from_the_oldest_base_to_the_newest_segment(self):
         self.assertEqual(pitr.window(self.root)["from"], None)
         self.base("20261210T010000Z", "000000010000000000000001", 1)
@@ -103,6 +274,176 @@ class Archive(unittest.TestCase):
         w = pitr.window(self.root)
         self.assertEqual((w["bases"], w["segments"]), (1, 1))
         self.assertTrue(w["from"] and w["to"])
+
+
+class SwitchedOn(unittest.TestCase):
+    """`pctl service pitr NAME on` makes the engine's container anew. It was cut off in between, and given again: Docker's "is not running" was
+    the answer until the watchdog had come by, and for good once its three tries of an hour were used up (R14-316)."""
+    def on(self, state: str) -> list:
+        svc, did = {"name": "db", "kind": "postgres", "image": "i", "container": "paas-svc-db", "network": "n", "pitr": {"on": True, "keep_days": 7}}, []
+        P = types.SimpleNamespace(run=lambda cmd, **kw: types.SimpleNamespace(stdout=state, returncode=0 if state else 1), iso=lambda: "now")
+        S = types.SimpleNamespace(load=lambda ctx, name: svc, save=lambda *a: None, start=lambda p, ctx, name, wait: did.append(f"start {name}"))
+
+        def hba(*a):
+            did.append("asked")
+        with mock.patch.multiple(pitr, init_volume=lambda *a: "v", _hba=hba, _mount=lambda *a: "", bases=lambda m: [], _archives_as_now=lambda *a: True,
+                                 base_backup=lambda *a: {"id": "b"}, _recreate=lambda *a: did.append("anew")):
+            out = pitr.enable(S, P, types.SimpleNamespace(event=lambda *a, **kw: None), "db")
+        self.assertEqual((out["on"], out["restarted"]), (True, False))
+        return did
+
+    def test_the_same_command_again_starts_what_it_had_stopped(self):
+        self.assertEqual(self.on("false\n"), ["start db", "asked"])
+        self.assertEqual(self.on(""), ["start db", "asked"])                   # it was gone already
+
+    def test_one_that_runs_is_left_alone(self):
+        self.assertEqual(self.on("true\n"), ["asked"])
+
+
+class TwoInOneSecond(unittest.TestCase):
+    """A base backup is named after the second it began in. pg_basebackup refuses a directory that is there, and what a failed one
+    left is removed: the second of two took the first one away, which may be the only one."""
+
+    def setUp(self):
+        self.root = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, self.root, True)
+        (self.root / "base").mkdir()
+        self.rc = 0
+
+    def run_(self, argv, input=None, **kw):
+        at = Path(next(a for a in argv if "/wal/base/" in a).split("> ")[-1].split()[0].replace("/wal", str(self.root), 1))
+        if "pg_basebackup" in argv:
+            if at.exists():
+                return types.SimpleNamespace(returncode=1, stderr=f'directory "{at}" exists but is not empty')
+            at.mkdir()
+            (at / "base.tar.gz").write_bytes(b"x" * 10)
+        elif "rm" in argv:
+            shutil.rmtree(at)
+        else:
+            at.with_name("backup.json").write_text(input)
+        return types.SimpleNamespace(returncode=self.rc, stderr="disk full")
+
+    def base(self):
+        svc = {"name": "main", "kind": "postgres", "container": "c", "pitr": {"on": True}}
+        svcmod = types.SimpleNamespace(load=lambda ctx, name: svc, save=lambda *a: None, _exec=lambda *a: "000000010000000000000003\t77\n")
+        ctx = types.SimpleNamespace(event=lambda *a, **k: None)
+        with mock.patch.object(pitr, "_mount", return_value=str(self.root)), mock.patch.object(pitr.dt, "datetime", Still):
+            return pitr.base_backup(svcmod, types.SimpleNamespace(run=self.run_), ctx, "main")
+
+    def test_both_are_there_and_a_failed_third_takes_neither(self):
+        self.assertEqual([self.base()["id"], self.base()["id"]], ["20261224T000000Z", "20261224T000001Z"])
+        self.rc = 1
+        with self.assertRaisesRegex(pitr.PitrError, "disk full"):
+            self.base()
+        self.assertEqual([(b["id"], b["bytes"]) for b in pitr.bases(str(self.root))], [("20261224T000000Z", 10), ("20261224T000001Z", 10)])
+
+
+class Still(dt.datetime):
+    @classmethod
+    def now(cls, tz=None):
+        return cls(2026, 12, 24, tzinfo=tz)
+
+
+class WhatBridgeSees(unittest.TestCase):
+    """The archive is in a Docker volume that Bridge's own user cannot open. Up to 0.26 the failure was swallowed: Bridge, and the
+    doctor it shows, said of every database with an archive "No base backup" and "off: nightly backups only"."""
+
+    def setUp(self):
+        self.root = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.root, True)
+        state = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, state, True)
+        self.ctx = types.SimpleNamespace(state=state, event=lambda *a, **k: None, actor=None)
+        self.svc = {"name": "main", "kind": "postgres", "version": "17", "container": "paas-svc-main", "memory": "256m",
+                    "pitr": {"on": True, "keep_days": 7}}
+        (services.state_dir(self.ctx) / "main").mkdir(parents=True)
+        done = time.time() - 3600
+        b = Path(self.root, "base", pitr.stamp(pitr._at(done)))
+        b.mkdir(parents=True)
+        (b / "backup.json").write_text(json.dumps({"start_wal": "000000010000000000000001", "done": pitr.iso(pitr._at(done)),
+                                                   "done_epoch": done, "bytes": 10}))
+        Path(self.root, "archive").mkdir()
+        Path(self.root, "archive", "000000010000000000000001.gz").write_text("x")
+        engine = mock.patch.multiple(pitr, _archives_as_now=lambda p, svc: True, _mount=self.mount)
+        engine.start()
+        self.addCleanup(engine.stop)
+        self.opened = 0
+        fake = mock.patch.multiple(services, load=lambda ctx, name: self.svc, all_services=lambda ctx: [self.svc],
+                                   _exec=lambda p, svc, sql, **kw: json.dumps({"last_archived_time": "2026-12-11T20:00:00Z"}))
+        fake.start()
+        self.addCleanup(fake.stop)
+
+    def mount(self, p, svc):
+        if pctl.in_broker():
+            raise PermissionError(13, "Permission denied")
+        self.opened += 1
+        return self.root
+
+    def seen(self, broker=True):
+        with mock.patch.dict(os.environ, {"PAAS_SANDBOXED": "1" if broker else "0"}):
+            return pitr.status(services, pctl, self.ctx, "main")
+
+    def test_bridge_shows_what_root_read(self):
+        self.assertEqual(pitr.record(services, pctl, self.ctx), 1)
+        st = self.seen()
+        self.assertEqual(st["window"], self.seen(broker=False)["window"])
+        self.assertEqual((st["window"]["bases"], st["findings"], "unread" in st), (1, [], False))
+
+    def test_the_data_page_knows_that_there_is_an_archive_whatever_the_engine_does(self):
+        """A database that is stopped or unwell has no reading; the page took that for "off"."""
+        import console
+        d = services.state_dir(self.ctx) / "main" / "drills.jsonl"
+        d.write_text('{"ts": "2026-12-11T04:00:00Z", "ok": true}\n{"ts": "2026-12-12T0')          # a full disk cut it off
+        api = console.Api(pctl, None)
+        self.ctx.p, self.ctx.run = {"memory_budget": "1g"}, self.ctx.state
+        with mock.patch.object(api, "ctx", lambda: self.ctx), mock.patch.object(pctl, "cached", lambda ctx, key, ttl, fn, **kw: {}), \
+                mock.patch.object(pctl, "committed_memory", return_value=0), \
+                mock.patch.object(services, "last_backup_manifest", return_value=None):
+            row = api.services({})["services"][0]
+            self.assertEqual((row["archives"], row["drill"]["ts"]), (True, "2026-12-11T04:00:00Z"))
+            self.svc["pitr"]["on"] = False
+            self.assertIs(api.services({})["services"][0]["archives"], False)
+
+    def test_without_a_fresh_reading_it_is_not_known_and_not_off(self):
+        f = services.state_dir(self.ctx) / "main" / pitr.READING
+        pitr.record(services, pctl, self.ctx)
+        for old in ({**json.loads(f.read_text()), "t": time.time() - pitr.READ_FRESH - 1}, {}, [], None):
+            f.write_text(json.dumps(old)) if old is not None else f.unlink()
+            with self.subTest(old):
+                got = self.seen()["findings"]
+                self.assertEqual([x["title"] for x in got], ["Whether it can be restored to a moment is not known"])
+                self.assertIn("paas-metrics.timer", got[0]["observations"][0])
+
+    def test_root_reads_it_every_ten_minutes(self):
+        self.assertEqual([pitr.record(services, pctl, self.ctx) for _ in range(3)], [1, 0, 0])
+        with mock.patch.object(pctl, "now", return_value=time.time() - pitr.READ_EVERY):
+            (services.state_dir(self.ctx) / "main" / pitr.READING).unlink()
+            pitr.record(services, pctl, self.ctx)
+        self.assertEqual(pitr.record(services, pctl, self.ctx), 1)
+        for off in ({"stopped": {"ts": "x"}}, {"pitr": {"on": False}}, {"kind": "supabase"}):
+            (services.state_dir(self.ctx) / "main" / pitr.READING).unlink(missing_ok=True)
+            with self.subTest(off), mock.patch.object(services, "all_services", lambda ctx: [{**self.svc, **off}]):
+                self.assertEqual(pitr.record(services, pctl, self.ctx), 0)
+
+    def test_one_archive_that_cannot_be_read_does_not_keep_the_others_from_it(self):
+        (services.state_dir(self.ctx) / "side").mkdir()
+        both = [{**self.svc, "name": "side"}, self.svc]
+        with mock.patch.object(services, "all_services", lambda ctx: both), \
+                mock.patch.object(pitr, "_mount", lambda p, svc: self.root if svc["name"] == "main" else self.fail("gone")):
+            self.assertEqual(pitr.record(services, pctl, self.ctx), 1)
+
+    def test_what_root_cannot_read_is_not_known_either(self):
+        with mock.patch.object(pitr, "_mount", side_effect=pitr.PitrError("no such volume")), \
+                mock.patch.object(services, "_exec", side_effect=services.ServiceError("the engine does not answer")):
+            st = self.seen(broker=False)
+        self.assertEqual([f["title"] for f in st["findings"]], ["Whether it can be restored to a moment is not known"])
+        self.assertEqual(st["findings"][0]["observations"], ["the archive: no such volume", "the engine: the engine does not answer"])
+        said = []
+        args = types.SimpleNamespace(discard_journal=False)
+        with mock.patch.object(pitr, "status", return_value=st):
+            cmd_service.do_pitr(self.ctx, args, lambda data, words: said.append(words), services, pctl, ["main"], lambda i: "main")
+        self.assertIn("what a restore reaches is not known\n[medium] Whether it can be restored", said[0])
+        self.assertNotIn("None", said[0])
 
 
 class Findings(unittest.TestCase):
@@ -125,9 +466,8 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class Resume(unittest.TestCase):
-    """0.19 audit: a `restore --replace` cut off between its steps left the app's database renamed or empty, with no
-    record. The journal plus the catalog decide: undone until the copy was whole, finished after."""
+class Databases(unittest.TestCase):
+    """PostgreSQL as a table of databases, for what a `restore --replace` does to them."""
 
     def setUp(self):
         import types
@@ -183,6 +523,11 @@ class Resume(unittest.TestCase):
     def journal(self, phase):
         self.p.write_atomic(pitr.journal_path(self.ctx, "main"), json.dumps(
             {"service": "main", "db": "shop", "old": "shop_before_20261212t1400", "role": "shop", "phase": phase}))
+
+
+class Resume(Databases):
+    """0.19 audit: a `restore --replace` cut off between its steps left the app's database renamed or empty, with no
+    record. The journal plus the catalog decide: undone until the copy was whole, finished after."""
 
     def test_cut_off_after_the_rename_is_undone(self):
         self.journal("started")
@@ -272,6 +617,23 @@ class Resume(unittest.TestCase):
         self.p.locked = pitr_locked
         self.assertIn("undone", pitr.watchdog_resume(self.svc, self.p, self.ctx)[0])
 
+    def test_what_the_catalog_does_not_show_is_not_claimed(self):
+        """The commands were sent and answered, and the database still belongs to somebody else."""
+        self.journal("restored")
+        self.dbs = {"shop_before_20261212t1400": {"conn": False, "owner": "shop"}, "shop": {"conn": True, "owner": "postgres"}}
+        inner = self.svc._exec
+        self.svc._exec = staticmethod(lambda p, svc, sql, **k: "" if "OWNER" in sql else inner(p, svc, sql, **k))
+        out = pitr.resume(self.svc, self.p, self.ctx)
+        self.assertEqual(out[0]["result"], "unsettled")
+        self.assertIn("postgres", out[0]["why"])
+        self.assertTrue(pitr.journal_path(self.ctx, "main").exists())
+
+    def test_a_time_that_has_not_come_is_refused(self):
+        soon = (dt.datetime.now(dt.timezone.utc) + dt.timedelta(minutes=5)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with mock.patch.object(pitr, "_mount", side_effect=AssertionError("it went on")), \
+                self.assertRaisesRegex(pitr.PitrError, "is in the future"):
+            pitr.restore(self.svc, self.p, self.ctx, "main", soon)
+
     # ---- 0.21 (Review #8, R8-6): no copy-back while a journal is unsettled, no journal over another
     def test_a_copy_back_is_refused_while_a_journal_is_unsettled(self):
         self.journal("started")
@@ -287,6 +649,99 @@ class Resume(unittest.TestCase):
         with self.assertRaisesRegex(pitr.PitrError, "not settled"):
             pitr._create_journal(self.p, pitr.journal_path(self.ctx, "main"), {"phase": "started"})
         self.assertEqual(json.loads(pitr.journal_path(self.ctx, "main").read_text())["phase"], "started")
+
+
+class Replacing(Databases):
+    """`restore --replace` against a table of databases: what an app finds, whatever stops the copy and wherever."""
+
+    def setUp(self):
+        super().setUp()
+        self.copy_ends, self.until = "whole", None
+        self.live()
+        inner, me = self.svc._exec, self
+
+        def execute(p, svc, sql, db="postgres", timeout=60):
+            out = []
+            for st in filter(None, (x.strip() for x in sql.split(";"))):
+                me.step()
+                w = st.replace('"', "").split()
+                if st.startswith("SELECT 1 FROM pg_database"):
+                    out.append("1" if w[-1].strip("'") in me.dbs else "")
+                elif st.startswith("SELECT pg_get_userbyid"):
+                    out.append(me.dbs.get(w[-1].strip("'"), {}).get("owner", ""))
+                elif w[:2] == ["CREATE", "DATABASE"]:
+                    me.dbs[w[2]] = {"conn": True, "owner": "postgres", "data": "none"}
+                else:
+                    out.append(inner(p, svc, st, db=db, timeout=timeout))
+            return "\n".join(x for x in out if x)
+
+        def pipe(a, b, timeout=0):
+            me.step()
+            if me.copy_ends != "whole":
+                raise me.svc.ServiceError(me.copy_ends)
+            me.dbs[b[b.index("-d") + 1]]["data"] = "recovered"
+            return None, 1000, None
+        self.svc._exec, self.svc._pipe = staticmethod(execute), staticmethod(pipe)
+        journal, write = pitr._create_journal, self.p.write_atomic
+        p = mock.patch.object(pitr, "_create_journal", lambda *a: me.step() or journal(*a))        # killed at the files too
+        p.start()
+        self.addCleanup(p.stop)
+        self.p.write_atomic = lambda *a, **k: me.step() or write(*a, **k)
+        self.svc.database_owner = staticmethod(lambda p, svc, db: execute(p, svc, f"SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = '{db}'") or None)
+
+    def live(self):
+        self.dbs = {"shop": {"conn": True, "owner": "shop", "data": "live"}}
+
+    def step(self):
+        if self.until is not None:
+            self.until -= 1
+            if self.until < 0:
+                raise SystemExit("killed")
+
+    def replace(self):
+        return pitr._copy_back(self.svc, self.p, self.ctx, {"name": "main", "container": "c", **self.rec}, {"container": "e"}, "shop",
+                               True, "20261212T140000Z")
+
+    def test_the_recovered_copy_takes_the_place_and_the_old_one_is_kept(self):
+        r = self.replace()
+        self.assertEqual(self.dbs, {"shop": {"conn": True, "owner": "shop", "data": "recovered"},
+                                    r["kept_as"]: {"conn": False, "owner": "shop", "data": "live"}})
+        self.assertFalse(pitr.journal_path(self.ctx, "main").exists())
+
+    def test_a_copy_that_fails_gives_the_app_its_database_back(self):
+        self.copy_ends = "pg_restore: error: no space left on device"
+        with self.assertRaisesRegex(pitr.PitrError, "no space left"):
+            self.replace()
+        self.assertEqual(self.dbs, {"shop": {"conn": True, "owner": "shop", "data": "live"}})
+        self.assertFalse(pitr.journal_path(self.ctx, "main").exists())
+
+    def test_killed_anywhere_the_app_has_one_whole_database_afterwards(self):
+        got, n = [], 0
+        while True:
+            self.live()
+            self.rec["pitr"] = {"on": True}
+            self.until = n
+            try:
+                self.replace()
+                cut = False
+            except SystemExit:
+                cut = True
+            self.until = None
+            out = pitr.resume(self.svc, self.p, self.ctx)
+            self.assertNotIn("unsettled", [r["result"] for r in out], n)
+            shop = self.dbs.pop("shop")
+            self.assertEqual((shop["conn"], shop["owner"]), (True, "shop"), f"killed at step {n}")
+            if shop["data"] == "live":
+                self.assertEqual(self.dbs, {}, f"killed at step {n}: something of the copy stayed")
+            else:
+                self.assertEqual([(d["data"], d["conn"]) for d in self.dbs.values()], [("live", False)], n)
+            got.append(shop["data"])
+            if not cut:
+                break
+            n += 1
+        # undone until the copy was whole, finished from then on: never a wrong turn back
+        self.assertEqual(got, sorted(got))
+        self.assertGreater(got.count("recovered"), 1, "a kill after the copy was whole threw it away")
 
 
 import contextlib  # noqa: E402

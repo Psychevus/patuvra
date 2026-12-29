@@ -13,7 +13,7 @@ other account:
 
 What that trades away is said plainly in the plan: root on this server can sign desired state, so the
 signature check protects against a tampered repository but not against a compromised host. Moving to a
-remote repository and an off-host key later needs no reinstall (docs/runbooks/bootstrap.md).
+remote repository and an off-host key later needs no reinstall (docs/repositories.md).
 
 Every step is planned first, done only with --apply, skipped when already true, and refused outright when
 the host already follows a remote repository.
@@ -23,10 +23,12 @@ from __future__ import annotations
 import json
 import os
 import re
+import sys
 import tempfile
 import tomllib
 from pathlib import Path
-import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees (R11-12)
+import knownkeys
+import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 STATE_REPO = Path("/srv/git/state.git")
 SIGN_KEY = Path("/etc/paas/keys/state-signing")
@@ -36,17 +38,18 @@ REGISTRY_NAME = "paas-registry"
 # poc/seed.sh starts the registry as poc-registry: every server installed by the proof-of-concept path, the first live
 # server among them. Its platform.toml from that time names no registry_container, and upgrades never rewrite
 # platform.toml, so the name is found on the host (registry_name). 0.24 knew only paas-registry: on such a server the
-# registry kept accepting deletes, image-gc collected nothing and the standby never received the images (R11-56).
+# registry kept accepting deletes, image-gc collected nothing and the standby never received the images.
 POC_REGISTRY_NAME = "poc-registry"
 REGISTRY_NAMES = (REGISTRY_NAME, POC_REGISTRY_NAME)
 CONTAINER_NAME_RE = re.compile(r"^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,127}$")
 REGISTRY_IMAGE = "docker.io/library/registry:3@sha256:82f6ff4a7f982960c8aa51617fea3aabc485df6e55cce80d22deb1de36f1bc3c"
-# The registry's API refuses DELETE from every client (R11-27). registry:3's own configuration allows deletes, and the
-# fence lets the intake's uid in for its uploads, so a taken-over intake could remove any app's manifests and layers
-# (measured: 202). Uploads are unaffected (cancelling one still answers 204); root's image collection removes what no
-# release needs in the storage itself (imagegc.unlink_manifest), and its collector runs whatever this setting says.
+# The registry's API refuses DELETE from every client. registry:3's own configuration allows deletes, and up to 0.26 the
+# fence let the intake in for its uploads, so a taken-over intake could remove any app's manifests and layers (measured:
+# 202). The fence lets only root in now; the setting stays, for a registry whose fence failed to load. Uploads are
+# unaffected (cancelling one still answers 204); root's image collection removes what no release needs in the storage
+# itself (imagegc.unlink_manifest), and its collector runs whatever this setting says.
 REGISTRY_ENV = ("REGISTRY_STORAGE_DELETE_ENABLED=false",)
-PLACEHOLDER = re.compile(r"[:/]OWNER/")     # the shipped template's example values
+PLACEHOLDER = knownkeys.EXAMPLE
 README = """# Desired state
 
 This repository is what the platform runs. Each app has a directory under `apps/` with a `paas.toml` and a
@@ -127,7 +130,7 @@ def facts(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_
     on_host = [s for s in go["signers"] if s.get("private_key_on_host")]
     signer = next((s for s in on_host if s["private_key_on_host"] == str(key)), None)
     others = [s for s in on_host if s["private_key_on_host"] != str(key)]
-    # the broker's own user reads root's repository through its entry (R11-26): git calls a repository of another
+    # the broker's own user reads root's repository through its entry: git calls a repository of another
     # user's dubious unless it is named
     trust = ["-c", f"safe.directory={repo}"] if os.environ.get("PAAS_SANDBOXED") == "1" else []
     head = pctl.run(["git", *trust, "--git-dir", str(repo), "rev-parse", "--verify", "-q", "refs/heads/" + ctx.p["repo_branch"]],
@@ -163,6 +166,9 @@ def _port_owner(pctl) -> str:
 
 
 def plan(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_KEY) -> dict:
+    import standbyrole
+    if why := standbyrole.not_here(pctl, ctx, "state repository and signing key"):
+        return {"applicable": False, "reason": why, "steps": [], "todo": 0}
     f = facts(pctl, ctx, conf_path, repo, key)
     if f["remote"]:
         return {"applicable": False, "reason": f"this host follows a remote state repository ({f['repo_url']}); nothing to set up",
@@ -229,8 +235,7 @@ def apply(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_
 def _make_signer(pctl, ctx, key: Path) -> None:
     signers = Path(ctx.p["allowed_signers"])
     if not key.exists():
-        key.parent.mkdir(parents=True, exist_ok=True)
-        os.chmod(key.parent, 0o700)
+        key.parent.mkdir(mode=0o700, parents=True, exist_ok=True)      # no chmod: Bridge's own user has an entry on it
         pctl.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-C", PRINCIPAL, "-f", str(key)])
         os.chmod(key, 0o400)
     pub = key.with_suffix(".pub") if key.suffix else Path(str(key) + ".pub")
@@ -249,7 +254,7 @@ def _record_move(pctl, ctx, repo: Path, key: Path, olds: list[dict]) -> None:
     before any key is untrusted, and a second run continues."""
     branch = ctx.p["repo_branch"]
     names = ", ".join(s["principal"] for s in olds)
-    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root (R8-11)
+    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root
     with tempfile.TemporaryDirectory(prefix="paas-setup-signer-", dir=str(base) if base else None) as tmp:
         wd = Path(tmp) / "state"
         pctl.git(ctx, "clone", "--quiet", "--branch", branch, str(repo), str(wd))
@@ -280,21 +285,41 @@ def _untrust(pctl, ctx, olds: list[dict]) -> None:
 
 def broker_entries(ctx) -> None:
     """Root, after it made the state repository (here, or a standby's promotion): the broker's read entries on it, as
-    bootstrap's `pctl broker-access apply` gives them (R11-26). A failure is the doctor's to report."""
-    import contextlib
-    with contextlib.suppress(Exception):
-        import brokeraccess
+    bootstrap's `pctl broker-access apply` gives them. A failure is the doctor's to report."""
+    import brokeraccess
+    try:
         brokeraccess.apply(ctx)
+    except Exception as e:                       # noqa: BLE001
+        print(f"Bridge may not be able to read the state repository yet ({type(e).__name__}: {e}): sudo pctl broker-access apply", file=sys.stderr)
+
+
+def durable(pctl, ctx, repo: Path, first=None) -> bool:
+    """Pushes into the state repository are on the disk before they are answered (gittrust.DURABLE). The push is served by a
+    git that reads only the repository's own settings, so it is set there: at its creation, and by the next reconcile
+    (desired.sync_repo) for one made before 0.26 or by hand. True when it was not set; `first` is what else such a server
+    needs once, done before the setting so that a cut-off try does it again."""
+    if not (repo / "HEAD").is_file():
+        return False
+    key, value = __import__("gittrust").DURABLE[1].split("=")
+    if pctl.git(ctx, "-C", str(repo), "config", "--local", "--get", key, check=False).stdout.strip() == value:
+        return False
+    if first:
+        first()
+    pctl.git(ctx, "-C", str(repo), "config", "--local", key, value)
+    return True
 
 
 def _make_repo(pctl, ctx, repo: Path, key: Path) -> None:
     branch = ctx.p["repo_branch"]
     recipient = safefs.read_text((Path(ctx.p["age_identity"]).parent / "host.recipient")).strip()
     pctl.native_age_recipients([recipient])
-    if not (repo / "HEAD").is_file():
+    if repo.is_dir():
+        __import__("desired").clear_locks(pctl, repo)       # of a setup that lost its power
+    if not all((repo / x).exists() for x in ("HEAD", "objects", "refs")):       # without one of them git calls it no repository
         repo.parent.mkdir(parents=True, exist_ok=True)
         pctl.git(ctx, "init", "--quiet", "--bare", "-b", branch, str(repo))
-    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root (R8-11)
+    durable(pctl, ctx, repo)
+    base = __import__("gittrust").tmp_base(ctx)   # never the run tree for root
     with tempfile.TemporaryDirectory(prefix="paas-setup-state-", dir=str(base) if base else None) as tmp:
         wd = Path(tmp) / "state"
         pctl.git(ctx, "init", "--quiet", "-b", branch, str(wd))
@@ -310,7 +335,7 @@ def _make_repo(pctl, ctx, repo: Path, key: Path) -> None:
 def registry_name(pctl, conf: dict | None = None) -> str:
     """The loopback registry's container on this server: registry_container in platform.toml when it is set; else the
     first of REGISTRY_NAMES that exists as a container with the platform's label (paas.platform=true); else
-    REGISTRY_NAME, the one `pctl setup` starts (R11-56)."""
+    REGISTRY_NAME, the one `pctl setup` starts."""
     name = (conf or {}).get("registry_container")
     if name:
         if not CONTAINER_NAME_RE.match(str(name)):
@@ -329,27 +354,33 @@ def registry_name(pctl, conf: dict | None = None) -> str:
     return REGISTRY_NAME
 
 
-def _start_registry(pctl, name: str = REGISTRY_NAME) -> None:
-    import regfence                    # before the port opens: the registry answers root and the intake only (R3-3)
+def _start_registry(pctl, name: str = REGISTRY_NAME, limit: float | None = None) -> None:
+    import regfence                    # before the port opens: the registry answers root only
     try:
         regfence.apply()
     except regfence.FenceError as e:
         raise pctl.PctlError(f"the registry stays off: {e}") from None
-    # --type container: the registry's volume has the same name, and a bare inspect answers for it (R11-29)
+    # --type container: the registry's volume has the same name, and a bare inspect answers for it
     if name not in REGISTRY_NAMES:
         raise pctl.PctlError(f"{name} is not a registry name pctl starts")
     r = pctl.run(["docker", "inspect", "--type", "container", name], check=False)
-    if r.returncode == 0:
-        try:
-            info = json.loads(r.stdout)[0]
-        except (ValueError, IndexError):
-            info = {}
-        if registry_recreatable(info) and not registry_current(info):
-            recreate_registry(pctl, name)        # started before 0.24: with deletes on (R11-27); same volume
+    try:
+        if r.returncode == 0:
+            try:
+                info = json.loads(r.stdout)[0]
+            except (ValueError, IndexError):
+                info = {}
+            if registry_recreatable(info) and not registry_current(info):
+                recreate_registry(pctl, name)        # started before 0.24: with deletes on; same volume
+                return
+            pctl.run(["docker", "start", name], timeout=limit)
             return
-        pctl.run(["docker", "start", name])
-        return
-    pctl.run(registry_argv(name))
+        pctl.run(registry_argv(name), timeout=limit)
+    except pctl.PctlError as e:                      # it stood at the end of all that Docker said of the pull (R14-318)
+        if re.search(r"address already in use|port is already allocated", str(e)):
+            raise pctl.PctlError(f"this server's image registry needs {REGISTRY}, and another program listens there. Which: sudo ss -Htlnp 'sport = :5000'. "
+                                 "Stop it or give it another port, then: sudo pctl setup --apply") from None
+        raise
 
 
 def registry_argv(name: str = REGISTRY_NAME) -> list[str]:

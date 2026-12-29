@@ -1,0 +1,32 @@
+# A night's run with the server's clock 400 days ahead, then the correction (R14-72)
+# Where: a systemd container (Ubuntu 24.04, its own Docker Engine, UFW and systemd), 2026-12-22, tree de2276488e92 of 0.26.0
+# This is not the VM release gate (docs/release-gate.md), which the owner runs before a release.
+#
+# The clock is set for the platform's commands (libfaketime); PostgreSQL with point-in-time recovery and restic are real.
+
+== the run
+== six and three days ago
+== tonight
+{"ts": "2026-12-22T20:47:01Z", "level": "info", "msg": "service.backup", "service": "upg", "databases": 2, "bytes": 874000, "seconds": 3.1}
+{"ts": "2026-12-22T20:47:04Z", "level": "info", "msg": "backup.succeeded", "snapshot": "28de6084a69e806713a1a252f4094cbf0601d6c60cb41fd983b28fd5633414d9", "files": 971, "bytes": 21386445, "paths": 5, "point": "rp-20261222T204703Z-f403743f", "seconds": 8.9}
+20261216T204650Z
+20261219T204653Z
+20261222T165344Z
+== 400 days ahead, no time server
+rc 0
+20261216T204650Z
+20261219T204653Z
+20261222T165344Z
+20280126T204707Z
+the clock went forward by 400 days at 2026-12-22T20:46:00Z and no time server has confirmed it: nothing is deleted for its age
+[high] The server's clock went forward by 400 days and nothing confirms it  (clock)
+    observed: from 2026-12-22T20:46:00Z to 2028-01-26T20:47:06Z, more than the time that passed or than anybody knows of
+    observed: backups, archives, images and previews are not deleted for their age meanwhile (for three days at most)
+== the correction
+{"ts": "2026-12-22T20:47:20Z", "level": "info", "msg": "jobs.clock_back", "minutes": 576020, "was": "2028-01-26T21:07:00Z"}
+{"ts": "2026-12-22T20:47:28Z", "level": "info", "msg": "service.backup", "service": "upg", "databases": 2, "bytes": 874000, "seconds": 3.2}
+{"ts": "2026-12-22T20:47:30Z", "level": "info", "msg": "backup.succeeded", "snapshot": "4d788ef474583241129cbef7437f79e468547080cc8ac687ebfb763c89c24326", "files": 981, "bytes": 27570220, "paths": 5, "point": "rp-20261222T204729Z-e28998a9", "seconds": 9.1}
+20261216T204650Z
+20261219T204653Z
+20261222T165344Z
+20261222T204722Z

@@ -1,13 +1,17 @@
 """The Docker guard (pctl/dockerguard.py): the policy floor and the relay. Real sockets, a fake dockerd."""
+import contextlib
+import ctypes
 import json
 import os
 import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pctl"))
 import dockerguard as g  # noqa: E402
@@ -104,6 +108,18 @@ class Floor(unittest.TestCase):
         self.no("POST", "/containers/create", create(PidMode="container:priv"), why="privileges")
         self.no("POST", "/containers/create", create(IpcMode="container:nobody"), why="unknown")
 
+    def test_docker_update_passes_as_the_command_sends_it(self):
+        """`docker update --memory 384m x` of Docker 29.10: every field is named, whatever was asked for."""
+        said = {"CpuShares": 0, "Memory": 402653184, "NanoCpus": 0, "CgroupParent": "", "BlkioWeight": 0, "BlkioWeightDevice": None,
+                "BlkioDeviceReadBps": None, "BlkioDeviceWriteBps": None, "BlkioDeviceReadIOps": None, "BlkioDeviceWriteIOps": None,
+                "CpuPeriod": 0, "CpuQuota": 0, "CpuRealtimePeriod": 0, "CpuRealtimeRuntime": 0, "CpusetCpus": "", "CpusetMems": "", "Devices": None,
+                "DeviceCgroupRules": None, "DeviceRequests": None, "MemoryReservation": 0, "MemorySwap": 402653184, "MemorySwappiness": None,
+                "OomKillDisable": None, "PidsLimit": None, "Ulimits": None, "CpuCount": 0, "CpuPercent": 0, "IOMaximumIOps": 0,
+                "IOMaximumBandwidth": 0, "RestartPolicy": {"Name": "", "MaximumRetryCount": 0}}
+        sent = self.p.check("POST", "/containers/x/update", {}, said)
+        self.assertEqual((sent["Memory"], sent["MemorySwap"], sent["RestartPolicy"]["Name"]), (402653184, 402653184, ""))
+        self.assertEqual([k for k in ("Devices", "DeviceRequests", "DeviceCgroupRules", "CgroupParent") if k in sent], [])
+
     def test_endpoints_off_the_list_are_refused(self):
         self.no("POST", "/plugins/pull", {}, why="plugins")
         self.no("POST", "/swarm/init", {}, why="swarm")
@@ -112,7 +128,8 @@ class Floor(unittest.TestCase):
         self.no("POST", "/grpc", None, why="grpc")
         self.no("POST", "/containers/x/copy", None, why="not on the guard's list")
         self.no("POST", "/containers/x/start", {"Privileged": True}, why="host configuration")
-        self.no("POST", "/containers/x/update", {"Devices": [{}]}, why="Devices")
+        for k, v in {"Devices": [{}], "DeviceRequests": [{"Count": -1}], "DeviceCgroupRules": ["a *:* rwm"], "CgroupParent": "/"}.items():
+            self.no("POST", "/containers/x/update", {k: v}, why=f"update of {k}")
         self.no("POST", "/containers/x/exec", {"Privileged": True, "Cmd": ["sh"]}, why="privileged exec")
         self.no("POST", "/networks/create", {"Name": "n", "Driver": "macvlan"}, why="driver")
         self.no("POST", "/build", None, {"networkmode": ["host"]}, why="host network")
@@ -172,7 +189,11 @@ class FakeDocker:
                 c, _ = self.srv.accept()
             except OSError:
                 return
-            threading.Thread(target=self.one, args=(c,), daemon=True).start()
+            threading.Thread(target=self.whole, args=(c,), daemon=True).start()
+
+    def whole(self, c):
+        with c:
+            self.one(c)
 
     def one(self, c):
         data = b""
@@ -238,6 +259,7 @@ class Relay(unittest.TestCase):
 
     def send(self, raw: bytes, read=True) -> bytes:
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        self.addCleanup(s.close)
         s.settimeout(5)
         s.connect(self.gpath)
         s.sendall(raw)
@@ -295,6 +317,25 @@ class Relay(unittest.TestCase):
         self.assertIn(b"403", self.post("/v1.47/plugins/pull", {}))     # anything else is still an alarm
         self.assertEqual(g.stats(self.state)["refused_total"], 1)
 
+    def test_a_client_that_was_killed_is_no_alarm(self):
+        """A `docker` command that was killed or timed out: the doctor said "high: something asked Docker for more than the
+        platform's policy allows"."""
+        def cut(raw):
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+                s.settimeout(5)
+                s.connect(self.gpath)
+                s.sendall(raw)
+                s.shutdown(socket.SHUT_WR)
+                return s.recv(65536)
+        head = b"POST /v1.47/containers/create HTTP/1.1\r\nHost: d\r\n"
+        for raw in (b"", head, head + b"Content-Length: 40\r\n\r\n{", head + b"Transfer-Encoding: chunked\r\n\r\n5\r\nab"):
+            with self.subTest(raw):
+                self.assertIn(b"ended before the request did", cut(raw))
+        self.assertEqual((self.up.seen, g.stats(self.state)["refused_total"], g.findings(self.state, True)), ([], 0, []))
+        with contextlib.suppress(OSError):                                              # it hangs up on the rest
+            self.send(b"GET /v1.47/info HTTP/1.1\r\nX: " + b"a" * (g.MAX_HEADER + 70000))
+        self.assertEqual(g.stats(self.state)["refused_total"], 1)                       # one that is too long still is
+
     def test_nothing_rides_behind_a_checked_request(self):
         smuggled = (b"POST /v1.47/containers/create HTTP/1.1\r\nHost: d\r\nContent-Length: 40\r\n\r\n"
                     b'{"HostConfig":{"Privileged":true}}      ')
@@ -324,6 +365,33 @@ class Relay(unittest.TestCase):
         self.assertIn(b"400", self.send(b"GET /v1.20/info HTTP/1.1\r\nHost: d\r\n\r\n"))
         self.assertEqual(self.up.seen, [])
 
+    def test_a_connection_that_ended_never_touches_the_next_one(self):
+        """Seen once in the 0.26 lab: a rollback failed on "error during connect: ... EOF". The thread that watches the client
+        was still on its way to shutdown() when both sockets were closed, and the next connection had their numbers."""
+        libc, began = ctypes.CDLL(None), threading.Event()
+
+        class Preempted(socket.socket):
+            def shutdown(self, how):                 # as the C code does when it loses the CPU after it read the number
+                fd = self.fileno()
+                began.set()
+                time.sleep(0.2)
+                libc.shutdown(fd, how)
+        a, dockerd = socket.socketpair()
+        up = Preempted(fileno=a.detach())
+        client, cli = socket.socketpair()
+        dockerd.sendall(b"HTTP/1.1 200 OK\r\n\r\n")
+        dockerd.close()
+        g._pipe_down(up, client)
+        self.assertTrue(began.wait(5))
+        up.close()                                   # Guard.handle, as soon as the answer is through
+        client.close()
+        later = [socket.socketpair() for _ in range(4)]
+        self.addCleanup(lambda: [s.close() for pair in later for s in pair] + [cli.close()])
+        time.sleep(0.4)
+        for one, other in later:
+            one.sendall(b"answer")
+            self.assertEqual(other.recv(16), b"answer")
+
     def test_upgraded_streams_are_relayed_both_ways(self):
         s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         s.settimeout(5)
@@ -340,6 +408,98 @@ class Relay(unittest.TestCase):
             got += s.recv(1024)
         self.assertEqual(got, b"HELLO")
         s.close()
+
+    def test_how_a_command_ended_is_told_only_of_one_whose_output_came_through(self):
+        """The guard was started anew in the middle of a dump (needrestart does that after each update of libc). dockerd said that pg_dump still ran,
+        `docker exec` ended with 0, and half a dump was the night's backup (R14-331)."""
+        mine, other = "a" * 64, "b" * 64
+        s = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        s.settimeout(5)
+        s.connect(self.gpath)
+        s.sendall(f"POST /v1.47/exec/{mine}/start HTTP/1.1\r\nHost: d\r\nConnection: Upgrade\r\nUpgrade: tcp\r\n\r\n".encode())
+        self.assertIn(b"101", s.recv(1024))
+        s.close()
+        self.assertIn(b"200 OK", self.send(f"GET /v1.47/exec/{mine}/json HTTP/1.1\r\nHost: d\r\n\r\n".encode()))
+        out = self.send(f"GET /v1.47/exec/{other}/json HTTP/1.1\r\nHost: d\r\n\r\n".encode())
+        self.assertTrue(out.startswith(b"HTTP/1.1 410 "), out)
+        self.assertIn(b"was cut off", out)
+        self.assertFalse([x for x in self.up.seen if other.encode() in x])
+        self.assertEqual(g.stats(self.state)["refused_total"], 0, "no alarm: nobody asked for anything")
+
+    def test_it_remembers_the_last_ones_only(self):
+        guard = g.Guard(lambda inspect: None)
+        for i in range(5000):
+            self.assertFalse(guard.cut_off(f"/exec/{i}/start"))
+        self.assertEqual((len(guard.execs), guard.cut_off("/exec/4999/json"), guard.cut_off("/exec/3/json")), (4096, False, True))
+        self.assertFalse(guard.cut_off("/containers/abc/json"))
+
+
+class LongCommands(unittest.TestCase):
+    """What `docker exec` says comes through the guard for as long as the command runs. Up to 0.26 that was an hour: a dump that took longer was cut off
+    there, `docker exec` ended with 0, and every night's backup of a large database was half a dump (R14-331)."""
+
+    def setUp(self):
+        look = mock.patch.object(g, "RECHECK", 0.05)
+        look.start()
+        self.addCleanup(look.stop)
+        (client, self.cli), (up, self.dockerd) = socket.socketpair(), socket.socketpair()
+        self.addCleanup(lambda: [s.close() for s in (client, self.cli, up, self.dockerd)])
+        self.cli.settimeout(10)
+        self.dockerd.settimeout(10)
+        self.relay = threading.Thread(target=g._pipe_both, args=(client, up), daemon=True)
+        self.relay.start()
+
+    def test_to_the_end(self):
+        self.cli.shutdown(socket.SHUT_WR)                 # as `docker exec` does at once: it has nothing to send
+        self.assertEqual(self.dockerd.recv(9), b"")
+        for piece in (b"one ", b"two ", b"three"):
+            time.sleep(0.2)                                # four looks
+            self.dockerd.sendall(piece)
+        self.dockerd.shutdown(socket.SHUT_RDWR)
+        self.relay.join(10)
+        self.assertEqual((self.relay.is_alive(), self.cli.recv(99)), (False, b"one two three"))
+
+    def test_nobody_is_left_who_reads(self):
+        self.cli.close()                                   # `docker exec` was killed, and the command says nothing for hours
+        self.relay.join(10)
+        self.assertEqual((self.relay.is_alive(), self.dockerd.recv(9)), (False, b""), "it holds one of the guard's connections")
+
+
+class NewLibraries(unittest.TestCase):
+    """The system's updates start none of the platform's services anew (R14-330), so the guard, which a server in use never leaves idle, does it."""
+
+    def test_what_counts(self):
+        line = "7f00-7f01 r-xp 00000000 08:01 42                         "
+        with tempfile.TemporaryDirectory() as d:
+            for path, old in (("/usr/lib/x86_64-linux-gnu/libc.so.6 (deleted)", True), ("/usr/bin/python3.12 (deleted)", True), ("/usr/lib/libc.so.6", False),
+                              ("/dev/shm/x (deleted)", False), ("/usr/lib/locale/locale-archive (deleted)", False), ("", False)):
+                Path(d, "maps").write_text(f"{line}/usr/lib/libm.so.6\n{line}{path}\n")
+                self.assertEqual(g.outdated(f"{d}/maps"), old, path)
+            self.assertFalse(g.outdated(f"{d}/none"))
+        self.assertFalse(g.outdated())
+
+    RUN = ("import os, socket, sys\nsys.path.insert(0, sys.argv[1])\nimport dockerguard as g\n"
+           "srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)\nsrv.bind(sys.argv[2] + '/s')\nsrv.listen(8)\nos.dup2(srv.fileno(), 3)\n"
+           "os.environ.update(LISTEN_FDS='1', LISTEN_PID=str(os.getpid()))\n"
+           "g.RENEW, g.LOOK, g.outdated = -1, -1, lambda: os.path.exists(sys.argv[2] + '/new')\nprint('up', flush=True)\n"
+           "os._exit(g.serve(upstream=sys.argv[2] + '/none', state_dir=g.Path(sys.argv[2])))\n")
+
+    def test_it_leaves_in_a_quiet_second(self):
+        with tempfile.TemporaryDirectory() as d:
+            p = subprocess.Popen([sys.executable, "-c", self.RUN, str(Path(g.__file__).parent), d], stdout=subprocess.PIPE, stdin=subprocess.DEVNULL)
+            self.addCleanup(p.stdout.close)
+            self.addCleanup(p.wait, 10)
+            self.addCleanup(p.kill)
+            self.assertEqual(p.stdout.readline(), b"up\n")
+            c = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+            self.addCleanup(c.close)
+            c.connect(f"{d}/s")
+            time.sleep(1.2)
+            Path(d, "new").touch()
+            with self.assertRaises(subprocess.TimeoutExpired):          # something is on its way
+                p.wait(1.6)
+            c.close()
+            self.assertEqual(p.wait(10), 0)
 
 
 if __name__ == "__main__":
