@@ -15,6 +15,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import asroot  # noqa: E402
 from test_backuprun import Server, done, pctl  # noqa: E402
 
 import bringback  # noqa: E402
@@ -302,6 +303,7 @@ class Refused(Case):
         self.assertEqual([self.has(ref) for ref in (SHOP, BEFORE, BLOG)], [True] * 3)
 
 
+@asroot.asks
 class Told(Case):
     def test_the_doctor_names_it_when_a_backup_has_it(self):
         self.patch(succession, "made_again", lambda p, ctx, app, img: ("", f"push {img} again"))

@@ -5,7 +5,7 @@ restic repository set in backup.env below one of them (or below any directory wh
 deleted with one rename by whoever takes the broker over, every snapshot with it; restic's password keeps it from
 reading or forging them, not from removing them. Up to 0.24 the backups were described as "a local directory on this
 host", with disk loss and root as the only risks, and nothing named the broker. Measured with the sandbox's real
-paas-broker user (/home/user/work/bexpo/probe.py, release/evidence/apex3/backup_exposure.txt).
+paas-broker user (release/evidence/apex3/backup_exposure.txt).
 """
 import importlib.util
 import os
@@ -17,6 +17,8 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import asroot  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
@@ -80,6 +82,7 @@ class Exposure(_Host):
         os.chmod(d, 0o1777)                      # /tmp's mode: others cannot remove root's entries
         self.assertNotIn("exposed", self.target(d / "restic"))
 
+    @asroot.needed("gives a file to another account")
     def test_the_brokers_own_user_or_group(self):
         d = self.t / "theirs"; d.mkdir(mode=0o755)
         self.assertIsNone(brokeraccess.changeable_by_broker(d / "restic", g=-1, u=-1))

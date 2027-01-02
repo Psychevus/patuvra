@@ -19,6 +19,7 @@ import hashlib
 import json
 import os
 
+import deepwalk
 import making
 
 NOTE = "owner"
@@ -96,8 +97,8 @@ def _give(p, ctx, name: str, labels: dict, user: str, sources: list[tuple[str, s
         for image, folder in sources:
             p.run(["docker", "rm", "-f", "-v", helper], check=False)          # of a run that was killed, or the one before
             # never started: Docker copies what the image has in the folder when it makes a container with an empty volume there
-            p.run(["docker", "create", "--name", helper, "--label", "paas.scratch=true", "--network", "none", "--entrypoint", "/none",
-                   "-v", f"{name}:{folder}", image], timeout=300)
+            making.named(p, ["docker", "create", "--name", helper, "--label", "paas.scratch=true", "--network", "none", "--entrypoint", "/none",
+                            "-v", f"{name}:{folder}", image], timeout=300)
             if os.listdir(root):
                 break
         return own(root, ctx.host_uid(int(uid)), ctx.host_uid(int(gid)) if gid.isdigit() else -1)      # at once: a release may be serving on it
@@ -118,7 +119,7 @@ def own(root: str, uid: int, gid: int) -> int:
         os.chown(at, uid, gid, dir_fd=dfd, follow_symlinks=False)
         return 1
     n = 0
-    for _base, dirs, files, dfd in os.fwalk(root, follow_symlinks=False):
+    for _base, dirs, files, dfd in deepwalk.walk(root):
         n += sum(one(x, dfd) for x in dirs + files)
     top = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:

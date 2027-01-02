@@ -9,7 +9,12 @@ pg_cron's default). A run is recorded in cron.job_run_details, as pg_cron record
 
 Safety:
 * A job runs as the role that scheduled it (cron.job.username, set by a trigger to current_user for anyone
-  but a superuser), never as a superuser: a job recorded for a superuser or an unknown role is refused.
+  but a superuser), in a session of that role's own: never as a superuser, and never in a session of one that has
+  put the role on (`SET ROLE`), which the command could take off again. A job recorded for a superuser, for a role that is
+  not there, or for one that the owner of the job tables is no member of (another app's), is refused.
+* The job tables are the app's, and so is what a query of them runs (a view in their place, a trigger): they are
+  read and written as the role that owns them. If a superuser owns them, and the schema, no app can put anything in
+  their place, and their triggers stay out of it. If they have several owners, nothing of them is run.
 * The command is sent to the server as one query string (psql \\gexec), so psql never interprets it.
 * A job never overlaps itself; each run has statement_timeout 15 min and lock_timeout 1 min.
 * A failure is posted to the platform's notify_url (once, then at most every 6 hours while it keeps failing),
@@ -37,6 +42,7 @@ from pathlib import Path
 SERVICES = Path(os.environ.get("PAAS_SERVICES_DIR", "/var/lib/paas/services"))
 STATE = Path(os.environ.get("PAAS_DB_JOBS_STATE", "/var/lib/paas/db-jobs/state.json"))
 PLATFORM = Path(os.environ.get("PAAS_PLATFORM_TOML", "/etc/paas/platform.toml"))
+RIGHTS = "0.28.0"         # since when a job is only ever its own role: `pctl upgrade-list` looks for this line in the copy on a server
 RETENTION_DAYS = 14
 RENOTIFY_SECONDS = 6 * 3600
 CATCH_UP_MINUTES = 5
@@ -145,8 +151,11 @@ def services() -> list[dict]:
     return out
 
 
-def psql(container: str, db: str, script: str, variables: dict | None = None, timeout: int = 120) -> subprocess.CompletedProcess:
-    cmd = ["docker", "exec", "-i", container, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", "postgres", "-d", db,
+def psql(container: str, db: str, script: str, variables: dict | None = None, timeout: int = 120, role: str = "postgres",
+         app: str = "paas-db-jobs") -> subprocess.CompletedProcess:
+    """As the superuser: PostgreSQL's own names first, whatever the database says its search path is, and no trigger of a table."""
+    own = "-c search_path=pg_catalog,pg_temp -c session_replication_role=replica" if role == "postgres" else ""
+    cmd = ["docker", "exec", "-i", "-e", f"PGOPTIONS={own}", "-e", f"PGAPPNAME={app}", container, "psql", "-X", "-q", "-v", "ON_ERROR_STOP=1", "-U", role, "-d", db,
            "--no-psqlrc", "-At"]
     for k, v in (variables or {}).items():
         cmd += ["-v", f"{k}={v}"]
@@ -176,65 +185,79 @@ def databases(container: str) -> list[str]:
     return wanted(r.stdout.split("\n"))
 
 
+# asked of the catalogue alone: who owns the schema and its two tables, and who of the roles there may be the one a job runs as
+OWNERS = r"""
+SELECT json_build_object(
+  'tables', count(c.oid) FILTER (WHERE c.relkind = 'r'),
+  'owners', (SELECT coalesce(json_agg(DISTINCT pg_get_userbyid(o)), '[]') FROM unnest(array_agg(c.relowner) || n.nspowner) o WHERE o IS NOT NULL),
+  'super', bool_or(r.rolsuper),
+  'may', (SELECT coalesce(json_agg(x.rolname), '[]') FROM pg_roles x WHERE NOT x.rolsuper AND x.rolcanlogin
+          AND pg_has_role(CASE WHEN r.rolsuper THEN (SELECT datdba FROM pg_database WHERE datname = current_database()) ELSE r.oid END, x.oid, 'MEMBER')))
+FROM pg_namespace n JOIN pg_roles r ON r.oid = n.nspowner LEFT JOIN pg_class c ON c.relnamespace = n.oid AND c.relname IN ('job', 'job_run_details')
+WHERE n.nspname = 'cron' GROUP BY n.nspowner, r.oid, r.rolsuper;
+"""
+
 JOBS = r"""
-SELECT to_regclass('cron.job') IS NOT NULL AS has_cron \gset
-\if :has_cron
 SELECT coalesce(json_agg(json_build_object(
          'jobid', j.jobid, 'jobname', j.jobname, 'schedule', j.schedule, 'command', j.command, 'username', j.username,
          'active', j.active,
-         'refuse', coalesce((SELECT r.rolsuper FROM pg_catalog.pg_roles r WHERE r.rolname = j.username), true),
          'last', (SELECT json_build_object('status', d.status, 'start', d.start_time, 'end', d.end_time,
                                           'message', left(d.return_message, 200))
                   FROM cron.job_run_details d WHERE d.jobid = j.jobid ORDER BY d.start_time DESC NULLS LAST LIMIT 1)
        ) ORDER BY j.jobid), '[]')
 FROM cron.job j;
-\else
-SELECT '[]';
-\endif
 """
+
+
+def tables(container: str, db: str) -> tuple[str, list[str]] | None:
+    """(whose the job tables of a database are: who reads and writes them, the roles a job of them may run as); None: it has none."""
+    r = psql(container, db, OWNERS, timeout=60)
+    if r.returncode:
+        raise RuntimeError(r.stderr.strip()[:300])
+    got = json.loads(r.stdout) if r.stdout.strip() else {}
+    if got.get("tables") != 2:
+        return None
+    if len(got["owners"]) != 1:
+        raise RuntimeError(f"the schema cron, cron.job and cron.job_run_details belong to {', '.join(got['owners'])}: give all three to one role")
+    return ("postgres" if got["super"] else got["owners"][0]), got["may"]
 
 
 def jobs(container: str, db: str) -> list[dict]:
-    r = psql(container, db, JOBS, timeout=60)
+    if not (its := tables(container, db)):
+        return []
+    r = psql(container, db, JOBS, timeout=60, role=its[0])
     if r.returncode:
         raise RuntimeError(r.stderr.strip()[:300])
-    lines = [line for line in r.stdout.split("\n") if line.strip()]
-    return json.loads(lines[-1]) if lines else []
+    return [{**j, "owner": its[0], "refuse": j.get("username") not in its[1]} for j in json.loads(r.stdout)]
 
+
+BEGUN = r"""
+INSERT INTO cron.job_run_details (jobid, database, username, command, status, start_time)
+VALUES (:jobid, current_database(), :'username', :'command', 'running', clock_timestamp()) RETURNING runid;
+"""
 
 START = r"""
-INSERT INTO cron.job_run_details (jobid, job_pid, database, username, command, status, start_time)
-VALUES (:jobid, pg_backend_pid(), current_database(), :'username', :'command', 'running', clock_timestamp())
-RETURNING runid \gset run_
-\echo RUNID :run_runid
-SET application_name = 'paas-db-jobs';
+SELECT 'PID ' || pg_backend_pid();
 SET statement_timeout = '15min';
 SET lock_timeout = '1min';
-SET ROLE :"username";
 SELECT :'command' \gexec
-RESET ROLE;
 """
 
 FINISH = r"""
-UPDATE cron.job_run_details SET status = :'status', return_message = :'message', end_time = clock_timestamp()
+UPDATE cron.job_run_details SET status = :'status', return_message = :'message', end_time = clock_timestamp(), job_pid = nullif(:'pid', '')::int
 WHERE runid = :runid;
 """
 
+# a run says in its session's name which one it is
 CLOSE_STALE = r"""
-SELECT to_regclass('cron.job_run_details') IS NOT NULL AS has_cron \gset
-\if :has_cron
 UPDATE cron.job_run_details SET status = 'failed', end_time = clock_timestamp(),
        return_message = 'the job runner stopped while this run was in progress'
 WHERE status = 'running' AND end_time IS NULL
-  AND job_pid NOT IN (SELECT pid FROM pg_stat_activity WHERE application_name = 'paas-db-jobs');
-\endif
+  AND 'paas-db-jobs ' || runid NOT IN (SELECT application_name FROM pg_catalog.pg_stat_activity WHERE application_name IS NOT NULL);
 """
 
 PRUNE = r"""
-SELECT to_regclass('cron.job_run_details') IS NOT NULL AS has_cron \gset
-\if :has_cron
 DELETE FROM cron.job_run_details WHERE start_time < now() - make_interval(days => :days);
-\endif
 """
 
 # --------------------------------------------------------------------------- running
@@ -258,17 +281,17 @@ class Runner:
 
     def notify(self, title: str, payload: dict) -> None:
         try:
-            url = tomllib.loads(PLATFORM.read_text()).get("platform", {}).get("notify_url", "")
+            conf = tomllib.loads(PLATFORM.read_text()).get("platform", {})
         except (OSError, ValueError):
-            url = ""
-        if not url:
             return
-        try:
-            req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
-                                         headers={"Title": f"paas: {title}", "Content-Type": "application/json"})
-            urllib.request.urlopen(req, timeout=10).close()
-        except Exception as e:                       # alerting must never stop the jobs
-            log("warn", "notify failed", error=str(e)[:200])
+        for url in filter(None, (conf.get("notify_url"), conf.get("notify_second_url"))):      # the second for what the first does not take
+            try:
+                req = urllib.request.Request(url, data=json.dumps(payload).encode(), method="POST",
+                                             headers={"Title": f"paas: {title}", "Content-Type": "application/json", "User-Agent": "paas-notify"})
+                urllib.request.urlopen(req, timeout=10).close()
+                return
+            except Exception as e:                       # alerting must never stop the jobs
+                log("warn", "notify failed", error=str(e)[:200])
 
     def outcome(self, svc: str, db: str, job: dict, ok: bool, message: str) -> None:
         key = f"{svc}/{db}/{job.get('jobname') or job['jobid']}"
@@ -298,21 +321,21 @@ class Runner:
             self.running.add(key)
         t0 = time.time()
         try:
+            its = {"jobid": job["jobid"], "username": job["username"], "command": job["command"]}
+            r = psql(svc["container"], db, BEGUN, its, role=job["owner"])
+            runid, pid = r.stdout.strip().split("\n")[-1], ""
+            if r.returncode or not runid.isdigit():
+                log("error", "could not record the run", service=svc["name"], database=db, error=r.stderr.strip()[:300])
             if job.get("refuse"):
-                ok, message, runid = False, f"refused: role {job['username']!r} is a superuser or does not exist", None
-                r = psql(svc["container"], db, START.split("SET application_name")[0],
-                         {"jobid": job["jobid"], "username": job["username"], "command": job["command"]})
-                runid = next((ln.split()[1] for ln in r.stdout.split("\n") if ln.startswith("RUNID ")), None)
+                ok, message = False, f"refused: role {job['username']!r} is a superuser, cannot log in, does not exist, or is not this database's"
             else:
-                r = psql(svc["container"], db, START,
-                         {"jobid": job["jobid"], "username": job["username"], "command": job["command"]}, timeout=16 * 60)
-                runid = next((ln.split()[1] for ln in r.stdout.split("\n") if ln.startswith("RUNID ")), None)
-                ok = r.returncode == 0
-                out = [ln for ln in r.stdout.split("\n") if ln and not ln.startswith("RUNID ")]
+                r = psql(svc["container"], db, START, {"command": job["command"]}, timeout=16 * 60, role=job["username"], app=f"paas-db-jobs {runid}")
+                ok, out = r.returncode == 0, [ln for ln in r.stdout.split("\n") if ln]
+                if out and out[0].startswith("PID "):
+                    pid = out.pop(0)[4:]
                 message = ("\n".join(out)[-500:] or "ok") if ok else (r.stderr.strip()[-500:] or f"psql exit {r.returncode}")
-            if runid:
-                fin = psql(svc["container"], db, FINISH,
-                           {"runid": runid, "status": "succeeded" if ok else "failed", "message": message})
+            if runid.isdigit():
+                fin = psql(svc["container"], db, FINISH, {"runid": runid, "status": "succeeded" if ok else "failed", "message": message, "pid": pid}, role=job["owner"])
                 if fin.returncode:
                     log("error", "could not record the run", service=svc["name"], database=db, error=fin.stderr.strip()[:300])
             log("info" if ok else "error", "job " + ("succeeded" if ok else "failed"), service=svc["name"], database=db,
@@ -335,10 +358,10 @@ class Runner:
                 log("warn", "service unreachable", service=svc["name"], error=str(e)[:200])
                 continue
             for db in dbs:
-                if any(m.minute == 7 and m.hour == 5 for m in minutes):
-                    psql(svc["container"], db, PRUNE, {"days": RETENTION_DAYS})
                 try:
                     found = jobs(svc["container"], db)
+                    if any(m.minute == 7 and m.hour == 5 for m in minutes) and (its := tables(svc["container"], db)):
+                        psql(svc["container"], db, PRUNE, {"days": RETENTION_DAYS}, role=its[0])
                 except Exception as e:
                     log("warn", "could not read jobs", service=svc["name"], database=db, error=str(e)[:200])
                     continue
@@ -358,7 +381,8 @@ class Runner:
         for svc in services():                       # runs a crash left 'running' are closed
             try:
                 for db in databases(svc["container"]):
-                    psql(svc["container"], db, CLOSE_STALE)
+                    if its := tables(svc["container"], db):
+                        psql(svc["container"], db, CLOSE_STALE, role=its[0])
             except Exception as e:
                 log("warn", "startup housekeeping skipped", service=svc["name"], error=str(e)[:200])
         last = dt.datetime.now(dt.timezone.utc).replace(second=0, microsecond=0)

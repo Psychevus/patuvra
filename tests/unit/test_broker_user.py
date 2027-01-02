@@ -28,6 +28,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 sys.modules.setdefault("pctl", pctl)
@@ -36,6 +37,9 @@ import brokeraccess as ba  # noqa: E402
 import cryptoposture as cp  # noqa: E402
 import hostctl as h  # noqa: E402
 import ingress  # noqa: E402
+import logfollow  # noqa: E402
+import logsearch  # noqa: E402
+import redaction  # noqa: E402
 import roles  # noqa: E402
 
 UNITS = ROOT / "host" / "systemd"
@@ -153,66 +157,49 @@ class HostControl(unittest.TestCase):
             a.close()
 
     def test_only_an_apps_container_logs_in_one_shape(self):
+        """What may be asked of log-follow and log-search: test_laptop, test_logsearch. Nothing else reads the journal, not even as it was asked for up to 0.27."""
         ok = ["journalctl", "--no-pager", "-o", "short-iso", "-n", "200", "CONTAINER_TAG=paas/shop/production/web"]
-        self.assertEqual(h.check_journalctl(ok), ("shop", "production"))
-        h.check(ok)
-        h.check(["journalctl", "--no-pager", "-o", "cat", "-n", "100", "CONTAINER_TAG=paas/shop/pr-12/worker_1"])
-        for bad in (ok[:6] + ["CONTAINER_TAG=paas/svc/pg"], ok[:6] + ["_SYSTEMD_UNIT=paas-hostctl.service"],
-                    ok[:6] + ["CONTAINER_TAG=paas/../x/y"], ok + ["-f"], ok[:3] + ["json"] + ok[4:],
-                    ok[:5] + ["5000"] + ok[6:], ["journalctl", "-u", "ssh", "-n", "10", "--no-pager", "-o", "cat"],
-                    ["journalctl", "--no-pager", "-o", "short-iso", "-n", "10", "--since", "-1h"],
+        for bad in (ok, ok[:6] + ["_SYSTEMD_UNIT=paas-hostctl.service"], ["/usr/bin/journalctl"] + ok[1:], ["journalctl", "-u", "ssh", "-n", "10", "--no-pager", "-o", "cat"],
                     ["/tmp/journalctl"] + ok[1:]):
-            with self.subTest(bad=bad):
-                with self.assertRaises(h.Refused):
-                    h.check(bad)
+            with self.subTest(bad=bad), self.assertRaises(h.Refused):
+                h.check(bad)
 
-    def _serve(self, redact, journal: str):
+    def _serve(self, follow):
         tmp = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, tmp, True)
         path = os.path.join(tmp, "ctl.sock")
-        real_run = subprocess.run
-
-        def fake_run(argv, **kw):
-            if argv and argv[0] == "journalctl":
-                return subprocess.CompletedProcess(argv, 0, journal, "")
-            return real_run(argv, **kw)
-        p = mock.patch.object(h.subprocess, "run", side_effect=fake_run)
-        p.start()
-        self.addCleanup(p.stop)
-        threading.Thread(target=h.serve, kwargs={"path": path, "idle": 0, "redact": redact,
-                                                  "allowed": frozenset({os.geteuid()})}, daemon=True).start()
+        threading.Thread(target=h.serve, kwargs={"path": path, "idle": 0, "follow": follow, "allowed": frozenset({os.geteuid()})}, daemon=True).start()
         listening(path)
         return path
 
-    ARGV = ["journalctl", "--no-pager", "-o", "short-iso", "-n", "50", "CONTAINER_TAG=paas/shop/production/web"]
+    ARGV = ["log-follow", "shop", "production", "web", "-", "50", "0"]
 
     def test_logs_leave_root_redacted(self):
-        seen = []
-
-        def redact(app, env, text):
-            seen.append((app, env))
-            return text.replace(SECRET, "[REDACTED]")
-        path = self._serve(redact, f"2026-12-15T20:00:00 web: token={SECRET}\n")
-        r = h.call(self.ARGV, path=path, timeout=5)
-        self.assertEqual(r.returncode, 0)
+        """With root's own follower: the values the app runs with are out of what crosses the socket."""
+        tmp = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, tmp, True)
+        entry = {"MESSAGE": f"token={SECRET}", "__REALTIME_TIMESTAMP": "1798632000000000", "__CURSOR": "c", "_HOSTNAME": "h", "SYSLOG_IDENTIFIER": "web"}
+        (tmp / "journalctl").write_text("#!/bin/sh\ncat <<'X'\n" + json.dumps(entry) + "\nX\n")
+        (tmp / "journalctl").chmod(0o755)
+        asked = []
+        with mock.patch.dict(os.environ, {"PATH": f"{tmp}:{os.environ['PATH']}"}), mock.patch.object(pctl, "load_redactions", lambda ctx, *a: (asked.append(a), redaction.KNOWN.add(SECRET))), \
+                mock.patch.object(redaction, "KNOWN", set()):
+            r = h.call(self.ARGV, path=self._serve(logfollow.follower(pctl, None)), timeout=5)
+        self.assertEqual(r.returncode, 0, r.stderr)
         self.assertNotIn(SECRET, r.stdout)
         self.assertIn("token=[REDACTED]", r.stdout)
-        self.assertEqual(seen, [("shop", "production")])
+        self.assertEqual(asked, [("shop", "production")])
 
     def test_without_redaction_no_logs_and_a_failing_one_shows_none(self):
-        path = self._serve(None, f"token={SECRET}\n")
-        r = h.call(self.ARGV, path=path, timeout=5)
+        r = h.call(self.ARGV, path=self._serve(None), timeout=5)
         self.assertEqual((r.returncode, r.stdout), (126, ""))
         self.assertIn("no redaction", r.stderr)
-
-        def broken(app, env, text):
-            raise OSError("cannot read the secrets")
-        path = self._serve(broken, f"token={SECRET}\n")
-        r = h.call(self.ARGV, path=path, timeout=5)
+        r = h.call(self.ARGV, path=self._serve(mock.Mock(side_effect=OSError(f"cannot read the secrets {SECRET}"))), timeout=5)
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertNotIn(SECRET, r.stderr)
 
-    @unittest.skipUnless(os.geteuid() == 0 and shutil.which("setpriv"), "needs root and setpriv")
+    @asroot.needed("it becomes another user")
+    @unittest.skipUnless(shutil.which("setpriv"), "needs setpriv")
     def test_another_user_reaches_it_only_when_it_is_the_brokers(self):
         tmp = tempfile.mkdtemp(dir="/var/tmp")
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -243,8 +230,14 @@ class HostControl(unittest.TestCase):
         self.assertIn("only root and the console broker", no.stdout)
 
     def test_pctl_hostctl_serve_hands_it_roots_redaction(self):
-        src = (ROOT / "pctl" / "cmd_platform.py").read_text()
-        self.assertIn("hostctl.serve(idle=args.idle, redact=pctl.journal_redactor(ctx))", src)
+        import cmd_platform
+        ctx, p = object(), mock.Mock()
+        with mock.patch.object(cmd_platform, "pctl", p), mock.patch.object(h, "serve", return_value=3) as serve, \
+                mock.patch.object(logfollow, "follower") as follower, mock.patch.object(logsearch, "finder") as finder:
+            self.assertEqual(cmd_platform.cmd_hostctl(ctx, SimpleNamespace(idle=9), None, "admin", "root"), 3)
+        follower.assert_called_once_with(p, ctx)
+        finder.assert_called_once_with(p, ctx)
+        serve.assert_called_once_with(idle=9, find=finder.return_value, follow=follower.return_value)
 
 
 class Logs(unittest.TestCase):
@@ -271,15 +264,14 @@ class Logs(unittest.TestCase):
 
         def call(argv, **kw):
             calls.append(argv)
-            return subprocess.CompletedProcess(argv, 0, "2026-12-15 web: token=[REDACTED]\n-- cursor: x\n", "")
+            return subprocess.CompletedProcess(argv, 0, json.dumps({"lines": ["2026-12-15 web: token=[REDACTED]"], "after": "@1.000000", "busy": False}), "")
         with mock.patch.dict(os.environ, {"PAAS_SANDBOXED": "1", "PAAS_HOSTCTL": "/run/paas-hostctl/ctl.sock"}), \
                 mock.patch.object(h, "call", side_effect=call), \
                 mock.patch.object(pctl, "tmpfs_redactions", side_effect=AssertionError("read the app's secrets")), \
                 mock.patch.object(pctl, "run", side_effect=AssertionError("ran journalctl itself")):
             lines = pctl.read_logs(self.ctx, "shop", "production", "web", 50)
         self.assertEqual(lines, ["2026-12-15 web: token=[REDACTED]"])
-        self.assertEqual(calls, [["journalctl", "--no-pager", "-o", "short-iso", "-n", "50",
-                                  "CONTAINER_TAG=paas/shop/production/web"]])
+        self.assertEqual(calls, [["log-follow", "shop", "production", "web", "-", "50", "0"]])
         h.check(calls[0])                         # the shape host control allows
 
     def test_a_refusal_is_said_not_shown_as_no_logs(self):
@@ -290,12 +282,12 @@ class Logs(unittest.TestCase):
         self.assertIn("refused", str(e.exception))
 
     def test_roots_redactor_takes_the_running_values_out(self):
-        red = pctl.journal_redactor(self.ctx)
-        out = red("shop", "production", f"web: token={SECRET}\nweb: ok\n")
-        self.assertNotIn(SECRET, out)
-        self.assertIn("token=[REDACTED]", out)
+        run = logfollow.follower(pctl, self.ctx)
+        with mock.patch.object(logfollow, "_read", return_value=[([f"web: token={SECRET}"], "c1"), (["web: ok"], "c2")][::-1]):
+            out = run("shop", "production", "web", None, 5, 0)
+        self.assertEqual(out["lines"], ["web: token=[REDACTED]", "web: ok"])
         with self.assertRaises(pctl.PctlError):
-            red("../etc", "production", "x")
+            run("../etc", "production", "web", None, 5, 0)
 
     def test_load_redactions_reads_nothing_in_the_broker(self):
         with mock.patch.dict(os.environ, {"PAAS_SANDBOXED": "1"}), \
@@ -325,13 +317,14 @@ class Parser(unittest.TestCase):
         src.mkdir()
         (src / "compose.yaml").write_text("services: {}\n")
         (tmp / "sbx").mkdir()
+        broker = 996 if os.geteuid() == 0 else os.geteuid()
         if os.geteuid() == 0:                  # the parse directory is the (pretend) broker's own
             os.chown(tmp / "sbx", 996, 996)
         seen = []
         with mock.patch.dict(os.environ, {"PAAS_SANDBOXED": "1", "PAAS_SANDBOX_DIR": str(tmp / "sbx")}), \
                 mock.patch.object(pctl, "run", side_effect=lambda cmd, **kw: (seen.append(cmd), SimpleNamespace(
                     stdout="{}"))[1]), \
-                mock.patch.object(pctl.os, "geteuid", return_value=996), \
+                mock.patch.object(pctl.os, "geteuid", return_value=broker), \
                 mock.patch.object(shutil, "which", return_value="/usr/bin/systemd-run"):
             self.assertEqual(pctl.sandboxed(["docker", "compose", "config"], src), "{}")
         cmd = seen[0]

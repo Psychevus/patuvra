@@ -16,6 +16,7 @@ from words import plural
 import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 CLASSES = {
+    "open": ("not encrypted on the way", "anyone between the two ends reads it today"),
     "pq-hybrid": ("post-quantum hybrid", "confidentiality holds against a future quantum computer (ML-KEM or NTRU Prime) "
                   "and against today's attacks (X25519)"),
     "symmetric": ("symmetric 256-bit", "not materially weakened by known quantum attacks"),
@@ -24,7 +25,7 @@ CLASSES = {
     "local": ("key beside the data", "the decryption key is on the same disk, so a quantum computer adds nothing for an attacker who has it"),
     "inactive": ("not in use", "nothing to protect on this host yet"),
 }
-ORDER = ["harvest-risk", "signature", "local", "pq-hybrid", "symmetric", "inactive"]
+ORDER = ["open", "harvest-risk", "signature", "local", "pq-hybrid", "symmetric", "inactive"]
 
 
 def _run(cmd: list[str], timeout: int = 10) -> str:
@@ -67,16 +68,39 @@ def vault_items(vault, vr) -> list[dict]:
 
 def restic_item(target: dict | None) -> dict:
     ver = _run(["restic", "version"]).strip().splitlines()[:1]
-    go = re.search(r"go(\d+)\.(\d+)", ver[0]) if ver else None
-    remote = bool(target) and target.get("where") == "off-server"
     where = (f"{target['provider']} ({target['where']})" if target else "not configured")
-    note = ("transport to the storage provider: Go "
-            f"{go.group(1)}.{go.group(2)} offers X25519MLKEM768 by default; whether it is used depends on the provider"
-            if remote and go and (int(go.group(1)), int(go.group(2))) >= (1, 24) else
-            "the repository password is in the recovery kit: protect the kit like the key it is")
     return item("restic", "Backup repository (restic)", "every backup snapshot, on this host and any copy of it",
                 "AES-256-CTR + Poly1305-AES, keys from scrypt(password)", "symmetric",
-                f"{ver[0] if ver else 'restic not found'}; repository: {where}", note)
+                f"{ver[0] if ver else 'restic not found'}; repository: {where}",
+                "the repository password is in the recovery kit: protect the kit like the key it is")
+
+
+NOT_ASKED = "root has not asked in the last three days: `pctl crypto` on the server asks now"
+
+
+def backup_way_item(target: dict | None, asked: dict | None) -> dict:
+    """The connection restic writes through. What it carries is encrypted before it leaves; its names, sizes and sign-in are not."""
+    name, what = "Backups on their way", "names and sizes of the encrypted parts, and the storage account's sign-in"
+    if not target or target.get("where") != "off-server":
+        return item("restic-way", name, what, "the repository is on this host" if target else "no repository yet", "inactive", "backup.env")
+    r = (asked or {}).get("backup") or {}
+    if target.get("transport") == "plain":
+        return item("restic-way", name, what, f"http:// to {target['provider']}", "open", "the repository's address in backup.env",
+                    "give the repository an https:// address; restic's own encryption still covers what is in the backups")
+    used = r.get("group") or r.get("kex")
+    if not used:
+        return item("restic-way", name, what, f"{'SSH' if target.get('transport') == 'ssh' else 'TLS'} to {target['provider']}", "harvest-risk",
+                    r.get("error") or NOT_ASKED, "not measured")
+    return item("restic-way", name, what, f"{'SSH' if r.get('kex') else 'TLS 1.3'} to {target['provider']}, key exchange {used}",
+                "pq-hybrid" if _hybrid(used) else "harvest-risk", f"asked {r['host']}" + (" with what restic's Go offers" if r.get("group") else ""),
+                "" if _hybrid(used) else "the provider's end decides: this server offers a post-quantum hybrid" if r.get("group") else
+                "the other server's SSH has none: OpenSSH 9.0 or newer there")
+
+
+def _hybrid(used: str) -> bool:
+    import sshprobe
+    import tlsprobe
+    return used in tlsprobe.HYBRID or sshprobe.hybrid(used)
 
 
 HOST_RECORD = "crypto/host.json"      # root's count of /etc/paas's encrypted files and its reading of WireGuard
@@ -281,30 +305,87 @@ def _process_named(name: str, proc: str = "/proc") -> bool:
     return False
 
 
-def tunnel_item() -> dict:
-    running = _process_named("cloudflared")
-    if not running:
-        return item("tunnel", "Cloudflare Tunnel (public sites)", "visitors' traffic between Cloudflare and this host",
-                    "not running", "inactive", "no cloudflared process")
-    ver = _run(["cloudflared", "--version"]).strip()
-    return item("tunnel", "Cloudflare Tunnel (public sites)", "visitors' traffic between Cloudflare and this host",
-                ver or "cloudflared", "harvest-risk", "cloudflared process",
-                "not verified here: check the tunnel's post-quantum status before relying on it")
+TUNNEL_BINARY = Path("/usr/local/lib/paas/cloudflared.json")      # hostboot.tunnel_binary: what was taken out of the pinned image
 
 
-def outbound_item() -> dict:
-    osl = _run(["openssl", "version"]).split()[1:2]
-    return item("outbound", "API calls from this host (Telegram, Cloudflare, GitHub)", "tokens and requests to providers",
-                f"Python TLS via OpenSSL {osl[0] if osl else '?'}: X25519 or ECDHE", "harvest-risk", "OpenSSL version on this host",
-                "a recorded token is only useful while it is valid: rotating tokens bounds the risk; vault content is already "
-                "post-quantum encrypted before it is sent")
+def tunnel_item(asked: dict | None = None) -> dict:
+    """The tunnel's connections as they are now: Cloudflare's edge, asked at the addresses the connector is connected to, in the
+    connector's protocol and with the connector's own offer. Up to 0.27.0 this said "not verified"."""
+    name, what = "Cloudflare Tunnel (public sites)", "visitors' traffic between Cloudflare and this host"
+    if not _process_named("cloudflared"):
+        return item("tunnel", name, what, "not running", "inactive", "no cloudflared process")
+    ver = "cloudflared"
+    with contextlib.suppress(OSError, ValueError, AttributeError):
+        ver = " ".join(str(safefs.load_json(TUNNEL_BINARY, 4096).get("version") or ver).replace(" version ", " ").split()[:2])
+    rows = (asked or {}).get("tunnel") or []
+    used = sorted({str(r["group"]) for r in rows if r.get("group")})
+    silent = [r for r in rows if not r.get("group")]
+    if not used:
+        return item("tunnel", name, what, ver, "harvest-risk", f"asked {silent[0]['address']}: {silent[0]['error']}" if silent else NOT_ASKED if asked is None
+                    else "the connector names no connection", "not measured")
+    protocols = " and ".join(sorted({"QUIC" if r["protocol"] == "quic" else "HTTP/2" for r in rows}))
+    good = not silent and all(_hybrid(u) for u in used)
+    return item("tunnel", name, what, f"{ver}, {protocols}, key exchange {', '.join(used)}", "pq-hybrid" if good else "harvest-risk",
+                f"asked Cloudflare's edge at {plural(len(rows), 'address', 'addresses')} the connector is connected to, with the connector's own offer"
+                + (f"; {silent[0]['address']} did not say: {silent[0]['error']}" if silent else ""),
+                "this is the way from Cloudflare to this server: Cloudflare ends the visitor's own connection and can read what passes")
 
 
-def posture(ctx, vault, vr, wgaccess, backup_target: dict | None = None) -> dict:
+def https_item(asked: dict | None, on: bool) -> dict:
+    name, what = "Direct HTTPS (public sites)", "visitors' traffic to the apps on this server's own address"
+    if not on:
+        return item("https", name, what, "not switched on", "inactive", "platform.toml: direct_https")
+    r = (asked or {}).get("https") or {}
+    if not r.get("group"):
+        return item("https", name, what, "TLS by the ingress proxy", "harvest-risk", r.get("error") or (NOT_ASKED if asked is None else "no name with a certificate yet"),
+                    "not measured")
+    return item("https", name, what, f"TLS 1.3, key exchange {r['group']} with a browser that offers X25519MLKEM768 and X25519",
+                "pq-hybrid" if _hybrid(r["group"]) else "harvest-risk", f"ClientHello for {r['host']} to this server's own port 443",
+                "only with browsers that offer it (current Chrome, Edge and Firefox do); the certificate's signature stays classical")
+
+
+def outbound_item(asked: dict | None = None) -> dict:
+    """Python's TLS as a client: what it offers is read from a ClientHello it makes here; what a provider picks of it, from the provider."""
+    import ssl
+    out = (asked or {}).get("outbound") or {}
+    lib = ssl.OPENSSL_VERSION.replace("OpenSSL ", "").split()[0]
+    name, what = "API calls from this host (Telegram, Cloudflare, GitHub)", "tokens and requests to providers"
+    note = ("a recorded token is only useful while it is valid: rotating tokens bounds the risk; vault content is already "
+            "post-quantum encrypted before it is sent")
+    offer = out.get("offer") or []
+    if not offer:
+        return item("outbound", name, what, f"Python's TLS on OpenSSL {lib}", "harvest-risk", NOT_ASKED, note)
+    if not any(_hybrid(g) for g in offer):
+        return item("outbound", name, what, f"Python's TLS on OpenSSL {lib} offers {', '.join(offer[:3])}: no post-quantum hybrid", "harvest-risk",
+                    "a ClientHello made here and read, not sent", "OpenSSL offers it from 3.5 (Ubuntu 26.04 LTS, Debian 13); " + note)
+    rows = out.get("answers") or []
+    if not rows:
+        return item("outbound", name, what, f"Python's TLS on OpenSSL {lib} offers {offer[0]} first", "inactive", "no provider is connected")
+    said = ", ".join(f"{r['host']} {r.get('group') or 'did not say (' + r.get('error', '') + ')'}" for r in rows)
+    return item("outbound", name, what, f"Python's TLS on OpenSSL {lib} offers {offer[0]} first; {said}",
+                "pq-hybrid" if all(_hybrid(r.get("group") or "") for r in rows) else "harvest-risk", "each provider asked with this offer", note)
+
+
+def ssh_out_item(asked: dict | None) -> dict:
+    name, what = "SSH to other servers (standby, build machine, servers)", "copies of the data, sources, releases and commands between your servers"
+    if asked is None:
+        return item("ssh-out", name, what, "unknown", "harvest-risk", NOT_ASKED, "not measured")
+    rows = asked.get("ssh") or []
+    if not rows:
+        return item("ssh-out", name, what, "none is paired", "inactive", "no standby, build machine or other server in the settings")
+    good = all(_hybrid(r.get("kex") or "") for r in rows)
+    return item("ssh-out", name, what, "; ".join(f"{r['what']}: {r.get('kex') or r.get('error')}" for r in rows), "pq-hybrid" if good else "harvest-risk",
+                "this server's own list (ssh -G) against the list each of them sends first",
+                "host keys and sign-in stay classical" if good else "OpenSSH 9.0 or newer on both sides gives a post-quantum hybrid")
+
+
+def posture(ctx, vault, vr, wgaccess, backup_target: dict | None = None, asked: dict | None = None) -> dict:
+    """`asked`: farends.measure's answers, or root's record of them (keyexchange.recorded); None: nobody asked."""
     items = []
-    for f in (lambda: vault_items(vault, vr), lambda: [restic_item(backup_target)], lambda: [secrets_item(getattr(ctx, "state", None))],
+    for f in (lambda: vault_items(vault, vr), lambda: [restic_item(backup_target)], lambda: [backup_way_item(backup_target, asked)], lambda: [secrets_item(getattr(ctx, "state", None))],
               lambda: [ssh_item(getattr(ctx, "state", None))], lambda: [wg_item(wgaccess, getattr(ctx, "state", None))], lambda: [bridge_tls_item(wgaccess)], lambda: [gitops_item(ctx)],
-              lambda: [tunnel_item()], lambda: [outbound_item()]):
+              lambda: [tunnel_item(asked)], lambda: [https_item(asked, bool(ctx.p.get("direct_https")) if hasattr(ctx, "p") else False)],
+              lambda: [outbound_item(asked)], lambda: [ssh_out_item(asked)]):
         try:
             items += f()
         except Exception as e:          # one unreadable source must not hide the others
@@ -315,8 +396,9 @@ def posture(ctx, vault, vr, wgaccess, backup_target: dict | None = None) -> dict
     return {"items": items, "counts": counts,
             "verdict": (f"{counts['pq-hybrid']} of {plural(len(active), 'channel')} in use are post-quantum hybrid and "
                         f"{counts['symmetric']} symmetric; {counts['harvest-risk']} still use classical key exchange. "
-                        "This host is not quantum-resistant as a whole."
-                        if counts["harvest-risk"] else
+                        + (f"{counts['open']} {'is' if counts['open'] == 1 else 'are'} not encrypted on the way. " if counts["open"] else "")
+                        + "This host is not quantum-resistant as a whole."
+                        if counts["harvest-risk"] or counts["open"] else
                         f"no channel in use relies on classical key exchange alone ({plural(counts['signature'], 'classical signature')} remain)"),
             "uid": os.geteuid()}
 

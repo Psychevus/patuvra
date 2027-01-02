@@ -20,8 +20,8 @@ How Patuvra's own code treats failures it catches, and the resources it opens (Â
   `release/resource-warnings.json` with its reason; the list is empty.
 - **Silent handlers.** `tools/excepts.py check` (run by `tests/unit/test_silent_failures.py`) counts the silent
   broad handlers per module and fails when a module has more than `release/broad-handlers.json` allows. Raising a
-  count is a reviewed change with a reason here. `tools/excepts.py list` prints the inventory: 279 broad handlers,
-  81 of them silent (0.27; 306 and 133 in 0.26, 270 and 147 in 0.25).
+  count is a reviewed change with a reason here. `tools/excepts.py list` prints the inventory: 306 broad handlers,
+  80 of them silent (0.28; 288 and 81 in 0.27, 306 and 133 in 0.26, 270 and 147 in 0.25).
 - **Work that rides on another command's run** goes into `with aside.part(p, ctx, "what it is"):`. Its error ends the part,
   not the run; the journal has it with its place, and the doctor names a part that failed three times in a row for more
   than ten minutes.
@@ -82,7 +82,7 @@ Every silent one in the modules that deploy, switch, fence, restore or remove. T
 | routing: restore_routes | the log line and the event | the error itself is returned, and every caller puts it into its own answer |
 | transitions: evidence_kept | the log line | the list is made again at the next look; the container stays |
 | transitions: releases_in_flight | the journal, the waiting approval, the canary | a record that cannot be read names no release; what is younger than an hour is never removed, nor what serves and the one before it |
-| canary: judge | refreshing the split's upstreams | a refresh; the split stays as it was |
+| canary: _refresh | refreshing the split's upstreams | a refresh; the split stays as it was |
 | canary: status | the measured evidence | shown as missing |
 | services: record_valkey_info | one Valkey service's reading | the reading that is missing or old is a finding of that service |
 | rootcall: audit | the line on the unit's journal, when the audit event itself could not be written | root's own record of the request is written before anything is done |

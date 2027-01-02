@@ -62,6 +62,7 @@ os.environ.pop("PAAS_SANDBOXED", None)
 os.environ.pop("PAAS_FAULT", None)
 import pctl  # noqa: E402
 import canary  # noqa: E402
+import copycount  # noqa: E402
 import forwarding  # noqa: E402
 import overload  # noqa: E402
 import routing  # noqa: E402
@@ -160,7 +161,7 @@ class World:
             path.write_text("s3cret\n")
             return ["API_KEY"]
         pctl.materialize_secrets = materialize_secrets
-        pctl.render_override = lambda ctx, spec: {}
+        pctl.render_override = lambda ctx, spec: {"services": {spec["meta"]["route_service"]: {"scale": spec["_copies"]}}} if spec.get("_copies") else {}
         pctl.ensure_network = lambda *a, **k: None
         pctl.ensure_volume = lambda *a, **k: False
         pctl.boot_convergence = lambda ctx, wait=90, down=(): {}
@@ -177,7 +178,7 @@ class World:
             spec = pctl.read_json(ctx.release_dir(app, env, rid) / "spec.json")
             if not spec:
                 raise pctl.PctlError(f"{app}/{env}: release {rid} not found")
-            return {**spec, "violations": [], "_secrets_ct": b"age-encryption.org/v1 (the model's stand-in)"}
+            return copycount.with_copies(ctx, {**spec, "violations": [], "_secrets_ct": b"age-encryption.org/v1 (the model's stand-in)"})
         pctl.load_release = load_release
 
     def effect(self, what: str) -> None:
@@ -254,7 +255,7 @@ class World:
                    for x, on in (services[part].get("depends_on") or {}).items() if on["condition"] == "service_completed_successfully"):
                 return 1                                      # started again for ever it never ends, and one that failed did not complete
             there = [c for c in self.containers.values() if c["Name"].startswith(f"/{project}-{part}-")]
-            copies = pctl.replicas(spec["env_config"]) if part == spec["meta"].get("route_service") else 1
+            copies = told.get(part, {}).get("scale") or pctl.replicas(spec["env_config"]) if part == spec["meta"].get("route_service") else 1
             anew = [c for c in there if "--force-recreate" in how or c["settings"] != self.settings and "--no-recreate" not in how]
             for c in there:
                 if c in anew:
@@ -359,14 +360,12 @@ class World:
             return done(0 if out else 1, json.dumps(out), "" if out else "No such object")
         if cmd[:2] == ["docker", "stop"]:
             self.effect(f"stop {cmd[-1][-4:]}")
-            c = self.by_name(cmd[-1])
-            if c:
+            for c in filter(None, map(self.by_name, cmd[2:])):
                 c["State"] = {"Running": False, "Status": "exited"}
             return done()
         if cmd[:3] == ["docker", "rm", "-f"]:
             self.effect(f"rm {cmd[-1][-4:]}")
-            c = self.by_name(cmd[-1])
-            if c:
+            for c in filter(None, map(self.by_name, cmd[3:])):
                 self.containers.pop(c["Id"])
             return done()
         if cmd[:2] == ["docker", "rm"]:                               # without -f: only what does not run

@@ -123,6 +123,8 @@ def journey(browser) -> None:
     check("the passkey is one Enter away", page.evaluate("() => document.activeElement?.textContent") == "Use my passkey")
     shot(page, "passkey")
     if Path(args.axe).is_file():
+        # a question that is still fading in has no colour of its own yet: on a busy machine axe read one half way
+        page.evaluate("() => Promise.all(document.getAnimations().filter((a) => a.effect.getTiming().iterations !== Infinity).map((a) => a.finished))")
         bad = page.evaluate("async () => (await axe.run({ include: ['.modal'] })).violations.map((v) => v.id + ' ' + v.nodes.map((n) => n.target).join(','))")
         check("axe finds nothing in it, nor in the form under it", not bad, bad)
     else:

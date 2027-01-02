@@ -1,0 +1,28 @@
+{
+ "APP": [
+  "autodeploy", "backup", "bindings", "data", "defaults", "env", "health_path", "jobs", "migration", "name", "port", "rehearsal", "release",
+  "route_service", "watch_path"
+ ],
+ "ENV": [
+  "bindings", "canary_min_requests", "canary_require_traffic", "canary_slo_error_rate", "canary_slo_p95_ms", "canary_step_seconds", "canary_steps",
+  "compat", "cpus", "drain_seconds", "egress", "enabled", "host_dirs", "hosts", "memory", "pids", "private", "read_only", "recovery", "replicas",
+  "secrets", "secrets_env", "secrets_for", "seed", "strategy", "variables", "wait_timeout"
+ ],
+ "PLATFORM": [
+  "accept_verified_merges", "acme_ca", "acme_email", "age_identity", "alive_url", "allow_non_fast_forward", "allowed_domains", "allowed_public_ports",
+  "allowed_signers", "auto_rollback_window", "autodeploy_ssh_config", "backup_env", "backup_images", "backup_keep_days", "backup_keep_months",
+  "backup_keep_weeks", "build_base_max_days", "build_cache_gb", "build_cache_keep_gb", "build_cache_max_days", "build_cache_total_gb",
+  "build_container_cpus", "build_container_image", "build_container_memory_mb", "build_container_probe_image", "build_dir", "build_disk_reserve_gb",
+  "build_isolation", "build_memory_reserve_mb", "build_timeout_min", "build_vm_cpus", "build_vm_memory_mb", "build_vm_ssh_port", "console_hosts",
+  "deploy_key_dir", "direct_https", "direct_https_bind", "direct_https_console", "direct_https_intake", "docker_restart_after", "domain",
+  "edge_compose", "edge_domain", "edge_log_drop_headers", "edge_network", "edge_project", "exec_dir", "git_dir", "image_gc", "image_gc_grace_days",
+  "instance_id", "instance_name", "intake_audience", "intake_feed_dir", "intake_state_dir", "keep_releases", "ledger_dir", "legacy_app_env",
+  "memory_budget", "metrics_dir", "metrics_textfile_dir", "notify_format", "notify_source", "notify_url", "offsite_status", "onboarding_local_commit",
+  "onboarding_local_paths", "organization", "preview_budget", "preview_domain", "proxy_container", "proxy_url", "registry_container", "release_check",
+  "release_repository", "repo_branch", "repo_dir", "repo_url", "require_signed_commits", "run_dir", "state_dir", "watch_hosts", "watch_plans"
+ ],
+ "POLICY": [
+  "allowed_cap_add", "allowed_registries", "auto_apply_max_risk", "max_cpus", "max_memory", "max_previews_per_app", "preview_ttl_hours",
+  "require_healthcheck"
+ ]
+}

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """A whole Supabase plane, from its creation to its restore after a loss, with the real images and restic (R14-56).
 
-    sudo python3 tests/realistic/supabase_plane_e2e.py [--quick] [--only crowded|parts|deleted|cut-off]      only: created, used, backup and those checks
+    sudo python3 tests/realistic/supabase_plane_e2e.py [--quick] [--only crowded|parts|deleted|cut-off|exported]      only: created, used, backup and those checks
 
 Up to 0.26 nothing ever ran a plane on a real engine: its backup, its drill and `service restore` were proved with a fake
 one. The plane here is made by the platform's own functions with every optional part but egress, used through its public
@@ -21,6 +21,8 @@ API by two people, backed up into a restic repository of this test, lost and put
   lost         containers, volumes and networks gone: every answer is the same as before, the old password and the
                access token given before the loss are still good, the next row gets the next number, a new person gets a
                profile (a trigger on Auth's table), and nothing the project added to the platform's schemas is missing
+  exported     `pctl export` of it, then the plane, its records and the backups away: made again from the export and the server's key alone, every
+               answer is the same as before; and what the Vault holds is nowhere in the export in plain
   lost-data    only the engine's data gone and the other parts still up: not started on nothing, and put back. Eight visitors have the
                app open meanwhile: once the restore is done every answer of the data API is good, and stays so, and no part had ended
                by itself before (R14-360)
@@ -60,7 +62,9 @@ sys.path.insert(0, str(ROOT / "pctl"))
 sys.path.insert(0, str(ROOT / "tests/realistic"))
 import making  # noqa: E402
 import planeparts  # noqa: E402
+import export  # noqa: E402
 import pctl  # noqa: E402
+import recovery  # noqa: E402
 import service_restore_e2e as base  # noqa: E402  (its context, its checks and its Docker arguments for a machine without journald)
 import services as svc  # noqa: E402
 import supabase as sb  # noqa: E402
@@ -416,6 +420,39 @@ def parts_gone(ctx, plane: Plane, tokens: dict, before: dict, quick: bool) -> No
     check("parts-cut-off", cut and ok and after == before, at="start", killed=cut, differs=differs(before, after))
 
 
+def exported(ctx, tmp: Path, plane: Plane, tokens: dict, before: dict) -> None:
+    """What an owner takes along who leaves, and all that a new server has when the backups are gone too."""
+    if not ctx.repo.exists():
+        me = ["-c", "user.name=e2e", "-c", "user.email=e2e@example.test", "-c", "commit.gpgsign=false"]
+        sh("git", "init", "-q", str(ctx.repo), check=True)
+        sh("git", "-C", str(ctx.repo), *me, "commit", "-q", "--allow-empty", "-m", "state", check=True)
+    out, key = tmp / "export", Path(ctx.p["age_identity"])
+    res = export.export(pctl, ctx, str(out))
+    files = [f for f in out.rglob("*") if f.is_file()]
+    said = [str(f.relative_to(out)) for f in files if before["secret"].encode() in f.read_bytes()]
+    vault = subprocess.run(["age", "-d", "-i", str(key), str(out / "services" / NAME / "vault.sql.age")], capture_output=True).stdout
+    info = export.check(out, key)
+    gone(ctx)
+    shutil.rmtree(ctx.state)
+    away = Path(ctx.p["backup_env"]).rename(tmp / "backup.env.away")
+    ctx.repository = f"export:{out}"
+    try:
+        env = pctl.backup_env(ctx)
+        pt = recovery.stored(pctl, ctx, env)[0]
+        ctx.state.mkdir()
+        pctl.run(["restic", "restore", f"{pt['files']['snapshot']}:{ctx.state}", "--target", str(ctx.state)], env=env)
+        ctx.dumps_here = pt["dumps_here"]
+        r = restore(ctx)
+    finally:
+        del ctx.repository
+        ctx.dumps_here = None
+        away.rename(ctx.p["backup_env"])
+    after, again = plane.seen(tokens), plane.sign_in("ada@example.test")
+    check("exported", res["ok"] and not said and before["secret"].encode() in vault and r["ok"] and after == before and bool(again), failed=res["failed"], in_plain=said,
+          files=sorted(str(f.relative_to(out)) for f in files if NAME in str(f)), listed=len(info["files"]), seconds=[res["seconds"], r["seconds"]],
+          to_know=r.get("to_know"), differs=differs(before, after))
+
+
 def key_lost(ctx, plane: Plane) -> None:
     """The Vault's root key gone, and its sealed copy too: nobody can bring it back. The plane may go on with a new one, and that
     one is kept: it comes back after the next loss."""
@@ -509,6 +546,8 @@ def run(ctx, tmp: Path, quick: bool, only: str = "") -> None:
     if only == "parts":
         parts_gone(ctx, plane, tokens, before, quick)
         return key_lost(ctx, plane)
+    if only == "exported":
+        return exported(ctx, tmp, plane, tokens, before)
     if only == "deleted":
         deleted(ctx, plane, tokens, before)
         return ending(ctx, plane, quick)
@@ -532,6 +571,7 @@ def run(ctx, tmp: Path, quick: bool, only: str = "") -> None:
           differs=differs(before, after), checks=None if r["ok"] else r["checks"])
     svc.backup(pctl, ctx, NAME)
     before = plane.seen(tokens)
+    exported(ctx, tmp, plane, tokens, before)
     engine_gone(ctx, plane, tokens, before, quick)
 
     parts_gone(ctx, plane, tokens, before, quick)
@@ -583,8 +623,8 @@ def log_of(plane: Plane, part: str) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--quick", action="store_true", help="two kills of each kind in place of six")
-    ap.add_argument("--only", choices=["crowded", "parts", "deleted", "cut-off"], default="",
-                    help="only what is about many clients, the volumes beside the database, a deleted plane, or a restore of the engine's data that is cut off")
+    ap.add_argument("--only", choices=["crowded", "parts", "deleted", "cut-off", "exported"], default="",
+                    help="only what is about many clients, the volumes beside the database, a deleted plane, a restore of the engine's data that is cut off, or an export")
     a = ap.parse_args()
     if os.geteuid() != 0:
         sys.exit("run as root (Docker volumes, restic)")

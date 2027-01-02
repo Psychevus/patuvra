@@ -1,0 +1,1379 @@
+{
+ "read": "2026-12-31",
+ "projects": [
+  {
+   "id": "coolify",
+   "name": "Coolify",
+   "repo": "https://github.com/coollabsio/coolify",
+   "tag": "v4.7.13",
+   "commit": "cd400c4d1364390b203de10fed508b63a067990b",
+   "released": "2026-12-19",
+   "licence": "Apache-2.0",
+   "is": "a panel (PHP, Laravel) that manages this and other servers over SSH; Traefik or Caddy in front"
+  },
+  {
+   "id": "dokploy",
+   "name": "Dokploy",
+   "repo": "https://github.com/Dokploy/dokploy",
+   "tag": "v0.32.2",
+   "commit": "f7bab576076c47bca2667e4201b6367ed61a9c16",
+   "released": "2026-12-31",
+   "licence": "Apache-2.0, a commercial licence for parts of it",
+   "is": "a panel (TypeScript, Next.js) on Docker Swarm; Traefik in front"
+  },
+  {
+   "id": "caprover",
+   "name": "CapRover",
+   "repo": "https://github.com/caprover/caprover",
+   "tag": "v1.17.0",
+   "commit": "f71490a7ed59c8878dbb6fd49f054cd3b05840da",
+   "released": "2026-12-11",
+   "licence": "Apache-2.0, paid extras",
+   "is": "a panel (TypeScript) on Docker Swarm; nginx in front"
+  },
+  {
+   "id": "kamal",
+   "name": "Kamal",
+   "repo": "https://github.com/basecamp/kamal",
+   "tag": "v2.13.0",
+   "commit": "a0a494d69aa2a7f47a284b0891509016de2c52e7",
+   "released": "2026-12-18",
+   "licence": "MIT",
+   "is": "a command on your own machine (Ruby) that deploys over SSH; its own proxy; no panel"
+  },
+  {
+   "id": "dokku",
+   "name": "Dokku",
+   "repo": "https://github.com/dokku/dokku",
+   "tag": "v0.38.34",
+   "commit": "fe93f24a8aa1535c32c4e8f6f3ceb1bea55ff7f7",
+   "released": "2026-10-30",
+   "licence": "MIT",
+   "is": "commands on the server (Bash, Go), `git push` to deploy, plugins for the rest; no panel"
+  }
+ ],
+ "rows": [
+  {
+   "id": "bad-release",
+   "part": "Releases",
+   "what": "A new version that does not work, while people visit",
+   "here": {
+    "has": "yes",
+    "how": "the old one keeps serving, in both cases tried below; a version nobody can reach is refused before anyone is sent to it",
+    "where": [
+     "docs/rollback.md",
+     "docs/canary.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "part",
+     "how": "with its health check on, the old one stays; that check is off unless you turn it on, and then a version that ends at once took the old one's place",
+     "where": "app/Jobs/ApplicationDeploymentJob.php",
+     "says": "isHealthcheckDisabled",
+     "tried": "2026-12-31"
+    },
+    "dokploy": {
+     "has": "part",
+     "how": "Swarm goes back when the new container ends at once; a version that runs and answers nobody took the old one's place (no health check unless you write one)",
+     "where": "packages/server/src/utils/docker/utils.ts",
+     "says": "FailureAction.*rollback|start-first",
+     "tried": "2026-12-31"
+    },
+    "caprover": {
+     "has": "part",
+     "how": "Swarm keeps the old one when the new container ends at once, and the panel says the deploy is done; a version that runs and answers nobody took its place",
+     "where": "src/docker/DockerApi.ts",
+     "says": "start-first|UpdateConfig",
+     "tried": "2026-12-31"
+    },
+    "kamal": {
+     "has": "yes",
+     "how": "its proxy asks a health path before it sends anyone there",
+     "where": "lib/kamal/configuration/docs/proxy.yml",
+     "says": "healthcheck"
+    },
+    "dokku": {
+     "has": "part",
+     "how": "checks written in app.json; without them it waits ten seconds and takes the new one",
+     "where": "docs/deployment/zero-downtime-deploys.md",
+     "says": "10 seconds|healthchecks"
+    }
+   }
+  },
+  {
+   "id": "rollback",
+   "part": "Releases",
+   "what": "Back to an earlier version",
+   "here": {
+    "has": "yes",
+    "how": "the exact image, one command or one press; asks first when the database has moved on",
+    "where": [
+     "docs/rollback.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "to an image that is still there",
+     "where": "app/Livewire/Project/Application/Rollback.php",
+     "says": "rollback"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "when it is turned on, by images in a registry",
+     "where": "packages/server/src/services/rollbacks.ts",
+     "says": "rollback"
+    },
+    "caprover": {
+     "has": "yes",
+     "how": "to an earlier image from the list",
+     "where": "src/user/ServiceManager.ts",
+     "says": "deployedVersion|version"
+    },
+    "kamal": {
+     "has": "yes",
+     "how": "`kamal rollback VERSION`",
+     "where": "lib/kamal/cli/main.rb",
+     "says": "def rollback"
+    },
+    "dokku": {
+     "has": "part",
+     "how": "on Kubernetes when a deploy fails; else an older image or commit is deployed again",
+     "where": "docs/deployment/schedulers/k3s.md",
+     "says": "rollback-on-failure"
+    }
+   }
+  },
+  {
+   "id": "canary",
+   "part": "Releases",
+   "what": "A new version for a share of the visitors first",
+   "here": {
+    "has": "yes",
+    "how": "in steps, judged by errors and response times, goes back by itself",
+    "where": [
+     "docs/canary.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "no",
+     "searched": "canary.{0,20}(deployment|traffic)|traffic.?split"
+    },
+    "dokploy": {
+     "has": "no",
+     "how": "weights can be written by hand in Traefik's own file",
+     "searched": "canary.{0,20}(deployment|traffic)|traffic.?split",
+     "apart": {
+      "packages/server/src/utils/digitalocean-api.ts": "a provider's API types"
+     }
+    },
+    "caprover": {
+     "has": "no",
+     "searched": "canary|traffic.?split"
+    },
+    "kamal": {
+     "has": "no",
+     "searched": "canary|traffic.?split"
+    },
+    "dokku": {
+     "has": "no",
+     "searched": "canary|traffic.?split"
+    }
+   }
+  },
+  {
+   "id": "autoscale",
+   "part": "Releases",
+   "what": "Copies of an app that follow the load",
+   "here": {
+    "has": "yes",
+    "how": "between two numbers, on one server",
+    "where": [
+     "docs/replicas.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "no",
+     "searched": "auto.?scal(e|ing) (app|contain|replica)|horizontal.?pod"
+    },
+    "dokploy": {
+     "has": "no",
+     "searched": "auto.?scal(e|ing) (app|contain|replica)|horizontal.?pod"
+    },
+    "caprover": {
+     "has": "no",
+     "searched": "auto.?scal"
+    },
+    "kamal": {
+     "has": "no",
+     "searched": "auto.?scal"
+    },
+    "dokku": {
+     "has": "part",
+     "how": "on Kubernetes (k3s) with KEDA",
+     "where": "docs/deployment/schedulers/k3s.md",
+     "says": "autoscaling"
+    }
+   }
+  },
+  {
+   "id": "previews",
+   "part": "Releases",
+   "what": "An address of its own for every branch or pull request",
+   "here": {
+    "has": "yes",
+    "how": "for every branch, with a database of its own when asked",
+    "where": [
+     "docs/environments.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "for pull requests",
+     "where": "app/Models/ApplicationPreview.php",
+     "says": "pull_request_id"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "for pull requests",
+     "where": "packages/server/src/db/schema/preview-deployments.ts",
+     "says": "previewDeployments"
+    },
+    "caprover": {
+     "has": "no",
+     "searched": "preview.?(deploy|app|env)|review.?app"
+    },
+    "kamal": {
+     "has": "no",
+     "searched": "preview.?(deploy|app|env)|review.?app"
+    },
+    "dokku": {
+     "has": "no",
+     "how": "`apps:clone` by hand",
+     "searched": "\\breview.?apps?\\b|preview.?(deployment|environment)"
+    }
+   }
+  },
+  {
+   "id": "no-dockerfile",
+   "part": "Releases",
+   "what": "Builds an app that has no Dockerfile",
+   "here": {
+    "has": "yes",
+    "how": "recipes for the common languages, each step readable",
+    "where": [
+     "docs/recipes.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "Nixpacks, Railpack",
+     "where": "app/Jobs/ApplicationDeploymentJob.php",
+     "says": "nixpacks"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "Nixpacks, Railpack, Buildpacks",
+     "where": "packages/server/src/db/schema/application.ts",
+     "says": "railpack"
+    },
+    "caprover": {
+     "has": "part",
+     "how": "four templates (Node, PHP, Python, Ruby)",
+     "where": "src/user/ImageMaker.ts",
+     "says": "templateId"
+    },
+    "kamal": {
+     "has": "part",
+     "how": "with Cloud Native Buildpacks",
+     "where": "lib/kamal/configuration/docs/builder.yml",
+     "says": "buildpack"
+    },
+    "dokku": {
+     "has": "yes",
+     "how": "Herokuish, Buildpacks, Nixpacks, Railpack",
+     "where": "docs/deployment/builders/builder-management.md",
+     "says": "builder"
+    }
+   }
+  },
+  {
+   "id": "compose",
+   "part": "Releases",
+   "what": "Runs a Docker Compose file as it is",
+   "here": {
+    "has": "part",
+    "how": "imported once into an app of the platform; what it cannot take is named",
+    "where": [
+     "docs/compose-import.md"
+    ],
+    "why": "By intention: a file run as it is would carry host mounts, privileges and ports past every rule here. The import names each line it leaves out."
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "as a resource",
+     "where": "app/Jobs/ApplicationDeploymentJob.php",
+     "says": "dockercompose"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "as a resource, plain or as a stack",
+     "where": "packages/server/src/db/schema/compose.ts",
+     "says": "composeType"
+    },
+    "caprover": {
+     "has": "part",
+     "how": "a part of the format, for its one-click apps",
+     "where": "src/models/IOneClickAppModels.ts",
+     "says": "compose"
+    },
+    "kamal": {
+     "has": "no",
+     "searched": "docker.?compose (file|up)"
+    },
+    "dokku": {
+     "has": "no",
+     "searched": "docker.?compose (app|deploy|file)"
+    }
+   }
+  },
+  {
+   "id": "databases",
+   "part": "Data",
+   "what": "Databases it runs",
+   "here": {
+    "has": "part",
+    "how": "PostgreSQL, MariaDB, Valkey (Redis), S3 buckets, whole Supabase projects",
+    "where": [
+     "docs/services.md"
+    ],
+    "why": "MySQL's own server, MongoDB, ClickHouse, SQLite and others run as an app with a volume, without the backups and restore tests of a service. MongoDB is next when somebody asks for it: each engine costs a tested backup, restore and upgrade."
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "PostgreSQL, MySQL, MariaDB, MongoDB, Redis, KeyDB, Dragonfly, ClickHouse, SQLite",
+     "where": "app/Models/StandaloneClickhouse.php",
+     "says": "class StandaloneClickhouse"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "PostgreSQL, MySQL, MariaDB, MongoDB, Redis, libSQL",
+     "where": "packages/server/src/db/schema/libsql.ts",
+     "says": "libsql"
+    },
+    "caprover": {
+     "has": "part",
+     "how": "as one-click apps, without anything of their own",
+     "where": "src/user/oneclick/OneClickAppDeployManager.ts",
+     "says": "OneClick"
+    },
+    "kamal": {
+     "has": "part",
+     "how": "as accessories: a container with a volume",
+     "where": "lib/kamal/configuration/docs/accessory.yml",
+     "says": "accessor"
+    },
+    "dokku": {
+     "has": "part",
+     "how": "a plugin for each",
+     "where": "docs/community/plugins.md",
+     "says": "postgres"
+    }
+   }
+  },
+  {
+   "id": "backups",
+   "part": "Data",
+   "what": "Backups to storage elsewhere",
+   "here": {
+    "has": "yes",
+    "how": "databases, files, state and secrets, encrypted, and tried by restoring them",
+    "where": [
+     "docs/product.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "databases, to S3, SFTP, WebDAV",
+     "where": "app/Jobs/DatabaseBackupJob.php",
+     "says": "backup"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "databases and volumes, to S3 and others",
+     "where": "packages/server/src/utils/backups/index.ts",
+     "says": "backup"
+    },
+    "caprover": {
+     "has": "no",
+     "how": "of its own settings only",
+     "searched": "(database|volume|s3).{0,20}backup|backup.{0,20}(database|volume|s3)",
+     "apart": {
+      "dev-scripts/backup-vols.sh": "a script of its makers"
+     }
+    },
+    "kamal": {
+     "has": "no",
+     "searched": "backup"
+    },
+    "dokku": {
+     "has": "part",
+     "how": "by hand, or by each database's plugin",
+     "where": "docs/advanced-usage/backup-recovery.md",
+     "says": "backup"
+    }
+   }
+  },
+  {
+   "id": "restore-test",
+   "part": "Data",
+   "what": "Backups proven by restoring them, by itself",
+   "here": {
+    "has": "yes",
+    "how": "every week, into a database of its own, compared with what was recorded",
+    "where": [
+     "docs/runbooks/backup-restore.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "no",
+     "searched": "restore.?(drill|test|verif)|test.?restore|verif\\w* .{0,12}restore",
+     "apart": {
+      "scripts/restore-backup-vm.sh": "for its makers: a copy of the panel's own database in a VM"
+     }
+    },
+    "dokploy": {
+     "has": "no",
+     "searched": "restore.?(drill|test|verif)|test.?restore|verif\\w* .{0,12}restore"
+    },
+    "caprover": {
+     "has": "no",
+     "searched": "restore.?(drill|test|verif)|test.?restore|verif\\w* .{0,12}restore"
+    },
+    "kamal": {
+     "has": "no",
+     "searched": "restore.?(drill|test|verif)|test.?restore|verif\\w* .{0,12}restore"
+    },
+    "dokku": {
+     "has": "no",
+     "searched": "restore.?(drill|test|verif)|test.?restore|verif\\w* .{0,12}restore"
+    }
+   }
+  },
+  {
+   "id": "pitr",
+   "part": "Data",
+   "what": "A database as it was at any moment",
+   "here": {
+    "has": "yes",
+    "how": "PostgreSQL, MariaDB, Valkey",
+    "where": [
+     "docs/pitr.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "no",
+     "searched": "point.in.time.(recover|restor)|wal-g|pgbackrest|barman"
+    },
+    "dokploy": {
+     "has": "no",
+     "searched": "point.in.time.(recover|restor)|wal-g|pgbackrest|barman",
+     "apart": {
+      "packages/server/src/utils/digitalocean-api.ts": "a provider's API types"
+     }
+    },
+    "caprover": {
+     "has": "no",
+     "searched": "point.in.time|wal-g|pgbackrest"
+    },
+    "kamal": {
+     "has": "no",
+     "searched": "point.in.time|wal-g|pgbackrest"
+    },
+    "dokku": {
+     "has": "no",
+     "searched": "point.in.time.(recover|restor)|wal-g|pgbackrest"
+    }
+   }
+  },
+  {
+   "id": "standby",
+   "part": "Data",
+   "what": "A second server that follows and can take over",
+   "here": {
+    "has": "yes",
+    "how": "with one command after a loss, or as a planned move that loses nothing",
+    "where": [
+     "docs/standby.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "no",
+     "searched": "(warm|hot).?standby|standby.?server|fail.?over.{0,20}server"
+    },
+    "dokploy": {
+     "has": "no",
+     "searched": "(warm|hot).?standby|standby.?server",
+     "apart": {
+      "packages/server/src/utils/digitalocean-api.ts": "a provider's API types"
+     }
+    },
+    "caprover": {
+     "has": "no",
+     "searched": "standby|fail.?over"
+    },
+    "kamal": {
+     "has": "no",
+     "searched": "standby|fail.?over"
+    },
+    "dokku": {
+     "has": "no",
+     "searched": "standby|fail.?over"
+    }
+   }
+  },
+  {
+   "id": "servers",
+   "part": "Servers",
+   "what": "Several servers in one panel",
+   "here": {
+    "has": "yes",
+    "how": "looked at together, each keeping its own rights and going on without the panel",
+    "where": [
+     "docs/servers.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "over SSH, as root or with sudo",
+     "where": "app/Models/Server.php",
+     "says": "class Server"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "over SSH",
+     "where": "packages/server/src/db/schema/server.ts",
+     "says": "serverId"
+    },
+    "caprover": {
+     "has": "part",
+     "how": "nodes of one Swarm",
+     "where": "src/docker/DockerUtils.ts",
+     "says": "joinDockerNode"
+    },
+    "kamal": {
+     "has": "yes",
+     "how": "one file names them all; no panel",
+     "where": "lib/kamal/configuration/docs/role.yml",
+     "says": "hosts"
+    },
+    "dokku": {
+     "has": "part",
+     "how": "one server; several as one Kubernetes",
+     "where": "docs/deployment/schedulers/k3s.md",
+     "says": "multi-server"
+    }
+   }
+  },
+  {
+   "id": "cluster",
+   "part": "Servers",
+   "what": "One app across several servers",
+   "here": {
+    "has": "no",
+    "how": "one app runs on one server; a standby takes over",
+    "why": "Not planned before 1.0. A cluster moves every promise about data to a scheduler this project would have to test as hard as its own; the standby answers the loss of a server."
+   },
+   "cells": {
+    "coolify": {
+     "has": "part",
+     "how": "Docker Swarm",
+     "where": "app/Models/Server.php",
+     "says": "isSwarm"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "Docker Swarm",
+     "where": "packages/server/src/setup/setup.ts",
+     "says": "swarm"
+    },
+    "caprover": {
+     "has": "yes",
+     "how": "Docker Swarm",
+     "where": "src/docker/DockerUtils.ts",
+     "says": "joinDockerNode"
+    },
+    "kamal": {
+     "has": "yes",
+     "how": "the same container on every host, behind your own balancer",
+     "where": "lib/kamal/configuration/docs/role.yml",
+     "says": "hosts"
+    },
+    "dokku": {
+     "has": "yes",
+     "how": "Kubernetes (k3s)",
+     "where": "docs/deployment/schedulers/k3s.md",
+     "says": "k3s"
+    }
+   }
+  },
+  {
+   "id": "remote-build",
+   "part": "Servers",
+   "what": "Builds on another machine",
+   "here": {
+    "has": "yes",
+    "how": "as an account without rights there; the image comes back checked",
+    "where": [
+     "docs/remote-builds.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "a server set aside for it",
+     "where": "app/Models/Server.php",
+     "says": "isBuildServer|is_build_server"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "a server set aside for it",
+     "where": "packages/server/src/services/application.ts",
+     "says": "buildServerId"
+    },
+    "caprover": {
+     "has": "no",
+     "searched": "build.?server|remote.?build"
+    },
+    "kamal": {
+     "has": "yes",
+     "how": "a remote Docker",
+     "where": "lib/kamal/configuration/docs/builder.yml",
+     "says": "remote"
+    },
+    "dokku": {
+     "has": "no",
+     "searched": "build.?server|remote.?builder"
+    }
+   }
+  },
+  {
+   "id": "ports",
+   "part": "Servers",
+   "what": "TCP and UDP ports for the outside",
+   "here": {
+    "has": "part",
+    "how": "TCP, behind the firewall and with a list of who may come in",
+    "where": [
+     "docs/ports.md"
+    ],
+    "why": "UDP is refused with a message. It comes when an app needs it: the way in would have to keep the visitor's address and the limits that TCP has."
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "published by Docker",
+     "where": "app/Jobs/ApplicationDeploymentJob.php",
+     "says": "ports_mappings"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "published by Docker",
+     "where": "packages/server/src/db/schema/port.ts",
+     "says": "udp"
+    },
+    "caprover": {
+     "has": "yes",
+     "how": "published by Docker",
+     "where": "src/docker/DockerApi.ts",
+     "says": "udp"
+    },
+    "kamal": {
+     "has": "yes",
+     "how": "published by Docker, for accessories",
+     "where": "lib/kamal/configuration/docs/accessory.yml",
+     "says": "port"
+    },
+    "dokku": {
+     "has": "part",
+     "how": "by Docker options; its proxy takes HTTP and gRPC only",
+     "where": "docs/networking/port-management.md",
+     "says": "do not support proxying plain TCP or UDP"
+    }
+   }
+  },
+  {
+   "id": "signin",
+   "part": "People",
+   "what": "Signing in to the panel",
+   "here": {
+    "has": "yes",
+    "how": "passkeys, OpenID Connect, or a password with a code; no account that several share",
+    "where": [
+     "docs/team.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "password, passkeys, second factor, OAuth and OpenID Connect",
+     "where": "config/fortify.php",
+     "says": "passkey"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "password, passkeys, second factor; single sign-on is paid",
+     "where": "packages/server/src/lib/auth.ts",
+     "says": "passkey"
+    },
+    "caprover": {
+     "has": "paid",
+     "how": "one password for everybody; a second factor is paid",
+     "where": "src/datastore/ProDataStore.ts",
+     "says": "isOtpEnabled"
+    },
+    "kamal": {
+     "has": "n/a",
+     "how": "no panel: your SSH key"
+    },
+    "dokku": {
+     "has": "n/a",
+     "how": "no panel: SSH keys"
+    }
+   }
+  },
+  {
+   "id": "roles",
+   "part": "People",
+   "what": "Who may do what",
+   "here": {
+    "has": "yes",
+    "how": "per app and per organization, down to reading only",
+    "where": [
+     "docs/organizations.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "teams; owner, admin, member",
+     "where": "app/Enums/Role.php",
+     "says": "admin"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "organizations; owner, admin, member and per project",
+     "where": "packages/server/src/lib/access-control.ts",
+     "says": "member"
+    },
+    "caprover": {
+     "has": "no",
+     "how": "one account",
+     "searched": "\\b(multi.?user|user.?roles?|sub.?user)\\b"
+    },
+    "kamal": {
+     "has": "n/a",
+     "how": "whoever has the SSH key"
+    },
+    "dokku": {
+     "has": "no",
+     "how": "whoever has an SSH key; a plugin restricts",
+     "searched": "\\brole.?based"
+    }
+   }
+  },
+  {
+   "id": "audit",
+   "part": "People",
+   "what": "A record of who did what",
+   "here": {
+    "has": "yes",
+    "how": "chained, so that a missing line shows, and signed on request",
+    "where": [
+     "docs/audit.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "in a log file",
+     "where": "app/Exceptions/Handler.php",
+     "says": "auditLog"
+    },
+    "dokploy": {
+     "has": "paid",
+     "how": "in the panel",
+     "where": "packages/server/src/services/proprietary/audit-log.ts",
+     "says": "hasValidLicense"
+    },
+    "caprover": {
+     "has": "no",
+     "searched": "audit.?log"
+    },
+    "kamal": {
+     "has": "part",
+     "how": "a file on each server",
+     "where": "lib/kamal/commands/auditor.rb",
+     "says": "audit"
+    },
+    "dokku": {
+     "has": "no",
+     "how": "event log only",
+     "searched": "audit.?log"
+    }
+   }
+  },
+  {
+   "id": "api",
+   "part": "People",
+   "what": "An API, and a Terraform provider made by the project",
+   "here": {
+    "has": "yes",
+    "how": "both; what changes something can be held for a person",
+    "where": [
+     "docs/api-v1.md",
+     "docs/terraform.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "part",
+     "how": "an API; a provider is made by others",
+     "where": "routes/api.php",
+     "says": "Route::"
+    },
+    "dokploy": {
+     "has": "part",
+     "how": "an API; a provider is made by others",
+     "where": "openapi.json",
+     "says": "openapi"
+    },
+    "caprover": {
+     "has": "part",
+     "how": "the panel's own, not described",
+     "where": "src/routes/login/LoginRouter.ts",
+     "says": "router"
+    },
+    "kamal": {
+     "has": "n/a",
+     "how": "a file in your repository"
+    },
+    "dokku": {
+     "has": "n/a",
+     "how": "commands over SSH"
+    }
+   }
+  },
+  {
+   "id": "mcp",
+   "part": "People",
+   "what": "For AI assistants (MCP)",
+   "here": {
+    "has": "yes",
+    "how": "reading, and actions that wait for a person's yes",
+    "where": [
+     "docs/mcp.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "reading and writing",
+     "where": "routes/api.php",
+     "says": "enable_mcp"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "reading and writing",
+     "where": "packages/server/src/services/mcp-oauth.ts",
+     "says": "mcp"
+    },
+    "caprover": {
+     "has": "no",
+     "searched": "\\bmcp\\b|model.context.protocol"
+    },
+    "kamal": {
+     "has": "no",
+     "searched": "\\bmcp\\b|model.context.protocol"
+    },
+    "dokku": {
+     "has": "no",
+     "searched": "\\bmcp\\b|model.context.protocol"
+    }
+   }
+  },
+  {
+   "id": "alerts",
+   "part": "Watching",
+   "what": "Messages when something is wrong",
+   "here": {
+    "has": "yes",
+    "how": "to ntfy, a Slack address or any other that takes a POST, signed; a second one when the first does not take it",
+    "where": [
+     "docs/notifications.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "mail, Slack, Discord, Telegram, Pushover, webhook",
+     "where": "app/Models/PushoverNotificationSettings.php",
+     "says": "pushover"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "mail, Slack, Discord, Telegram, webhook and more",
+     "where": "packages/server/src/db/schema/notification.ts",
+     "says": "slack"
+    },
+    "caprover": {
+     "has": "paid",
+     "how": "mail, for subscribers",
+     "where": "CHANGELOG.md",
+     "says": "email alerts for CapRover Pro"
+    },
+    "kamal": {
+     "has": "part",
+     "how": "your own script at each step",
+     "where": "lib/kamal/configuration/docs/configuration.yml",
+     "says": "hook"
+    },
+    "dokku": {
+     "has": "part",
+     "how": "by plugins, or your own trigger",
+     "where": "docs/community/plugins.md",
+     "says": "Slack Notifications"
+    }
+   }
+  },
+  {
+   "id": "export",
+   "part": "Watching",
+   "what": "Metrics, logs and traces to a system of your own",
+   "here": {
+    "has": "yes",
+    "how": "OpenTelemetry, OpenMetrics",
+    "where": [
+     "docs/metrics-export.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "part",
+     "how": "logs, by Fluent Bit",
+     "where": "app/Models/Server.php",
+     "says": "logdrain|log_drain|isLogDrainEnabled"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "logs and metrics, by Vector, to nine systems",
+     "where": "packages/server/src/db/schema/telemetry-provider.ts",
+     "says": "prometheus_remote_write"
+    },
+    "caprover": {
+     "has": "part",
+     "how": "NetData beside it",
+     "where": "src/user/system/CaptainManager.ts",
+     "says": "netdata"
+    },
+    "kamal": {
+     "has": "part",
+     "how": "the log of a deploy, by OpenTelemetry",
+     "where": "lib/kamal/configuration/docs/output.yml",
+     "says": "otel"
+    },
+    "dokku": {
+     "has": "part",
+     "how": "logs, by Vector",
+     "where": "docs/deployment/logs.md",
+     "says": "vector"
+    }
+   }
+  },
+  {
+   "id": "jobs",
+   "part": "Watching",
+   "what": "Jobs on a schedule",
+   "here": {
+    "has": "yes",
+    "how": "each slot once, a run that was missed is said",
+    "where": [
+     "docs/jobs.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "a command in a container",
+     "where": "app/Models/ScheduledTask.php",
+     "says": "class ScheduledTask"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "a command in a container or on the server",
+     "where": "packages/server/src/db/schema/schedule.ts",
+     "says": "cronExpression"
+    },
+    "caprover": {
+     "has": "no",
+     "searched": "scheduled?.?(job|task)|cron.?job",
+     "apart": {
+      "src/user/system/DiskCleanupManager.ts": "its own cleaning of the disk",
+      "src/utils/Utils.ts": "the same: it reads the setting of that cleaning"
+     }
+    },
+    "kamal": {
+     "has": "no",
+     "how": "a role with cron in it",
+     "searched": "\\bcron\\b"
+    },
+    "dokku": {
+     "has": "yes",
+     "how": "from app.json",
+     "where": "docs/processes/scheduled-cron-tasks.md",
+     "says": "cron"
+    }
+   }
+  },
+  {
+   "id": "app-rights",
+   "part": "Safety",
+   "what": "What an app's container may do unless told otherwise",
+   "here": {
+    "has": "yes",
+    "how": "a user of its own, no capabilities, no new privileges, a read-only file system, limits for memory and processes",
+    "where": [
+     "docs/threat-model.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "part",
+     "how": "Docker's defaults: root of the container, its fourteen capabilities, no limit",
+     "where": "bootstrap/helpers/docker.php",
+     "says": "cap-drop",
+     "tried": "2026-12-31"
+    },
+    "dokploy": {
+     "has": "part",
+     "how": "Docker's defaults",
+     "where": "packages/server/src/utils/builders/index.ts",
+     "says": "ContainerSpec",
+     "tried": "2026-12-31"
+    },
+    "caprover": {
+     "has": "part",
+     "how": "Docker's defaults",
+     "where": "src/docker/DockerApi.ts",
+     "says": "ContainerSpec",
+     "tried": "2026-12-31"
+    },
+    "kamal": {
+     "has": "part",
+     "how": "Docker's defaults, and any option you write",
+     "where": "lib/kamal/configuration/docs/role.yml",
+     "says": "options"
+    },
+    "dokku": {
+     "has": "part",
+     "how": "Docker's defaults, and any option you write",
+     "where": "docs/advanced-usage/docker-options.md",
+     "says": "docker-options"
+    }
+   }
+  },
+  {
+   "id": "panel-rights",
+   "part": "Safety",
+   "what": "What whoever takes over the panel has",
+   "here": {
+    "has": "yes",
+    "how": "an account without rights: a short list of requests that a root program checks one by one",
+    "where": [
+     "docs/threat-model.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "part",
+     "how": "the server: an SSH key for root, and those of every other server",
+     "where": "scripts/install.sh",
+     "says": "authorized_keys",
+     "tried": "2026-12-31"
+    },
+    "dokploy": {
+     "has": "part",
+     "how": "the server: Docker's socket, as root",
+     "where": "packages/server/src/setup/traefik-setup.ts",
+     "says": "docker.sock",
+     "tried": "2026-12-31"
+    },
+    "caprover": {
+     "has": "part",
+     "how": "the server: Docker's socket, as root",
+     "where": "src/docker/DockerApi.ts",
+     "says": "dockerode|docker.sock",
+     "tried": "2026-12-31"
+    },
+    "kamal": {
+     "has": "n/a",
+     "how": "no panel"
+    },
+    "dokku": {
+     "has": "n/a",
+     "how": "no panel"
+    }
+   }
+  },
+  {
+   "id": "egress",
+   "part": "Safety",
+   "what": "Which addresses an app may reach",
+   "here": {
+    "has": "yes",
+    "how": "a list per app",
+    "where": [
+     "docs/egress.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "no",
+     "searched": "egress.?(rule|polic|list|allow|filter|firewall)|outbound.?(rule|polic|allow)"
+    },
+    "dokploy": {
+     "has": "no",
+     "searched": "egress.?(rule|polic|list|allow|filter|firewall)|outbound.?(rule|polic|allow)",
+     "apart": {
+      "packages/server/src/utils/digitalocean-api.ts": "a provider's API types",
+      "packages/server/src/utils/digitalocean.ts": "the firewall a new server gets at its provider"
+     }
+    },
+    "caprover": {
+     "has": "no",
+     "searched": "egress.?(rule|polic|list|allow|filter|firewall)|outbound.?(rule|polic|allow)"
+    },
+    "kamal": {
+     "has": "no",
+     "searched": "egress.?(rule|polic|list|allow|filter|firewall)|outbound.?(rule|polic|allow)"
+    },
+    "dokku": {
+     "has": "no",
+     "searched": "egress.?(rule|polic|list|allow|filter|firewall)|outbound.?(rule|polic|allow)"
+    }
+   }
+  },
+  {
+   "id": "image-scan",
+   "part": "Safety",
+   "what": "Known weaknesses in the images that run",
+   "here": {
+    "has": "yes",
+    "how": "with Trivy or Grype on another machine or this one; can stop a deploy",
+    "where": [
+     "docs/image-scan.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "with Trivy; can stop a deploy",
+     "where": "app/Services/ImageScan/DeploymentImageScan.php",
+     "says": "scan"
+    },
+    "dokploy": {
+     "has": "no",
+     "searched": "trivy|grype|vulnerabilit(y|ies).{0,20}scan"
+    },
+    "caprover": {
+     "has": "no",
+     "searched": "trivy|grype|vulnerabilit(y|ies).{0,20}scan"
+    },
+    "kamal": {
+     "has": "no",
+     "searched": "trivy|grype|vulnerabilit(y|ies).{0,20}scan"
+    },
+    "dokku": {
+     "has": "no",
+     "searched": "trivy|grype|vulnerabilit(y|ies).{0,20}scan"
+    }
+   }
+  },
+  {
+   "id": "signed-upgrade",
+   "part": "Safety",
+   "what": "An upgrade that proves where it comes from",
+   "here": {
+    "has": "yes",
+    "how": "a signed tag and signed files, checked before anything runs; goes back by itself",
+    "where": [
+     "docs/upgrade.md"
+    ]
+   },
+   "cells": {
+    "coolify": {
+     "has": "no",
+     "how": "by HTTPS alone",
+     "searched": "cosign verify|gpg --verify|minisign|ssh-keygen -Y verify"
+    },
+    "dokploy": {
+     "has": "no",
+     "how": "by HTTPS alone",
+     "searched": "cosign verify|gpg --verify|minisign"
+    },
+    "caprover": {
+     "has": "no",
+     "how": "by HTTPS alone",
+     "searched": "cosign verify|gpg --verify|minisign"
+    },
+    "kamal": {
+     "has": "part",
+     "how": "a Ruby gem",
+     "where": "kamal.gemspec",
+     "says": "Gem::Specification"
+    },
+    "dokku": {
+     "has": "yes",
+     "how": "a signed package repository",
+     "where": "docs/getting-started/install/debian.md",
+     "says": "gpgkey"
+    }
+   }
+  },
+  {
+   "id": "vault",
+   "part": "Safety",
+   "what": "Secrets from a vault of your own",
+   "here": {
+    "has": "no",
+    "how": "the secrets lie encrypted on the server, open only to the app they are for",
+    "why": "Later, when somebody asks for it: every deploy would then depend on a second server, and a restore on what it says that day."
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "Infisical, Doppler",
+     "where": "app/Services/InfisicalService.php",
+     "says": "infisical"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "eight kinds",
+     "where": "packages/server/src/db/schema/vault-provider.ts",
+     "says": "hashicorp"
+    },
+    "caprover": {
+     "has": "no",
+     "searched": "hashicorp|infisical|doppler"
+    },
+    "kamal": {
+     "has": "yes",
+     "how": "read on your machine at each deploy",
+     "where": "lib/kamal/secrets/adapters/bitwarden.rb",
+     "says": "adapter"
+    },
+    "dokku": {
+     "has": "no",
+     "searched": "hashicorp vault|infisical|doppler"
+    }
+   }
+  },
+  {
+   "id": "catalog",
+   "part": "Getting started",
+   "what": "Ready-made apps",
+   "here": {
+    "has": "part",
+    "how": "a short list, each pinned and tried",
+    "where": [
+     "docs/catalog.md"
+    ],
+    "why": "By intention short: each entry is an image by digest that is tried and updated here. A long list needs people who care for it; proposals are taken."
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "about 400",
+     "where": "templates/compose/n8n.yaml",
+     "says": "n8n"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "some hundreds, from a repository of their own",
+     "where": "packages/server/src/templates/github.ts",
+     "says": "templates"
+    },
+    "caprover": {
+     "has": "yes",
+     "how": "some hundreds, from a repository of their own",
+     "where": "src/routes/user/oneclick/OneClickAppRouter.ts",
+     "says": "OneClick"
+    },
+    "kamal": {
+     "has": "no",
+     "searched": "one.?click|marketplace"
+    },
+    "dokku": {
+     "has": "no",
+     "searched": "one.?click app|app (catalog|marketplace)"
+    }
+   }
+  },
+  {
+   "id": "others",
+   "part": "Getting started",
+   "what": "People who run it",
+   "here": {
+    "has": "no",
+    "how": "nobody outside the project is known to run it",
+    "why": "X-BETA in docs/register.md. The others here have years of use and many people who answer questions; that is a reason to choose them which no feature here outweighs."
+   },
+   "cells": {
+    "coolify": {
+     "has": "yes",
+     "how": "years of use, a large community, a company behind it",
+     "where": "README.md",
+     "says": "coolify"
+    },
+    "dokploy": {
+     "has": "yes",
+     "how": "a large community, a company behind it",
+     "where": "README.md",
+     "says": "dokploy"
+    },
+    "caprover": {
+     "has": "yes",
+     "how": "since 2017",
+     "where": "README.md",
+     "says": "caprover"
+    },
+    "kamal": {
+     "has": "yes",
+     "how": "made and used by 37signals",
+     "where": "README.md",
+     "says": "kamal"
+    },
+    "dokku": {
+     "has": "yes",
+     "how": "since 2013",
+     "where": "README.md",
+     "says": "dokku"
+    }
+   }
+  }
+ ],
+ "intro": "# How this compares with other platforms\n\nWhat the platforms closest to this one do, read from their own source at the release named here, not from their web pages. Each cell stands in\n`release/competitors.json` with the file it was read in, and `tools/competitors.py verify` looks every one up again: what is said to be there\nhas to be there, and what is said to be missing may be named nowhere in that source. A page like this one is out of date within\nweeks: this was read on 2026-12-31, it is read again before a release is frozen (`tools/competitors.py tags` names what came out since), and\npublishing says so when it is older than seven days.\n\n\"In part\" and \"no\" are not judgements of a project: several of these are choices, and each project is the better one for somebody. Something\nwrong here? Say so in an issue; it is corrected with the next commit.\n",
+ "outro": "## Tried by hand\n\nCoolify 4.7.13, Dokploy 0.32.1 and CapRover 1.17.0 were installed on 31 December 2026, each by its own installer's steps on a fresh Ubuntu 24.04\nof its own, with nothing changed that has to do with deploys (Dokploy 0.32.2 came out while they ran; its source is what the table was read in). One small web app was deployed from a Dockerfile or an image, asked about thirty times\na second by six clients, and replaced three times: by a good version, by one that ends at once, and by one that runs and answers on no port. Then the\nrights of its container and of the panel were read from Docker. The figures are in `release/evidence/review17/competitors_tried.json`.\n\nWhat the place changed: these were systemd containers on one machine whose kernel has neither IPv6 nor the load balancer of Docker Swarm (IPVS). Dokploy\nhas a mode for such a kernel (`ENDPOINT_MODE=dnsrr`), used here; CapRover was given the same setting for the app. Requests lost by Swarm's own way of\nturning traffic over were therefore not counted against either.\n"
+}

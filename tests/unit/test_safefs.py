@@ -10,6 +10,7 @@ import sys
 import tempfile
 import types
 import unittest
+import unittest.mock
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pctl"))
@@ -26,6 +27,25 @@ class Base(unittest.TestCase):
         self.outside = self.t / "outside"
         self.tree.mkdir()
         self.outside.mkdir()
+
+
+class DockersOwn(Base):
+    def test_an_empty_directory_that_docker_made_goes_and_nothing_else(self):
+        uid = os.getuid() or 100_000                      # root gives it away; anybody else is the root of the containers here
+        make = lambda *names: [(self.tree / n).mkdir() or os.chown(self.tree / n, uid, -1) for n in names]          # noqa: E731
+        with unittest.mock.patch.object(safefs, "UNTRUSTED", [self.tree]):
+            make("empty", "full", "full/inside")
+            self.assertTrue(safefs.not_dockers(self.tree / "empty", uid))
+            self.assertFalse((self.tree / "empty").exists())
+            self.assertFalse(safefs.not_dockers(self.tree / "full", uid), "something is in it")
+            self.assertTrue(safefs.not_dockers(self.tree / "full" / "inside", uid) and safefs.not_dockers(self.tree / "full", uid))
+            make("mine")
+            self.assertFalse(safefs.not_dockers(self.tree / "mine", uid + 1), "another's")
+            self.assertFalse(safefs.not_dockers(self.tree / "mine", 0), "without a user namespace it is root's, as it should be")
+            (self.tree / "link").symlink_to(self.outside); (self.tree / "file").write_text("x"); (self.outside / "d").mkdir(); os.chown(self.outside / "d", uid, -1)
+            for x in ("link", "file", "nothing", "link/d", "nothing/there"):
+                self.assertFalse(safefs.not_dockers(self.tree / x, os.lstat(self.tree / "file").st_uid if x == "file" and os.getuid() else uid), x)
+            self.assertTrue((self.outside / "d").is_dir() and (self.tree / "mine").is_dir() and (self.tree / "file").exists())
 
 
 class Links(Base):

@@ -30,6 +30,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 TREE = Path(os.environ.get("PAAS_REACH_TREE") or ROOT)
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
@@ -190,7 +191,7 @@ class TheStore(Fixture):
         self.assertEqual(f.stat().st_mode & 0o777, 0o600)
         self.assertEqual(ig.load_secret(self.ctx, "github"), {"token": "ghp_value_123"})
 
-    @unittest.skipUnless(os.geteuid() == 0, "runs pctl as root (as a caller without a role it answers 77)")
+    @asroot.needed("runs pctl itself, which answers 77 to a caller without a role")
     def test_the_cli_rekey_is_refused_in_the_broker(self):
         conf = self.ctx.conf_path
         env = {**{k: v for k, v in os.environ.items() if not k.startswith("SUDO_")},     # root itself, not through sudo

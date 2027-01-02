@@ -1,0 +1,20 @@
+Unit tests that judged the speed of the machine (R15-143). 2027-01-01.
+
+GitHub, "unit tests as an ordinary user", on the tree 9be48001a90f: test_soak.Lasting.test_started_again_it_goes_on_for_the_rest took 1.008 s and had to be
+over within 1.0 s. The same code had been green there an hour before.
+
+Then both whole suites were run side by side on four processors, fourteen modules at a time each (root with Python 3.12, an ordinary user with Python 3.11;
+load 24 to 30 instead of about 4): one test was red in both, test_build_archive_cost.Archive.test_an_archive_of_endless_entries_is_refused (10 s of real time).
+Every other limit of less than five seconds was read one by one, and the 57 modules that wait or judge by the clock were run four times more, sixteen at a
+time, on the repaired tests: 228 runs, none red.
+
+Both whole suites once more in that way on the repaired tests (f81ee6c6a3b4): the ordinary user's 5,924 tests green; of root's one was red,
+test_standby_liveness.ALongCopyIsNotSilence.test_what_is_not_due_is_not_copied_beside_it. Its stand-in for "a minute" is a thousandth of a second, so the
+side thread could be there before the first copy; with 0 in its place it is red twelve times out of twelve. The product has 60 seconds there. The test now
+looks at what is copied while the volume is on its way, which is what it is about. test_takeover_proof had 0.2 s of real time for two to five started
+programs; it has a clock of its own and the product's own figures (every 5 s for 180 s: asked 37 times).
+
+Then each of the 316 modules in a cgroup of its own that gets the processor for 30 ms in each 100 (Python 3.12, 15 at a time), and for 15 ms in each 100
+(Python 3.11, 24 at a time; cpu.stat of one of them: throttled in 1,772 of 1,807 periods): everything stands still for 70 to 85 ms again and again.
+First of the two: 315 modules green; test_takeover_proof was red, because its own clock was being written while it ran (repaired, and green in the second). Second:
+315 modules green; test_upgrade, which takes 14 minutes with 30 ms, was still under way with 15 ms and had nothing red when this was written.

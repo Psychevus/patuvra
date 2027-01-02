@@ -56,6 +56,22 @@ HELD = re.compile(r"^\d+<(/[^>]*)>")                                # a call on 
 NAME = re.compile(r'(?:(AT_FDCWD|\d+)(?:<([^>]*)>)?, )?"((?:[^"\\]|\\.)*)"')
 
 
+def running() -> set[str]:
+    return {x.split()[0] for x in units.sh("systemctl", "list-units", "paas-*.timer", "--state=active", "--no-legend", "--plain").stdout.splitlines()}
+
+
+def as_before(timers: set[str]) -> None:
+    """The installer starts every timer. Where they were held, as the gate holds them for the tests that come after this one, they are held again, and a run of
+    theirs that has begun comes to its end."""
+    if timers:
+        units.sh("systemctl", "start", *sorted(timers))
+    if more := sorted(running() - timers):
+        units.sh("systemctl", "stop", *more)
+        end = time.monotonic() + 120
+        while time.monotonic() < end and "activating" in units.sh("systemctl", "show", "-p", "ActiveState", "--value", *[f"{t[:-6]}.service" for t in more]).stdout:
+            time.sleep(1)
+
+
 def checkout() -> Path:
     """The installer of what is installed: this tree's refuses a server that holds another version (as after the upgrade tests)."""
     with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
@@ -227,7 +243,7 @@ def main() -> int:
     signal.signal(signal.SIGTERM, lambda *_: sys.exit(143))            # stopped by the gate's limit: everything still goes back
     top = Path(tempfile.mkdtemp(prefix="hostile-install-", dir="/root"))
     (top / "control").mkdir()
-    timers = [x.split()[0] for x in units.sh("systemctl", "list-units", "paas-*.timer", "--no-legend", "--plain").stdout.splitlines()]
+    timers = running()
     traps = Traps(top)
     try:
         before = findings()
@@ -267,8 +283,7 @@ def main() -> int:
         base.check("whole", rc == 0 and not new, exit=rc, **({"new": sorted(new)[:6]} if new else {}), **({"said": said[-400:]} if rc else {}))
     finally:
         traps.all_back()
-        if timers:
-            units.sh("systemctl", "start", *timers)
+        as_before(timers)
         if a.keep:
             shutil.copytree(top, a.keep, dirs_exist_ok=True)
         shutil.rmtree(top, ignore_errors=True)

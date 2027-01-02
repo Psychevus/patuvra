@@ -1,5 +1,5 @@
 {
- "about": "The tests that may be skipped, by the machine the suite runs on (tools/unittest_clean.py --env NAME). `reason` is the whole text of the skip, `most` how many tests at most, `covered` where what they check is checked instead. Any other skip, or one more, fails the run (docs/release-gate.md, TST-08).",
+ "about": "The tests that may be skipped, by the machine the suite runs on (tools/unittest_clean.py --env NAME). `reason` is the whole text of the skip, `most` how many tests at most (or `tests`: which ones, or whose classes), `covered` where what they check is checked instead. Any other skip, or one more, fails the run (docs/release-gate.md, TST-08).",
  "environments": {
   "ci": [
    {
@@ -16,6 +16,235 @@
     "reason": "OpenSSL before 3.5 has no ML-KEM",
     "most": 1,
     "covered": "it runs where Python has OpenSSL 3.5 or later (no supported system has it; a developer's newer Python does). The probe's other answers are tested everywhere"
+   },
+   {
+    "reason": "needs nft and a network namespace",
+    "most": 5,
+    "covered": "tests/realistic/egress_e2e.py, on both systems of the release gate; and the same tests wherever the suite runs as root with nftables"
+   }
+  ],
+  "user": [
+   {
+    "reason": "release gate: set PAAS_RELEASE=1",
+    "most": 3,
+    "covered": "tools/release/publish.sh and release.yml run test_publication with PAAS_RELEASE=1 on the tree that is published"
+   },
+   {
+    "reason": "python3.11 is not installed here",
+    "most": 1,
+    "covered": "the unit suite of the release gate on Debian 12, whose python3 is 3.11"
+   },
+   {
+    "reason": "OpenSSL before 3.5 has no ML-KEM",
+    "most": 1,
+    "covered": "it runs where Python has OpenSSL 3.5 or later (no supported system has it; a developer's newer Python does). The probe's other answers are tested everywhere"
+   },
+   {
+    "reason": "needs root: a directory that is root's own",
+    "tests": [
+     "test_pctl.TestDriftWithoutPrivileges.test_broker_renders_through_pid1_as_nobody_never_as_root"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: a jail of its own",
+    "tests": [
+     "test_sqlitecopy.Copies.test_the_library_reads_an_apps_file_without_any_power"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: a throwaway sshd on loopback",
+    "tests": [
+     "test_gitrepo.EndToEnd"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: changes owners",
+    "tests": [
+     "test_deepwalk.Walk.test_a_volume_gets_its_owner_however_deep_it_is",
+     "test_host_restore.TheDirectoryItself.test_a_volumes_root_is_its_apps_again",
+     "test_host_restore.Owners.test_the_old_servers_numbers_become_this_ones_and_links_are_not_followed",
+     "test_newvolumes.HandOver",
+     "test_root_chmods.Planted.test_the_proxy_directories_at_each_boot",
+     "test_root_chmods.OutOfAnImage.test_the_program_is_there_for_the_account_that_runs_it",
+     "test_root_chmods.TheTool.test_someone_elses_directory_is_refused_where_root_expects_its_own",
+     "test_standby.VolumesAcrossRemapRanges"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: changing notifications is an admin's",
+    "tests": [
+     "test_notify.Cli.test_set_test_and_off",
+     "test_second_address.Settings.test_on_the_command_line"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: gives a file to another account",
+    "tests": [
+     "test_backup_exposure.Exposure.test_the_brokers_own_user_or_group"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: gives another account an entry",
+    "tests": [
+     "test_desired.CutOff.test_the_state_repository_of_an_older_server_stays_readable_for_the_panel"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: gives files to the account of the database",
+    "tests": [
+     "test_standby.ResumablePromote.test_wal_that_arrived_after_warms_last_run_is_replayed_before_the_promotion"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: installs releases as on a server",
+    "tests": [
+     "test_key_rotation.Upgrade",
+     "test_release_rollback.Upgrade",
+     "test_release_rollback.GetSh",
+     "test_upgrade.Upgrade"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: it becomes another user",
+    "tests": [
+     "test_broker_access.AsAnotherUser",
+     "test_broker_access.HostControlAfterAnUpgrade",
+     "test_broker_etc_rewrite.RewrittenAfterBootstrap",
+     "test_broker_user.HostControl.test_another_user_reaches_it_only_when_it_is_the_brokers",
+     "test_gitrepo.WhoseKey",
+     "test_installed_layout.Installed",
+     "test_installed_layout.StateRepository",
+     "test_installed_layout.MetricsDatabase",
+     "test_installed_layout.BootstrapModes",
+     "test_installed_layout.AcceptanceShell.test_a_refused_write_prints_no",
+     "test_installed_reads.StandaloneRepository",
+     "test_metrics_home.SamplesHome",
+     "test_metrics_home.OldSamples"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: only root's pctl refuses a state of a later release",
+    "tests": [
+     "test_installed_release.StateFormat.test_root_s_commands_refuse_and_two_still_answer"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: root's own copy of the record",
+    "tests": [
+     "test_migration_admission.BrokerWrittenHistory"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: root's own lock of the registry",
+    "tests": [
+     "test_image_gc.Locks.test_a_collection_has_the_deploys_and_the_pushes_out_of_the_way"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: root's own record of the images",
+    "tests": [
+     "test_image_gc.Kept.test_root_s_record_keeps_what_ran_when_the_releases_are_deleted",
+     "test_image_gc.Kept.test_a_destroyed_environment_is_forgotten"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: root's parsers run below /run",
+    "tests": [
+     "test_sandbox_dir.RootsParseDirectory"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: root's pushers run as root",
+    "tests": [
+     "test_image_gc.Locks.test_a_push_waits_for_the_collector"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: runs git in somebody else's checkout",
+    "tests": [
+     "test_mutants.Runner.test_who_ran_sudo_is_nothing_to_a_test"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: runs pctl itself, which answers 77 to a caller without a role",
+    "tests": [
+     "test_backup_unconfigured.Unconfigured",
+     "test_backuprun.Run.test_the_nightly_command_checks_the_repository_and_ends_with_the_error",
+     "test_broker_keys.TheStore.test_the_cli_rekey_is_refused_in_the_broker",
+     "test_rootcall.RootSide"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: secrets are written into a directory that is root's",
+    "tests": [
+     "test_composeimport.SecretsEnv.test_values_reach_only_the_services_that_get_secrets_under_their_names",
+     "test_composeimport.SecretsEnv.test_a_value_with_a_quote_or_a_backslash_at_its_end_goes_in_as_it_stands",
+     "test_composeimport.SecretsEnv.test_what_one_service_alone_gets"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: the check before an installation goes on for root only",
+    "tests": [
+     "test_install.Firewall.test_a_firewall_that_is_on_is_left_as_it_is",
+     "test_install.TestInstall.test_over_another_release_it_is_an_upgrade_or_nothing",
+     "test_install.TestInstall.test_the_check_names_what_the_firewall_will_close"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: the program goes on for root only",
+    "tests": [
+     "test_host_writes.NetChanges"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: the script wants root",
+    "tests": [
+     "test_access.Confirm"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: the web sign-in settings are root's",
+    "tests": [
+     "test_ingress.TestApply.test_bridge_is_published_only_with_web_sign_in_ready"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs root: what waits is written by root alone",
+    "tests": [
+     "test_second_address.Second",
+     "test_second_address.TakenWithoutAnAnswer",
+     "test_unsent.Waits",
+     "test_unsent.FromBridge"
+    ],
+    "covered": "the same suite as root, in CI (--env ci) and on both guests of the gate (--env guest)"
+   },
+   {
+    "reason": "needs nft and a network namespace",
+    "most": 5,
+    "covered": "tests/realistic/egress_e2e.py, on both systems of the release gate; and the same tests wherever the suite runs as root with nftables"
    }
   ],
   "guest": [
@@ -48,6 +277,11 @@
     "reason": "an exported tree has no history",
     "most": 1,
     "covered": "CI's checkout, and tools/release/publish.sh in the repository itself; the gate's guests get an exported tree"
+   },
+   {
+    "reason": "needs nft and a network namespace",
+    "most": 5,
+    "covered": "tests/realistic/egress_e2e.py, on both systems of the release gate; and the same tests wherever the suite runs as root with nftables"
    }
   ]
  }

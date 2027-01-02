@@ -68,7 +68,11 @@ def unfinished(ctx, name: str) -> dict | None:
 
 
 def pick(S, ctx, name: str, frm: str | None) -> dict:
-    """The backup to restore: the last complete one, or the newest whose time or whose snapshot `frm` begins."""
+    """The backup to restore: the last complete one, or the newest whose time or whose snapshot `frm` begins. While a whole server is put back
+    from an export, the export's own dump: no record of this server names it, and none will (its next drill would look for it in the backups)."""
+    here = (getattr(ctx, "dumps_here", None) or {}).get(name)
+    if here and (not frm or frm == "latest" or str(here["ts"]).startswith(frm)):
+        return here
     mans = S.backup_manifests(ctx, name)
     if not mans:
         raise S.ServiceError(f"{name}: no record of a complete backup in {S.state_dir(ctx) / name / 'backups.jsonl'}. On a new "
@@ -179,7 +183,7 @@ def restore(S, p, ctx, name: str, frm: str | None = None, kept: bool = False, ac
         else:
             for v in vols:
                 p.run(["docker", "volume", "create", *S.volume_labels(svc), v])
-            checks = {"postgres": _postgres, "valkey": _valkey, "supabase": _supabase}[svc["kind"]](S, p, ctx, svc, man, tag, env, admin)
+            checks = {"postgres": _postgres, "mariadb": _mariadb, "valkey": _valkey, "s3": _s3, "supabase": _supabase}[svc["kind"]](S, p, ctx, svc, man, tag, env, admin)
         if later := sorted(held - {c.get("database") for c in checks}):
             checks.append({"check": "databases", "not_in_it": later, "ok": True})
         # what this release measures in another way than the one that made the backup is no difference: it is said, no more
@@ -216,7 +220,7 @@ def _whole(S, p, ctx, svc: dict, cur: dict, note: dict, t0: float, who: str, mor
 def _held(S, p, ctx, svc: dict, there: bool) -> set[str]:
     """The databases there were, as far as anybody can say. One that a person made by hand stands in none of the platform's records, and
     `postgres` is in no backup of a release up to 0.25: a restore that did not bring them back said nothing of them."""
-    if svc["kind"] != "postgres":
+    if svc["kind"] not in S.DATABASES:
         return set()
     out = set(svc.get("databases") or {})
     with contextlib.suppress(S.ServiceError, LookupError, TypeError, AttributeError):
@@ -291,56 +295,60 @@ def _which(S, p, ctx, svc: dict, way: dict, to: str | None, further: str | None,
 # ----------------------------------------------------------------------------------------------- from its archive
 def _further(S, p, svc: dict, than: str) -> str | None:
     """Until when its archive goes, where that is later than what its last backup holds."""
-    import pitr
-    with contextlib.suppress(p.PctlError, pitr.PitrError, OSError, ValueError, LookupError):
-        end = pitr.spans(pitr._mount(p, svc))[-1]["to"] if pitr.on(svc) else ""
+    import moments
+    archive = S.archive_of(svc)
+    with contextlib.suppress(p.PctlError, moments.PitrError, OSError, ValueError, LookupError):
+        end = archive.spans(moments.mount(p, svc))[-1]["to"] if archive and archive.on(svc) else ""
         return end if end > than else None
     return None
 
 
 def _in_archive(S, p, svc: dict, to: str) -> dict:
     """What `--to` brings back, for the restore's note; the reason when it cannot."""
-    import pitr
-    name = svc["name"]
-    if not pitr.on(svc):
+    import moments
+    name, archive = svc["name"], S.archive_of(svc)
+    if not archive or not archive.on(svc):
         raise S.ServiceError(f"{name}: point-in-time recovery is not on, so it has no archive: --from names one of its backups")
     try:
-        root = pitr._mount(p, svc)
+        root = moments.mount(p, svc)
         if to == "latest":
-            if not (sp := pitr.spans(root)):
-                raise pitr.PitrError("its archive has no finished base backup to start from" + (
-                    f"; the one from before its last restore has: --to {old[-1]['to']}" if (old := pitr.window(root).get("before")) else ""))
+            if not (sp := archive.spans(root)):
+                raise moments.PitrError("its archive has no finished base backup to start from" + (
+                    f"; the one from before its last restore has: --to {old[-1]['to']}" if (old := archive.window(root).get("before")) else ""))
             return {"to": to, "backup": f"the end of its archive ({sp[-1]['to']})", "data_from": sp[-1]["to"]}
-        target = pitr.parse_time(to)
-        if not (folder := pitr.archive_at(root, target)):
-            pitr._archive_up_to(S, p, svc, root, target)
-        pitr.reachable(os.path.join(root, folder), target)
-    except (pitr.PitrError, p.PctlError) as e:
+        target = moments.parse_time(to)
+        if not (folder := moments.archive_at(root, target)):
+            archive._archive_up_to(S, p, svc, root, target)
+        archive.reachable(os.path.join(root, folder), target)
+    except (moments.PitrError, p.PctlError) as e:
         hint = ". --to latest brings back what there is" if "the archive ends at" in str(e) else ""
         raise S.ServiceError(f"{name}: {e}{hint}") from e
-    return {"to": pitr.iso(target), "backup": f"{pitr.iso(target)}, from its archive", "data_from": pitr.iso(target)}
+    return {"to": moments.iso(target), "backup": f"{moments.iso(target)}, from its archive", "data_from": moments.iso(target)}
 
 
 def _from_archive(S, p, ctx, svc: dict, note: dict, tag: str) -> list[dict]:
     """The engine itself as its archive has it, with every database, role and setting of that moment. "latest": to the last write
     that can be read, also of what the damaged engine had not archived yet. Every row is read then, which every page's
     checksum has to pass, and each app's own login is tried."""
-    import pitr
-    cat, vol = S.CATALOG["postgres"], svc["volume"]
-    target = None if note["to"] == "latest" else pitr.parse_time(note["to"])
-    root = pitr._mount(p, svc)
+    import moments
+    cat, vol, archive = S.CATALOG[svc["kind"]], svc["volume"], S.archive_of(svc)
+    target = None if note["to"] == "latest" else moments.parse_time(note["to"])
+    root = moments.mount(p, svc)
     try:
-        got = pitr.recover(S, p, svc, pitr.archive_at(root, target) if target else "", target, vol, S.volume_labels(svc),
+        got = archive.recover(S, p, svc, moments.archive_at(root, target) if target else "", target, vol, S.volume_labels(svc),
                            _isolated(p, svc, cat, tag), 6 * 3600, "127.0.0.1", (note.get("aside") or {}).get(vol))
-    except (pitr.PitrError, p.PctlError) as e:
+    except (moments.PitrError, p.PctlError) as e:
         raise S.ServiceError(f"{svc['name']}: its archive could not be replayed: {e}. Its last backup: --from latest") from e
     until = got["replayed_until"]
     if not target:
         end = max(until or "", got["span"]["to"])
         note.update(backup=f"the end of its archive ({end})", data_from=end)
-    note["replayed"] = {k: got[k] for k in ("base", "replayed_until", "unusable") if got.get(k)}
-    eng, checks = {"container": tag, "kind": "postgres"}, []
-    for db in sorted(S._exec(p, eng, "SELECT datname FROM pg_database WHERE datallowconn AND NOT datistemplate;").split()):
+    note["replayed"] = {k: got[k] for k in ("base", "replayed_until", "unusable", "left_out") if got.get(k)}
+    eng, checks = {"container": tag, "kind": svc["kind"]}, []
+    if whole := svc["kind"] == "valkey":        # one dataset, all of it read; its users are in no log: they are the sealed ones
+        _users(S, p, ctx, svc, S._open(p, ctx, S.secret_dir(ctx) / svc["name"] / "admin.age").strip())
+        checks = [{"database": "dataset", "proof": "read", "keys_restored": got["keys"], "ok": True}]
+    for db in [] if whole else S.databases_open(p, eng):
         try:
             rows = S.table_counts(p, eng, db)
             app = S._app_access(p, ctx, svc, tag, db, "127.0.0.1")
@@ -412,9 +420,9 @@ def _end(S, p, ctx, svc: dict, note: dict, t0: float, who: str, wait: bool = Tru
     archive = note["archive"]
     S.start(p, ctx, name, wait=180 if wait else 90)
     if archive:
-        import pitr
+        import moments
         try:                                      # the old archive belongs to the engine that is gone
-            archive = {**archive, **({"base": pitr.base_backup(S, p, ctx, name)["id"]} if wait else {"base_unit": pitr.base_by_itself(p, name)})}
+            archive = {**archive, **({"base": S.archive_of(svc).base_backup(S, p, ctx, name)["id"]} if wait else {"base_unit": moments.base_by_itself(p, name)})}
         except Exception as e:  # noqa: BLE001 - the data is back; the nightly run takes the base, the doctor says it is missing
             archive = {**archive, "base_error": p.redact(str(e))[:200]}
     other = _on_another(S, p, ctx, name)
@@ -424,6 +432,7 @@ def _end(S, p, ctx, svc: dict, note: dict, t0: float, who: str, wait: bool = Tru
     ctx.event("service.restored", service=name, backup=note.get("backup"), ok=ok, seconds=res["seconds"], by=who)
     note_path(ctx, name).unlink(missing_ok=True)
     if said := _to_know(res["checks"]) + [f"{x}. It was left out, and nothing is missing for it" for x in res.get("unusable") or []] + \
+            [f"not brought back, look whether it is needed: {x}" for x in res.get("left_out") or []] + \
             [migrate_again(x, any(m.get("release") == x["release"] for m in marked)) for x in other]:
         res["to_know"] = said
     res["next"] = _next(S, p, ctx, svc, moved)
@@ -458,6 +467,9 @@ def _to_know(checks: list[dict]) -> list[str]:
     for c in checks:
         if c.get("unproven"):
             out.append(f"{c['database']}: every row is the backup's, but its {', '.join(c['not_comparable_sections'])} could not be compared: {c['note']}")
+        if c.get("rounded"):
+            out.append(f"{c['database']}: MariaDB's own dump writes a FLOAT with six digits, so what these columns had beyond them is not in a backup: "
+                       f"{', '.join(c['rounded'][:5])}. An archive (pctl service pitr) has them as they were, and so has a DOUBLE")
         if c.get("not_in_it"):
             out.append(f"these databases are not in it, they are younger or a preview's: {', '.join(c['not_in_it'])}. An app's next deploy makes its own, empty" +
                        (". A backup of a release up to 0.25 has no `postgres`, whatever was in it" if "postgres" in c["not_in_it"] else ""))
@@ -578,18 +590,33 @@ def _postgres(S, p, ctx, svc: dict, man: dict, tag: str, env: dict, admin: str) 
     S.init_data(p, svc, admin)
     # the loopback asks an app's role for its password (PG_HBA), as the service will; only the restore reaches it
     settings = {**S.pg_settings(S.mb(p, svc["memory"]), svc.get("planner")), "listen_addresses": "127.0.0.1", "archive_mode": "off"}
-    p.run([*_isolated(p, svc, cat, tag), "-v", f"{svc['volume']}:{cat['data']}", "--tmpfs",
-           f"/var/run/postgresql:uid={cat['uid']},gid={cat['uid']},mode=0700", "--shm-size", "64m", svc["image"], "postgres",
-           *[x for k, v in settings.items() for x in ("-c", f"{k}={v}")]])
+    making.named(p, [*_isolated(p, svc, cat, tag), "-v", f"{svc['volume']}:{cat['data']}", "--tmpfs",
+                    f"/var/run/postgresql:uid={cat['uid']},gid={cat['uid']},mode=0700", "--shm-size", "64m", svc["image"], "postgres",
+                    *[x for k, v in settings.items() for x in ("-c", f"{k}={v}")]])
     _ready(S, p, tag, ["pg_isready", "-q", "-U", "postgres", "-h", "/var/run/postgresql"])
     checks = S.load_pg(p, ctx, svc, man, tag, env, host="127.0.0.1")
     p.run(["docker", "stop", "-t", "300", tag], timeout=360)          # a clean shutdown: its checkpoint is on disk
     return checks
 
 
-def _valkey(S, p, ctx, svc: dict, man: dict, tag: str, env: dict, admin: str) -> list[dict]:
+def _mariadb(S, p, ctx, svc: dict, man: dict, tag: str, env: dict, admin: str) -> list[dict]:
+    import mariadb
+    cat = S.CATALOG["mariadb"]
+    S.init_data(p, svc, admin)
+    making.named(p, mariadb.isolated(svc, _isolated(p, svc, cat, tag), svc["volume"], cat["uid"], S.mb(p, svc["memory"])))
+    mariadb.ready(p, tag)
+    checks = mariadb.load(S, p, ctx, svc, man, tag, env)
+    p.run(["docker", "stop", "-t", "300", tag], timeout=360)
+    return checks
+
+
+def _users(S, p, ctx, svc: dict, admin: str) -> None:
     roles = {f.stem: S._open(p, ctx, f).strip() for f in (S.secret_dir(ctx) / svc["name"] / "roles").glob("*.age")}
     S.init_data(p, svc, admin, acl=S.valkey_acl({**roles, "paas-admin": admin}))
+
+
+def _valkey(S, p, ctx, svc: dict, man: dict, tag: str, env: dict, admin: str) -> list[dict]:
+    _users(S, p, ctx, svc, admin)
     chk = S.load_valkey(p, svc, man, svc["volume"], tag, env)
     cli = ["docker", "exec", tag, "valkey-cli"]
     # the service runs with an append-only file and reads nothing else at its start: it is written from the dataset now
@@ -606,6 +633,13 @@ def _valkey(S, p, ctx, svc: dict, man: dict, tag: str, env: dict, admin: str) ->
         raise S.ServiceError("the append-only file could not be written (disk full?)")
     p.run(["docker", "stop", "-t", "300", tag], timeout=360)
     return [chk]
+
+
+def _s3(S, p, ctx, svc: dict, man: dict, tag: str, env: dict, admin: str) -> list[dict]:
+    import objectstore
+    cat, it = S.CATALOG["s3"], man["items"][0]
+    objectstore.put_back(p, env, svc, it, svc["volume"], cat["uid"])
+    return [objectstore.prove(S, p, ctx, svc, it, svc["volume"], tag, _isolated(p, svc, cat, tag))]
 
 
 def _supabase(S, p, ctx, svc: dict, man: dict, tag: str, env: dict, admin: str) -> list[dict]:
@@ -637,11 +671,11 @@ def _supabase(S, p, ctx, svc: dict, man: dict, tag: str, env: dict, admin: str) 
 def _new_archive(S, p, svc: dict) -> dict | None:
     """Point-in-time recovery starts anew: the restored engine is another cluster, whose segments have the names of the
     old one's. An archive that came back with the files is moved aside inside its volume, not deleted."""
-    import pitr
-    if not pitr.on(svc):
+    archive = S.archive_of(svc)
+    if not archive or not archive.on(svc):
         return None
-    vol = pitr.init_volume(S, p, svc["name"], svc["image"])
-    old = pitr.set_aside(S, p, svc)
+    vol = archive.init_volume(S, p, svc["name"], svc["image"])
+    old = archive.set_aside(S, p, svc)
     return {"volume": vol, **({"old_kept_as": old} if old else {})}
 
 

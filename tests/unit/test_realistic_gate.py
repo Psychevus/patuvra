@@ -2,9 +2,12 @@
 or the reason it has none, tests/realistic/run_gate.py judges each run, the gate's scripts run every placed test and
 seal what it found, and tools/release/evidence.py refuses evidence in which one did not pass.
 Run: python3 -m unittest discover -s tests/unit -v"""
+import ast
 import importlib.util
 import json
+import os
 import re
+import subprocess
 import sys
 import tempfile
 import time
@@ -23,8 +26,47 @@ def load(name: str, path: Path):
     return mod
 
 
+sys.path.insert(0, str(REAL))
 rg = load("run_gate", REAL / "run_gate.py")
 ev = load("evidence", ROOT / "tools" / "release" / "evidence.py")
+
+
+class Systemd:
+    """A systemctl that knows timers and whether a run goes: `going` is how often it still says so."""
+
+    def __init__(self, going: int = 0, timers: str = ""):
+        self.before = (("going", str(going)), ("timers", timers), ("said", ""))
+
+    def __enter__(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.d = Path(self.tmp.name)
+        for name, text in self.before:
+            (self.d / name).write_text(text)
+        (self.d / "systemctl").write_text(f"""#!/bin/bash
+cd {self.d}; verb=$1; shift
+case $verb in
+list-units) for t in $(<timers); do echo "$t loaded active waiting  it"; done;;
+show) n=$(<going); echo "show ${{*:4}}" >> said; if ((n)); then echo activating; else echo inactive; fi; echo $((n ? n - 1 : 0)) > going;;
+start) echo "start $*" >> said; for u; do [[ $u != *.timer || " $(<timers) " == *" $u "* ]] || echo "$(<timers) $u" > timers; done;;
+stop) echo "stop $*" >> said; for u; do t=" $(<timers) "; echo "${{t/ $u / }}" > timers; done;;
+esac
+""")
+        (self.d / "sleep").write_text("#!/bin/sh\n")
+        for name in ("systemctl", "sleep"):
+            os.chmod(self.d / name, 0o755)
+        self.path = mock.patch.dict(os.environ, {"PATH": f"{self.d}:{os.environ['PATH']}"})
+        self.path.start()
+        return self
+
+    def __exit__(self, *_):
+        self.path.stop()
+        self.tmp.cleanup()
+
+    def timers(self) -> list[str]:
+        return sorted((self.d / "timers").read_text().split())
+
+    def said(self) -> list[str]:
+        return (self.d / "said").read_text().splitlines()
 
 
 class TheManifest(unittest.TestCase):
@@ -52,6 +94,58 @@ class TheManifest(unittest.TestCase):
         for f in REAL.glob("*.py"):
             if f.name != "run_gate.py":
                 self.assertIn(f.name, names)
+
+    def test_no_check_names_what_it_shows_as_the_runner_names_a_skip(self):
+        """The export's test showed what the export had left out under "skipped": eleven checks passed, and the gate's step was red."""
+        for f in REAL.glob("*.py"):
+            for n in ast.walk(ast.parse(f.read_text())):
+                if isinstance(n, ast.Call) and getattr(n.func, "id", getattr(n.func, "attr", "")) == "check":
+                    self.assertNotIn("skipped", [k.arg for k in n.keywords], f"{f.name}:{n.lineno}")
+
+    def test_a_pass_that_a_test_starts_has_read_what_it_wrote(self):
+        """`systemctl start` while the timer's own run goes joins that one, which had read Git a second before: "copied" was red once in three runs, and the
+        answers for Bridge were not written anew in round 3 of 0.28's gate (R15-133). A test asks a_pass() for it, or holds the timer."""
+        timed = {t.stem for t in (ROOT / "host" / "systemd").glob("paas-*.timer")}
+        self.assertLessEqual({"paas-reconcile", "paas-metrics", "paas-watchdog"}, timed)
+        for f in REAL.glob("*.py"):
+            text = f.read_text()
+            for unit in timed & set(re.findall(r'start(?:", "| )(paas-[a-z-]+)\.service', text)):
+                self.assertTrue(re.search(rf'"stop", [^\n]*"{unit}\.timer"', text), f"{f.name}: {unit}")
+
+    def test_a_pass_waits_for_the_one_that_goes_and_begins_its_own(self):
+        import compose_import_e2e as ci
+        with Systemd(going=2) as s:
+            self.assertEqual(ci.a_pass("metrics"), 0)
+            self.assertEqual(s.said(), ["show paas-metrics.service"] * 3 + ["start paas-metrics.service"])
+
+    def test_the_installer_leaves_no_timer_running_that_was_held(self):
+        """It starts every timer. The gate holds them for these tests: after this one all that followed ran beside them, in every round since 0.26 (R15-133)."""
+        import hostile_install_e2e as hi
+        with Systemd(going=1, timers="paas-jobs.timer paas-metrics.timer paas-watchdog.timer") as s:
+            hi.as_before(set())
+            self.assertEqual((s.timers(), s.said()[-1]), ([], "show paas-jobs.service paas-metrics.service paas-watchdog.service"))
+        with Systemd(timers="paas-jobs.timer paas-metrics.timer") as s:                       # run by hand on a server whose timers run
+            hi.as_before({"paas-metrics.timer", "paas-watchdog.timer"})
+            self.assertEqual(s.timers(), ["paas-metrics.timer", "paas-watchdog.timer"])
+
+    def test_the_gate_holds_the_timers_again_before_each_test(self):
+        g = (ROOT / "poc" / "install-test-guest.sh").read_text()
+        held, one = (re.search(rf"(?ms)^{n}\(\) \{{.*?^\}}", g).group() for n in ("timers_held", "realistic_one"))
+        with Systemd(going=1, timers="paas-jobs.timer paas-metrics.timer") as s:
+            run = ["bash", "-c", f'set -euo pipefail; python3() {{ echo "runs $4"; }}; P=/ OUT=/; {held}\n{one}\nrealistic_one x_e2e.py']
+            out = subprocess.run(run, capture_output=True, text=True, timeout=60)
+            self.assertEqual(out.stdout.splitlines(), ["NOTE: the test before left timers running, they are held again: paas-jobs.timer paas-metrics.timer", "runs x_e2e.py"], out.stderr)
+            self.assertEqual(s.timers(), [])
+            self.assertEqual(subprocess.run(run, capture_output=True, text=True, timeout=60).stdout, "runs x_e2e.py\n")
+
+    def test_FIX_a_test_of_what_a_timer_does_has_that_timer(self):
+        """The gate holds every timer, and two tests wait for what the server does by itself: with the timers really held (R15-133) nothing was counted, and no
+        copy ever came. Neither touches the service or calls the command; each names its timer."""
+        have = {e["name"]: e["timers"] for e in rg.manifest() if "timers" in e}
+        self.assertEqual(have, {"org_e2e.py": ["paas-metrics.timer"], "autoscale_e2e.py": ["paas-watchdog.timer"]})
+        for bad in ("paas-nothing.timer", "ssh.timer", "paas-watchdog.service", 7):
+            entries = [{**e, "timers": [bad]} if e["name"] == "org_e2e.py" else e for e in rg.manifest()]
+            self.assertEqual(rg.problems(entries), [f"org_e2e.py: {bad!r} is no timer of the platform"])
 
     def test_none_takes_the_first_name_of_an_image(self):
         """An import copies an image into the server's own registry, and that name of it comes first: a test that ran later on the same server
@@ -143,6 +237,20 @@ class Run(unittest.TestCase):
         e = {**self.script("t.sh", "echo '{\"check\": \"a\", \"ok\": true}'\n"), "checks": 2}
         rec, _ = rg.run(e)
         self.assertEqual((rec["ok"], rec["checks"], rec["why"]), (False, 1, "1 of at least 2 checks"))
+
+    def test_a_held_timer_runs_while_its_test_does(self):
+        e = {**self.script("t.sh", "systemctl list-units | grep -q '^paas-metrics.timer' && ok=true || ok=false; echo \"{\\\"check\\\": \\\"on\\\", \\\"ok\\\": $ok}\"; exit $1\n"),
+             "timers": ["paas-metrics.timer"]}
+        for args, going in ((["0"], 2), (["1"], 0)):
+            with self.subTest(args=args), Systemd(going=going) as s, mock.patch.object(rg.time, "sleep"):
+                self.assertEqual((rg.run(e, args)[0]["ok"], s.timers()), (args == ["0"], []), "held again, also after a test that failed")
+                self.assertEqual(s.said(), ["start paas-metrics.timer", "stop paas-metrics.timer", *["show paas-metrics.service"] * (going + 1)], "and its last run has ended")
+        with Systemd(timers="paas-metrics.timer paas-jobs.timer") as s:                        # run by hand: nothing is held
+            self.assertTrue(rg.run(e, ["0"])[0]["ok"])
+            self.assertEqual((s.timers(), (s.d / "said").read_text()), (["paas-jobs.timer", "paas-metrics.timer"], ""))
+        with Systemd() as s:
+            rg.run(self.script("u.sh", "echo '{\"check\": \"a\", \"ok\": true}'\n"))
+            self.assertEqual((s.d / "said").read_text(), "", "the others do not touch them")
 
     def test_args_reach_the_test_and_the_record_is_appended(self):
         e = {**self.script("t.py", "import json, sys\nprint(json.dumps({'check': 'argv', 'ok': sys.argv[1:] == "

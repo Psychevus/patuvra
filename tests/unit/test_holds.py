@@ -14,6 +14,7 @@ sys.path.insert(0, str(ROOT / "pctl"))
 import autodeploy  # noqa: E402
 import desired  # noqa: E402
 import holds  # noqa: E402
+import asroot  # noqa: E402
 import pctl  # noqa: E402
 
 OLD, NEW, THIRD = (f"ghcr.io/acme/shop@sha256:{c * 64}" for c in "abc")
@@ -320,6 +321,7 @@ class TheRecord(Server):
         self.assertIn("cannot be read", holds.hold_text(pctl, {"by": None, "ts": None}))
 
 
+@asroot.asks
 class WaitsForAYes(Server):
     """What Bridge and status show of a release that waits for approval (0.26 lab: no reason was ever shown, and what a
     person had approved still asked)."""
@@ -474,6 +476,7 @@ class WaitsForAYes(Server):
             self.assertIsNone(holds.pending(pctl, self.ctx, "shop", "production"), bad)
 
 
+@asroot.asks
 class Commands(Server):
     """`pctl resume`, `pctl deploy` and what `pctl status` prints."""
 

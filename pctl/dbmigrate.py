@@ -37,16 +37,18 @@ ADDRESS = re.compile(r"DATABASE|POSTGRES|MYSQL|MARIADB|(?:^|_)(?:DB|PG|DSN)(?:_|
 # What a Python project has when its database is a server of its own, and not a file beside the code (which a running app cannot write).
 SERVER_DRIVERS = {"psycopg", "psycopg2", "psycopg2-binary", "psycopg-binary", "mysqlclient", "pymysql", "asyncpg", "oracledb", "cx-oracle", "mssql-django"}
 # The databases that this server runs itself (docs/services.md), as people call them. Which one a project talks to is in the names of its packages.
-SERVED = {"postgres": "PostgreSQL", "valkey": "Redis"}
+SERVED = {"postgres": "PostgreSQL", "mariadb": "MariaDB", "valkey": "Redis"}
 SPEAKS_MYSQL = re.compile(r"(?<![\w-])(?:mysql2?|mariadb|mysqlclient|pymysql|aiomysql|asyncmy|mysql-connector-python)(?![\w-])", re.I)
 SPEAKS_POSTGRES = re.compile(r"(?<![\w-])(?:pg|pgx|pq|postgres(?:ql)?|psycopg[23]?(?:-binary)?|asyncpg|@prisma/adapter-pg|@neondatabase/serverless)(?![\w-])", re.I)
 
 
 def served_here(name: str, packages: str = "") -> str | None:
-    """The kind of service on this server (one of SERVED) that a variable of this name can hold the address of; None too where the project's packages
-    speak to MySQL and to no PostgreSQL."""
+    """The kind of service on this server (one of SERVED) that a variable of this name can hold the address of: MariaDB for a name that says MySQL, and
+    where the project's packages speak to MySQL and to no PostgreSQL."""
+    if re.search(r"MYSQL|MARIADB|JAWSDB|CLEARDB", name):
+        return "mariadb"
     if re.search(r"DATABASE_URL|POSTGRES|PG_?URL|PGHOST", name):
-        return None if SPEAKS_MYSQL.search(packages) and not SPEAKS_POSTGRES.search(packages) else "postgres"
+        return "mariadb" if SPEAKS_MYSQL.search(packages) and not SPEAKS_POSTGRES.search(packages) else "postgres"
     return "valkey" if re.search("REDIS|VALKEY", name) else None
 
 

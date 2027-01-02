@@ -18,6 +18,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import asroot  # noqa: E402
 from test_backuprun import Server, done, pctl  # noqa: E402
 
 import bringback  # noqa: E402
@@ -433,6 +434,7 @@ class InItsPlace(Case):
         self.assertIsNotNone(making.unfinished(self.ctx, newvolumes.NOTE, VOL), "it gets its owner with the next deploy")
 
 
+@asroot.asks
 class Cli(Case):
     def cli(self, *a) -> tuple[int, str]:
         out, said = io.StringIO(), []

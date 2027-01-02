@@ -11,6 +11,9 @@ longer the backup (the larger the database), the surer that is. Found by tools/b
 The service is laid out as tests/realistic/pitr_e2e.py lays it out. MIB of rows are loaded, then a writer inserts
 rows and asks for a checkpoint and a segment switch every second while the base backup runs:
 
+  checkpoint_at_the_start  before that, two base backups with a checkpoint at the one moment that hurts: after PostgreSQL has named the
+              segment the backup starts in, and before pg_basebackup's second connection. Both finish and leave no replication
+              slot (up to 0.27.0 both failed: "requested WAL segment ... has already been removed", R15-144)
   busy_base   the base backup finishes while the writer runs
   restorable  a restore to a moment after that base, which must use it (it is the newest), brings back exactly the
               rows committed by then
@@ -18,6 +21,8 @@ rows and asks for a checkpoint and a segment switch every second while the base 
               archive that has nothing (restore_command = false, recovery_target = immediate), reaches a consistent
               state and opens with every row loaded before the backup: the WAL written during the backup travels with
               it, as it did with "-X fetch"
+  behind      the archiver is behind: a restore to a moment whose last rows are not archived yet is refused, and gives all
+              of them once they are (up to 0.27.0 it gave what there was, and said that nothing more had been written, R15-145)
 `--skip-streamed-wal` is the control for self_contained: pitr.unpack_base_sh is replaced by one that unpacks only
 base.tar.gz, and self_contained must then fail (restore, which can read the archive, still passes).
 One line of JSON per check; exit 1 on any failure.
@@ -27,7 +32,9 @@ from __future__ import annotations
 import argparse
 import datetime as dt
 import json
+import os
 import re
+import signal
 import subprocess
 import sys
 import tempfile
@@ -111,6 +118,101 @@ def self_contained(rec: dict, base: dict, loaded: int) -> None:
     sh("docker", "volume", "rm", "-f", vol)
 
 
+class Session:
+    """One connection that stays open: it goes on while the engine takes no new one."""
+    def __init__(self, container: str):
+        self.p = subprocess.Popen(["docker", "exec", "-i", container, "psql", "-qAt", "-U", "postgres"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                  stderr=subprocess.STDOUT, text=True, bufsize=1)
+
+    def ask(self, sql: str) -> str:
+        self.p.stdin.write(sql + "\n\\echo <end>\n")
+        self.p.stdin.flush()
+        return "".join(iter(self.p.stdout.readline, "<end>\n")).strip()
+
+    def close(self) -> None:
+        self.p.stdin.close()
+        self.p.wait(20)
+
+
+WAITING = "SELECT count(*) FROM pg_ls_archive_statusdir() WHERE name LIKE '%.ready';"
+
+
+def until(said, seconds: float = 60) -> bool:
+    end = time.monotonic() + seconds
+    while time.monotonic() < end:
+        if said():
+            return True
+        time.sleep(0.005)
+    return False
+
+
+def checkpoint_at_the_start(rec: dict, backup, X) -> None:
+    """The engine takes no new connection from the moment the base backup's first one is there until PostgreSQL has named the segment it starts in, that
+    segment is archived and two checkpoints have been made. pg_basebackup's second connection, which up to 0.27.0 made the slot, comes after that."""
+    pid = int(sh("docker", "inspect", "-f", "{{.State.Pid}}", rec["container"], check=True).stdout)
+    s, caught, errors, left = Session(rec["container"]), 0, [], ""
+    phase = lambda: s.ask("SELECT phase FROM pg_stat_progress_basebackup;")  # noqa: E731
+    try:
+        for _ in range(8):
+            X("UPDATE blob SET body = body || 'x' WHERE id <= 24576;", db="app")        # so that the backup's own checkpoint takes a moment
+            said: dict = {}
+
+            def go(said=said):
+                try:
+                    said["base"] = backup()
+                except pitr.PitrError as e:
+                    said["error"] = str(e)[-300:]
+            t = threading.Thread(target=go)
+            t.start()
+            until(lambda: phase() or not t.is_alive())
+            os.kill(pid, signal.SIGSTOP)
+            try:
+                if phase() == "waiting for checkpoint to finish":
+                    caught += until(lambda: phase() != "waiting for checkpoint to finish")
+                    s.ask("SELECT pg_switch_wal();")
+                    until(lambda: s.ask(WAITING) == "0")
+                    s.ask("CHECKPOINT; CHECKPOINT;")
+            finally:
+                os.kill(pid, signal.SIGCONT)
+            t.join(300)
+            errors += [said["error"]] if "error" in said else []
+            if caught >= 2:
+                break
+        left = s.ask("SELECT count(*) FROM pg_replication_slots;")
+    finally:
+        s.close()
+    check("checkpoint_at_the_start", caught >= 2 and not errors and left == "0", caught=caught, failed=len(errors), error=errors[:1], slots_left=left)
+
+
+def behind(rec: dict, ctx, X) -> None:
+    """The archiver stands still; a row is written; then it copies an older segment. What is asked for is the moment after the row."""
+    s = Session(rec["container"])
+    host = lambda: next(ln.split()[0] for ln in sh("docker", "top", rec["container"], "-eo", "pid,args", check=True).stdout.splitlines() if "postgres: archiver" in ln)  # noqa: E731
+    pid = int(host())
+    os.kill(pid, signal.SIGSTOP)
+    try:
+        X("CREATE TABLE late (x int); INSERT INTO late VALUES (1);", db="app")
+        older = s.ask("SELECT pg_walfile_name(pg_switch_wal());")
+        X("INSERT INTO late VALUES (2);", db="app")
+        time.sleep(1.2)
+        target = dt.datetime.now(dt.timezone.utc)
+        time.sleep(1.2)
+        sh("docker", "exec", "-w", svc.CATALOG["postgres"]["data"], rec["container"], "sh", "-c",
+           pitr.ARCHIVE_COMMAND.replace("%p", f"pg_wal/{older}").replace("%f", older), check=True)
+        try:
+            r = pitr.restore(svc, pctl, ctx, NAME, pitr.iso(target), database="app", who="e2e")
+            said, rows = "", X("SELECT count(*) FROM late", db=r["copy"]["into"]).strip()
+        except pitr.PitrError as e:
+            said, rows = str(e), None
+    finally:
+        os.kill(pid, signal.SIGCONT)
+        s.close()
+    until(lambda: X(WAITING).strip() == "0", 120)
+    r = pitr.restore(svc, pctl, ctx, NAME, pitr.iso(target), database="app", who="e2e")
+    after = X("SELECT count(*) FROM late", db=r["copy"]["into"]).strip()
+    check("behind", bool(said) and rows is None and after == "2", said=said[-300:], rows_without_a_word=rows, rows_afterwards=after)
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", default="mirror.gcr.io/library/postgres:17-alpine")
@@ -152,7 +254,7 @@ def main() -> int:
            input="adminpw\n", check=True)
         svc.save(pctl, ctx, rec)
         svc.start(pctl, ctx, NAME)
-        X = lambda sql, db="postgres", timeout=3600: svc._exec(pctl, rec, sql, db=db, timeout=timeout)  # noqa: E731
+        X = lambda sql, db="postgres", timeout=3600: svc._exec(pctl, rec, f'SET search_path = "$user", public; {sql}', db=db, timeout=timeout)  # noqa: E731
         X('CREATE ROLE "app" LOGIN PASSWORD \'pw\'; CREATE DATABASE "app" OWNER "app";')
         cur = svc.load(ctx, NAME)
         cur["databases"]["app"] = {"role": "app", "created": pctl.iso(), "checks": []}
@@ -164,6 +266,7 @@ def main() -> int:
         X(f'SET ROLE "app"; INSERT INTO blob SELECT g, (SELECT string_agg(md5(g::text || i::text), \'\') '
           f'FROM generate_series(1, 32) i) FROM generate_series(1, {n}) g;', db="app")
 
+        checkpoint_at_the_start(rec, lambda: pitr.base_backup(svc, pctl, ctx, NAME), X)
         stop = threading.Event()
         written = {"rows": n, "batches": 0, "errors": 0}
 
@@ -208,6 +311,7 @@ def main() -> int:
             got = r["databases"]["app"]["rows"]
             check("restorable", r["base"] == base["id"] and got == want, base=r["base"], rows=got, want=want,
                   seconds=r["seconds_to_recover"])
+            behind(rec, ctx, X)
         else:
             check("self_contained", False, why="no base backup")
             check("restorable", False, why="no base backup")

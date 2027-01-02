@@ -9,7 +9,7 @@ answers it with facts.
 
 ## What a deploy records
 
-For every PostgreSQL database an environment is bound to (`[bindings]`, [services.md](services.md)), each
+For every PostgreSQL or MariaDB database an environment is bound to (`[bindings]`, [services.md](services.md)), each
 deploy that goes live records, with the release:
 
 - **the schema fingerprint**: tables and columns, constraints, indexes, views, functions, triggers, types,
@@ -19,7 +19,7 @@ deploy that goes live records, with the release:
   (`alembic_version`), Rails and golang-migrate (`schema_migrations`), Knex (`knex_migrations`), Drizzle
   (`drizzle.__drizzle_migrations`), Flyway (`flyway_schema_history`), Sequelize (`SequelizeMeta`), TypeORM
   (`migrations`) and `pctl service migrate` (`paas.migrations`). For each one it records how many entries there
-  are and the newest twenty.
+  are and the newest twenty. In MariaDB: Prisma, Django, Alembic, Rails, Knex, Drizzle, Flyway, Sequelize, TypeORM and Laravel (`migrations`).
 
 It reads only the catalog and those small tables, never your rows. On a database with 80 tables, 300 Prisma
 migrations and 200,000 rows it took 0.11 to 0.14 s (PostgreSQL 16, three `psql` calls; on a server each call
@@ -162,7 +162,7 @@ runs retreats the canary under that rule first.
 
 ## Data the platform cannot see
 
-Patuvra measures PostgreSQL databases that are bound with `[bindings]`. It does not read files in a volume, and it does
+Patuvra measures PostgreSQL and MariaDB databases that are bound with `[bindings]`. It does not read files in a volume, and it does
 not know a database that only appears as a URL in a secret. An app that keeps an SQLite file in a volume, or runs
 `prisma migrate deploy` against a database elsewhere, has data that a migration can change without Patuvra noticing.
 
@@ -271,7 +271,7 @@ What a verdict does:
 | not known, with the reason | as without a rehearsal | goes on |
 
 What is copied: the environment's volumes (a SQLite file the app writes meanwhile with SQLite's own backup) and its
-databases in PostgreSQL and Valkey services, into engines of the rehearsal's own. An app bound to a Supabase stack or with
+databases in PostgreSQL, MariaDB and Valkey services and its buckets, into engines of the rehearsal's own. An app bound to a Supabase stack or with
 `[host_dirs]` is refused. It needs free disk for one copy and free memory for one instance of the app and those engines,
 and says so when there is not enough.
 

@@ -296,8 +296,13 @@ class OtherRelease(unittest.TestCase):
             self.assertEqual(self.says(text), [], text)
 
     def test_the_installer_goes_by_the_same_list(self):
-        said = re.search(r"^ +(ubuntu:.+)\) return 0", (ROOT / "host" / "os.sh").read_text(), re.M)[1]
-        self.assertEqual(said.split(" | "), [f"{k}:{v}" for k, vs in ou.SYSTEMS.items() for v in vs])
+        """Asked, not read: the installer's own check takes and refuses each system as this module does."""
+        def installer(name, version):
+            return subprocess.run(["bash", "-c", f". {ROOT}/host/os.sh; os_supported"], env={"ID": name, "VERSION_ID": version, "PATH": os.environ["PATH"]}, timeout=20).returncode == 0
+        known = {(k, v) for k, vs in ou.SYSTEMS.items() for v in vs}
+        self.assertEqual(len(known), 2)
+        for name, version in known | {("ubuntu", "22.04"), ("ubuntu", "26.04"), ("ubuntu", "12"), ("debian", "11"), ("debian", "13"), ("debian", "24.04"), ("fedora", "42"), ("ubuntu", "")}:
+            self.assertEqual((installer(name, version), self.says(f"ID={name}\nVERSION_ID={version}\n") == []), ((name, version) in known,) * 2, f"{name} {version}")
 
 
 if __name__ == "__main__":

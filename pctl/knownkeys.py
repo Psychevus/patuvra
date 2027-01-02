@@ -25,9 +25,9 @@ APP = {"name", "route_service", "port", "health_path", "watch_path", "env", "def
        "backup", "autodeploy", "data", "rehearsal"}
 BACKUP = {"volumes"}
 ENV = {"memory", "cpus", "pids", "strategy", "drain_seconds", "wait_timeout", "read_only", "hosts", "secrets", "secrets_for",
-       "secrets_env", "enabled", "compat", "egress", "host_dirs", "private", "recovery", "replicas", "variables", "bindings", "seed",
+       "secrets_env", "enabled", "compat", "egress", "egress_try", "ports", "host_dirs", "private", "recovery", "replicas", "replicas_max", "scale_cpu", "scale_requests", "scale_down_after", "slo_error_rate", "slo_p95_ms", "variables", "bindings", "seed",
        "canary_steps", "canary_step_seconds", "canary_min_requests", "canary_require_traffic", "canary_slo_error_rate",
-       "canary_slo_p95_ms"}
+       "canary_slo_p95_ms", "canary_step_rules", "canary_segment"}
 PLATFORM = {
     "accept_verified_merges", "acme_ca", "acme_email", "age_identity", "allow_non_fast_forward", "allowed_domains",
     "allowed_public_ports", "allowed_signers", "auto_rollback_window", "autodeploy_ssh_config", "backup_env", "backup_images",
@@ -37,20 +37,21 @@ PLATFORM = {
     "build_memory_reserve_mb", "build_timeout_min", "build_vm_cpus", "build_vm_memory_mb", "build_vm_ssh_port",
     "console_hosts", "deploy_key_dir", "direct_https", "direct_https_bind", "direct_https_console", "direct_https_intake",
     "docker_restart_after", "domain", "edge_compose", "edge_domain", "edge_log_drop_headers", "edge_network", "edge_project", "exec_dir", "git_dir",
-    "image_gc", "image_gc_grace_days", "instance_id", "instance_name", "intake_audience", "intake_feed_dir",
+    "image_gc", "image_gc_grace_days", "image_scan", "instance_id", "instance_name", "intake_audience", "intake_feed_dir",
     "intake_state_dir", "keep_releases", "ledger_dir", "legacy_app_env", "memory_budget", "metrics_dir",
-    "alive_url", "metrics_textfile_dir", "notify_format", "notify_source", "notify_url", "offsite_status", "onboarding_local_commit",
-    "onboarding_local_paths", "organization", "preview_budget", "preview_domain", "proxy_container", "proxy_url",
+    "alive_url", "metrics_textfile_dir", "notify_format", "notify_second_format", "notify_second_url", "notify_source", "notify_url", "offsite_status", "onboarding_local_commit",
+    "onboarding_local_paths", "organization", "otlp_events", "otlp_requests", "otlp_traceparent", "otlp_url", "preview_budget", "preview_domain", "proxy_container", "proxy_url",
     "registry_container", "release_check", "release_repository", "repo_branch", "repo_dir", "repo_url",
-    "require_signed_commits", "run_dir", "state_dir", "watch_hosts", "watch_plans"}
+    "require_signed_commits", "run_dir", "state_dir", "usage", "usage_url", "watch_hosts", "watch_plans"}
 POLICY = {"allowed_registries", "max_memory", "max_cpus", "allowed_cap_add", "require_healthcheck", "auto_apply_max_risk",
-          "max_previews_per_app", "preview_ttl_hours"}
+          "max_previews_per_app", "preview_ttl_hours", "image_signatures", "app_ports"}
 HOST_DIR = {"path", "grants"}
 # what is taken apart before any check of its own sees it. A string in secrets_for has always worked: it stays
 SHAPES = {"route_service": str, "env": dict, "defaults": dict, "backup": dict, "bindings": dict}
 ENV_SHAPES = {"hosts": list, "secrets_for": (list, str)}
 SHAPE_NAMES = {str: "a text", dict: "a table", list: "a list", (list, str): "a list"}
-SERVER = {"platform", "policy", "host_dirs"}
+DOCKER_GUARD = {"bind_roots"}
+SERVER = {"platform", "policy", "host_dirs", "docker_guard"}
 
 
 def variables_of(m):
@@ -125,6 +126,7 @@ def server(conf: dict) -> list[str]:
     out = _unknown(conf, SERVER, "", {"[platform]": PLATFORM, "[policy]": POLICY})
     out += _unknown(conf.get("platform"), PLATFORM, "platform", {"[policy]": POLICY})
     out += _unknown(conf.get("policy"), POLICY, "policy", {"[platform]": PLATFORM})
+    out += _unknown(conf.get("docker_guard"), DOCKER_GUARD, "docker_guard", {})
     dirs = conf.get("host_dirs")
     return out + [w for n in (sorted(dirs) if isinstance(dirs, dict) else []) for w in _unknown(dirs[n], HOST_DIR, f"host_dirs.{n}")]
 

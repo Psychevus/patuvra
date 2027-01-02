@@ -49,6 +49,7 @@ Everything that runs as root, and what it reads that others write:
   registry fence), and Bridge's changes, which run as root units (`pctl/rootcall.py`).
 - `paas-hostctl` (`pctl/hostctl.py`): the one way the broker reaches systemd, with a fixed list of shapes.
 - The Docker guard (`pctl/dockerguard.py`): every container request of the platform passes it before dockerd.
+- The log relay (`pctl/logrelay.py`, since 0.28): every byte a container writes to stdout or stderr passes it on the way into the journal.
 - The installer and upgrade (`install.sh`, `host/*.sh`, `get.sh`) and the systemd units (`host/systemd/`).
 - `pctl/safefs.py`: root's reads and writes below the trees others write (no links followed, bounded parse cost);
   `tests/unit/test_no_raw_reads.py`, `test_no_raw_opens.py` and `test_record_parse_cost.py` list every exception.

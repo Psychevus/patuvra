@@ -5,7 +5,7 @@
 # A checkpoint holds:
 #   * an etckeeper commit of /etc (diff later with: git -C /etc diff <commit>)
 #   * host/backup-config.sh output (/etc tarball, packages, firewall, units, sysctl, sockets, mounts)
-#   * Patuvra state (/var/lib/paas without backup data) and the installed control plane, without age and restic
+#   * Patuvra state (/var/lib/paas without backup data) and the installed control plane, without age, restic and Python's bytecode
 #   * Docker inventory with image digests
 #   * the platform repo HEAD, and a manifest with restore steps
 # Each checkpoint is about 10 MB. The newest 50 are kept; older checkpoint directories (*-cp-*)
@@ -35,7 +35,7 @@ fi
 
 B=$("$REPO_DIR/host/backup-config.sh" "cp-$label")
 tar -C / --exclude=var/lib/paas/backup -czf "$B/paas-state.tar.gz" var/lib/paas 2>/dev/null || true
-tar -C / --exclude=usr/local/lib/patuvra/tools -czf "$B/control-plane.tar.gz" usr/local/lib/patuvra usr/local/share/patuvra 2>/dev/null || true
+tar -C / --exclude=usr/local/lib/patuvra/tools --exclude=__pycache__ -czf "$B/control-plane.tar.gz" usr/local/lib/patuvra usr/local/share/patuvra 2>/dev/null || true
 if command -v docker >/dev/null; then
   { echo "## containers"; docker ps -a --format '{{.Names}}\t{{.Image}}\t{{.Status}}'
     echo "## images"; docker images --digests --format '{{.Repository}}:{{.Tag}}\t{{.Digest}}\t{{.ID}}'
@@ -58,6 +58,7 @@ pctl: $(pctl version 2>/dev/null || echo n/a)
 * keys (keys.list): age -d -i /etc/paas/keys/host.agekey keys.host.age | tar -xz -C /tmp/restore
                     (or keys.owner.age with the owner's vault identity, on the owner's computer)
 * control plane:     tar -xzf control-plane.tar.gz -C /   (then: systemctl daemon-reload; age and restic are not in it: ./install.sh --upgrade)
+                    (nor is Python's bytecode, which is made of the modules: pctl doctor says so and names the command)
 * Patuvra state:     systemctl stop 'paas-*.timer'; tar -xzf paas-state.tar.gz -C /; pctl reconcile
 * firewall:          compare ufw-status.txt / iptables.rules with the live rules
 EOF

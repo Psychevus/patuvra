@@ -13,11 +13,6 @@ class Watch(unittest.TestCase):
         self.assertFalse(r["ok"])
         self.assertIn("does not resolve", r["problems"][0])
 
-    def test_provider_signatures_are_explained(self):
-        signs = dict(watch.PROVIDER_SIGNS)
-        self.assertIn("disabled this deployment", signs["DEPLOYMENT_DISABLED"])
-        self.assertIn("tunnel", signs["Error 1033"])
-
     def test_one_family_broken_is_a_problem(self):
         p = watch.family_problems("x.example", {"4": {"status": 200}, "6": {"error": "TimeoutError"}})
         self.assertEqual(len(p), 1)
@@ -51,11 +46,11 @@ class FakeHTTPS:
         self.path = path
 
     def getresponse(self):
-        status, headers = FakeHTTPS.answers[self.path]
+        status, headers, *body = FakeHTTPS.answers[self.path]
 
         class R:
             def read(self, n=-1):
-                return b""
+                return body[0].encode() if body else b""
 
             def getheader(self, k, default=None):
                 return {h.lower(): v for h, v in headers.items()}.get(k.lower(), default)
@@ -75,6 +70,17 @@ class Answers(unittest.TestCase):
 
     def tearDown(self):
         watch.http.client.HTTPSConnection, watch.socket.getaddrinfo = self.orig
+
+    def test_a_providers_own_page_is_explained(self):
+        """An error page of the house in front says nothing to whoever gets the notification: what it means does."""
+        for sign, answer, means in (("in its headers", (451, {"X-Vercel-Error": "DEPLOYMENT_DISABLED"}), "disabled this deployment"),
+                                    ("in the page", (530, {}, "<h1>Error 1033</h1>"), "tunnel")):
+            FakeHTTPS.answers = {"/": answer}
+            r = watch.check("shop.example.org")
+            self.assertEqual((r["ok"], len(r["problems"])), (False, 1), sign)
+            self.assertIn(means, r["problems"][0], sign)
+        FakeHTTPS.answers = {"/": (500, {}, "Internal Server Error")}
+        self.assertEqual(watch.check("shop.example.org")["problems"], ["shop.example.org answers HTTP 500"])
 
     def test_a_site_behind_a_login_is_up(self):
         FakeHTTPS.answers = {"/": (401, {"WWW-Authenticate": 'Basic realm="demo"'})}

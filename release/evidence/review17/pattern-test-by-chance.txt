@@ -1,0 +1,9 @@
+tests/unit/test_patterns.py was red once in the sandbox on 2027-01-01 at 12:27 UTC (R15-142), on the tree 911c499015f5, whose whole suite had been green
+twice that day. It called two patterns quadratic that are linear:
+  supabase.py: [a-z0-9-]+(\.[a-z0-9-]+)*\.pooler\.supabase\.com
+  ufwrules.py: ^(\S+(?: \S+)*) +(ALLOW|DENY|REJECT|LIMIT)...
+Measured afterwards, three programs at once, the first one 35,125 times in 40 s: the long text took 3 to 4.7 times as long as the short one, never 9 times.
+What had happened: the test took the least of some tries of each text, the short one first. A machine that is held up for some milliseconds (here the host of
+the virtual machine) makes all the tries of the long one slow and not that of the short one, and processor time does not leave it out.
+Repaired: five looks with pauses between them, the short text before and after the long one. The new test plays such a moment at 360 beginnings and with four
+lengths; the judgement of before is red with the first of them.

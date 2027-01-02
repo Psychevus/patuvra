@@ -56,20 +56,22 @@ def _save(p, ctx, app: str, env: str, rel: dict) -> None:
         _path(ctx, app, env).unlink(missing_ok=True)
 
 
-def inputs(ctx, app: str, env: str) -> str | None:
+def inputs(p, ctx, app: str, env: str) -> str | None:
     """A digest of the files in Git an environment is built from. A newer version of the platform can
     give the very same files a new release id (its rendering changed); what a person rolled back from is still what
     these files ask for."""
+    import desired
     import safefs
     d = ctx.repo / "apps" / app
     h, seen = hashlib.sha256(), False
-    for name in ("paas.toml", "compose.yaml", f"secrets.{env}.env.age", f"previews/{env}.toml"):
-        try:
-            body = safefs.read_bytes(d / name)
-        except OSError:
-            continue
-        seen = True
-        h.update(f"{name}\0{len(body)}\0".encode() + body)
+    with desired.reading(p, ctx.repo):             # a digest of half a checkout is that of no commit, and would end the hold
+        for name in ("paas.toml", "compose.yaml", f"secrets.{env}.env.age", f"previews/{env}.toml"):
+            try:
+                body = safefs.read_bytes(d / name)
+            except OSError:
+                continue
+            seen = True
+            h.update(f"{name}\0{len(body)}\0".encode() + body)
     return h.hexdigest() if seen else None
 
 
@@ -81,7 +83,7 @@ def leave(p, ctx, app: str, env: str, rid: str, to: str, reason: str):
     entry = {"by": ctx.actor or reason, "ts": p.iso(), "to": to, "reason": reason}
     try:
         if p.build_spec(ctx, app, env)["release"] == rid:      # Git asks for the release that is left: see inputs()
-            entry["inputs"] = inputs(ctx, app, env)
+            entry["inputs"] = inputs(p, ctx, app, env)
     except Exception as e:  # noqa: BLE001 - what Git asks for cannot be built now: the hold is on the release id alone
         p.log("warn", "rollback: the files in Git could not be compared", app=app, env=env, error=str(e)[:200])
     _save(p, ctx, app, env, {**rel, rid: entry})
@@ -92,7 +94,7 @@ def resume(p, ctx, app: str, env: str, rid: str | None = None, *, asked: bool = 
     """Take the hold back, for one release or for every one: what a person says. The releases it was for. `asked`:
     `rid` is what Git asks for now, so a hold on the same files under an older id goes too (see inputs())."""
     rel = left(p, ctx, app, env)
-    cur = inputs(ctx, app, env) if asked and rel else None
+    cur = inputs(p, ctx, app, env) if asked and rel else None
     gone = [r for r, v in rel.items() if rid in (None, r) or r == UNREADABLE or cur and v.get("inputs") == cur]
     if gone:
         _save(p, ctx, app, env, {r: v for r, v in rel.items() if r not in gone})
@@ -106,7 +108,7 @@ def hold_of(p, ctx, app: str, env: str, rid: str) -> dict | None:
         return None
     if rid in rel or UNREADABLE in rel:
         return rel.get(rid) or rel[UNREADABLE]
-    cur = inputs(ctx, app, env)
+    cur = inputs(p, ctx, app, env)
     return next((v for v in rel.values() if cur and v.get("inputs") == cur), None)
 
 

@@ -2,11 +2,15 @@
 catch a dropped item, a verified item without evidence and a stale rendering."""
 from __future__ import annotations
 
+import contextlib
 import copy
 import importlib.util
+import io
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 spec = importlib.util.spec_from_file_location("register", ROOT / "tools" / "register.py")
@@ -143,6 +147,75 @@ class Previous(unittest.TestCase):
     def test_an_export_has_no_previous(self):
         with tempfile.TemporaryDirectory() as t:
             self.assertIsNone(register.previous("HEAD", Path(t)))
+
+
+class AfterTheGate(unittest.TestCase):
+    """R15-41: V-VMGATE-0.27 said "open" in a tree that held its sealed evidence, and nothing said what a finished gate had settled."""
+
+    def setUp(self):
+        self.t = tempfile.TemporaryDirectory(); self.addCleanup(self.t.cleanup)
+        self.root = Path(self.t.name)
+        (self.root / "release/evidence").mkdir(parents=True)
+        self.reg = {"product_version": "0.3.0", "updated": "2026-01-01", "statuses": {}, "items": [
+            {"id": "V-GATE-2", "priority": "P0", "status": "open", "title": "the gate of 0.2.0", "gate": "0.2.0"},
+            {"id": "V-GATE-3", "priority": "P0", "status": "open", "title": "the gate of 0.3.0", "gate": "0.3.0"},
+            {"id": "X-BETA", "priority": "P0", "status": "awaiting-independent", "title": "ten operators"},
+            {"id": "R1", "priority": "P0", "status": "implemented", "title": "a fix"}]}
+        self.ev = {"sealed": "2026-01-02T00:00:00Z", "digest": "d" * 64, "suites": {"unit": {"passed": 9, "failed": 0, "skipped": 1}, "bad": 3}}
+
+    def test_an_older_gate_whose_evidence_is_here_is_not_open(self):
+        self.assertEqual(register.gate_problems(self.reg, self.root), [])
+        for v in ("0.2.0", "0.3.0"):
+            (self.root / f"release/evidence/{v}.json").write_text("{}")
+        self.assertEqual(register.gate_problems(self.reg, self.root), ["V-GATE-2: release/evidence/0.2.0.json is in the tree, and the row still says open"])
+        self.reg["items"][0]["status"] = "verified"
+        self.assertEqual(register.gate_problems(self.reg, self.root), [], "its own gate's end cannot be in the tree that gate sealed")
+
+    def test_the_state_says_what_is_settled_and_what_is_not(self):
+        text = register.state(self.reg, self.ev, "0.3.0", "d" * 64, "c" * 40, "2026-01-03", [])
+        self.assertIn("| Commit | `" + "c" * 40, text)
+        self.assertIn("the gate passed on this very tree", text)
+        self.assertIn("| unit | 9 | 0 | 1 |", text)
+        self.assertIn("- V-GATE-3: `open` in the frozen register, **verified** by this evidence", text)
+        left = text.partition("## What it does not settle")[2]
+        self.assertIn("X-BETA (P0, awaiting-independent): ten operators", left)
+        self.assertIn("V-GATE-2", left)
+        self.assertNotIn("V-GATE-3", left); self.assertNotIn("R1", left)
+
+    def test_evidence_that_does_not_hold_settles_nothing(self):
+        text = register.state(self.reg, self.ev, "0.3.0", "e" * 64, "c" * 40, "2026-01-03", ["evidence was made on another tree"])
+        self.assertIn("NOT proven: 1 reason", text)
+        self.assertIn("- evidence was made on another tree", text)
+        self.assertNotIn("**verified**", text)
+        self.assertIn("V-GATE-3", text.partition("## What it does not settle")[2])
+
+    def git(self, *a):
+        subprocess.run(["git", "-C", str(self.root), "-c", "user.name=t", "-c", "user.email=t@t.invalid", "-c", "commit.gpgsign=false", *a], check=True, capture_output=True)
+
+    def test_a_status_is_of_one_commit(self):
+        self.assertEqual(register.commit_of(self.root), (None, "this tree is no Git checkout"))
+        (self.root / "a").write_text("1")
+        self.git("init", "-q"); self.git("add", "-A"); self.git("commit", "-q", "-m", "one")
+        self.assertEqual(len(register.commit_of(self.root)[0]), 40)
+        (self.root / "release/evidence/0.3.0.json").write_text("{}")                    # what comes after the seal is no change of the tree
+        self.assertIsNone(register.commit_of(self.root)[1])
+        (self.root / "b").write_text("new")
+        self.assertIn("1 file(s) here are not as", register.commit_of(self.root)[1])
+
+    def test_the_command_on_a_release_that_was_sealed(self):
+        """0.27.0's evidence against a tree that is no longer 0.27.0's: it says so, and settles nothing."""
+        with mock.patch.object(register, "commit_of", lambda root: ("c" * 40, None)), contextlib.redirect_stdout(io.StringIO()) as out:
+            rc = register.status({**register.load(), "product_version": "0.27.0"}, None, None)
+        self.assertEqual(rc, 1)
+        self.assertIn("evidence was made on another tree", out.getvalue())
+        self.assertIn("| upgrade | 36 | 0 | 0 |", out.getvalue())
+        to = self.root / "x" / "status.md"
+        with mock.patch.object(register, "commit_of", lambda root: ("c" * 40, None)), contextlib.redirect_stdout(io.StringIO()):
+            register.status({**register.load(), "product_version": "0.27.0"}, ROOT / "release/evidence/0.27.0.json", to)
+        self.assertTrue(to.read_text().startswith("# State of 0.27.0"))
+        with mock.patch.object(register, "commit_of", lambda root: ("c" * 40, None)), contextlib.redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(register.status(register.load(), self.root / "none.json", None), 2)
+        self.assertIn("no evidence to read", err.getvalue())
 
 
 if __name__ == "__main__":

@@ -25,8 +25,9 @@ LOST = {"backup-status.json": "what it said about the last run, the checks, the 
                               "proof say it again, and a kit that is no longer known has to be confirmed or made again",
         samples.DB: "the minutely samples of the last 35 days: the charts and the forecasts start again from here",
         "active.json": "which release was served; nothing ran, and nothing else named one: a deploy writes it again",
-        "canary.json": "which release was being tried on a share of the visitors: the one before it serves alone now; a deploy "
-                       "tries it again"}
+        "canary.json": "what was decided about a release that was tried on a share of the visitors. When the front door still sent it "
+                       "that share, it goes on and waits for a person (pctl canary status); otherwise the release before it serves "
+                       "alone, and a deploy tries it again"}
 
 
 def load(p, ctx, path: Path, limit: int) -> dict:

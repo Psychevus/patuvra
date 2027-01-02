@@ -3,7 +3,7 @@
 
   evidence.py digest [ROOT]                      the tree's digest (every file but release/evidence/, with its executable bit)
   evidence.py record --suite S --rc N --log F    one suite's outcome from its log -> JSON on stdout
-  evidence.py seal --version V --out F [--measure M.json] [--realistic RUN.jsonl] [--guest MACHINE.json]
+  evidence.py seal --version V --out F [--measure NAME.json] [--realistic RUN.jsonl] [--guest MACHINE.json]
                    [--logs DIR] S.json...        the evidence file, from the suites' records; with DIR the suites' logs are
                                                  kept beside it (release/evidence/<V>/SUITE.log)
   evidence.py check [--version V] [ROOT]          does release/evidence/<V>.json prove this tree? (exit 0/1)
@@ -19,6 +19,12 @@ Since format 3 (0.26, TST-07 of the reassessment of 0.25.0) it also says what th
 kernel, Docker, containerd, runc, Compose, Python and systemd: Docker comes unpinned from its repository, so the same
 tree may be proved on other software a month later), the logs whose digests it holds are published with it and are
 counted again by `check`, and a realistic test must have made the checks tests/realistic/manifest.json asks of it.
+Since format 4 (0.28, review of 0.27.0) nothing in it is taken at its word any more: what each machine has to be and to
+measure is named in release/gate-suites.json, a measurement that is missing refuses the evidence with its name, every
+budget is judged again from the figures (tools/release/measured.py), one realistic test on one machine has one result
+(an earlier try is kept apart from it), and a field of another shape than it must have is a problem with its address.
+Which format a tree needs is written in the tree: evidence of 0.26 and 0.27 is still judged by the rules it was made by.
+
 What it cannot do is prove that nobody wrote it by hand: behind it stands the release key's signature, and that anybody
 with KVM and the previous tree can run the gate again.
 """
@@ -26,6 +32,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import os
 import platform
@@ -34,6 +41,9 @@ import subprocess
 import sys
 import time
 from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import measured  # noqa: E402
 
 ROOT = Path(__file__).resolve().parents[2]
 EVIDENCE_DIR = "release/evidence"
@@ -65,7 +75,8 @@ STEP_SKIP = re.compile(r"^(?:SKIP\s+(?:\d+\s+)?)(?P<name>\S.*?)(?:\s+\(\d+s\))?$
 # 0.19.0 to 0.23.0 sealed T35, T37 and T40 (the console broker's boundary) as passed without running them.
 SKIP_WORDS = re.compile(r"\((?:skipped|not run)\b[^)]*\)\s*$", re.I)
 EVIDENCE_FORMAT = 2                # a suite's record
-SEAL_FORMAT = 3                    # the evidence file: modes in the digest, guests, logs
+LOGS_FORMAT = 3                    # the evidence file: modes in the digest, guests, logs (0.26, 0.27)
+SEAL_FORMAT = 4                    # ... named measurements judged again, what each machine must be, one result per test
 # each machine the suites ran on (poc/guest-versions.py writes one file per machine), and what has to be known of it
 GUESTS = ("install-ubuntu", "acceptance-ubuntu", "install-debian", "acceptance-debian", "upgrade", "upgrade-debian", "lost-server",
           "lost-server-debian")
@@ -147,6 +158,7 @@ def record(suite: str, rc: int, log: str) -> dict:
 
 
 SUITES_FILE = "release/gate-suites.json"
+UPGRADES_FILE = "release/upgrades.json"                       # tools/release/upgrades.py
 
 
 def suites_manifest(root: Path = ROOT) -> dict | None:
@@ -158,7 +170,21 @@ def suites_manifest(root: Path = ROOT) -> dict | None:
     m = json.loads(f.read_text())
     if not isinstance(m, dict) or not isinstance(m.get("suites"), dict):
         raise ValueError(f"{SUITES_FILE}: no suites")
+    if _count(m.get("format")) and m["format"] >= 2:            # 0.28: a list that is not there is not "nothing to ask"
+        for part in ("guests", "measurements"):
+            if not isinstance(m.get(part), dict) or not m[part] or not all(isinstance(x, dict) for x in m[part].values()):
+                raise ValueError(f"{SUITES_FILE}: no {part}")
+        if lost := [g for g in GUESTS if g not in m["guests"]]:
+            raise ValueError(f"{SUITES_FILE}: guests does not say what {', '.join(lost)} has to be")
+        if lost := [n for n, w in m["measurements"].items() if w.get("guest") not in m["guests"]]:
+            raise ValueError(f"{SUITES_FILE}: {', '.join(lost)} is measured on no machine of guests")
     return m
+
+
+def needed_format(root: Path = ROOT) -> int:
+    """The evidence format this tree asks for: what its own gate-suites.json was made for."""
+    m = suites_manifest(root)
+    return SEAL_FORMAT if m is not None and _count(m.get("format")) and m["format"] >= 2 else LOGS_FORMAT
 
 
 def step_key(rule: str, name: str) -> str:
@@ -192,10 +218,11 @@ def _count(v) -> bool:
     return isinstance(v, int) and not isinstance(v, bool) and v >= 0
 
 
-def suite_problems(name: str, s: dict, root: Path = ROOT) -> list[str]:
+def suite_problems(name: str, s: dict, root: Path = ROOT, seal_format: int = 0) -> list[str]:
     """Judge one suite's record again from its fields (never from its "ok" alone). Since 0.25 (R11-64, independent
     review of 0.24.0) the fields must also agree with each other: 0.24 accepted a record saying skipped=1 with no
-    skip named, and an installation suite cut to a single passing step."""
+    skip named, and an installation suite cut to a single passing step. seal_format: of the evidence it is in; from 4 a
+    record has to say whose it is (E-05: without the field it was taken for whatever it was filed under)."""
     out = []
     if not isinstance(s, dict):
         return [f"{name}: the record is not an object"]
@@ -204,7 +231,9 @@ def suite_problems(name: str, s: dict, root: Path = ROOT) -> list[str]:
     if not _count(fmt) or fmt < EVIDENCE_FORMAT:
         return [f"{name}: recorded by an evidence.py older than format {EVIDENCE_FORMAT} (no step names, no skips, "
                 "no log digest): run the gate again"]
-    if s.get("suite", name) != name:
+    if seal_format >= SEAL_FORMAT and "suite" not in s:
+        out.append(f"{name}: the record does not say of which suite it is (suite)")
+    elif s.get("suite", name) != name:
         out.append(f"{name}: the record names another suite ({str(s.get('suite'))[:40]})")
     for k in ("exit", "passed", "failed", "skipped"):
         if not _count(s.get(k)):
@@ -269,12 +298,29 @@ def host() -> dict:
 
 def seal(version: str, records: list[dict], root: Path = ROOT, measurements: list[dict] | None = None,
          realistic: dict[str, list[dict]] | None = None, guests: dict[str, dict] | None = None) -> dict:
-    """Measurements (tools/bench/footprint.py) are recorded as measured, never judged. Realistic results are
-    judged by problems()."""
+    """Everything as it was recorded; problems() judges it. A measurement carries its name (footprint-debian). Of a test
+    that was tried again on the same machine (tests/realistic/run_gate.py numbers its tries) the last result counts and
+    the ones before it are kept apart, under attempts."""
+    final, earlier = {}, {}
+    for run, results in (realistic or {}).items():
+        final[run], before = last_tries(results)
+        if before:
+            earlier[run] = before
     return {"version": version, "format": SEAL_FORMAT, "digest": digest(root), "host": host(),
             "sealed": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             "suites": {r["suite"]: r for r in records}, "measurements": measurements or [],
-            "realistic": realistic or {}, "guests": guests or {}}
+            "realistic": final, "attempts": earlier, "guests": guests or {}}
+
+
+def last_tries(results: list[dict]) -> tuple[list[dict], list[dict]]:
+    """(the results that count, the tries before them). Only results that say 1, 2, 3 ... are tries of one test; two that
+    say the same, or nothing, are a copy, and stay where problems() finds them."""
+    by: dict[str, list[dict]] = {}
+    for r in results:
+        by.setdefault(str(r.get("test")), []).append(r)
+    counted = {t: rs for t, rs in by.items() if [r.get("attempt") for r in rs] == list(range(1, len(rs) + 1))}
+    before = [r for rs in counted.values() for r in rs[:-1]]
+    return [r for r in results if not any(r is b for b in before)], before
 
 
 def keep_logs(version: str, records: list[dict], logs: Path, root: Path = ROOT) -> None:
@@ -300,7 +346,13 @@ def log_problems(name: str, s: dict, version: str, root: Path = ROOT) -> list[st
     return [f"{name}: the record does not say what its log says ({', '.join(diff)})"] if diff else []
 
 
-def guest_problems(ev: dict) -> list[str]:
+def is_system(want: str, have: str) -> bool:
+    """"Ubuntu 24.04" is what "Ubuntu 24.04.5 LTS" is, and not what "Ubuntu 24.045" would be."""
+    return have.startswith(want) and not have[len(want):len(want) + 1].isdigit()
+
+
+def guest_problems(ev: dict, wants: dict | None = None) -> list[str]:
+    """wants: what each machine has to be (gate-suites.json, "guests"; E-03: a Debian that was an Ubuntu was accepted)."""
     got = ev.get("guests")
     if not isinstance(got, dict):
         return ["the evidence does not say what the suites ran on (guests)"]
@@ -311,30 +363,116 @@ def guest_problems(ev: dict) -> list[str]:
             out.append(f"{g}: what it ran on was not recorded")
         elif missing := [k for k in GUEST_KEYS if not str(one.get(k) or "").strip()]:
             out.append(f"{g}: not known of its machine: {', '.join(missing)}")
+        elif wants is not None:
+            if not all(isinstance(one[k], str) for k in GUEST_KEYS):
+                out.append(f"{g}: {next(k for k in GUEST_KEYS if not isinstance(one[k], str))} is not a text")
+                continue
+            want = wants[g]
+            if not is_system(want["os"], one["os"]):
+                out.append(f"{g}: ran on {one['os'][:60]}, and has to run on {want['os']}")
+            if one.get("machine") != want["machine"]:
+                out.append(f"{g}: ran on a {str(one.get('machine') or 'processor nobody noted')[:40]}, and has to run on {want['machine']}")
+            if not re.fullmatch(r"[0-9a-f]{64}|[0-9a-f]{128}", one["image_sha256"]):
+                out.append(f"{g}: image_sha256 is no digest of a system image ({one['image_sha256'][:20]})")
+    for g in sorted(set(got) - set(GUESTS)) if wants is not None else ():
+        out.append(f"{str(g)[:40]}: a machine the gate does not have")
     return out
+
+
+def measurement_problems(ev: dict, manifest: dict, root: Path = ROOT) -> list[str]:
+    """Every measurement the tree asks for, there once, of its machine, and within the tree's budgets (E-01, E-02)."""
+    wants, got = manifest["measurements"], ev.get("measurements")
+    if not isinstance(got, list):
+        return ["measurements is not a list"]
+    out, by = [], {}
+    for n, m in enumerate(got):
+        name = m.get("name") if isinstance(m, dict) else None
+        if not isinstance(name, str) or name not in wants:
+            out.append(f"measurements[{n}]: " + (f"{str(name)[:40]} is no measurement of the gate" if name else "does not say what it is (name)"))
+        elif name in by:
+            out.append(f"{name}: measured twice in one evidence")
+        else:
+            by[name] = m
+    try:
+        limits = measured.budgets(root)
+    except (OSError, ValueError) as e:
+        return out + [f"the budgets cannot be read ({e}): what was measured cannot be judged"]
+    guests = ev.get("guests") if isinstance(ev.get("guests"), dict) else {}
+    for name, want in wants.items():
+        if name not in by:
+            out.append(f"{name}: was not measured")
+            continue
+        guest = guests.get(want["guest"])
+        out += [f"{name}: {x}" for x in measured.problems(want, by[name], limits, guest if isinstance(guest, dict) else {},
+                                                          manifest["guests"][want["guest"]].get("called", ""))]
+    return out
+
+
+def result_problem(r: dict) -> str | None:
+    """The first field of a realistic result that is not what run_gate.py writes, by its name (E-06: "4" for 4 ended in a
+    traceback)."""
+    if not isinstance(r.get("ok"), bool):
+        return f"ok is not a verdict ({type(r.get('ok')).__name__} {str(r.get('ok'))[:20]})"
+    if r["ok"] is False:
+        return None                                             # refused as failed, with its reason: that says more
+    if r.get("rc") != "timeout" and (not isinstance(r.get("rc"), int) or isinstance(r.get("rc"), bool)):
+        return f"rc is not an exit code ({type(r.get('rc')).__name__} {str(r.get('rc'))[:20]})"
+    for k in ("lines", "checks", *(["attempt"] if "attempt" in r else [])):
+        if not _count(r.get(k)):
+            return f"{k} is not a count ({type(r.get(k)).__name__} {str(r.get(k))[:20]})"
+    for k in ("failed", "skipped"):
+        if not isinstance(r.get(k), list) or not all(isinstance(x, str) for x in r[k]):
+            return f"{k} is not a list of names"
+    return None
 
 
 def realistic_problems(ev: dict, root: Path = ROOT) -> list[str]:
     """Each test the tree's manifest places in the gate: did it run on every machine of its place, and pass every
-    time it ran? A tree without the manifest (before 0.23) asks for nothing here."""
+    time it ran? A tree without the manifest (before 0.23) asks for nothing here. From format 4 one test on one machine
+    has one result (E-04: a copy of a good one was accepted): an earlier try is under attempts, and has to have passed
+    too, because a test that passes the second time has not passed."""
     mf = root / "tests" / "realistic" / "manifest.json"
     if not mf.is_file():
         return []
+    strict = _count(ev.get("format")) and ev["format"] >= SEAL_FORMAT
     tests = json.loads(mf.read_text())["tests"]
     kinds = {t["name"]: t.get("kind") for t in tests}
     least = {t["name"]: t.get("checks", 1) for t in tests}
-    got = ev.get("realistic") or {}
+    places = {t["name"]: t.get("where") for t in tests}
+    got, before = ev.get("realistic") or {}, ev.get("attempts") or {}
     out = []
+    for part, one in (("realistic", got), ("attempts", before)):
+        if not isinstance(one, dict) or not all(isinstance(rs, list) and all(isinstance(r, dict) for r in rs) for rs in one.values()):
+            return [f"{part} is not a table of results by machine"]
+        known = {run for runs in REALISTIC_RUNS.values() for run in runs}
+        out += [f"{part} {str(run)[:40]}: a run the gate does not have" for run in sorted(set(one) - known) if strict]
     for place, runs in REALISTIC_RUNS.items():
         for run in runs:
             recs: dict[str, list[dict]] = {}
             for r in got.get(run) or []:
-                recs.setdefault(r.get("test"), []).append(r)
+                recs.setdefault(r.get("test") if isinstance(r.get("test"), str) else str(r.get("test")), []).append(r)
+            earlier: dict[str, list[dict]] = {}
+            for r in before.get(run) or []:
+                earlier.setdefault(str(r.get("test")), []).append(r)
+            if strict:
+                out += [f"realistic {run}: {str(t)[:60]} is no test of this place" for t in sorted({*recs, *earlier}) if places.get(t) != place]
             for t in (t["name"] for t in tests if t.get("where") == place):
                 rs = recs.get(t)
                 if not rs:
                     out.append(f"realistic {run}: {t} did not run")
-                elif not all(r.get("ok") is True for r in rs):
+                    continue
+                if bad := next((x for x in map(result_problem, [*earlier.get(t, []), *rs]) if x), None):
+                    out.append(f"realistic {run}: {t}: {bad}")
+                    continue
+                if strict:
+                    tries, last = [r.get("attempt") for r in earlier.get(t, [])], rs[-1].get("attempt", 1)
+                    if len(rs) > 1:
+                        out.append(f"realistic {run}: {t} has {len(rs)} results, and one counts (a try before it belongs under attempts)")
+                        continue
+                    if tries != list(range(1, len(tries) + 1)) or last != len(tries) + 1:
+                        out.append(f"realistic {run}: {t} is try {str(last)[:20]}, and the tries before it are {str(tries)[:60]}")
+                    rs = earlier.get(t, []) + rs
+                if not all(r.get("ok") is True for r in rs):
                     why = next((r.get("why") for r in rs if r.get("ok") is not True), None)
                     out.append(f"realistic {run}: {t} failed ({str(why)[:160]})")
                 else:   # judged again from the fields (0.24): an "ok" is not taken at its word
@@ -348,6 +486,8 @@ def realistic_problems(ev: dict, root: Path = ROOT) -> list[str]:
                         elif kinds.get(t) != "measurement" and r["checks"] < least[t]:
                             out.append(f"realistic {run}: {t} made {r['checks']} of the {least[t]} checks the manifest "
                                        "asks of it (it ended early, or lost some)")
+                        elif strict and r["checks"] > r["lines"]:
+                            out.append(f"realistic {run}: {t} has more verdicts ({r['checks']}) than lines ({r['lines']})")
     return out
 
 
@@ -355,17 +495,44 @@ def read_jsonl(path: Path) -> list[dict]:
     return [json.loads(l) for l in path.read_text().splitlines() if l.strip()]
 
 
+def read_gathered(path: Path, how=lambda p: json.loads(p.read_text())):
+    """What the gate brought back from a machine. A file that was cut off is recorded as that and refuses the evidence;
+    it does not end the seal of a run of six hours in a traceback."""
+    try:
+        got = how(path)
+    except (OSError, ValueError) as e:
+        got = None
+        print(f"{path.name}: cannot be read ({str(e)[:120]})", file=sys.stderr)
+    return got if got is not None else {"unreadable": path.name}
+
+
+def way_problems(ev: dict, root: Path = ROOT, tree: str | None = None) -> list[str]:
+    spec = importlib.util.spec_from_file_location("upgrades", Path(__file__).with_name("upgrades.py"))
+    m = importlib.util.module_from_spec(spec); spec.loader.exec_module(m)
+    return m.problems(root, tree or digest(root), ev)
+
+
 def problems(ev: dict | None, version: str, root: Path = ROOT, tree: str | None = None) -> list[str]:
     """Why this evidence does not prove this tree (empty: it does). tree: its digest, when the caller has it."""
     if ev is None:
         return [f"no evidence: run poc/release-gate.sh on a host with KVM and commit {EVIDENCE_DIR}/{version}.json"]
+    if not isinstance(ev, dict):
+        return [f"the evidence is not an object ({type(ev).__name__})"]
     out = []
     if ev.get("version") != version:
-        out.append(f"evidence is for {ev.get('version')}, this tree is {version}")
-    old = not _count(ev.get("format")) or ev["format"] < SEAL_FORMAT
-    if old:
-        out.append(f"evidence sealed by an evidence.py older than format {SEAL_FORMAT} (no file modes, no guests, no logs): "
-                   "run the gate again")
+        out.append(f"evidence is for {str(ev.get('version'))[:40]}, this tree is {version}")
+    try:
+        manifest, needs = suites_manifest(root), needed_format(root)
+    except (OSError, ValueError) as e:                  # each suite says it too, with what it means for that suite
+        manifest, needs = None, SEAL_FORMAT
+        out.append(f"{SUITES_FILE} cannot be read ({e}): what the machines are and measure is not known")
+    fmt = ev["format"] if _count(ev.get("format")) else 0
+    old, strict = fmt < LOGS_FORMAT, fmt >= SEAL_FORMAT
+    if fmt < needs:
+        lacks = "no file modes, no guests, no logs" if old else "no names of the measurements, budgets nobody judged again"
+        out.append(f"evidence sealed by an evidence.py older than format {needs} ({lacks}): run the gate again")
+    elif fmt > SEAL_FORMAT:
+        out.append(f"evidence of format {fmt}, and this evidence.py knows them up to {SEAL_FORMAT}")
     if ev.get("digest") != (tree or digest(root)):
         out.append("evidence was made on another tree (a file changed since the gate ran): run the gate again")
     suites = ev.get("suites") or {}
@@ -376,11 +543,24 @@ def problems(ev: dict | None, version: str, root: Path = ROOT, tree: str | None 
         if s is None:
             out.append(f"{name}: did not run")
         else:
-            own = suite_problems(name, s, root)
+            own = suite_problems(name, s, root, fmt)
             out += own or ([] if old else log_problems(name, s, version, root))
     for name in sorted(set(suites) - set(REQUIRED)):
         out.append(f"{name}: a suite the gate does not run (REQUIRED has no {name[:40]})")
-    return out + ([] if old else guest_problems(ev)) + realistic_problems(ev, root)
+    asked = manifest if strict and manifest is not None and needs == SEAL_FORMAT else None
+    out += [] if old else guest_problems(ev, asked["guests"] if asked else None)
+    out += measurement_problems(ev, asked, root) if asked else []
+    if asked and (root / UPGRADES_FILE).is_file():             # each way the release's own page calls tried
+        out += way_problems(ev, root, tree)
+    return out + realistic_problems(ev, root)
+
+
+def as_table(v) -> dict:
+    return v if isinstance(v, dict) else {"unreadable": str(v)[:80]}
+
+
+def listed(v) -> list:
+    return v if isinstance(v, list) else [v]
 
 
 def tree_version(root: Path = ROOT) -> str:
@@ -389,8 +569,23 @@ def tree_version(root: Path = ROOT) -> str:
 
 
 def load(version: str, root: Path = ROOT) -> dict | None:
+    """The evidence file. ValueError when it is not one: a name that is in a table twice (json keeps the last and says
+    nothing) or a number that is none (NaN is over no limit)."""
     p = root / EVIDENCE_DIR / f"{version}.json"
-    return json.loads(p.read_text()) if p.exists() else None
+    return parse(p.read_text(), p.name) if p.exists() else None
+
+
+def parse(text: str, what: str):
+    def once(pairs):
+        out = dict(pairs)
+        if len(out) != len(pairs):
+            names = [k for k, _ in pairs]
+            raise ValueError(f"{what}: {next(k for k in names if names.count(k) > 1)[:60]} is in one table twice")
+        return out
+
+    def none(word):
+        raise ValueError(f"{what}: {word} is not a number")
+    return json.loads(text, object_pairs_hook=once, parse_constant=none)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -400,7 +595,8 @@ def main(argv: list[str] | None = None) -> int:
     r = sub.add_parser("record"); r.add_argument("--suite", required=True); r.add_argument("--rc", type=int, required=True)
     r.add_argument("--log", required=True)
     s = sub.add_parser("seal"); s.add_argument("--version"); s.add_argument("--out", required=True)
-    s.add_argument("--root", default=str(ROOT)); s.add_argument("--measure", action="append", default=[])
+    s.add_argument("--root", default=str(ROOT))
+    s.add_argument("--measure", action="append", default=[], help="what a machine measured, named NAME.json (gate-suites.json)")
     s.add_argument("--realistic", action="append", default=[], help="a run's realistic.jsonl, named RUN.jsonl")
     s.add_argument("--guest", action="append", default=[], help="what a machine ran, named MACHINE.json")
     s.add_argument("--logs", type=Path, help="the directory with the suites' logs (SUITE.log)")
@@ -414,9 +610,11 @@ def main(argv: list[str] | None = None) -> int:
     elif a.cmd == "seal":
         root = Path(a.root)
         records = [json.loads(Path(f).read_text()) for f in a.records]
-        ev = seal(a.version or tree_version(root), records, root, [json.loads(Path(f).read_text()) for f in a.measure],
-                  {Path(f).name.removesuffix(".jsonl"): read_jsonl(Path(f)) for f in a.realistic},
-                  {Path(f).name.removesuffix(".json"): json.loads(Path(f).read_text()) for f in a.guest})
+        ev = seal(a.version or tree_version(root), records, root,
+                  [{"name": Path(f).name.removesuffix(".json"), **as_table(read_gathered(Path(f)))} for f in a.measure],
+                  {Path(f).name.removesuffix(".jsonl"): [as_table(r) for r in listed(read_gathered(Path(f), read_jsonl))]
+                   for f in a.realistic},
+                  {Path(f).name.removesuffix(".json"): read_gathered(Path(f)) for f in a.guest})
         if a.logs:
             keep_logs(ev["version"], records, a.logs, root)
         Path(a.out).write_text(json.dumps(ev, indent=1) + "\n")
@@ -427,7 +625,10 @@ def main(argv: list[str] | None = None) -> int:
     else:
         root = Path(a.root)
         version = a.version or tree_version(root)
-        bad = problems(load(version, root), version, root)
+        try:
+            bad = problems(load(version, root), version, root)
+        except ValueError as e:
+            bad = [f"the evidence cannot be read: {e}"]
         print("\n".join(bad) if bad else f"{version}: the release gate passed on this very tree")
         return 1 if bad else 0
     return 0

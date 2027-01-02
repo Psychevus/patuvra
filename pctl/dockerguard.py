@@ -185,7 +185,16 @@ class Quiet(Denied):
     """Refused like any other request, but not counted as an alarm: the routine probes of the platform's own tools.
     Docker Compose dials BuildKit's gRPC endpoint on every command (and some clients follow with HTTP/2 prior
     knowledge); counting those made Doctor raise a high finding on every server (release gate 0.18.0 r1). So is a request
-    that never came to its end: a `docker` command that was killed or timed out asked for nothing."""
+    that never came to its end: a `docker` command that was killed or timed out asked for nothing. And one for a container
+    that has just gone, or that dockerd could not be asked about while it starts (_missing, _unasked)."""
+
+
+def _missing(what: str, name: str) -> Quiet:
+    return Quiet(f"{what}: no such container: {name[:64]}", status=404)          # dockerd's own words: tools look for them
+
+
+def _unasked(what: str) -> Quiet:
+    return Quiet(f"{what} could not be checked: Docker did not answer", status=503)
 
 
 class Policy:
@@ -202,6 +211,8 @@ class Policy:
         # root. A Policy made directly (pctl's own checks, the tests of the floor) is root's.
         self.peer_uid: int | None = 0
         self.inspect = inspect or (lambda kind, name: None)     # (kind, name) -> dict from dockerd, or None
+        # what root's own scan of the images reads (imagescan.py): mounted for root alone, and only to be read
+        self.scan_root = "/var/lib/paas-scan"
         self.lstat = os.lstat
         self.pinned: str | None = None      # the container id target() checked: what the request is sent for
 
@@ -232,6 +243,9 @@ class Policy:
         if not any(n == r or n.startswith(r + "/") for r in self.bind_roots):
             return False
         return self._no_links(n)
+
+    def _for_the_scan(self, src: str, read_only: bool) -> bool:
+        return self.root_peer() and read_only and src.startswith(self.scan_root + "/") and os.path.normpath(src) == src and self._no_links(src)
 
     def _no_links(self, path: str) -> bool:
         """The kernel follows symbolic links in a bind source, so a link under an allowed root (written there by
@@ -353,9 +367,9 @@ class Policy:
         what = f"{method} {path}"
         c = self.inspect("container", name)
         if c is None:
-            raise Denied(f"{what}: no container {name[:64]!r}", status=404)
+            raise _missing(what, name)
         if not isinstance(c, dict) or c is UNCHECKED:
-            raise Denied(f"{what}: container {name[:64]!r} could not be checked")
+            raise _unasked(f"{what}: container {name[:64]!r}")
         if self.holds_secrets(c):
             raise Denied(f"{what}: {name[:64]!r} is an app's container; only root's pctl reaches into it (its "
                          "secrets are the app's own, R11-58)")
@@ -370,9 +384,11 @@ class Policy:
         if c is None:
             # 0.20 forwarded the request by name, and dockerd answered 404 itself; but a container of that name can
             # appear between the check and the forward. Nothing checked, nothing forwarded.
-            raise Denied(f"{what}: no container {name[:64]!r}", status=404)
-        if not isinstance(c, dict) or not re.fullmatch(r"[0-9a-f]{64}", str(c.get("Id") or "")):
-            raise Denied(f"{what}: container {name[:64]!r} could not be checked")
+            raise _missing(what, name)
+        if not isinstance(c, dict):
+            raise _unasked(f"{what}: container {name[:64]!r}")
+        if not re.fullmatch(r"[0-9a-f]{64}", str(c.get("Id") or "")):
+            raise Denied(f"{what}: container {name[:64]!r} could not be checked: Docker gave no id for it")
         self.pinned = c["Id"]       # names can be swapped by another connection meanwhile; an id cannot
         hc = c.get("HostConfig") or {}
         why = None
@@ -392,7 +408,8 @@ class Policy:
             for m in c.get("Mounts") or []:
                 if not isinstance(m, dict):
                     continue
-                if m.get("Type") == "bind" and not self.allowed_path(str(m.get("Source") or "")):
+                if m.get("Type") == "bind" and not self.allowed_path(str(m.get("Source") or "")) and \
+                        not self._for_the_scan(str(m.get("Source") or ""), m.get("RW") is False):
                     why = f"mounts the host path {str(m.get('Source'))[:120]}"
                     break
                 if m.get("Type") == "volume" and m.get("Name"):
@@ -494,13 +511,13 @@ class Policy:
         if not isinstance(c, dict):
             raise Denied(f"{key}: container {name[:64]!r} is unknown")
         hc = c.get("HostConfig") or {}
-        if hc.get("Privileged") or any(str(hc.get(k) or "") == "host" for k in NS_MODES):
+        if hc.get("Privileged") or any(str(hc.get(k) or "") == "host" for k in NS_MODES if k != "CgroupnsMode"):      # as in target(): dockerd's default there
             raise Denied(f"{key}: {name[:64]!r} runs with host namespaces or privileges")
 
     def _bind_string(self, spec: str) -> None:
-        src = spec.split(":", 1)[0]
+        src, *rest = spec.split(":")
         if src.startswith("/"):
-            if not self.allowed_path(src):
+            if not self.allowed_path(src) and not self._for_the_scan(src, len(rest) == 2 and rest[1] == "ro"):
                 raise Denied(f"host path {src[:120]} may not be mounted")
         else:
             self._named_volume(src)
@@ -508,7 +525,7 @@ class Policy:
     def _mount(self, m: dict) -> None:
         t = str(m.get("Type") or "volume")
         if t == "bind":
-            if not self.allowed_path(str(m.get("Source") or "")):
+            if not self.allowed_path(str(m.get("Source") or "")) and not self._for_the_scan(str(m.get("Source") or ""), m.get("ReadOnly") is True):
                 raise Denied(f"host path {str(m.get('Source'))[:120]} may not be mounted")
             bo = m.get("BindOptions") or {}
             if bo.get("Propagation") not in (None, "", "rprivate", "private"):
@@ -532,7 +549,7 @@ class Policy:
             return
         v = self.inspect("volume", name)
         if v is UNCHECKED:
-            raise Denied(f"volume {name[:64]} could not be checked")
+            raise _unasked(f"volume {name[:64]}")
         if isinstance(v, dict):
             if str(v.get("Driver") or "local") != "local":
                 raise Denied(f"volume {name[:64]} uses driver {v.get('Driver')!r}")
@@ -846,7 +863,8 @@ class Guard:
             with contextlib.suppress(Exception):
                 self.record(method, path, reason)
         body = json.dumps({"message": f"docker guard: {reason}"}).encode()
-        word = {400: "Bad Request", 403: "Forbidden", 410: "Gone", 502: "Bad Gateway"}[status]
+        word = {400: "Bad Request", 403: "Forbidden", 404: "Not Found", 410: "Gone", 502: "Bad Gateway",
+                503: "Service Unavailable"}[status]
         with contextlib.suppress(OSError):
             client.sendall(f"HTTP/1.1 {status} {word}\r\nContent-Type: application/json\r\nContent-Length: "
                            f"{len(body)}\r\nConnection: close\r\n\r\n".encode() + body)
@@ -1065,11 +1083,16 @@ def stats(state_dir: Path) -> dict:
         return {"refused_total": 0, "recent": []}
 
 
+# what guards before 0.28 wrote down too: a container that had just gone, Docker that did not answer
+_NO_ALARM = re.compile(r"(?:: no container '|could not be checked$)")
+
+
 def findings(state_dir: Path, installed: bool, now: float | None = None) -> list[dict]:
     """Doctor: refusals in the last day mean that something tried to leave the policy."""
     now = now or time.time()
     out = []
-    recent = [r for r in stats(state_dir).get("recent", []) if now - float(r.get("t", 0)) < 86400]
+    recent = [r for r in stats(state_dir).get("recent", []) if now - float(r.get("t", 0)) < 86400
+              and not _NO_ALARM.search(str(r.get("reason")))]
     if recent:
         out.append({"severity": "high", "kind": "docker_guard_refused",
                     "title": f"the Docker guard refused {len(recent)} request(s) in the last day",

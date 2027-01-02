@@ -457,6 +457,20 @@ class TestIntake(Base):
         intake.write_feed(self.feed, CFG["repos"], AUD, {"app": {"commit": SHA, "state": "live", "envs": {}, "order": []}})
         self.assertEqual(self.it.status(c, app, None)["state"], "live")
 
+    def test_a_link_in_the_feed_gives_the_intake_nothing_else_to_read(self):
+        """Root opens what it writes for the intake to the intake's group: the file itself, never what a link in its place points at (R15-129)."""
+        other = self.tmp / "host.key"
+        other.write_text("closed")
+        os.chmod(other, 0o600)
+        (self.feed / "status" / "app.json").symlink_to(other)
+        with self.assertRaises(OSError):
+            intake.feed_dirs(self.feed)
+        self.assertEqual(other.stat().st_mode & 0o777, 0o600)
+        (self.feed / "status" / "app.json").unlink()
+        os.chmod(self.feed / "apps.json", 0o600)                       # as an older release left it
+        intake.feed_dirs(self.feed)
+        self.assertEqual([(self.feed / x).stat().st_mode & 0o777 for x in ("", "status", "apps.json")], [0o750, 0o750, 0o640])
+
     def test_build_env_only_public_names(self):
         self.assertEqual(intake.public_env({"NEXT_PUBLIC_A": "1", "VITE_B": "2", "SECRET_KEY": "x", "PUBLIC_C": "a\nb",
                                             "lower_x": "y", "NEXT_PUBLIC_D": 3}),

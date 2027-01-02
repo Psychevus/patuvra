@@ -12,7 +12,7 @@ import threading
 from pathlib import Path
 
 import clock
-import envstate
+import logsearch
 import safefs
 
 
@@ -141,32 +141,12 @@ def read_events(pctl, ctx, n: int = 200) -> list[dict]:
 
 
 def app_journal(pctl, ctx, app: str, env: str, service: str | None, n: int, fmt: str = "short-iso") -> str:
-    """The last n journal lines of one of an app's containers, with the app's secret values taken out. Root reads and
+    """The last n lines of one of an app's containers, with the app's secret values taken out. Root reads and
     redacts them itself; the broker asks host control, which does the same as root and sends back only the redacted
     text (its user may read neither the system journal nor the values; a log that root cannot redact is not shown)."""
-    pctl.validate_target(app, env)
-    service = service or envstate.front(pctl, ctx, app, env)
-    if not re.fullmatch(r"[a-z][a-z0-9_-]{0,30}", service):
-        raise pctl.PctlError("invalid service name")
-    argv = ["journalctl", "--no-pager", "-o", fmt, "-n", str(max(1, min(int(n), 2000))),
-            f"CONTAINER_TAG=paas/{app}/{env}/{service}"]
-    if pctl.in_broker() and os.environ.get("PAAS_HOSTCTL"):
-        import hostctl
-        p = hostctl.call(argv, timeout=60)
-        if p.returncode in (1, 126) and not p.stdout:
-            raise pctl.PctlError(f"logs of {app}/{env}/{service}: {(p.stderr or '').strip()[:300] or 'not available'}")
-        return p.stdout
-    pctl.load_redactions(ctx, app, env)
-    return pctl.redact(pctl.run(argv, check=False).stdout)
-
-
-def journal_redactor(pctl, ctx):
-    """Host control's redaction of an app's container logs (root): the values the app runs with, then the patterns."""
-    def redact_for(app: str, env: str, text: str) -> str:
-        pctl.validate_target(app, env)
-        pctl.load_redactions(ctx, app, env)
-        return pctl.redact(text)
-    return redact_for
+    import logfollow
+    lines = logfollow.ask(pctl, ctx, app, env, service, n=max(1, min(int(n), logfollow.MOST)))["lines"]
+    return "\n".join(map(logsearch.message, lines) if fmt == "cat" else lines)
 
 
 def read_logs(pctl, ctx, app: str, env: str, service: str | None, n: int) -> list[str]:
@@ -183,13 +163,14 @@ def backup_age_h(pctl, ctx) -> float | None:
     """Hours since the newest backup root knows of: the last successful run in its ledger, or the newest snapshot
     restic listed (after each backup and hourly); in the broker from root's copy of it. Never from the event log: a backup that
     the log still names may be of the server this one took over from. After a run that was not complete only the last complete
-    one counts: its files' snapshot is new, and what it left out is not."""
+    one counts: its files' snapshot is new, and what it left out is not. After a takeover the snapshots are the lost server's until
+    this one has made a backup itself."""
     import backuprun
     rec, times = pctl.backup_record(ctx), []
     run_ = rec.get("run") if isinstance(rec.get("run"), dict) else {}
     snaps = rec.get("snapshots") if isinstance(rec.get("snapshots"), dict) else {}
     good = [(backuprun.complete(run_) or {}).get("ts")]
-    if run_.get("ok") or not run_:
+    if run_.get("ok") or not run_ and not rec.get("inherited"):
         good.append((snaps or {}).get("newest"))
     for t in good:
         with contextlib.suppress(ValueError, TypeError, AttributeError):
@@ -207,15 +188,19 @@ ALERT_AGAIN_H = 24
 def alert_findings(pctl, ctx, findings: list[dict], at: float | None = None) -> dict:
     """Turn the doctor's serious findings into events the owner is told about (notify): `doctor.finding` when a
     critical or high finding appears and again every ALERT_AGAIN_H hours while it lasts, `doctor.resolved` once it is
-    gone. A finding is known by its title with the numbers masked ("Last backup is 31 h old" and "... 32 h old" are
+    gone, or no longer serious. A finding is known by its title with the numbers masked ("Last backup is 31 h old" and "... 32 h old" are
     one finding), so a growing number does not re-alert every hour. The hourly audit timer runs this."""
     t = pctl.now() if at is None else at
     path = ctx.state / ALERT_STATE
     known = pctl.read_json(path, {}) or {}
     serious: dict[str, dict] = {}
+    milder: dict[str, str] = {}
     for f in findings:
-        if f.get("severity") in ("critical", "high") and not f.get("unheard"):
-            serious.setdefault(re.sub(r"\d+(?:[.,]\d+)?", "#", f["title"]), f)
+        key = re.sub(r"\d+(?:[.,]\d+)?", "#", f["title"])
+        if f.get("severity") not in ("critical", "high"):
+            milder[key] = str(f.get("severity"))
+        elif not f.get("unheard"):
+            serious.setdefault(key, f)
     sent, resolved = [], []
     for key, f in serious.items():
         k = known.get(key) or {}
@@ -233,7 +218,7 @@ def alert_findings(pctl, ctx, findings: list[dict], at: float | None = None) -> 
     for key in [x for x in known if x not in serious]:
         gone = known.pop(key)
         if gone.get("sent"):                        # never announced: nothing to resolve
-            ctx.event("doctor.resolved", title=gone.get("title", key), since=gone.get("first"))
+            ctx.event("doctor.resolved", title=gone.get("title", key), since=gone.get("first"), **({"now": milder[key]} if key in milder else {}))
             resolved.append(gone.get("title", key))
     with contextlib.suppress(OSError):
         pctl.write_atomic(path, json.dumps(known))

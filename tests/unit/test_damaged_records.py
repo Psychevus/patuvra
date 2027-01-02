@@ -13,6 +13,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import asroot  # noqa: E402
 import attention  # noqa: E402
 import cli  # noqa: E402
 import doctor  # noqa: E402
@@ -54,6 +56,7 @@ class Base(unittest.TestCase):
         return r.out
 
 
+@asroot.asks
 class Records(Base):
     def collect(self) -> int:
         with mock.patch.object(pctl, "status", return_value={"host": {"mem_total": 8 << 30, "mem_available": 4 << 30, "load": (0.1, 0.1, 0.1)},
@@ -156,6 +159,7 @@ class Records(Base):
         self.assertIn("A record cannot be read", said)
 
 
+@asroot.asks
 class WhatAPersonSetUp(Base):
     """What nothing here can make again: it was read as "never set up", and the next change wrote an empty one over it."""
     TORN = (b"", b'{"users": {"owner": {"id', b"[]", b"7", b"\xff\xfe")

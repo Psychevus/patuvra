@@ -1,0 +1,25 @@
+R15-123 and R15-124: two moments in which a killed command left something that the next one stumbled over. GitHub's check "upgrade from the last release" found
+both on the second candidate of 0.28.0 (2027-01-01, poc/crash-guest.py on an upgraded server; the other 31 of its 33 steps passed, and both passed in the gate
+of 0.27.0: what matters is the moment of the kill).
+
+What it said
+  step 24   killed 0.08 s into its retreat: the release before it serves  (active 21be33231172, running ['21be33231172'], left ['canary.json'], drift [])
+  step 26   killed 7.12 s into the restore: the same command ends it  (Conflict. The container name "/paas-svc-crashpg" is already in use by container "e07765a3861a...")
+
+R15-123, tried on Docker 29.10.2 over its own API
+  A request for a container (POST /containers/create?name=N, with a volume) was sent and its answer not waited for; 0 to 15 ms later the same name was looked up,
+  and then asked for again, 200 times.
+    196 of 200   the look says 404 (no such container), the request says 409 (the name is in use), and the container shows after about 18 ms, made and not started
+      4 of 200   the first request had ended by then
+  So "nobody has it" and "it is in use" are both said of one name, for as long as Docker makes the container: longer with a busy disk, and for as long as it copies what the
+  image has for a new volume. The one who asked first was killed and does not come back for it.
+
+R15-124, every cut in turn (tests/unit/test_lifecycle.py, CutOffCanary)
+  A retreat and a promotion, each cut off before each of its effects, then one run of the reconcile. Before the repair the record (and root's copy of it) outlived that
+  run at the cuts after the decision, and where the cut came after the record's last word, the history had no line of the end and no message was sent, whatever ran later.
+
+R15-117, which Docker does it (the gate's step 61 stood on it, and was red in round 2 of 0.28.0 on a virtual machine with Docker 29.10.2, where there was nothing to repair)
+  A container with a published port was stopped, another program took the port, the start failed, the port was free again, and it was started once more.
+    Docker 29.1.3 (Ubuntu's own, docker.io)     8 of 8   no network after the failed start, none after the next, nothing answers
+    Docker 29.10.2 (Docker's own, docker-ce)    0 of 42  the network is there and it answers
+  So the step asks Docker first whether it forgot, and takes the network away by hand for the rest: the watchdog's repair is tried on every Docker.

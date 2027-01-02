@@ -11,6 +11,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import asroot  # noqa: E402
 
 import appsettings  # noqa: E402
 import cli  # noqa: E402
@@ -29,6 +31,7 @@ PAAS = 'name = "{0}"\nroute_service = "web"\nport = 8080\nhealth_path = "/"\n'
 COMPOSE = "services:\n  web:\n    image: 127.0.0.1:5000/shop@sha256:" + "a" * 64 + "\n"
 
 
+@asroot.asks
 class OneOwner(unittest.TestCase):
     def setUp(self):
         tmp = tempfile.TemporaryDirectory(); self.addCleanup(tmp.cleanup)

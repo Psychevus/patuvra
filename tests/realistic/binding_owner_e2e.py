@@ -73,7 +73,7 @@ def main() -> int:
         svc._seal = lambda p, ctx, path, value: None                 # the role passwords: fixed, to sign in below
         svc._open = lambda p, ctx, path: PW
         s = svc.load(Ctx, service)
-        X = lambda sql, db="postgres": svc._exec(pctl, s, sql, db=db)  # noqa: E731
+        X = lambda sql, db="postgres": svc._exec(pctl, s, f'SET search_path = "$user", public; {sql}', db=db)  # noqa: E731
 
         def as_role(role, db, sql="SELECT 1"):
             r = sh("docker", "exec", "-e", f"PGPASSWORD={PW}", name, "psql", "-X", "-tA", "-h", "127.0.0.1", "-U", role,

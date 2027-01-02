@@ -14,6 +14,7 @@ the role the admin chose).
 from __future__ import annotations
 
 import base64
+import functools
 import hashlib
 import http.client
 import json
@@ -56,7 +57,15 @@ class _NoRedirect(urllib.request.HTTPRedirectHandler):
         return None
 
 
-_open = urllib.request.build_opener(_NoRedirect).open
+@functools.cache
+def _opener():
+    """Made when it is first asked for something: it reads every certificate authority of the system, 28 ms of CPU each time, and most of
+    what loads this module fetches nothing."""
+    return urllib.request.build_opener(_NoRedirect)
+
+
+def _open(*a, **k):
+    return _opener().open(*a, **k)
 
 
 def _get_json(url: str, *, data: bytes | None = None, headers: dict | None = None, timeout: int = 10) -> dict:

@@ -49,6 +49,9 @@ REGISTRY_IMAGE = "docker.io/library/registry:3@sha256:82f6ff4a7f982960c8aa51617f
 # unaffected (cancelling one still answers 204); root's image collection removes what no release needs in the storage
 # itself (imagegc.unlink_manifest), and its collector runs whatever this setting says.
 REGISTRY_ENV = ("REGISTRY_STORAGE_DELETE_ENABLED=false",)
+# The image's own settings are those of a developer's machine: each step of each question goes to the journal, 40 MB a day on a server where nobody
+# deploys, in the room that the apps' logs share. At "info" an upload still leaves its requests and their answers.
+REGISTRY_LOG = "REGISTRY_LOG_LEVEL=info"
 PLACEHOLDER = knownkeys.EXAMPLE
 README = """# Desired state
 
@@ -135,7 +138,9 @@ def facts(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_
     trust = ["-c", f"safe.directory={repo}"] if os.environ.get("PAAS_SANDBOXED") == "1" else []
     head = pctl.run(["git", *trust, "--git-dir", str(repo), "rev-parse", "--verify", "-q", "refs/heads/" + ctx.p["repo_branch"]],
                     check=False).stdout.strip() if (repo / "HEAD").is_file() else ""
-    reg = pctl.run(["docker", "inspect", "--type", "container", "-f", "{{.State.Running}}", REGISTRY_NAME], check=False)
+    name = _own_registry(pctl, ctx)
+    reg = pctl.run(["docker", "inspect", "--type", "container", "-f", "{{if .NetworkSettings.Networks}}{{.State.Running}}{{end}}", name],
+                   check=False)                                                   # one that runs without a network is none (registry_cut_off)
     other = "" if reg.returncode == 0 else _port_owner(pctl)
     try:
         conf_changes = edit_conf(safefs.read_text(conf_path), str(repo), REGISTRY)[1] if conf_path.is_file() and not remote else []
@@ -144,7 +149,7 @@ def facts(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_
         conf_changes, conf_error = [], str(e)
     return {"repo_url": url, "remote": remote, "signer": signer, "other_signers": others, "key_exists": pctl.key_present(key), "repo_exists": (repo / "HEAD").is_file(),
             "repo_head": head, "registry_running": reg.returncode == 0 and reg.stdout.strip() == "true",
-            "registry_exists": reg.returncode == 0, "registry_other": other, "conf_changes": conf_changes, "conf_error": conf_error}
+            "registry_exists": reg.returncode == 0, "registry_name": name, "registry_other": other, "conf_changes": conf_changes, "conf_error": conf_error}
 
 
 def _signer_detail(ctx, f: dict, key: Path) -> str:
@@ -181,8 +186,8 @@ def plan(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_K
          "detail": (f"{repo} at {f['repo_head'][:12]}" if f["repo_head"] else
                     f"create {repo} with a first signed commit (README, keys/recipients.txt with this host's age recipient)")},
         {"id": "registry", "label": "A registry on the loopback address for images built here", "done": reg_done,
-         "detail": (f"{f['registry_other'] or REGISTRY_NAME} on {REGISTRY}" if reg_done else
-                    f"start {REGISTRY_NAME} on {REGISTRY} (registry:3, pinned by digest, data in the volume {REGISTRY_NAME})")},
+         "detail": (f"{f['registry_other'] or f['registry_name']} on {REGISTRY}" if reg_done else
+                    f"start {f['registry_name']} on {REGISTRY} (registry:3, pinned by digest, data in the volume {f['registry_name']})")},
         {"id": "conf", "label": "platform.toml points at them", "done": not f["conf_changes"] and not f["conf_error"],
          "detail": (f["conf_error"] or (f"set {', '.join(f['conf_changes'])} in {conf_path}" if f["conf_changes"] else
                                         f"repo_url = {f['repo_url']}"))},
@@ -217,7 +222,7 @@ def apply(pctl, ctx, conf_path: Path, repo: Path = STATE_REPO, key: Path = SIGN_
         _make_repo(pctl, ctx, repo, key)
         done.append("repo")
     if "registry" in todo:
-        _start_registry(pctl)
+        _start_registry(pctl, _own_registry(pctl, ctx))
         done.append("registry")
     if "conf" in todo:
         new, changed = edit_conf(safefs.read_text(conf_path), str(repo), REGISTRY)
@@ -354,7 +359,14 @@ def registry_name(pctl, conf: dict | None = None) -> str:
     return REGISTRY_NAME
 
 
+def _own_registry(pctl, ctx) -> str:
+    """The name under which setup starts one here: that of the first servers where it stands. Beside it a second one began with an empty volume."""
+    name = registry_name(pctl, ctx.p)
+    return name if name in REGISTRY_NAMES else REGISTRY_NAME
+
+
 def _start_registry(pctl, name: str = REGISTRY_NAME, limit: float | None = None) -> None:
+    import making
     import regfence                    # before the port opens: the registry answers root only
     try:
         regfence.apply()
@@ -370,12 +382,12 @@ def _start_registry(pctl, name: str = REGISTRY_NAME, limit: float | None = None)
                 info = json.loads(r.stdout)[0]
             except (ValueError, IndexError):
                 info = {}
-            if registry_recreatable(info) and not registry_current(info):
-                recreate_registry(pctl, name)        # started before 0.24: with deletes on; same volume
+            if registry_recreatable(info) and (not registry_current(info) or registry_cut_off(info)):
+                recreate_registry(pctl, name, limit)        # started before 0.24: with deletes on; same volume
                 return
             pctl.run(["docker", "start", name], timeout=limit)
             return
-        pctl.run(registry_argv(name), timeout=limit)
+        making.named(pctl, registry_argv(name), timeout=limit)
     except pctl.PctlError as e:                      # it stood at the end of all that Docker said of the pull (R14-318)
         if re.search(r"address already in use|port is already allocated", str(e)):
             raise pctl.PctlError(f"this server's image registry needs {REGISTRY}, and another program listens there. Which: sudo ss -Htlnp 'sport = :5000'. "
@@ -387,16 +399,22 @@ def registry_argv(name: str = REGISTRY_NAME) -> list[str]:
     """`docker run` of the loopback registry, as `pctl setup` starts it: its data in the volume of its own name."""
     if name not in REGISTRY_NAMES:
         raise SetupError(f"{name} is not a registry name pctl starts")
-    env = [x for e in REGISTRY_ENV for x in ("-e", e)]
+    env = [x for e in (*REGISTRY_ENV, REGISTRY_LOG) for x in ("-e", e)]
     return ["docker", "run", "-d", "--name", name, "--restart", "unless-stopped", "-p", f"{REGISTRY}:5000",
             "--label", "paas.platform=true", "--log-driver", "journald", *env,
             "-v", f"{name}:/var/lib/registry", REGISTRY_IMAGE]
 
 
 def registry_current(info: dict) -> bool:
-    """Does this container (docker inspect) run with this release's registry settings?"""
+    """Does this container (docker inspect) run with this release's registry settings? How much somebody's own writes into the log is theirs."""
     env = set((info.get("Config") or {}).get("Env") or [])
-    return all(e in env for e in REGISTRY_ENV)
+    return all(e in env for e in REGISTRY_ENV) and (REGISTRY_LOG in env or not registry_recreatable(info))
+
+
+def registry_cut_off(info: dict) -> bool:
+    """Has Docker forgotten the network of this container? It does when a start failed because another program had the port (29.1, not 29.10): each start
+    after that one goes well, and what runs then has no address and no port. Only a container that is made again gets one."""
+    return "NetworkSettings" in info and not (info["NetworkSettings"] or {}).get("Networks")
 
 
 def registry_recreatable(info: dict) -> bool:
@@ -411,12 +429,13 @@ def registry_recreatable(info: dict) -> bool:
     return len(mounts) == 1 and mounts[0].get("Type") == "volume" and mounts[0].get("Name") == name
 
 
-def recreate_registry(pctl, name: str = REGISTRY_NAME) -> None:
+def recreate_registry(pctl, name: str = REGISTRY_NAME, limit: float | None = None) -> None:
     """The registry again, with this release's settings, on the same volume: its images stay. The caller holds the
     deploy lock and the push locks (imagegc.settle) or nothing else runs yet (`pctl setup`)."""
+    import making
     argv = registry_argv(name)                    # refuses a name pctl does not start before anything is removed
-    pctl.run(["docker", "rm", "-f", name])
-    pctl.run(argv)
+    pctl.run(["docker", "rm", "-f", name], timeout=limit)
+    making.named(pctl, argv, timeout=limit)
 
 
 def human(p: dict) -> str:

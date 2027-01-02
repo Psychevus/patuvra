@@ -52,7 +52,8 @@ PUBLIC_OK = [ipaddress.ip_network(n) for n in (
     # Cloudflare (www.cloudflare.com/ips-v4): pctl/domains.py names them to recognise proxied DNS answers
     "173.245.48.0/20", "103.21.244.0/22", "103.22.200.0/22", "103.31.4.0/22", "141.101.64.0/18", "108.162.192.0/18",
     "190.93.240.0/20", "188.114.96.0/20", "197.234.240.0/22", "198.41.128.0/17", "162.158.0.0/15", "104.16.0.0/13",
-    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22")]
+    "104.24.0.0/14", "172.64.0.0/13", "131.0.72.0/22",
+    "11.99.88.0/23")]                                               # a bridge that the realistic tests make: "the internet" for them, announced by nobody
 PERSONAL_PATH = rb"[A-Za-z]:\\\\?Users\\\\?[A-Za-z0-9._-]+|/home/(?!user\b|runner\b|ubuntu\b|debian\b|poc\b|paas-)[a-z][a-z0-9_-]+/|/Users/[A-Za-z][A-Za-z0-9._-]+/"
 NOT_ADDRESSES = {"17.6.1.136"}   # the supabase/postgres version, written as "supabase/postgres 17.6.1.136" in docs
 VERSIONISH = re.compile(rb"(?:[vV]|version[ =:\"']*|\d\.|[A-Za-z]:)$")   # v1.2.3.4, "version": "17.6.1.136", postgres:17.6.1.136

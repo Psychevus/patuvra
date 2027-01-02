@@ -1,0 +1,48 @@
+{
+ "format": 1,
+ "about": "The releases from which an upgrade to this one was tried in one go. `gate`: the release gate does it (the release before, on two systems, with the days after it). `way`: there and back with PAAS_UPGRADE_PART=path (poc/upgrade-test-guest.sh), and `evidence` is its result; `also`: the same way on another system, by the first word of its name; `systems`: what each of them has to be, as release/gate-suites.json says it of the gate's machines. tools/release/upgrades.py checks it and writes the table of docs/upgrade.md; ./install.sh --upgrade reads it in the release it is about to install and says before it asks when the server's own release is not among them.",
+ "to": "0.28.0",
+ "systems": {
+  "": {
+   "os": "Ubuntu 24.04",
+   "machine": "x86_64"
+  },
+  "Debian": {
+   "os": "Debian GNU/Linux 12",
+   "machine": "x86_64"
+  }
+ },
+ "from": {
+  "0.27.0": {
+   "how": "gate"
+  },
+  "0.25.0": {
+   "how": "way",
+   "evidence": "release/evidence/review17/upgrade-from-0.25.0.json",
+   "also": {
+    "Debian": "release/evidence/review17/upgrade-from-0.25.0-debian.json"
+   }
+  },
+  "0.24.0": {
+   "how": "way",
+   "evidence": "release/evidence/review17/upgrade-from-0.24.0.json",
+   "also": {
+    "Debian": "release/evidence/review17/upgrade-from-0.24.0-debian.json"
+   }
+  },
+  "0.23.0": {
+   "how": "way",
+   "evidence": "release/evidence/review17/upgrade-from-0.23.0.json",
+   "also": {
+    "Debian": "release/evidence/review17/upgrade-from-0.23.0-debian.json"
+   }
+  },
+  "0.22.0": {
+   "how": "way",
+   "evidence": "release/evidence/review17/upgrade-from-0.22.0.json",
+   "also": {
+    "Debian": "release/evidence/review17/upgrade-from-0.22.0-debian.json"
+   }
+  }
+ }
+}

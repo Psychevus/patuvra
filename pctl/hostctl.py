@@ -16,8 +16,8 @@ against a short list before running it:
     app's settings, a clone, an import or a launch and their reviews; the shapes are in rootcall.py), with no
     environment of the caller's choosing (a request too long for arguments comes on standard input).
 
-* ``journalctl`` for one container tag of the platform's (``CONTAINER_TAG=paas/<app>/<env>/<service>``), a line
-  count and an output format, nothing else; root reads the journal and takes the app's secret values out of what it
+* ``log-follow`` and ``log-search`` for one container of an app's: its last lines, what comes after a place in the journal, and a
+  text back in time (logfollow.py, logsearch.py). Root reads the journal and takes the app's secret values out of what it
   sends back (the broker's user can neither read the system journal nor the secret files root redacts with).
 
 Since A-BROKER-UID step 3b the broker is not root: its user paas-broker (and root) may connect, nobody else (the socket
@@ -69,9 +69,9 @@ ROOT_HOME = "/var/lib/paas-home"
 ROOT_SETENV = {"DOCKER_CONFIG=/etc/paas/docker", f"HOME={ROOT_HOME}", "PYTHONNOUSERSITE=1"}
 NAME = r"[a-z0-9][a-z0-9-]{0,62}"
 BROKER_USER = "paas-broker"
-# the one journal read the broker may ask for: an app's container logs, which root redacts before sending them
+# whose log the broker may ask for: an app's containers', which root redacts before sending it
 JOURNAL_TAG = re.compile(r"^CONTAINER_TAG=paas/([a-z][a-z0-9-]{0,62})/([a-z][a-z0-9-]{0,62})/([a-z][a-z0-9_-]{0,30})$")
-JOURNAL_FORMATS = frozenset({"short-iso", "cat"})
+SEARCHES = threading.BoundedSemaphore(2)
 
 
 class Refused(Exception):
@@ -221,15 +221,23 @@ def check_systemd_run(argv: list[str]) -> None:
     _pctl_command(cmd[1:])
 
 
-def check_journalctl(argv: list[str]) -> tuple[str, str]:
-    """``journalctl --no-pager -o FORMAT -n N CONTAINER_TAG=paas/APP/ENV/SERVICE``, exactly: (app, env) to redact for."""
-    if len(argv) != 7 or argv[1] != "--no-pager" or argv[2] != "-o" or argv[3] not in JOURNAL_FORMATS \
-            or argv[4] != "-n" or not argv[5].isdigit() or not 1 <= int(argv[5]) <= 2000:
-        raise Refused("journalctl: only an app's container logs (--no-pager -o short-iso|cat -n 1..2000 CONTAINER_TAG=...)")
-    m = JOURNAL_TAG.match(argv[6])
-    if not m:
-        raise Refused("journalctl: the tag must be one of an app's containers (paas/<app>/<env>/<service>)")
-    return m.group(1), m.group(2)
+def check_search(argv: list[str]) -> tuple[str, str, str, dict]:
+    """``log-search APP ENV SERVICE SINCE|- UNTIL|- N TEXT``: a search in one container's log, which root makes and redacts itself."""
+    if len(argv) != 8 or not JOURNAL_TAG.fullmatch(f"CONTAINER_TAG=paas/{argv[1]}/{argv[2]}/{argv[3]}") \
+            or not all(re.fullmatch(r"-|[0-9]{1,12}(\.[0-9]{1,6})?", x) for x in argv[4:6]) or not re.fullmatch(r"[0-9]{1,4}", argv[6]) \
+            or not 1 <= int(argv[6]) <= 1000 or len(argv[7]) > 200 or not argv[7].isprintable():
+        raise Refused("log-search: APP ENV SERVICE SINCE|- UNTIL|- N(1..1000) TEXT(at most 200 characters)")
+    since, until = (None if x == "-" else float(x) for x in argv[4:6])
+    return argv[1], argv[2], argv[3], {"since": since, "until": until, "n": int(argv[6]), "text": argv[7]}
+
+
+def check_follow(argv: list[str]) -> tuple:
+    """``log-follow APP ENV SERVICE AFTER|- N WAIT``: what one container writes after a place in the journal (logfollow.py), which root redacts itself."""
+    if len(argv) != 7 or not JOURNAL_TAG.fullmatch(f"CONTAINER_TAG=paas/{argv[1]}/{argv[2]}/{argv[3]}") \
+            or not re.fullmatch(r"-|@[0-9]{1,11}\.[0-9]{6}|[a-z0-9=;]{20,200}", argv[4]) or not all(re.fullmatch(r"[0-9]{1,4}", x) for x in argv[5:]) \
+            or int(argv[5]) > 2000 or int(argv[6]) > 25:
+        raise Refused("log-follow: APP ENV SERVICE AFTER|- N(0..2000) WAIT(0..25)")
+    return argv[1], argv[2], argv[3], None if argv[4] == "-" else argv[4], int(argv[5]), int(argv[6])
 
 
 def check(argv: list[str]) -> None:
@@ -237,8 +245,8 @@ def check(argv: list[str]) -> None:
             or len(argv) > 200:
         raise Refused("malformed command")
     name = os.path.basename(argv[0])
-    if argv[0] in ("journalctl", "/usr/bin/journalctl", "/bin/journalctl"):
-        check_journalctl(argv)
+    if argv[0] in ("log-search", "log-follow"):
+        (check_search if argv[0] == "log-search" else check_follow)(argv)
         return
     if argv[0] not in ("systemctl", "systemd-run", "/usr/bin/systemctl", "/usr/bin/systemd-run", "/bin/systemctl"):
         raise Refused(f"{argv[0][:40]} is not handled here")
@@ -319,9 +327,33 @@ def peers() -> frozenset[int]:
         return frozenset({0})
 
 
-def handle(conn: socket.socket, log=None, *, allowed: frozenset[int] = frozenset({0}), redact=None) -> None:
-    """One request. ``redact(app, env, text)``: root's redaction of an app's container logs; without it a journal
-    read is refused (never sent as it is)."""
+def _search(find, argv: list[str], log) -> dict:
+    """The answer to a search. Two at a time: each reads as fast as the disk gives, and whoever may only read can ask for one."""
+    app, env, service, ask = check_search(argv)
+    if not SEARCHES.acquire(timeout=10):
+        return {"rc": 75, "stdout": "", "stderr": "hostctl: other searches are still running, try again"}
+    try:
+        return {"rc": 0, "stdout": json.dumps(find(app, env, service, **ask)), "stderr": ""}
+    except Exception as e:                                   # fail closed: what is not redacted never leaves root
+        log(f"hostctl: no search in the log of {app}/{env}/{service}: {type(e).__name__}")
+        return {"rc": 1, "stdout": "", "stderr": "hostctl: the log could not be read and redacted, so nothing of it is shown"}
+    finally:
+        SEARCHES.release()
+
+
+def _follow(follow, argv: list[str], log) -> dict:
+    """What a container has written since. How many may wait at a time is logfollow's matter."""
+    said = check_follow(argv)
+    try:
+        return {"rc": 0, "stdout": json.dumps(follow(*said)), "stderr": ""}
+    except Exception as e:                                   # fail closed, as above
+        log(f"hostctl: the log of {'/'.join(said[:3])} is not followed: {type(e).__name__}")
+        return {"rc": 1, "stdout": "", "stderr": "hostctl: the log could not be read and redacted, so nothing of it is shown"}
+
+
+def handle(conn: socket.socket, log=None, *, allowed: frozenset[int] = frozenset({0}), find=None, follow=None) -> None:
+    """One request. ``find``, ``follow``: root's search in an app's container logs (logsearch.finder), and their last and newest lines (logfollow.follower), both
+    without the app's secrets; a helper that has neither refuses such a request."""
     log = log or (lambda m: print(m, file=sys.stderr, flush=True))
     try:
         creds = conn.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
@@ -332,33 +364,24 @@ def handle(conn: socket.socket, log=None, *, allowed: frozenset[int] = frozenset
             return
         req = _recv(conn)
         argv = req.get("argv")
-        journal = None
         try:
             check(argv)
-            if os.path.basename(argv[0]) == "journalctl":
-                if redact is None:
-                    raise Refused("journalctl: this helper has no redaction, so it shows no logs")
-                journal = check_journalctl(argv)
+            if (argv[0], find) == ("log-search", None) or (argv[0], follow) == ("log-follow", None):
+                raise Refused(f"{argv[0]}: this helper has no redaction, so it shows no logs")
         except Refused as e:
             log(f"hostctl: refused {' '.join(map(str, argv or []))[:200]}: {e}")
             _send(conn, {"rc": 126, "stdout": "", "stderr": f"hostctl: {e}"})
+            return
+        if argv[0] in ("log-search", "log-follow"):
+            _send(conn, _search(find, argv, log) if argv[0] == "log-search" else _follow(follow, argv, log))
             return
         env = {"PATH": SAFE_PATH, "LANG": "C.UTF-8"}
         if req.get("tz") == "UTC":
             env["TZ"] = "UTC"
         try:
-            p = subprocess.run(argv, input=None if journal else req.get("input"), capture_output=True, text=True,
+            p = subprocess.run(argv, input=req.get("input"), capture_output=True, text=True,
                                env=env, timeout=max(1, min(int(req.get("timeout") or 900), 3600)))
-            out = p.stdout[-MAX_FRAME // 2:]
-            if journal:
-                try:
-                    out = redact(journal[0], journal[1], out)
-                except Exception as e:                       # fail closed: unredacted logs never leave root
-                    log(f"hostctl: no logs for {journal[0]}/{journal[1]}: redaction failed ({type(e).__name__})")
-                    _send(conn, {"rc": 1, "stdout": "", "stderr": "hostctl: the logs could not be redacted, so "
-                                                                  "they are not shown"})
-                    return
-            _send(conn, {"rc": p.returncode, "stdout": out, "stderr": p.stderr[-65536:]})
+            _send(conn, {"rc": p.returncode, "stdout": p.stdout[-MAX_FRAME // 2:], "stderr": p.stderr[-65536:]})
         except subprocess.TimeoutExpired:
             _send(conn, {"rc": 124, "stdout": "", "stderr": "hostctl: timed out"})
     except (OSError, EOFError, ValueError) as e:
@@ -368,7 +391,7 @@ def handle(conn: socket.socket, log=None, *, allowed: frozenset[int] = frozenset
             conn.close()
 
 
-def serve(*, path: str = SOCKET, idle: int = 600, redact=None, allowed: frozenset[int] | None = None) -> int:
+def serve(*, path: str = SOCKET, idle: int = 600, find=None, follow=None, allowed: frozenset[int] | None = None) -> int:
     allowed = peers() if allowed is None else allowed
     fds = int(os.environ.get("LISTEN_FDS", "0")) if os.environ.get("LISTEN_PID") == str(os.getpid()) else 0
     if fds:
@@ -394,4 +417,4 @@ def serve(*, path: str = SOCKET, idle: int = 600, redact=None, allowed: frozense
                 return 0
             continue
         last[0] = time.time()
-        threading.Thread(target=handle, args=(c,), kwargs={"allowed": allowed, "redact": redact}, daemon=True).start()
+        threading.Thread(target=handle, args=(c,), kwargs={"allowed": allowed, "find": find, "follow": follow}, daemon=True).start()

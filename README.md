@@ -24,9 +24,9 @@
 Patuvra turns one Linux server into a private platform for your apps. You describe what should run in a Git
 repository; the server builds it, proves it healthy, switches visitors over without dropping a connection, and
 keeps it running. It has no database of its own and no third-party code in its control plane. Its own memory at
-rest, measured by the 0.25.0 release gate on a fresh Ubuntu 24.04 install with one app, is 283 MB including the Docker
-engine and 131 MB without it; with Bridge open (its console front and broker running), 327 MB and 176 MB (Debian 12:
-308 and 142 at rest, 356 and 188 with Bridge open; [release/evidence](release/evidence/0.25.0.json),
+rest, measured by the 0.27.0 release gate on a fresh Ubuntu 24.04 install with one app, is 278 MB including the Docker
+engine and 130 MB without it; with Bridge open (its console front and broker running), 328 MB and 180 MB (Debian 12:
+305 and 141 at rest, 364 and 195 with Bridge open; [release/evidence](release/evidence/0.27.0.json),
 [how it is measured](docs/footprint.md)).
 
 **Bridge**, its web console, answers "is everything fine?" in one sentence and shows the evidence behind every
@@ -35,7 +35,7 @@ provider you connect. Coding agents get the same picture over **MCP**; they can 
 
 ## Install
 
-One Ubuntu 24.04 or Debian 12 server (x86_64), root over SSH, a domain:
+One Ubuntu 24.04 or Debian 12 server (x86_64; [ARM64](docs/install.md#arm64) can be tried, not relied on), root over SSH, a domain:
 
 ```bash
 curl -fsSL https://psychevus.com/patuvra/get.sh | sudo bash -s -- --domain example.com
@@ -65,12 +65,13 @@ Everything else: [docs/install.md](docs/install.md).
 | **No Dockerfile needed** | Next.js, Nuxt, SvelteKit, Astro, Remix, Vite, Django, FastAPI, Flask, Go, Rust and static sites build as they are. The Dockerfile Patuvra writes is shown in full, pins every base image by digest and runs the app as an ordinary user; take it over with one command. |
 | **Any Git host** | GitHub, GitLab, Gitea, Forgejo, Codeberg, Bitbucket or your own server. Private repositories are read with a read-only key per app and a pinned host key. |
 | **Team accounts** | Invite people by email with a role (read, deploy, admin). They sign in with a passkey, single sign-on through Google Workspace, Microsoft Entra ID, Okta, Keycloak or any OpenID Connect provider, or a password and a one-time code. Every action is recorded under the person's name. |
+| **Several customers on one server** | An organization has some of the apps and its own people, whose manager invites them without being an admin of anything. What its apps used is counted by the hour, for a bill, and goes to your billing signed. It can get its own signed part of the audit trail. |
 | **Releases that cannot break the site** | A new version must pass its health check, and answer where visitors will ask, before any of them sees it. The switch is atomic, the proxy is not reloaded, open connections stay open. One step back to the previous release, also offline, and it stays there until you say otherwise. |
 | **Previews** | Every pull request can get its own private environment and address. |
 | **Live traffic** | Requests, errors and the slowest 5% per app, from the proxy's own log: no agent, no external service. |
 | **Ready-made apps and Compose import** | Uptime Kuma and Gitea in two clicks, pinned by digest. Or paste a `compose.yaml`: every change shown before it is made, passwords sealed as secrets, a non-root user per service. |
 | **HTTPS, your choice** | Through a Cloudflare Tunnel with no open web ports, or direct HTTPS with automatic certificates. |
-| **Databases** | PostgreSQL, Valkey and a Supabase-compatible data plane, with their own lifecycle and backups. |
+| **Databases** | PostgreSQL, MariaDB, Valkey, S3 buckets and a Supabase-compatible data plane, with their own lifecycle and backups. |
 | **Secrets** | Encrypted in Git with age, decrypted only into memory on the server, never in logs or environment listings. |
 | **Backups you can trust** | Encrypted restic backups, databases and volumes together, and a proof every week that they restore. A lost server comes back on a new one [with one command](docs/runbooks/disaster-recovery.md). |
 | **It explains itself** | `pctl doctor`, `pctl explain` and `pctl situation` say what was observed, the likely cause and the next step, without any AI. |
@@ -120,15 +121,15 @@ privately as described there.
 |---|---|
 | Install, remove, upgrade | [install](docs/install.md), [upgrade](docs/upgrade.md) |
 | Launch an app, push-to-deploy | [onboarding](docs/onboarding.md), [autodeploy](docs/autodeploy.md), [builds without a Dockerfile](docs/recipes.md), [repositories on any Git host](docs/repositories.md) |
-| Ready-made apps, Compose import | [catalog](docs/catalog.md), [compose import](docs/compose-import.md) |
+| Ready-made apps, Compose import | [catalog](docs/catalog.md), [compose import](docs/compose-import.md), [signed images](docs/image-signatures.md), [known faults in images](docs/image-scan.md) |
 | Domains, tunnel, direct HTTPS | [domains](docs/domains.md), [network](docs/network.md) |
-| Signing in to Bridge, team accounts, audit trail | [access](docs/access.md), [team accounts and single sign-on](docs/team.md), [audit](docs/audit.md) |
+| Signing in to Bridge, team accounts, audit trail | [access](docs/access.md), [team accounts and single sign-on](docs/team.md), [organizations](docs/organizations.md), [usage for a bill](docs/usage.md), [audit](docs/audit.md) |
 | Databases and caches, rollbacks and your data | [services](docs/services.md), [rollbacks](docs/rollback.md) |
 | Backups and restore, taking your data with you | [backup and restore](docs/runbooks/backup-restore.md), [a server is lost](docs/runbooks/disaster-recovery.md), [any second back](docs/pitr.md), [warm standby](docs/standby.md), [vault](docs/vault.md), [export](docs/export.md) |
 | Alerts on your phone | [notifications](docs/notifications.md) |
 | When something breaks | [troubleshooting](docs/runbooks/troubleshooting.md), [incidents](docs/runbooks/incident.md), [situation](docs/situation.md) |
 | Ask Bridge, MCP, coding agents | [Ask Bridge](docs/ask-bridge.md), [MCP](docs/mcp.md), [agents](docs/agents.md) |
-| Commands, files and their stability | [interfaces](docs/interfaces.md), [HTTP API](docs/api.md) |
+| Commands, files and their stability | [interfaces](docs/interfaces.md), [API for programs](docs/api-v1.md), [Bridge's HTTP API](docs/api.md) |
 | Why it is built this way | [architecture](docs/architecture.md), [decisions](docs/adr/) |
 | What the platform itself costs | [footprint](docs/footprint.md), [benchmarks](docs/benchmarks.md) |
 | How far it is from 1.0, item by item | [assessment](docs/assessment.md), [engineering register](docs/register.md) |

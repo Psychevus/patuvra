@@ -524,8 +524,12 @@ class Traces(Sim):
         a, b = rehearse.PREFIX + "0a", rehearse.PREFIX + "0b"
         for t in (a, b):
             self.left(t)
+        keys = [self.ctx.run / "svc" / f"{t}_files" / "gateway" for t in (a, b)]          # a copied store's, in a directory of the engine's name
+        for k in keys:
+            k.mkdir(parents=True)
         with self.docker(a, b):
             rehearse.sweep(self.pctl, self.ctx, a)
+        self.assertEqual([k.exists() for k in keys], [False, True])
         self.assertEqual(self.gone, [f"{a}-c", f"{a}-n", f"{a}-v"])
         self.assertTrue((self.ctx.run / "secrets" / b).is_dir())
 
@@ -575,7 +579,9 @@ class Files(Sim):
                                         "worker": {"image": "y"}}, "volumes": {"data": {}}, "networks": {"front": {}}}
         spec["meta"].update(bindings={"DATABASE_URL": {"service": "db", "role": "shop_production", "database": "shop_production", "kind": "postgres",
                                                        "scheme": "postgresql"},
-                                      "CACHE": {"service": "kv", "role": "shop_production", "database": "0", "kind": "valkey", "inject": "env"}})
+                                      "CACHE": {"service": "kv", "role": "shop_production", "database": "0", "kind": "valkey", "inject": "env"},
+                                      "PRESS_URL": {"service": "my", "role": "shop_production", "database": "shop_production", "kind": "mariadb", "inject": "env",
+                                                    "outputs": {"host": "DB_HOST", "password": "DB_PASSWORD"}}})
         given = {}
 
         def secrets(ctx_, s, bound=None):
@@ -585,9 +591,12 @@ class Files(Sim):
         kept = json.dumps(spec, default=str, sort_keys=True)
         st = rehearse._Stage(p, ctx, rehearse.PREFIX + "0a")
         with mock.patch.object(p, "materialize_secrets", secrets), mock.patch.object(p, "render_override", RENDER), mock.patch.object(p, "app_environment", lambda *a: {"PAAS_APP": APP}):
-            d = st.files(spec, {"data": "copy_data"}, {"db": {"shop_production": "postgres://copy"}, "kv": {"shop_production": "redis://copy"}})
+            d = st.files(spec, {"data": "copy_data"}, {"db": {"shop_production": ("postgres", "10.0.0.2", "a")}, "kv": {"shop_production": ("valkey", "10.0.0.3", "b")},
+                                                          "my": {"shop_production": ("mariadb", "10.0.0.4", "c")}})
         self.assertEqual(json.dumps(spec, default=str, sort_keys=True), kept, "the stored release is not touched")
-        self.assertEqual(given, {"project": st.tag, "bound": ({"DATABASE_URL": "postgresql://copy"}, {"CACHE": "redis://copy"})})
+        self.assertEqual(given, {"project": st.tag, "bound": (
+            {"DATABASE_URL": "postgresql://shop_production:a@10.0.0.2:5432/shop_production?sslmode=disable"},
+            {"CACHE": "redis://shop_production:b@10.0.0.3:6379/0", "DB_HOST": "10.0.0.4", "DB_PASSWORD": "c"})}, "and each part an app asks for: without its password it did not start")
         comp, over = (json.loads((d / f).read_text()) for f in ("compose.json", "override.json"))
         self.assertEqual(os.stat(d).st_mode & 0o777, 0o700)
         self.assertEqual(comp["volumes"], {"data": {"name": "copy_data", "external": True}})

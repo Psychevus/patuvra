@@ -21,12 +21,12 @@ of a command in the install test, a deploy and the timers in the upgrade test, b
 ## Measured in the VM release gate
 
 <!-- generated:gate-measurements -->
-Generated from `release/evidence/0.25.0.json` (the newest sealed VM release gate before 0.27.0) by `tools/register.py render`.
+Generated from `release/evidence/0.27.0.json` (the newest sealed VM release gate before 0.28.0) by `tools/register.py render`.
 
 | Measured | Where | Runs | Median | Slowest |
 |---|---|---|---|---|
-| push of a signed commit to the new release answering, pctl reconcile started at once | fresh install, one app, debian 12 | 5 of 5 | 5.37 s | 5.57 s |
-| push of a signed commit to the new release answering, pctl reconcile started at once | fresh install, one app, ubuntu 24.04 | 5 of 5 | 4.92 s | 5.04 s |
+| push of a signed commit to the new release answering, pctl reconcile started at once | fresh install, one app, debian 12 | 5 of 5 | 3.98 s | 4.02 s |
+| push of a signed commit to the new release answering, pctl reconcile started at once | fresh install, one app, ubuntu 24.04 | 5 of 5 | 3.79 s | 4.15 s |
 <!-- /generated:gate-measurements -->
 
 The reference app is `poc/testapp` (its image built before the clock starts), on the gate's fresh install, with

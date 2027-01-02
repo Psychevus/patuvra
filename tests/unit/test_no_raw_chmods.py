@@ -25,7 +25,17 @@ VOLUME = ("a Docker volume's own mount point or a file root made in it: the cont
           "(listed in docs/threat-model.md, R11-11 residual)")
 FD = "on a descriptor (fsetxattr / fremovexattr): os.setxattr and os.removexattr take the descriptor here"
 
+SCAN = ROOT_ONLY + " (/var/lib/paas-scan, which the run made and takes away; the scanner, nobody, has to read it)"
+
 REVIEWED = {
+    ("openrepo.py", "_own"): "below the descriptor of a directory that a restore fills before anything runs in it; no link is followed",
+    ("openrepo.py", "add"): "a fifo or a device that was made a line before, below the descriptor of a directory that a restore fills before anything runs in it",
+    ("openrepo.py", "meta"): FD,
+    ("standstill.py", "_as"): FD,
+    ("standstill.py", "_one"): "below the descriptor of a copy in a directory of root's own (0700): no app reaches it to put a link there",
+    ("imagescan.py", "unpack"): SCAN,
+    ("imagescan.py", "_java"): SCAN,
+    ("imagescan.py", "look"): SCAN,
     ("autodeploy.py", "bring_in"): TMP + " (gittrust.tmp_base, never the run tree for root: R8-11)",
     ("brokeraccess.py", "_set"): FD,
     ("builder.py", "_layout"): BUILD,
@@ -40,20 +50,14 @@ REVIEWED = {
     ("console.py", "_keep_analysis"): BROKER,
     ("export.py", "export"): OUT + "; a new directory, refused when it exists",
     ("gittrust.py", "ensure_home"): ROOT_ONLY + " (root's git home beside the state tree, never below it: R8-11)",
-    ("intake.py", "_share"): ROOT_ONLY + " (/var/lib/paas-intake-feed: root writes it, the intake only reads)",
     ("integrations.py", "rekey"): ROOT_ONLY + " (/etc/paas/keys/integrations.moved)",
     ("integrations.py", "github_jwt"): TMP + " (/dev/shm)",
     ("newvolumes.py", "own"): VOLUME + "; relative to os.fwalk's descriptors, links never followed, before any container of "
                              "the app has mounted the volume",
     ("newvolumes.py", "one"): VOLUME + "; own's helper",
     ("onboarding.py", "_clone"): BROKER + "; its own mkdtemp directory",
-    ("openmetrics.py", "write"): ROOT_ONLY + " (/run/paas-metrics, or the operator's textfile directory)",
     ("livecopy.py", "_named"): ROOT_ONLY + " (a folder it just made beside a volume's _data, for other names of the store's files)",
-    ("manifest.py", "sandboxed"): TMP + " (root's /run/paas-parse, R11-10)",
     ("signers.py", "git"): ROOT_ONLY + " (root's git home: gnupg-empty)",
-    ("hostboot.py", "tunnel_binary"): ROOT_ONLY + " (/usr/local/lib/paas)",
-    ("hostboot.py", "ingress_binary"): ROOT_ONLY + " (/usr/local/lib/paas)",
-    ("hostrestore.py", "restore"): ROOT_ONLY + " (/var/lib/paas-recovery)",
     ("recoverykit.py", "create"): OUT,
     ("safefs.py", "_drop_acls"): FD,
     ("sqlitecopy.py", "_child"): ROOT_ONLY + " (a new directory in root's ledger, handed to the owner of one file)",
@@ -66,8 +70,9 @@ REVIEWED = {
     ("succession.py", "renumber"): VOLUME + "; and the platform's own trees, before anything of the restored or promoted server runs: "
                                    "relative to os.fwalk's descriptors, links never followed (DR-05, R11-35)",
     ("succession.py", "one"): VOLUME + "; renumber's own helper",
+    ("succession.py", "named"): VOLUME + "; renumber's own helper: a name below the descriptor of its directory, no link followed",
     ("supabase.py", "keygen"): TMP,
-    ("supabase.py", "write_object"): VOLUME,
+    ("supabase.py", "write_object"): FD,
     ("vault.py", "signer"): ROOT_ONLY + " (/etc/paas/keys/vault_sign: hidden from the broker)",
     ("vault.py", "challenge_create"): OUT,
     ("vault.py", "package"): OUT,

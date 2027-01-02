@@ -3,7 +3,7 @@
 Until 0.25 the kit left out keys the platform needs (the one that signs the desired state, deploy keys, Bridge's users),
 counted as "off this server" while its only copy lay on it (DR-16), and a new machine was put together by hand from a
 page of restic commands (DR-03, DR-05). The real thing, with restic, Docker and the engines, is
-tests/realistic/host_restore_e2e.py."""
+poc/lost-server-guest.sh."""
 import io
 import json
 import os
@@ -15,6 +15,7 @@ from types import SimpleNamespace
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
+import asroot  # noqa: E402
 from test_backuprun import SNAP, Server, done, pctl  # noqa: E402
 
 import backuprun  # noqa: E402
@@ -552,6 +553,17 @@ class Restore(Server):
         self.assertTrue(any("sudo pctl standby pair 198.51.100.7" in x for x in r["next"]), r["next"])
         self.assertFalse(standby.primary_status(pctl, self.ctx)["paired"])
 
+    def test_which_jobs_the_lost_server_ran_after_the_backup_is_not_known(self):
+        """The night's jobs looked missed after a restore, and those with catch_up ran a second time (J-01 of the review of 0.27.0)."""
+        f = self.ctx.state / "jobs" / "tick.json"
+
+        def tree(p, ctx, *a):
+            f.parent.mkdir(parents=True, exist_ok=True)
+            f.write_text(json.dumps({"minute": 100, "at": "x", "host": "the old one"}))
+        self.patch(hostrestore, "_tree", tree)
+        self.assertTrue(self.restore()["ok"])
+        self.assertEqual(json.loads(f.read_text()), {"minute": 100, "at": "x", "host": "a copy"})
+
     def test_the_record_of_the_backups_is_of_the_night_it_was_restored_from(self):
         """The record in a backup is that of the night before: the newest backup was called a day too old, or "none yet"."""
         self.patch(pctl, "backup_facts", lambda ctx: {"configured": True, "target": {"where": "off-server"}})
@@ -643,7 +655,7 @@ class TheDirectoryItself(unittest.TestCase):
         resticcmd.put_tree(SimpleNamespace(run=run, PctlError=pctl.PctlError), {}, SNAP, "/v/_data", str(dst), "--sparse")
         return calls
 
-    @unittest.skipUnless(os.geteuid() == 0, "changes owners")
+    @asroot.needed("changes owners")
     def test_a_volumes_root_is_its_apps_again(self):
         import tempfile
         with tempfile.TemporaryDirectory() as t:
@@ -719,7 +731,7 @@ class Databases(Server):
 
 
 class Owners(unittest.TestCase):
-    @unittest.skipUnless(os.geteuid() == 0, "changes owners")
+    @asroot.needed("changes owners")
     def test_the_old_servers_numbers_become_this_ones_and_links_are_not_followed(self):
         import tempfile
         with tempfile.TemporaryDirectory() as t:
@@ -738,6 +750,20 @@ class Owners(unittest.TestCase):
             own = {x: (os.lstat(root / x).st_uid, os.lstat(root / x).st_gid) for x in (*files, "d/link")}
             self.assertEqual(own, {"d/app": (300_033, 300_000), "d/broker": (1200, 1300), "d/other": (55, 66), "d/link": (1200, 1300)})
             self.assertEqual((n, os.stat(out).st_uid, os.stat(root / "d" / "app").st_mode & 0o7777), (3, 997, 0o2750))
+
+    def test_whom_an_access_list_names_is_somebody_else_here_too(self):
+        import tempfile
+        b = brokeraccess
+        acl = lambda *who: b.encode([(b.USER_OBJ, 7, b.UNDEFINED), (b.GROUP_OBJ, 5, b.UNDEFINED), (b.MASK, 7, b.UNDEFINED), (b.OTHER, 0, b.UNDEFINED), *who])
+        with tempfile.TemporaryDirectory() as t:
+            d = Path(t, "r", "d")
+            d.mkdir(parents=True)
+            for kind in (b.ACCESS, b.DEFAULT):
+                os.setxattr(d, kind, acl((b.NAMED_USER, 7, 100_033), (b.NAMED_USER, 4, 55), (b.NAMED_GROUP, 5, 990)))
+            n = succession.renumber(f"{t}/r", {997: 1200}, {990: 1300}, (100_000, 300_000))
+            want = sorted(b.decode(acl((b.NAMED_USER, 7, 300_033), (b.NAMED_USER, 4, 55), (b.NAMED_GROUP, 5, 1300))))
+            self.assertEqual((n, sorted(b.decode(os.getxattr(d, b.ACCESS))), sorted(b.decode(os.getxattr(d, b.DEFAULT)))), (1, want, want))
+            self.assertEqual(succession.renumber(f"{t}/r", {997: 1200}, {990: 1300}, (100_000, 300_000)), 0, "a second time there is nothing left to do")
 
     def test_only_the_platforms_own_users_and_only_when_they_differ(self):
         with mock.patch.object(succession, "ids", lambda: {"paas-broker": 5, "group:paas-broker": 6, "paas-edge": 7}):

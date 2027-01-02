@@ -24,6 +24,10 @@ failure:
               the shipped record with every row,
               the last shipment's too (R11-28: 0.23 promoted without it), writable; a shipped registry volume gets
               its registry container (R11-29: 0.23 took the volume for the container and stopped there)
+  unproven    (0.28) a fence command that ends with 0 and has no check: refused before anything is asked or moved, and the
+              engine goes on following; with --force and a reason it goes on, and the record says who, when, why
+  stores      (0.28) the answer names each store with its source and the time its last copy is of, and what was found in it
+  backups     (0.28) the record of the backups that came along is the primary's, by name, and none is this server's
   fence       (0.19) promote revoked the primary's shipping key first: the primary's next ship is refused by sshd and
               its Doctor says, as critical, that the standby may have taken over
 """
@@ -190,7 +194,7 @@ def main() -> int:
            "-v", f"{rec['volume']}:{cat['data']}", "--entrypoint", "sh", a.image, "-c", init, input="adminpw\n", check=True)
         svc.save(pctl, prim, rec)
         svc.start(pctl, prim, NAME)
-        X = lambda sql, db="postgres", c=None: svc._exec(pctl, {"container": c or rec["container"], "kind": "postgres"}, sql, db=db)  # noqa: E731
+        X = lambda sql, db="postgres", c=None: svc._exec(pctl, {"container": c or rec["container"], "kind": "postgres"}, f'SET search_path = "$user", public; {sql}', db=db)  # noqa: E731
         X('CREATE ROLE "shop_production" LOGIN; CREATE DATABASE "shop_production" OWNER "shop_production";')
         cur = svc.load(prim, NAME)
         cur["databases"]["shop_production"] = {"role": "shop_production", "created": pctl.iso(), "checks": []}
@@ -290,6 +294,7 @@ def main() -> int:
             if json.loads(X(pitr.ARCHIVER_SQL).strip())["archived"] > before:
                 break
             time.sleep(1)
+        pctl.write_atomic(prim.state / "backup/status.json", json.dumps({"run": {"ts": "2026-12-30T02:00:00Z", "ok": True}}))
         sb.ship(pctl, prim, force=True)
         sh("docker", "stop", "-t", "30", rec["container"])  # the primary goes down
         with Side(S):
@@ -300,6 +305,17 @@ def main() -> int:
             tail = sorted(arrived - set(os.listdir(amp)))
             check("tail", bool(tail), only_in_incoming=tail)
             (tmp / "standby-etc").mkdir()
+            (tmp / "off.sh").write_text(f"#!/bin/sh\ntouch {tmp}/asked\n")
+            (tmp / "off.sh").chmod(0o755)
+            (tmp / "standby-etc/standby-fence.json").write_text(json.dumps({"command": [str(tmp / "off.sh")], "check": None}))
+            ways = {"incoming": incoming, "etc": tmp / "standby-etc", "start": False, "probe": lambda h, path: None,
+                    "authorized": tmp / "sshd" / "authorized_keys"}
+            try:
+                sb.promote(svc, pctl, stby, "PROMOTE", **ways)
+                refused = None
+            except sb.StandbyError as e:
+                refused = str(e)
+            follows = (sb.replay(svc, pctl, NAME)["in_recovery"], sb.waiting(incoming), (tmp / "asked").exists())
             real_copy, cut = sb._copy_tree, []
 
             def copy_cut_once(p_, src, dst):                # the promotion is cut off half way (R7-7)
@@ -322,8 +338,7 @@ def main() -> int:
             try:
                 first = None
                 try:
-                    sb.promote(svc, pctl, stby, "PROMOTE", force=True, incoming=incoming, etc=tmp / "standby-etc",
-                               start=False, authorized=tmp / "sshd" / "authorized_keys", probe=lambda h, path: None)
+                    sb.promote(svc, pctl, stby, "PROMOTE", force=True, reason="its container was stopped by hand", who="e2e", **ways)
                 except sb.StandbyError as e:
                     first = str(e)
                 rewarm = sb.warm(svc, pctl, stby, incoming=incoming)
@@ -346,6 +361,15 @@ def main() -> int:
                        "sh", "-c", "echo here >> /v/img/logo.svg && echo written")
             marker = (tmp / "standby-etc" / "platform-marker").read_text().strip()
         j = sb.promotion(incoming)
+        o, rows = pr["override"] or {}, {r["store"]: r for r in pr["stores"]}
+        check("unproven", "no check" in (refused or "") and follows == (True, True, False) and (tmp / "asked").exists()
+              and pr["fencing"] == "stonith-unconfirmed" and (o.get("by"), o.get("reason")) == ("e2e", "its container was stopped by hand"),
+              refused=(refused or "")[-160:], follows=follows, fencing=pr["fencing"], override=o)
+        check("stores", rows[NAME]["way"] == "replayed" and rows[NAME]["as_of"] and rows[NAME]["last_write"] and rows[VOL]["files"] == 2
+              and rows[VOL]["age"] is not None, stores=pr["stores"])
+        b = json.loads((stby.state / "backup/status.json").read_text())
+        check("backups", "run" not in b and b["inherited"]["from"] == os.uname().nodename and b["inherited"]["run"]["ts"] == "2026-12-30T02:00:00Z"
+              and any("no backup of its own" in x for x in pr["next"]), record=b)
         # start=False: the data is promoted, nothing was booted, so the promotion is "data", not complete (R8-8)
         check("resume", bool(first) and "stopped at state" in first and "_promotion" in rewarm and not engine
               and pr["resumed"] and pr["generation"] == 1 and j["status"] == "data-promoted" and pr["promoted"] == "data"

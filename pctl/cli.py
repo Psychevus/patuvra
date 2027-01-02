@@ -41,7 +41,7 @@ HELP = {
     "releases": "release history of one app environment",
     "diff": "compare two releases (default: previous -> live)",
     "logs": "recent logs of one service (secrets redacted)",
-    "events": "unified audit trail of deploys, rollbacks, failures, backups; export --since T [--until T] [--out FILE]: from the journal, with who sent each event, compared with the events file (admin)",
+    "events": "unified audit trail of deploys, rollbacks, failures, backups; export --since T [--until T] [--out FILE]: from the journal, with who sent each event, compared with the events file (admin); with --sign a file that proves who made it; verify FILE ... | key",
     "doctor": "diagnose the platform: observations, likely causes, next steps",
     "situation": "what changed, why, what is affected, what could fail next, what to do, can I recover",
     "explain": "explain the last failed deploy of an app environment and how to recover",
@@ -49,9 +49,14 @@ HELP = {
     "drift": "differences between Git desired state and what is running",
     "audit": "security audit: exposure, privileges, unmanaged containers, plaintext secrets",
     "capacity": "memory budget, commitments and growth forecast",
+    "objectives": "apps that promise their visitors something (slo_error_rate, slo_p95_ms): how much of what is allowed is used up, and what is broken since when",
+    "egress": "apps that may go to some places only (egress = [...] in paas.toml): which ones, and what was refused in the last week",
+    "ports": "TCP ports of this server that apps have (MQTT, Git over SSH, a game): who may connect, who was turned away; --apply opens them in the firewall (admin)",
+    "scale": "apps whose number of copies follows their load (replicas_max): how many run, what was measured, what was changed last",
     "validate": "check an app manifest against the platform policy",
     "init": f"detect a project's framework and generate {PRODUCT['name']} manifests (no root needed)",
-    "standby": "a warm standby server: pair and ship (on this server), accept, warm, status and promote (on the standby), unpair (on either)",
+    "servers": "several servers in one Bridge (docs/servers.md): list [NAME] | add NAME HOST | remove NAME | deploy, approve, rollback, restart SERVER APP ENV; on the other server: accept NAME | refuse [NAME]",
+    "standby": "a warm standby server: pair, ship and hand-over (on this server), accept, warm, status and promote (on the standby), unpair (on either)",
     "env": "clone an app environment: the same settings under new host names, private by default; --secrets copy and --data copy its secrets and its databases and volumes (once, when the clone's first release creates them)",
     "convert": "read another platform's deploy file (fly.toml, render.yaml, app.json + Procfile, Kamal, Railway, netlify.toml) and show what it becomes here (no root needed; Launch uses it too)",
     "console": f"open the {PRODUCT['console']} console (prints a one-time link)",
@@ -81,21 +86,29 @@ HELP = {
     "readiness": "production readiness from verified facts, with the next action for each gap",
     "guide": "getting started: what is set up on this server and the one next step (changes nothing)",
     "report": "this server's kind, versions and health counts for a bug or beta report, without names or addresses",
-    "canary": "evidence-gated canaries (strategy = \"canary\"): status [APP] | promote APP ENV | abort APP ENV [--reason]",
+    "canary": "evidence-gated canaries (strategy = \"canary\"): status [APP] | promote APP ENV | abort APP ENV [--reason] | history APP [ENV]: how each ended, and what every step was judged on",
     "data": "the epoch of an environment's data ([data] in paas.toml), and who wrote it; --set N after a restore (admin)",
     "rehearse": "try the way back on a copy: the next release (or RELEASE) runs on it, then the one that serves; does that still answer "
                 "as before? --list shows earlier ones (deploy)",
     "release-step": "a release command that was cut off half way: status | rerun (run it again) | done (it completed)",
     "docker-guard": "the policy proxy in front of the Docker socket: status (refusals) | check (existing containers it would refuse) | serve",
     "registry-fence": "the image registry answers root only: status | apply (admin, also at boot) | remove (admin)",
+    "api-key": "keys for programs that use the versioned API (docs/api-v1.md): list | add NAME --role read|deploy|admin [--app A ...] [--days 90] | revoke ID|all (admin)",
+    "api-doc": "the versioned API as an OpenAPI 3.1 document",
     "bridge": "Bridge's changes to what runs and to the data (rollback, canary, confirmed requests, backups, services, vault push), started by its broker as root units",
     "hostctl": "the broker's only way to systemd: serve (paas-hostctl.socket; checks every systemctl/systemd-run)",
     "jobs": "scheduled jobs of live releases ([jobs.NAME] in paas.toml): list [APP] | history APP ENV JOB [-n N] | run APP ENV JOB"
-            " (deploy) | tick (the timer, admin)",
-    "notify": "where failures and approvals are sent (notify_url); --set URL, --off, --test, --alive URL (admin to change or test)",
+            " (deploy) | resolve APP ENV JOB RUN (deploy: that run is over, though Docker does not say so) | copied (admin: this server was put back"
+            " from a snapshot of its provider) | tick (the timer, admin)",
+    "telemetry": "events, deploys and requests to an OpenTelemetry collector: how it stands; --set URL, --headers FILE, --requests all|errors|0.1|none, --test, --off (admin to change or test)",
+    "notify": "where failures and approvals are sent (notify_url); --set URL, --second URL, --off, --test, --alive URL (admin to change or test)",
     "ask": "Ask Bridge: status, engine cloud|off (admin), or ask a question (connect a provider in Integrations first)",
     "config": "server settings Bridge may change (memory budget, limits, risk gate, builds): show | set KEY=VALUE ... (set: admin)",
     "users": "people who sign in on the web sign-in address: list | invite EMAIL [--role R] [--days N] | role WHO ROLE | apps WHO [APP=read|deploy ...] | disable|enable|remove WHO | reset WHO | set WHO [--email E] [--name N] | revoke-invite ID | sso [status|set|off] (all but list: admin)",
+    "org": "organizations: some of the apps and the people who work on them (docs/organizations.md): list [ID] | make ID [NAME] [--customer ID] | change ID [NAME] [--customer ID] | apps ID APP ... |"
+           " person ID WHO read|deploy|manager [APP=none|read|deploy ...] | invite ID EMAIL [ROLE] [APP=ROLE ...] | leave ID WHO | remove ID (all but list: admin)",
+    "usage": "what each app used, by the hour, for whoever sends a bill (docs/usage.md): this month, --month 2026-12, --since/--until, --by hour|day|month, --csv; --on, --off, --url URL, --test, --resend SINCE,"
+             " --new-secret (admin to change, test or send)",
     "repo": "where an app's code comes from: connect APP URL [--fingerprint FP] | key APP [--rotate] | check APP | trust HOST [--port N] [--fingerprint FP] | forget-key APP (all but check: admin)",
     "catalog": "ready-made apps: list | fetch ID (verified copy into this server's registry) | launch ID --name N [--host H] [--public] (admin)",
     "import": "an app from a Docker Compose file: compose FILE [--name N] (review; --yes imports, --out DIR writes the files) | status N | finish N (admin)",
@@ -104,12 +117,16 @@ HELP = {
     "integrations": "integration center: list | check P | connect P (JSON on stdin) | disconnect P | verify-lock | rekey (admin)",
     "broker-access": "what the console broker's own user may reach of root's files (ACLs): check | apply (admin; bootstrap runs it)",
     "image-gc": "images no release needs: what would go and why the rest stays | --apply removes them (admin; paas-image-gc.timer runs it daily) | --settle (admin)",
+    "scan": "known faults in the images that run here, from the last look at them | APP: all that was found in its image | --now: look now | --accept ID --reason TEXT [--days N] (admin)",
+    "image-signatures": "which images from outside need whose signature, and what that says of those that run | --fetch APP [--from REFERENCE]: ask their registries again (admin)",
     "release-integrity": "stored releases root would refuse (changed after root wrote them): check | seal-legacy [--again] (admin; bootstrap runs it)",
+    "upgrade-list": "what an upgrade asks of this server and its apps, and what of it is done | --done POINT [--where APP/ENV]: where only you can see it (admin) | --back-to X.Y.Z: what an older release does not know of what is used here",
     "recovery-kit": "encrypt the keys a restore needs (not in any backup) for the owner's offline storage | --confirm CODE: you opened it",
-    "export": "every app's configuration, databases and volumes in open formats, with where the data lives: --to NEW_DIR [--no-volumes] (admin)",
+    "export": "every app's configuration, databases, volumes and images in open formats, enough for a new server too: --to NEW_DIR [--no-volumes] [--pause S] | --check DIR (admin)",
     "automation": "background jobs: status | pause JOB --reason TEXT | resume JOB (pause/resume: admin)",
     "autodeploy": "push-to-deploy from GitHub: status | run [APP] [--dry-run] [--retry]  (run: deploy role; the timer runs it every minute)",
-    "build": "builds on this server (build = \"server\"): status | log APP [SHA] | run APP [--ref BRANCH] [--dockerfile PATH] | recipe APP [--ref BRANCH] [--eject DIR] | setup [--refresh] (admin) | stop | reset-cache APP",
+    "build": "builds on this server (build = \"server\"): status | log APP [SHA] | run APP [--ref BRANCH] [--dockerfile PATH] | recipe APP [--ref BRANCH] [--eject DIR] | setup [--refresh] (admin) | stop | reset-cache APP | "
+             "remote [HOST [--fingerprint F]] | remote --off: on another machine | accept --key K --from ADDRESS | accept --off: for another server (admin)",
     "dashboard": "render the static status page",
     "secrets": "an app's secrets: list APP ENV (names only) | set APP ENV KEY ... (a new value, typed or from a pipe) | unset APP ENV KEY ... | "
                "encrypt: a dotenv file for the state repository (admin)",
@@ -204,9 +221,13 @@ def _releases(cmd, target) -> None:
     p = target(cmd("diff")); p.add_argument("frm", nargs="?", metavar="FROM"); p.add_argument("to", nargs="?", metavar="TO")
     p = target(cmd("logs")); p.add_argument("--service", help="default: the one visitors reach"); p.add_argument("-n", type=int, default=100)
     p.add_argument("--release", default=None, help="the end of the log a failed release left (12 characters are enough)")
+    p.add_argument("--grep", metavar="TEXT", help="only lines with this text, looked for back in time (large and small letters alike)")
+    p.add_argument("--since", help="not older than: 30m, 2h, 7d, or a time like 2026-12-30T14:00"); p.add_argument("--until", help="not newer than, written the same way")
     p = target(cmd("signals")); p.add_argument("--minutes", type=int, default=60)
-    p = cmd("events"); p.add_argument("action", nargs="?", default="list", choices=["list", "export"])
-    p.add_argument("-n", type=int, default=50); p.add_argument("--since", help="export: from (journalctl time)")
+    p = cmd("events"); p.add_argument("action", nargs="?", default="list", choices=["list", "export", "verify", "key"]); p.add_argument("files", nargs="*", help="verify: signed exports, each with its .sig beside it")
+    p.add_argument("-n", type=int, default=50); p.add_argument("--since", help="export: from (journalctl time); with --sign also `last`: where the last one ended")
+    p.add_argument("--sign", action="store_true", help="export: also OUT.sig, a signature of this server, and a number that follows the last one"); p.add_argument("--org", metavar="ID", help="export --sign: only what is about this organization's apps and people")
+    p.add_argument("--key", metavar="FILE", help="verify: the server's public key (pctl events key); without it this server's own")
     p.add_argument("--until", help="export: until"); p.add_argument("--out", help="export: a new file (0600)")
     p.add_argument("--run", help="list: only the events of one run (a Bridge action's root unit, one pctl command)")
     cmd("actions")
@@ -219,7 +240,7 @@ def _releases(cmd, target) -> None:
 
 def _steps(cmd, target) -> None:
     """What a release goes through, and what the platform runs for itself."""
-    p = cmd("canary"); p.add_argument("action", nargs="?", default="status", choices=["status", "promote", "abort"])
+    p = cmd("canary"); p.add_argument("action", nargs="?", default="status", choices=["status", "promote", "abort", "history"])
     p.add_argument("words", nargs="*", metavar="APP [ENV]")
     p.add_argument("--reason", default="", help="abort: why (kept in the history)")
     p.add_argument("--schema-changed-ok", action="store_true",
@@ -244,8 +265,8 @@ def _steps(cmd, target) -> None:
 
 def _bring_in(cmd, target) -> None:
     """Scheduled jobs, repositories, ready-made apps, imports."""
-    p = cmd("jobs"); p.add_argument("action", nargs="?", default="list", choices=["list", "history", "run", "tick", "exec"])
-    p.add_argument("words", nargs="*", metavar="APP [ENV JOB]")
+    p = cmd("jobs"); p.add_argument("action", nargs="?", default="list", choices=["list", "history", "run", "resolve", "copied", "tick", "exec"])
+    p.add_argument("words", nargs="*", metavar="APP [ENV JOB [RUN]]")
     p.add_argument("-n", type=int, default=20, help="history: how many entries")
     p.add_argument("--slot", type=int, help=argparse.SUPPRESS)
     p.add_argument("--trigger", default="manual", help=argparse.SUPPRESS)
@@ -284,10 +305,19 @@ def _server_settings(cmd, target) -> None:
     p.add_argument("pairs", nargs="*", metavar="KEY=VALUE", help="with set: the settings to change")
     p = cmd("notify"); g = p.add_mutually_exclusive_group()
     g.add_argument("--set", metavar="URL", help="send notifications to this address (https; ntfy, Slack, Mattermost, Discord or JSON)")
-    g.add_argument("--off", action="store_true", help="stop sending notifications")
+    g.add_argument("--second", metavar="URL", help="a second address, for what the first one does not take; 'off' ends it")
+    g.add_argument("--off", action="store_true", help="stop sending notifications, to both addresses")
     g.add_argument("--alive", metavar="URL", help="call this address every five minutes, so that a service elsewhere can tell you when the whole server is down; 'off' ends it")
-    g.add_argument("--test", action="store_true", help="send a test notification now and report what the address answered")
-    p.add_argument("--format", choices=["json", "ntfy", "slack", "discord", "auto"], help="with --set: what the address expects (default: auto)")
+    g.add_argument("--test", action="store_true", help="send a test notification to each address now and report what it answered")
+    p.add_argument("--format", choices=["json", "ntfy", "slack", "discord", "auto"], help="with --set or --second: what the address expects (default: auto)")
+    p = cmd("telemetry"); g = p.add_mutually_exclusive_group()
+    g.add_argument("--set", metavar="URL", help="send to this OTLP/HTTP address (without /v1/traces), from now on")
+    g.add_argument("--off", action="store_true", help="stop sending; the address and its key are forgotten")
+    g.add_argument("--test", action="store_true", help="send one record and one span now and report what the address answered")
+    p.add_argument("--headers", metavar="FILE", help="a file with lines like `Authorization: Bearer …` (- reads them from the input); kept where only root reads it")
+    p.add_argument("--requests", metavar="WHICH", help="all (as at first), errors, none, or a share like 0.1, with every error")
+    p.add_argument("--events", choices=["on", "off"], help="events and deploys (on at first)")
+    p.add_argument("--traceparent", choices=["on", "off"], help="give each request a trace that the app's own spans can join (on at first)")
     p = cmd("ask"); p.add_argument("words", nargs="*", help="status | engine cloud|off | a question in quotes")
     p = cmd("ingress"); g = p.add_mutually_exclusive_group()
     g.add_argument("--apply", action="store_true", help="switch direct HTTPS on: open 80/443 and start the TLS ingress (admin)")
@@ -326,13 +356,23 @@ def _backups(cmd, target) -> None:
     p.add_argument("--all", action="store_true", help="prove: everything, not only what was last proven a week ago")
     p.add_argument("--kit", type=Path, metavar="KIT.TGZ", help="restore: the decrypted recovery kit (age -d kit.age > kit.tgz)")
     p.add_argument("--repository", metavar="REPO", help="restore: a copy of the repository at another place (restic's notation, "
-                   "e.g. a directory)")
+                   "e.g. a directory), or an export: export:/DIR")
     p.add_argument("--accept-differences", action="store_true", help="restore: keep databases that are not what their backup "
                    "recorded about itself (the differences are named)")
     p.add_argument("--no-start", action="store_true", help="restore: put everything back and start no app (then: pctl boot)")
     p.add_argument("--yes", action="store_true", help="restore: do it (without it: what would be done)")
-    p = cmd("export"); p.add_argument("--to", required=True, help="a new directory (absolute path)")
-    p.add_argument("--no-volumes", action="store_true", help="leave the volumes out")
+    p = cmd("export"); way = p.add_mutually_exclusive_group(required=True)
+    way.add_argument("--to", metavar="DIR", help="a new directory (absolute path)")
+    way.add_argument("--check", metavar="DIR", help="an export made before: is every file as it was written, and did this server write it")
+    p.add_argument("--no-volumes", action="store_true", help="leave the volumes and the directories apps were given out")
+    p.add_argument("--pause", type=float, metavar="SECONDS", default=10, help="how long the containers of an app may stand still while the files they just "
+                   "wrote are read, so that all of its files are of one moment (default 10; --no-pause: never)")
+    p.add_argument("--no-pause", dest="pause", action="store_const", const=0, help=argparse.SUPPRESS)
+    p = cmd("upgrade-list"); p.add_argument("--from", dest="from_", metavar="X.Y.Z", help="coming from that release (default: what the last upgrade recorded)")
+    p.add_argument("--look", action="store_true", help="write nothing down: what the installer shows before it asks")
+    p.add_argument("--done", metavar="POINT", help="you did it, or looked at it: a row that this server cannot see for itself (admin)")
+    p.add_argument("--back-to", metavar="X.Y.Z", help="what that older release does not know of what this server uses: look before you go back to it")
+    p.add_argument("--where", metavar="APP/ENV", help="with --done: only that row")
     p = cmd("recovery-kit"); p.add_argument("--to", help="ssh-ed25519/age public key, or a .pub file")
     p.add_argument("--passphrase", action="store_true", help="ask for a passphrase on this terminal instead")
     p.add_argument("--out", type=Path); p.add_argument("--drill", action="store_true", help=argparse.SUPPRESS)
@@ -360,6 +400,21 @@ def _server(cmd, target) -> None:
 
 def _people(cmd, target) -> None:
     """Who may sign in, the vault, the domain."""
+    p = cmd("api-key"); p.add_argument("action", nargs="?", default="list", choices=["list", "add", "revoke"])
+    p.add_argument("name", nargs="?", help="add: what uses it; revoke: the key's id, or all")
+    p.add_argument("--role", choices=["read", "deploy", "admin"], default="read"); p.add_argument("--app", action="append", default=[], metavar="APP", help="only these apps (read and deploy keys)")
+    p.add_argument("--days", type=int, default=90, help="how long it counts, 1 to 366 (default 90)")
+    cmd("api-doc")
+    p = cmd("org"); p.add_argument("action", nargs="?", default="list", choices=["list", "make", "change", "apps", "person", "invite", "leave", "remove"])
+    p.add_argument("words", nargs="*", help="the organization's id, then what the action needs"); p.add_argument("--customer", help="make, change: what your billing calls it")
+    p.add_argument("--days", type=int, help="invite: how long the link works (default 3, at most 14)"); p.add_argument("--name", help="invite: the person's name")
+    p = cmd("usage"); g = p.add_mutually_exclusive_group()
+    g.add_argument("--on", action="store_true", help="count from now on"); g.add_argument("--off", action="store_true", help="count and send no more; what was counted stays")
+    g.add_argument("--url", metavar="URL", help="count, and send each finished hour there as signed CloudEvents (none: keep them here only)")
+    g.add_argument("--new-secret", action="store_true", help="another secret; for a day both sign"); g.add_argument("--test", action="store_true", help="send an empty event now")
+    g.add_argument("--resend", metavar="SINCE", help="the hours from then on once more, with the ids they had")
+    p.add_argument("--month", help="2026-12 (default: this month)"); p.add_argument("--since", help="2026-12-01 or 2026-12-01T14:00, in UTC"); p.add_argument("--until", help="up to there, not with it")
+    p.add_argument("--by", choices=["hour", "day", "month"], default="month"); p.add_argument("--org", metavar="ID"); p.add_argument("--app"); p.add_argument("--env"); p.add_argument("--csv", action="store_true")
     p = cmd("users"); p.add_argument("action", nargs="?", default="list",
                                      choices=["list", "invite", "role", "disable", "enable", "remove", "reset", "set",
                                               "revoke-invite", "sso", "apps"])
@@ -398,6 +453,19 @@ def _upkeep(cmd, target) -> None:
     p.add_argument("--grace-days", type=float, metavar="N", help="instead of image_gc_grace_days, this once")
     p.add_argument("--settle", action="store_true",
                    help="only make the registry refuse deletes: one started before 0.24 is created again on its volume (admin; bootstrap)")
+    p = cmd("scale"); p.add_argument("app", nargs="?", metavar="APP")
+    p = cmd("egress"); p.add_argument("app", nargs="?", metavar="APP"); p.add_argument("env", nargs="?", metavar="ENV")
+    p = cmd("ports"); p.add_argument("app", nargs="?", metavar="APP"); p.add_argument("env", nargs="?", metavar="ENV")
+    p.add_argument("--apply", action="store_true", help="open in this server's firewall what app_ports names, and shut what it names no more (admin)")
+    p = cmd("objectives"); p.add_argument("app", nargs="?", metavar="APP")
+    p = cmd("scan"); p.add_argument("app", nargs="?", metavar="APP", help="only this app's images, with everything that was found")
+    p.add_argument("--now", action="store_true", help="look at them now (admin; a list of 160 MB is fetched, and 3 GB of disk are taken for a few minutes)")
+    p.add_argument("--timer", action="store_true", help="only when image_scan is on and the last look was not today (paas-image-gc.timer)")
+    p.add_argument("--accept", metavar="ID", help="you looked at this one, and it is no danger here: the doctor is silent about it for a while (admin)")
+    p.add_argument("--reason", default="", metavar="TEXT", help="with --accept: why, for whoever looks next")
+    p.add_argument("--days", type=int, default=90, metavar="N", help="with --accept: for how long (default 90, at most 365)")
+    p = cmd("image-signatures"); p.add_argument("--fetch", metavar="APP", help="ask the registries of this app's images for their signatures again (admin)")
+    p.add_argument("--from", dest="from_", metavar="REFERENCE", help="with --fetch: where the image came from (ghcr.io/acme/app:1.2), when it was imported before 0.28")
     p = cmd("release-integrity"); p.add_argument("action", nargs="?", choices=["check", "seal-legacy"], default="check")
     p.add_argument("--again", action="store_true", help="seal-legacy: record what is there now, after looking at what check lists")
     p = cmd("integrations"); p.add_argument("action", nargs="?", choices=["list", "check", "connect", "disconnect", "verify-lock", "rekey"], default="list")
@@ -412,9 +480,15 @@ def _builds(cmd, target) -> None:
     p.add_argument("app", nargs="?"); p.add_argument("--dry-run", action="store_true", help="check GitHub and GHCR, change nothing")
     p.add_argument("--retry", action="store_true", help="deploy the branch head again although its last attempt failed")
     p = cmd("build"); p.add_argument("action", nargs="?", choices=["status", "log", "run", "recipe", "setup", "work", "stop",
-                                                                 "reset-cache", "cache"],
+                                                                 "reset-cache", "cache", "remote", "accept", "serve"],
                                      default="status")
-    p.add_argument("app", nargs="?"); p.add_argument("sha", nargs="?", help="log: which build (default: the latest)")
+    p.add_argument("app", nargs="?", help="the app; remote: the machine that builds")
+    p.add_argument("sha", nargs="?", help="log: which build (default: the latest)")
+    p.add_argument("--port", type=int, default=22, help="remote: its SSH port")
+    p.add_argument("--fingerprint", help="remote: its SSH host key as `pctl build accept` printed it there; the builds go there from then on")
+    p.add_argument("--off", action="store_true", help="remote: build here again; accept: build for no other server any more")
+    p.add_argument("--key", help="accept: the key that `pctl build remote` printed on the other server")
+    p.add_argument("--from", dest="from_addr", help="accept: the address that server comes from")
     p.add_argument("--ref", help="run: the branch to build (default: the app's deploy branch); it is not deployed")
     p.add_argument("--refresh", action="store_true", help="setup: prepare the base again (security updates)")
     p.add_argument("--dockerfile", help="run: try a server build of an app still built by CI, with this Dockerfile")
@@ -433,7 +507,7 @@ def _builds(cmd, target) -> None:
 def _elsewhere(cmd, target) -> None:
     """A second server, another environment, another platform's files."""
     p = cmd("standby"); p.add_argument("action", nargs="?", default="status",
-                                        choices=["status", "pair", "accept", "ship", "warm", "promote", "lease",
+                                        choices=["status", "pair", "accept", "ship", "warm", "promote", "hand-over", "lease",
                                                  "fence-command", "unfence", "unpair"])
     p.add_argument("host", nargs="?", help="pair: the standby's host name or address; lease: SECONDS or off")
     p.add_argument("--run", nargs="+", metavar="ARG", help="fence-command: the command (absolute path, then its arguments) "
@@ -443,12 +517,26 @@ def _elsewhere(cmd, target) -> None:
     p.add_argument("--primary-key", help="accept: the public key `pctl standby pair` printed on the primary")
     p.add_argument("--from", dest="from_addr", help="accept: the primary's address (only it may write here)")
     p.add_argument("--force", action="store_true", help="ship: everything now; promote: even though the primary was heard "
-                   "from recently (only when you know it is down for good); unpair: although the primary is silent")
-    p.add_argument("--plan", action="store_true", help="promote: show the steps and blockers, change nothing")
-    p.add_argument("--standby-is-gone", action="store_true", help="unfence: the standby does not answer and never will, and it "
-                   "was not promoted (turns the lease off; --confirm STANDBY-IS-GONE)")
-    p.add_argument("--confirm", help="promote: type PROMOTE; unfence: type UNFENCE; unpair: type UNPAIR")
+                   "from recently (only when you know it is down for good); hand-over: stop jobs that run instead of waiting for them; "
+                   "unpair: although the primary is silent")
+    p.add_argument("--reason", default="", metavar="WHY", help="promote --force: how you know that the old primary is off; it stands in the "
+                   "promotion's record and in the doctor")
+    p.add_argument("--plan", action="store_true", help="promote, hand-over: show the steps and blockers, change nothing")
+    p.add_argument("--when-handed-over", action="store_true", help="promote: wait until the other server hands over (up to two hours), and take over at once")
+    p.add_argument("--undo", action="store_true", help="hand-over: this server takes it back and serves again, unless the standby took over")
+    p.add_argument("--standby-is-gone", action="store_true", help="unfence, hand-over --undo: the standby does not answer and never will, and it "
+                   "was not promoted (unfence: turns the lease off; --confirm STANDBY-IS-GONE)")
+    p.add_argument("--confirm", help="promote: type PROMOTE; hand-over: type HAND-OVER, with --undo TAKE-BACK; unfence: type UNFENCE; unpair: type UNPAIR")
     p.add_argument("--rebuild", metavar="NAME", help="warm: throw this database's copy away and build it from the newest base backup")
+    p = cmd("servers"); p.add_argument("action", nargs="?", default="list",
+                                       choices=["list", "add", "remove", "accept", "refuse", "deploy", "approve", "rollback", "restart", "serve"])
+    p.add_argument("words", nargs="*", help="add: NAME HOST; remove, accept, refuse, list: NAME; deploy, approve, rollback, restart: SERVER APP ENV (approve: and the release, "
+                                            "when it is another than the one that was shown)")
+    p.add_argument("--port", type=int, default=22, help="add: its SSH port")
+    p.add_argument("--fingerprint", help="add: its SSH host key as `pctl servers accept` printed it there; from then on it is in this server's Bridge")
+    p.add_argument("--key", help="accept: the key that `pctl servers add` printed on the other server"); p.add_argument("--from", dest="from_addr", help="accept: the address that server comes from")
+    p.add_argument("--role", choices=["read", "deploy"], help="accept: what that server may do here: look, or also deploy, approve, go back and restart")
+    p.add_argument("--to", metavar="RELEASE", help="rollback: to this release, not the one before"); p.add_argument("--schema-changed-ok", action="store_true", help="rollback: as in pctl rollback")
     p = cmd("env"); p.add_argument("action", choices=["clone"]); p.add_argument("app")
     p.add_argument("source", metavar="FROM", help="the environment to copy")
     p.add_argument("target", metavar="TO", help="the new environment's name (letters and digits)")
@@ -498,8 +586,8 @@ def _services(cmd, target) -> None:
     p.add_argument("--egress-allow", action="append", default=None, metavar="HOST:PORT",
                    help="create/configure supabase: the only outbound destinations (pg_net callbacks), e.g. example.com:443; "
                         "adds the egress component")
-    p.add_argument("--public-host", help="create/configure supabase: the plane's public name (e.g. api.example.com): bound apps "
-                   "resolve it inside the host; the front door serves only --public-paths of it")
+    p.add_argument("--public-host", help="create/configure supabase or s3: its public name (e.g. api.example.com, files.example.com). Of a plane the front door "
+                   "serves only --public-paths, and bound apps resolve the name inside the host; of an s3 store it serves signed requests and links")
     p.add_argument("--public-paths", help="comma-separated path sets for the public host (default: auth,storage-public,storage-signed)")
     p.add_argument("--site-url", help="configure supabase: where Auth's e-mail links land (the app's https URL; default https://localhost)")
     p.add_argument("--redirect-urls", help="configure supabase: comma-separated other URLs a redirect_to may name (https; * and **)")
@@ -578,13 +666,24 @@ def about(argv: list[str], ap: argparse.ArgumentParser) -> int | None:
     return None
 
 
-def build_parser() -> argparse.ArgumentParser:
-    """Every command, its arguments and its help (pctl help all)."""
+class _Unasked:
+    """In the place of a command that was not typed: takes what is said of it and keeps nothing."""
+
+    def __getattr__(self, name):
+        return lambda *a, **kw: self
+
+
+def build_parser(only: str | None = None) -> argparse.ArgumentParser:
+    """Every command, its arguments and its help (pctl help all). `only`: that one alone. Ninety were made for each run of each timer, 15 % of the
+    CPU of a pass that finds nothing to do."""
+    unasked = _Unasked()
     ap = Parser(prog="pctl", description=f"{PRODUCT['name']} control plane - GitOps platform for your own servers.",
                                  epilog=EXAMPLES, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--json", action="store_true", help="machine-readable output (stable keys, for scripts and AI agents)")
     sub = ap.add_subparsers(dest="cmd", required=True, metavar="command")
     def cmd(name, **kw):
+        if only is not None and name != only:
+            return unasked
         return sub.add_parser(name, help=HELP[name], description=HELP[name], **kw)
     def target(p, release=False):
         p.add_argument("app"); p.add_argument("env")
@@ -600,7 +699,7 @@ def build_parser() -> argparse.ArgumentParser:
 APPS = set("""
     validate plan deploy resume restart approve rollback reconcile status releases diff explain signals events situation
     doctor logs destroy watchdog routes audit drift boot canary data rehearse release-step jobs env repo
-    readiness autodeploy build release-integrity capacity secrets-restore secrets
+    readiness autodeploy build release-integrity capacity scale objectives egress ports secrets-restore secrets
 """.split())
 
 
@@ -610,13 +709,17 @@ def _commands(name: str):
         import cmd_apps as module
     elif name == "service":
         import cmd_service as module
+    elif name in ("org", "usage", "servers"):
+        import cmd_people as module
     else:
         import cmd_platform as module
     return module
 
 
 def main(argv: list[str] | None = None) -> int:
-    ap, words = build_parser(), list(sys.argv[1:] if argv is None else argv)
+    words = list(sys.argv[1:] if argv is None else argv)
+    first = next((w for w in words if w != "--json"), None)
+    ap = build_parser(first if first in HELP else None)
     if (said := about(words, ap)) is not None:
         return said
     args = ap.parse_args(words_first(ap, either_order(words)))

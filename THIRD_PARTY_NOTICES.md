@@ -20,4 +20,5 @@
 | Docker Engine | Apache-2.0 | Docker's apt repository |
 | WireGuard tools | GPL-2.0 | Ubuntu package |
 | Python 3.12, OpenSSH, OpenSSL, systemd | their own licences | Ubuntu packages |
+| terraform-plugin-framework and what it needs (`integrations/terraform/go.sum`), only in a provider that you build yourself | MPL-2.0; gRPC Apache-2.0, others MIT and BSD | Go modules, pinned by their sums |
 | Playwright (tests only) | Apache-2.0 | installed into the test VM only |

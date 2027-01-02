@@ -24,6 +24,43 @@ question off, `release_repository = "https://…"` asks a mirror.
 | `--unsigned` | a commit no release key signed: you vouch for it yourself |
 | `--from COMMIT` | what runs now, when this checkout cannot tell |
 
+### What it asks of you
+
+Before it asks, `--upgrade` shows what this release asks of a server that comes from yours: looked at here, app by app, by the new release's own
+files. Nothing is written. Afterwards the same list is `pctl upgrade-list`:
+
+| Mark | What it means |
+|---|---|
+| `done` | seen here, with the day it was first seen so |
+| `open` | seen here, and somebody has to act; the line below says what to do and where it is described |
+| `later` | comes by itself with the app's next deploy |
+| `look` | this server cannot see it (a script of yours, your own Prometheus): `pctl upgrade-list --done POINT` when it is, with your name and the day |
+| `unknown` | it could not be read, which is not the same as done |
+
+It is looked at again every hour as long as something is left, the doctor names what that is, and what is still open goes along to the next release's
+list. `--json` gives the rows to a ticket system; the exit code is 1 while something is left. Values of variables are never in it, only their names.
+
+### From which release in one go
+
+An upgrade goes over the releases in between, and no release is tried from every one before it. These ways were tried, with an
+app and a database in use, an upgrade that has to go back by itself, the real one under load without a failed request, a
+deploy after it, and the way back without a network. The evidence says on which machine (a VM, or a container with its own systemd) and on which day:
+
+<!-- tools/release/upgrades.py: begin -->
+| From | To 0.28.0, in one go |
+|---|---|
+| 0.27.0 | by the release gate, on Ubuntu 24.04 and Debian 12, with the days after it |
+| 0.25.0 | there and back on Ubuntu 24.04 ([evidence](../release/evidence/review17/upgrade-from-0.25.0.json)) and on Debian 12 ([evidence](../release/evidence/review17/upgrade-from-0.25.0-debian.json)) |
+| 0.24.0 | there and back on Ubuntu 24.04 ([evidence](../release/evidence/review17/upgrade-from-0.24.0.json)) and on Debian 12 ([evidence](../release/evidence/review17/upgrade-from-0.24.0-debian.json)) |
+| 0.23.0 | there and back on Ubuntu 24.04 ([evidence](../release/evidence/review17/upgrade-from-0.23.0.json)) and on Debian 12 ([evidence](../release/evidence/review17/upgrade-from-0.23.0-debian.json)) |
+| 0.22.0 | there and back on Ubuntu 24.04 ([evidence](../release/evidence/review17/upgrade-from-0.22.0.json)) and on Debian 12 ([evidence](../release/evidence/review17/upgrade-from-0.22.0-debian.json)) |
+
+An older one: `sudo ./install.sh --upgrade --to v0.22.0` first, then the rest of the way.
+<!-- tools/release/upgrades.py: end -->
+
+From 0.28 on `--upgrade` reads this list in the release it is about to install and says before it asks when yours is not on it.
+The installers of 0.27 and older do not know it: look here first.
+
 Exit codes: **0** upgraded (or nothing to do); **1** refused or went back, so what ran before runs; **2** neither the new
 release nor the one before passed the test: a person has to look (below).
 
@@ -83,6 +120,13 @@ goes back to the release the last upgrade came from, with the same journal and t
 release and its programs are still on the server. Data and apps stay. The configuration stays as it is now; the copy from
 before the upgrade is in `/var/lib/paas-upgrades/`. An upgrade whose release writes the platform's state in a form the
 older one cannot read says so before you agree to it, and `--rollback` is then refused.
+
+Apps go on running, but an older release does not know what came after it. From 0.28 on the installer says before it asks which of that
+is in use on this server, what the older release makes of it, and what to do before; `pctl upgrade-list --back-to X.Y.Z` says the same at any
+time. The ones that matter most on the way to 0.27: a MariaDB or S3 service is not backed up there, does not start again when it stops, and
+after a start of the server the apps that use it stay down (its data is safe, and all of it comes back with 0.28); a
+Valkey service with point-in-time recovery fills the disk with its log (turn it off first), and an app with a list in `egress` finds none of its
+names, cannot be deployed, and has no limits at all after the next start (take the list out and deploy first).
 
 From 0.27 back to 0.25.0 works the same way. 0.25.0 does not know the layout above; its own installer steps put its files
 back where it expects them, and the directories of 0.27 stay unused until the next upgrade.

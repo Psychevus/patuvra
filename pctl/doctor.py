@@ -19,6 +19,7 @@ from pathlib import Path
 import dockerdown
 import issues
 import lostdata
+import machine
 import readmodels
 import safefs
 
@@ -394,6 +395,8 @@ def _outside(r: Run, st, bk) -> None:               # what a visitor sees (resul
 
 def _machine(r: Run, st, bk) -> None:               # drift against its measured profile, and a memory budget that fits it
     p, ctx = r.p, r.ctx
+    if why := machine.why_not():
+        r.say("info", "No release has been tried on this server's processor", [why, "keep nothing here that you cannot lose"], [], [])
     for x in (p.read_json(ctx.state / "host-drift.json", {}) or {}).get("findings", []):
         r.say(x["severity"], x["title"], [x["detail"]], [], [issues.act(x.get("do") or "pctl host --measure", "safe", x["next"])])
     hp = p.read_json(ctx.state / "host-profile.json", None)
@@ -513,7 +516,7 @@ def _release(r: Run, st, bk) -> None:               # the release on disk, its b
     import installed
     import newrelease
     r.out += installed.findings(r.p, r.ctx, [j["name"] for j in (st.get("automation") or {}).get("jobs", [])])
-    r.out += newrelease.findings(r.p, r.ctx)
+    r.out += newrelease.findings(r.p, r.ctx) + newrelease.left(r.p, r.ctx)
 
 
 def _orphan_credentials(r: Run, st, bk) -> None:
@@ -538,7 +541,7 @@ def _orphan_credentials(r: Run, st, bk) -> None:
 
 def _network(r: Run, st, bk) -> None:               # cached by the metrics timer; the console cannot read the firewall itself
     for x in (r.p.read_json(r.ctx.state / "network.json", {}) or {}).get("findings", []):
-        r.say(x["severity"], x["title"], [x["detail"]], [], [issues.act("pctl net --probe", "safe", x["next"])],
+        r.say(x["severity"], x["title"], [x["detail"]], [], [issues.act(x["command"], "changes-state", x["next"]) if x.get("command") else issues.act("pctl net --probe", "safe", x["next"])],
               first=issues.SEVERITIES.get(x["severity"], 3) <= 1)
 
 
@@ -575,6 +578,48 @@ def _notifications(r: Run, st, bk) -> None:
     r.out += unsent.findings(r.p, r.ctx)
 
 
+def _signatures(r: Run, st, bk) -> None:
+    import imagecheck
+    r.out += imagecheck.findings(r.p, r.ctx)
+
+
+def _scan(r: Run, st, bk) -> None:
+    import imagescan
+    r.out += imagescan.findings(r.p, r.ctx)
+
+
+def _scaling(r: Run, st, bk) -> None:
+    import scaling
+    r.out += scaling.findings(r.p, r.ctx)
+
+
+def _telemetry(r: Run, st, bk) -> None:
+    if r.ctx.p.get("otlp_url"):
+        import telemetry
+        r.out += telemetry.findings(r.p, r.ctx)
+
+
+def _usage(r: Run, st, bk) -> None:
+    if r.ctx.p.get("usage"):
+        import usage
+        r.out += usage.findings(r.p, r.ctx)
+
+
+def _egress(r: Run, st, bk) -> None:
+    import egress
+    r.out += egress.findings(r.p, r.ctx)
+
+
+def _ports(r: Run, st, bk) -> None:
+    import ports
+    r.out += ports.findings(r.p, r.ctx)
+
+
+def _objectives(r: Run, st, bk) -> None:
+    import objectives
+    r.out += objectives.findings(r.p, r.ctx)
+
+
 def _asides(r: Run, st, bk) -> None:
     import aside
     r.out += aside.findings(r.p, r.ctx)
@@ -583,7 +628,7 @@ def _asides(r: Run, st, bk) -> None:
 CHECKS = [("the apps' files in Git", _unreadable), ("root's own records", _damaged), ("the names of the settings", _settings),
           ("the state repository's commits", _state_repository), ("the Docker guard", _guard),
           ("keys nothing uses", _legacy_key), ("the console broker's access", _broker_access), ("settings in the state tree", _root_home),
-          ("the running releases' stored files", _release_integrity), ("the image collection", _image_gc), ("the image registry", _registry), ("the uploads of CI", _uploads), ("the backups' parts", _backups),
+          ("the running releases' stored files", _release_integrity), ("the image collection", _image_gc), ("the rules for signed images", _signatures), ("known faults in the images", _scan), ("copies that follow the load", _scaling), ("where some apps may go", _egress), ("the TCP ports of apps", _ports), ("what apps promise their visitors", _objectives), ("what is sent to a collector", _telemetry), ("what the apps used", _usage), ("the image registry", _registry), ("the uploads of CI", _uploads), ("the backups' parts", _backups),
           ("what waits for a person", _attention), ("the scheduled jobs", _jobs), ("point-in-time replaces", _pitr), ("the standby", _standby),
           ("the services", _services), ("CPU limits", _throttle), ("the view from outside", _outside), ("the machine's profile", _machine),
           ("the other disks", _disks), ("the memory limits", _memory), ("the logs", _logs), ("the apps that cannot be started", _down), ("the directories given to apps", _host_dirs), ("the installed release", _release), ("credentials without a service", _orphan_credentials),

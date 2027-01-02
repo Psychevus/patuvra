@@ -21,10 +21,12 @@ What makes them different from a crontab next to the app:
   injection reaches the host).
 * **One at a time, each slot once.** A job that is still running when its next slot comes is not started twice;
   the skip is recorded. A run longer than its timeout is stopped. Every run is recorded as "started" (its run id,
-  slot and container) before it starts, and a slot that started or ran is never started again (0.24).
+  slot and container) before it starts, and a slot that started or ran is never started again (0.24). What decides
+  that is a state of its own (jobstate.py, 0.28), not the end of a history that is cut back. While Docker does not say
+  whether a run still goes, none is started beside it.
 * **Outcomes, never guesses.** A run whose pctl died is settled by the next tick from its container's exit code;
   with no container left it is "uncertain" (`job.uncertain`), never retried. Only a run that never started (no
-  container was made: "not_started") is tried again, at most twice within an hour.
+  container was made: "not_started") is tried again, five tries in all within an hour.
 * **Evidence.** Every slot is accounted for: run (with exit code, seconds, release, the end of its output), skipped,
   or missed because the host was down. Failures and missed runs raise alerts (`job.failed`, `job.missed`).
 * **Previews never run jobs**, as they never receive production secrets.
@@ -37,6 +39,7 @@ from __future__ import annotations
 import contextlib
 import datetime as dt
 import fcntl
+import hashlib
 import json
 import os
 import re
@@ -49,7 +52,10 @@ import time
 from pathlib import Path
 import clock as clockmod  # `clock` is a name of its own in here
 import issues  # noqa: E402
+import jobstate  # noqa: E402
+import logshare
 import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
+from rootledger import make_ledger, mirror_dir, writes_mirror  # noqa: F401 - others ask for them here
 
 JOB_NAME_RE = re.compile(r"^[a-z][a-z0-9-]{0,30}\Z")
 JOB_KEYS = {"schedule", "command", "timezone", "service", "envs", "timeout", "catch_up"}
@@ -291,12 +297,70 @@ def history(p, ctx, app: str, env: str, job: str, n: int = 20) -> list[dict]:
     return out
 
 
+def _state_file(ctx, app: str, env: str, job: str) -> Path:
+    return _jdir(ctx, app, env) / f"{job}.state.json"
+
+
+def kept_state(p, ctx, app: str, env: str, job: str, look: bool = False) -> dict:
+    """What decides whether a slot or a run of this job may start (jobstate.py). A job that has none yet (it comes from 0.27 or before), or
+    whose file is damaged or lost, gets it from its history; `look`: the history is asked besides, for an older release may have written it."""
+    why, st = "", None
+    try:
+        st = jobstate.parse(safefs.read_bounded(_state_file(ctx, app, env, job)))
+    except FileNotFoundError:
+        pass
+    except (jobstate.Damaged, safefs.Unreadable) as e:       # Unreadable: a FIFO, a directory, far too large
+        why = str(e)
+    if st is not None and not look:
+        return st
+    old, ended = jobstate.replay(p.tail_lines(_jdir(ctx, app, env) / f"{job}.jsonl"), int(p.now() // 60), alone=st is None)
+    if st is not None:
+        return jobstate.merge(st, old, ended)
+    if why:                  # its history is whole or not (replay): the slots nobody can speak for count as used
+        p.log("warn", "a scheduled job's state was damaged and is made again from its history", app=app, env=env, job=job, error=why)
+        if p.once_per(ctx, app, env, f"job-state:{job}", 3600):
+            ctx.event("job.state_rebuilt", app=app, env=env, job=job, why=why)
+        if not old["spans"]:
+            jobstate.raise_floor(old, int(p.now() // 60))
+    return old
+
+
+@contextlib.contextmanager
+def _keeping(p, ctx, app: str, env: str, job: str, look: bool = False):
+    """The job's state for a change, written whole when the block ends well. The tick, a run and a teardown each change it."""
+    f = _state_file(ctx, app, env, job)
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with p.flocked(f.with_name(f".{job}.state.lock")):
+        was = None
+        with contextlib.suppress(OSError):
+            was = safefs.read_bounded(f)
+        st = kept_state(p, ctx, app, env, job, look)
+        yield st
+        if (now := jobstate.dump(st)).encode() != was:
+            p.write_atomic(f, now)
+
+
 def _record(p, ctx, app: str, env: str, job: str, rec: dict) -> dict:
+    """One record in the job's history, and what follows from it in the job's state: a start before it is anywhere else, so that nothing runs
+    that is not known; an outcome after it is on record, so that no run is closed without one."""
     f = _jdir(ctx, app, env) / f"{job}.jsonl"
     f.parent.mkdir(parents=True, exist_ok=True)
-    p.rotate_history(f, max_bytes=512_000, keep_lines=500)
     rec = {"ts": p.iso(), "job": job, **rec}
-    p.append_jsonl(f, rec)
+    start = rec.get("result") == "started"
+    if start:
+        with _keeping(p, ctx, app, env, job, look=True) as st:
+            jobstate.fold(st, rec)
+    try:
+        p.rotate_history(f, max_bytes=512_000, keep_lines=500)
+        p.append_jsonl(f, rec)
+    except Exception:
+        if start:
+            with contextlib.suppress(OSError), _keeping(p, ctx, app, env, job) as st:
+                jobstate.undo(st, rec["run"])
+        raise
+    if not start and rec.get("result") in (*jobstate.RUNS, "retrying"):
+        with _keeping(p, ctx, app, env, job) as st:
+            jobstate.fold(st, rec)
     return rec
 
 
@@ -305,7 +369,7 @@ def live_jobs(p, ctx, app: str, env: str) -> tuple[dict | None, dict]:
     act = ctx.active(app, env)
     if not act or p.PREVIEW_RE.match(env):
         return None, {}
-    spec = p.stored_spec(ctx, app, env, act["release"]) or {}
+    spec = p.spec_as_stored(ctx, app, env, act["release"]) or {}
     if spec.get("release") != act["release"] or not spec.get("env_config", {}).get("enabled", True):
         return None, {}
     return spec, dict((spec.get("meta") or {}).get("jobs") or {})
@@ -343,6 +407,81 @@ def default_launcher():
     return _launch_unit if shutil.which("systemd-run") and Path("/run/systemd/system").is_dir() else _launch_inline
 
 
+def this_server() -> str:
+    """Whose state this is: a mark made from the machine's id, which systemd asks not to be written down itself."""
+    with contextlib.suppress(OSError):
+        if mid := safefs.read_text("/etc/machine-id").strip():
+            return hashlib.sha256(b"paas-jobs:" + mid.encode()).hexdigest()[:16]
+    return "unknown"
+
+
+def from_a_copy(p, ctx) -> None:
+    """The state tree was just put back from a backup, or taken over from another server: what ran after the copy was made is written nowhere
+    here. The next tick starts none of the slots up to its own minute (J-01's other half: they looked missed, and the newest ran again)."""
+    f = ctx.state / "jobs" / "tick.json"
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with p.flocked(f.with_suffix(".lock")):
+        p.write_atomic(f, json.dumps({**(p.read_json(f, {}) or {}), "host": "a copy"}))
+
+
+def _account(p, ctx, app: str, env: str, name: str, j: dict, rid: str, minute: int, gap_from: int, copied: dict | None, host: str,
+             out: dict) -> tuple[int, str] | None:
+    """What is written down of the slots of a job that nobody started in time; (slot, trigger) of the one to start now, if any."""
+    st = kept_state(p, ctx, app, env, name)
+    fresh = copied is not None and st["host"] != host
+    cron, tz = Cron(j["schedule"]), _tz(j.get("timezone"))
+    missed = missed_slots(cron, tz, gap_from, minute)
+    if missed and missed[0] < minute - MAX_GAP and not history(p, ctx, app, env, name, 1):
+        with contextlib.suppress(OSError, ValueError, TypeError, KeyError):      # a job that came with the live release
+            since = int(p.parse_iso(ctx.active(app, env)["since"]) // 60)
+            missed = [m for m in missed if m >= since]
+    due = slot_matches(cron, minute, tz)
+    # a slot with a run record was not missed (a tick that crashed after launching it)
+    missed = [m for m in missed if not jobstate.used(st, m) and str(m) not in st["tries"]]
+    if fresh:
+        with _keeping(p, ctx, app, env, name) as st:
+            jobstate.raise_floor(st, copied["minute"])
+            st["host"] = host
+        missed, due = [*missed, *([minute] if due and minute <= copied["minute"] else [])], due and minute > copied["minute"]
+    if missed:
+        caught = bool(j.get("catch_up")) and not due and not fresh
+        _record(p, ctx, app, env, name, {"result": "missed", "slots": len(missed), "first": p.iso(missed[0] * 60), "last": p.iso(missed[-1] * 60),
+                                         "release": rid, **({"unknown": True, "why": COPIED} if fresh else {})})
+        ctx.event("job.missed", app=app, env=env, job=name, slots=len(missed), since=p.iso(missed[0] * 60), catch_up=caught,
+                  **({"unknown": True} if fresh else {}))
+        out["missed"].append(f"{app}/{env}/{name}: {len(missed)}")
+        if caught:
+            return missed[-1], "catch-up"
+    if due:
+        return minute, "schedule"
+    slot = retry_slot(p, ctx, app, env, name, minute)
+    return (slot, "retry") if slot is not None else None                          # it never started: safe
+
+
+COPIED = ("this server was made from a copy of another one's state (a restore, or a takeover): whether they ran there is not known here, so none "
+          "of them is started again by itself; run it by hand if it should")
+
+
+def _tick_job(p, ctx, app: str, env: str, name: str, j: dict, rid: str, minute: int, gap_from: int, was: dict, now: dict, out: dict, launch) -> None:
+    if "host" not in was and _state_file(ctx, app, env, name).exists():
+        with _keeping(p, ctx, app, env, name, look=True):           # an older release was at work here since: what it ran counts
+            pass
+    settled = settle_runs(p, ctx, app, env, name)
+    out.setdefault("settled", []).extend(f"{app}/{env}/{name}: {r['result']}" for r in settled)
+    start = _account(p, ctx, app, env, name, j, rid, minute, gap_from, now.get("copied"), now["host"], out)
+    if start is None:
+        return
+    slot, trigger = start
+    try:
+        launch(p, app, env, name, slot, trigger, int(j["timeout"]))
+    except Exception as e:              # noqa: BLE001 - recorded, so the slot is tried again (retry_slot)
+        never_started(p, ctx, app, env, name, slot, trigger, rid, f"its unit could not be started: {e}")
+        raise
+    if trigger == "retry":              # its own record comes from its unit; the next try counts from here
+        _record(p, ctx, app, env, name, {"result": "retrying", "slot": p.iso(slot * 60), "release": rid})
+    out["started"].append(f"{app}/{env}/{name}" + (" (retry)" if trigger == "retry" else ""))
+
+
 def tick(p, ctx, now: float | None = None, launch=None) -> dict:
     """One pass of paas-jobs.timer: start what is due this minute, account for minutes the host missed."""
     now = p.now() if now is None else now
@@ -354,6 +493,11 @@ def tick(p, ctx, now: float | None = None, launch=None) -> dict:
         was = p.read_json(sfile, {}) or {}
         last, clock = was.get("minute"), was.get("clock")
         step = clockmod.note(p, was, now)                      # did it jump forward? Whoever deletes by age asks
+        host, copied = this_server(), was.get("copied")
+        if was.get("host", host) != host:                      # a restore or a takeover (from_a_copy), or a disk put into another machine
+            copied = {"minute": minute, "at": p.iso(now)}
+            out["copied"] = True
+            ctx.event("jobs.from_a_copy", last=p.iso(last * 60) if isinstance(last, int) else None)
         if isinstance(last, int) and last > minute + CLOCK_AHEAD:
             # a tick ran while the clock was ahead. Up to 0.25 every tick after the correction said "already", and no job ran
             # until real time had caught up; a slot that ran while it was wrong still runs only once (execute)
@@ -365,6 +509,8 @@ def tick(p, ctx, now: float | None = None, launch=None) -> dict:
             out["already"] = True                      # the timer fired twice in a minute: nothing to do
             return out
         gap_from = minute - 1 if not isinstance(last, int) else max(last, minute - 1 - LONG_GAP)
+        state = {"minute": minute, "at": p.iso(now), "host": host, **step, **({"clock": clock} if clock else {}),
+                 **({"copied": copied} if isinstance(copied, dict) and isinstance(copied.get("minute"), int) else {})}
         for app, env in p.all_active(ctx):
             try:
                 spec, jobs = live_jobs(p, ctx, app, env)
@@ -373,43 +519,10 @@ def tick(p, ctx, now: float | None = None, launch=None) -> dict:
                 continue
             for name, j in sorted(jobs.items()):
                 try:
-                    settled = settle_runs(p, ctx, app, env, name)
-                    out.setdefault("settled", []).extend(f"{app}/{env}/{name}: {r['result']}" for r in settled)
-                    cron, tz = Cron(j["schedule"]), _tz(j.get("timezone"))
-                    missed = missed_slots(cron, tz, gap_from, minute)
-                    if missed and missed[0] < minute - MAX_GAP and not history(p, ctx, app, env, name, 1):
-                        with contextlib.suppress(OSError, ValueError, TypeError, KeyError):      # a job that came with the live release
-                            since = int(p.parse_iso(ctx.active(app, env)["since"]) // 60)
-                            missed = [m for m in missed if m >= since]
-                    if missed:      # a slot with a run record was not missed (a tick that crashed after launching it)
-                        have = {h.get("slot") for h in history(p, ctx, app, env, name, SLOT_LOOKBACK)
-                                if h.get("result") in RAN}
-                        missed = [m for m in missed if p.iso(m * 60) not in have]
-                    due = slot_matches(cron, minute, tz)
-                    if missed:
-                        _record(p, ctx, app, env, name, {"result": "missed", "slots": len(missed),
-                                                         "first": p.iso(missed[0] * 60), "last": p.iso(missed[-1] * 60),
-                                                         "release": spec["release"]})
-                        ctx.event("job.missed", app=app, env=env, job=name, slots=len(missed),
-                                  since=p.iso(missed[0] * 60), catch_up=bool(j.get("catch_up")) and not due)
-                        out["missed"].append(f"{app}/{env}/{name}: {len(missed)}")
-                    if due or (missed and j.get("catch_up")):
-                        slot, trigger = (minute, "schedule") if due else (missed[-1], "catch-up")
-                    elif (slot := retry_slot(p, ctx, app, env, name, minute)) is not None:
-                        trigger = "retry"                                               # it never started: safe
-                    else:
-                        continue
-                    try:
-                        launch(p, app, env, name, slot, trigger, int(j["timeout"]))
-                    except Exception as e:              # noqa: BLE001 - recorded, so the slot is tried again (retry_slot)
-                        never_started(p, ctx, app, env, name, slot, trigger, spec["release"], f"its unit could not be started: {e}")
-                        raise
-                    if trigger == "retry":              # its own record comes from its unit; the next try counts from here
-                        _record(p, ctx, app, env, name, {"result": "retrying", "slot": p.iso(slot * 60), "release": spec["release"]})
-                    out["started"].append(f"{app}/{env}/{name}" + (" (retry)" if trigger == "retry" else ""))
+                    _tick_job(p, ctx, app, env, name, j, spec["release"], minute, gap_from, was, state, out, launch)
                 except Exception as e:                  # noqa: BLE001
                     out["errors"].append(f"{app}/{env}/{name}: {e}"[:200])
-        p.write_atomic(sfile, json.dumps({"minute": minute, "at": p.iso(now), **step, **({"clock": clock} if clock else {})}))
+        p.write_atomic(sfile, json.dumps(state))
     return out
 
 
@@ -634,33 +747,8 @@ def witness_scope(ctx) -> str:
     return hashlib.sha256(str(Path(ctx.state).resolve()).encode()).hexdigest()[:16]
 
 
-def mirror_dir(ctx) -> Path:
-    """/var/lib/paas -> /var/lib/paas-ledger: beside the state tree, outside the broker's ReadWritePaths."""
-    conf = getattr(ctx, "p", None) or {}
-    if conf.get("ledger_dir"):
-        return Path(conf["ledger_dir"])
-    st = Path(ctx.state)
-    return st.with_name(st.name + "-ledger")
-
-
-def make_ledger(ctx, *names: str) -> Path:
-    """The ledger's directory, or one in it, each made for root alone. `mkdir(mode=0o700, parents=True)` gives its mode to the
-    last one only: the ledger itself then had the umask's, and _own_dir below refused it to every release command."""
-    d = mirror_dir(ctx)
-    d.mkdir(mode=0o700, parents=True, exist_ok=True)
-    for n in names:
-        d /= n
-        d.mkdir(mode=0o700, exist_ok=True)
-    return d
-
-
 def mirror_path(ctx, app: str, env: str) -> Path:
     return mirror_dir(ctx) / app / f"{env}.jsonl"
-
-
-def writes_mirror() -> bool:
-    """Only processes outside the broker's sandbox write the mirror (inside it the directory is read-only)."""
-    return os.environ.get("PAAS_SANDBOXED") != "1"
 
 
 def _own_dir(d: Path) -> None:
@@ -674,12 +762,11 @@ def mirror_append(ctx, app: str, env: str, rec: dict) -> None:
     path = mirror_path(ctx, app, env)
     _own_dir(path.parent.parent)
     _own_dir(path.parent)
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600)
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             raise OSError(f"{path} is not a regular file")
-        os.write(fd, (json.dumps(rec, default=str) + "\n").encode())
-        os.fsync(fd)
+        safefs.append_whole(fd, (json.dumps(rec, default=str) + "\n").encode())
     finally:
         os.close(fd)
 
@@ -906,7 +993,7 @@ def settle_from_container(p, ctx, app: str, env: str, rid: str, st: dict) -> dic
     if phase == "interrupted":
         return {**st, "exit": seen["exit"], "oom": seen["oom"]}
     step_mark(p, ctx, app, env, rid, phase, run=st.get("run"), **more)
-    p.run(["docker", "rm", "-f", st["container"]], check=False)
+    p.run(["docker", "rm", "-f", "-v", st["container"]], check=False)
     return step_state(p, ctx, app, env, rid) or st
 
 
@@ -952,7 +1039,7 @@ def let_end(p, ctx, app: str, env: str, say) -> None:
         if seen["state"] != "gone":
             phase, more = ("interrupted", {"exit": 124, "timed_out": True, "settled": "stopped, its time was over"}) if timed_out else ended(st, seen)
             step_mark(p, ctx, app, env, st["release"], phase, run=st.get("run"), **more)
-            p.run(["docker", "rm", "-f", st["container"]], check=False)
+            p.run(["docker", "rm", "-f", "-v", st["container"]], check=False)
 
 
 def step_decision(p, ctx, app: str, env: str, rid: str, history: list[dict]) -> tuple[str, str]:
@@ -1167,7 +1254,8 @@ def run_release_step(p, ctx, spec: dict, rdir, runner=None, on_start=None, on_to
     project = spec["project"]
     # in the private staging directory, never in /run/paas/jobs, which the broker can write
     ov = p.stage_extra(ctx, rdir, f"{project}.release.{run_id}.json", {"services": {rs["service"]: {
-        "healthcheck": {"disable": True}, "restart": "no", "labels": {"paas.job": "release", "paas.job.run": run_id}}}})
+        "healthcheck": {"disable": True}, "restart": "no", "logging": logshare.once(f"paas/{spec['app']}/{spec['env']}/{rs['service']}"),
+        "labels": {"paas.job": "release", "paas.job.run": run_id}}}})
     cname = f"paas-release-{spec['app']}-{spec['env']}-{run_id}"
     base = p.compose_cmd(project, rdir, extra=[ov])
     # no --rm: the container (and its exit code) outlives a pctl that is killed; removed below once recorded
@@ -1209,7 +1297,7 @@ def run_release_step(p, ctx, spec: dict, rdir, runner=None, on_start=None, on_to
            "output": p.tail_text(p.redact(output), OUTPUT_TAIL)}
     if on_end:
         on_end(res)
-    runner(["docker", "rm", "-f", cname], check=False, timeout=60)
+    runner(["docker", "rm", "-f", "-v", cname], check=False, timeout=60)
     return res
 
 
@@ -1360,31 +1448,70 @@ def _job_override(spec: dict, job: str, j: dict, run_id: str) -> dict:
     """What a job's container changes from its service: no health check (a job is not a server, and an unhealthy
     container would draw the watchdog), never restarted, labelled as a job so the watchdog and drift leave it alone."""
     return {"services": {j["service"]: {"healthcheck": {"disable": True}, "restart": "no",
+                                        "logging": logshare.once(f"paas/{spec['app']}/{spec['env']}/{j['service']}"),
                                         "labels": {"paas.job": job, "paas.job.run": run_id}}}}
 
 
-def still_going(p, ctx, app: str, env: str, job: str, lock, runner) -> str | None:
-    """Why no run of this job may start now (None: it may, and the job's lock is taken): the last one is still going. Its pctl holds the lock; and
-    when that was killed, its container works on without it. Up to 0.26 the next run started beside it (R14-335)."""
+def at_large(p, ctx, app: str, env: str, job: str, runner) -> list[tuple[str, str]] | None:
+    """(name, release) of every container of this job that runs, asked of Docker itself: a run no record here knows (its records were lost with the
+    disk, or are from before a restore) goes on all the same. None when Docker does not answer."""
+    try:
+        r = runner(["docker", "ps", "--no-trunc", "--filter", f"label=paas.app={app}", "--filter", f"label=paas.env={env}", "--filter", f"label=paas.job={job}",
+                    "--format", '{{.Names}}\t{{.Label "paas.release"}}'], check=False, timeout=30)
+    except Exception:  # noqa: BLE001 - no answer: None, and the caller says so
+        return None
+    if r.returncode != 0:
+        return None
+    rows = [(x.split("\t") + [""])[:2] for x in (r.stdout or "").splitlines()]
+    return [(name, rid) for name, rid in rows if RUN_NAME.fullmatch(name) and jobstate.RUN_RE.fullmatch(name[-8:])]
+
+
+UNSAID_FOR = 300                 # seconds of silence about a run before the doctor names it
+UNSAID = "Docker does not say whether {} has ended: no run is started beside it"
+
+
+def still_going(p, ctx, app: str, env: str, job: str, lock, runner) -> tuple[str | None, bool]:
+    """(why no run of this job may start now, whether that is known), with (None, True): it may, and the job's lock is taken. The last one is
+    still going: its pctl holds the lock; and when that was killed, its container works on without it. Up to 0.26 the next run started
+    beside it (R14-335), and up to 0.27 when Docker did not answer the question (J-03), or after 200 skipped slots, when its start was no longer among
+    the records that were read (J-02 of the review of 0.27.0)."""
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
     except BlockingIOError:
-        return "the previous run is still going"
-    _settle(p, ctx, app, env, job, runner)
-    for st in open_runs(p, ctx, app, env, job):
-        if (seen := job_probe(str(st.get("container") or ""), runner)) and seen["running"]:
-            return f"the previous run is still going in {st['container']}, though the pctl that started it is gone"
-    return None
+        return "the previous run is still going", True
+    with _keeping(p, ctx, app, env, job, look=True):
+        pass                                              # what an older release wrote in the meantime counts
+    for last in (False, True):                          # one that ends between two questions is settled by the second
+        _settle(p, ctx, app, env, job, runner)
+        if not (left := open_runs(p, ctx, app, env, job)):
+            break
+        name = str(left[0].get("container") or f"run {left[0]['run']}")
+        if (seen := job_probe(name, runner)) and seen["running"]:
+            return f"the previous run is still going in {name}, though the pctl that started it is gone", True
+        if last or seen is None:
+            return UNSAID.format(name), False
+    found = at_large(p, ctx, app, env, job, runner)
+    if found is None:
+        return UNSAID.format("a run of this job"), False
+    for name, rid in found:          # from now on it is known: it is waited for, has its time, and its end is recorded
+        _record(p, ctx, app, env, job, {"result": "started", "run": name[-8:], "slot": None, "trigger": "found at work", "release": rid,
+                                        "container": name, "adopted": True})
+    return (f"a run nobody here knew of is still going in {found[0][0]}", True) if found else (None, True)
 
 
-def ran_before(p, ctx, app: str, env: str, job: str, slot_iso: str) -> dict | None:
-    """The last run of a slot that may not run again. A slot runs at most once (P0 jobs review): a second `jobs exec --slot` for it (a tick that
-    crashed after launching and launched again, a unit started twice) is refused while any record says that slot started or ran. Only a run that
-    never started (retry_safe) may be tried again."""
-    prior = [h for h in history(p, ctx, app, env, job, SLOT_LOOKBACK) if h.get("slot") == slot_iso and h.get("result") in RAN]
-    finals = [h for h in prior if h.get("result") in FINAL]
-    open_ = {h.get("run") for h in prior if h.get("result") == "started"} - {h.get("run") for h in finals}
-    return prior[-1] if open_ or any(not h.get("retry_safe") for h in finals) or len(finals) >= RETRY_MAX else None
+def ran_before(p, ctx, app: str, env: str, job: str, slot: int) -> dict | None:
+    """What is known of a slot that may not run again, None for one that may. A slot runs at most once (P0 jobs review): a second `jobs exec
+    --slot` for it (a tick that crashed after launching and launched again, a unit started twice, a clock that went back) is refused
+    when a run was ever started for it. Only one that never started (retry_safe) may be tried again."""
+    st = kept_state(p, ctx, app, env, job)
+    if not jobstate.used(st, slot):
+        return None
+    slot_iso = p.iso(slot * 60)
+    prior = [h for h in history(p, ctx, app, env, job, 1000) if h.get("slot") == slot_iso and h.get("result") in jobstate.RUNS]
+    if prior:
+        return prior[-1]
+    why = "it lies in a time this server has no records of" if slot <= st["floor"] else "its record is no longer in the history"
+    return {"run": None, "result": why}
 
 
 def execute(p, ctx, app: str, env: str, job: str, *, slot: int | None = None, trigger: str = "manual",
@@ -1405,18 +1532,21 @@ def execute(p, ctx, app: str, env: str, job: str, *, slot: int | None = None, tr
     slot_iso = p.iso(slot * 60) if slot is not None else None
     lock = os.fdopen(p.open_lock(jd / f".{job}.lock"), "r+b")      # no link, no FIFO
     try:
-        going = still_going(p, ctx, app, env, job, lock, runner)
-        if slot is not None and (last := ran_before(p, ctx, app, env, job, slot_iso)):
+        going, sure = still_going(p, ctx, app, env, job, lock, runner)
+        if slot is not None and (last := ran_before(p, ctx, app, env, job, slot)):
             rec = _record(p, ctx, app, env, job, {
                 "result": "skipped", "slot": slot_iso, "trigger": trigger, "release": spec["release"],
-                "why": f"this slot already ran (run {last.get('run')}: {last.get('result')}); a slot runs once"})
+                "why": f"this slot already ran (run {last['run']}: {last.get('result')}); a slot runs once" if last.get("run") else
+                       f"this slot ran, or may have: {last['result']}; a slot runs once"})
             if p.once_per(ctx, app, env, f"job-dup:{job}:{slot_iso}", 86400):
                 ctx.event("job.duplicate_refused", app=app, env=env, job=job, slot=slot_iso, run=last.get("run"))
             return rec
+        if going and not sure and slot is not None:         # nothing was made for this slot: it is tried again, like one whose image is not here
+            return never_started(p, ctx, app, env, job, slot, trigger, spec["release"], going)
         if going:
             rec = _record(p, ctx, app, env, job, {"result": "skipped", "why": going, "slot": slot_iso, "trigger": trigger, "release": spec["release"]})
             if p.once_per(ctx, app, env, f"job-skip:{job}", 3600):
-                ctx.event("job.skipped", app=app, env=env, job=job, why="previous run still going")
+                ctx.event("job.skipped", app=app, env=env, job=job, why="previous run still going" if sure else going)
             return rec
         run_id = secrets.token_hex(4)
         try:
@@ -1521,7 +1651,7 @@ def execute(p, ctx, app: str, env: str, job: str, *, slot: int | None = None, tr
                if result == "uncertain" else {}),
             **({"why": "its container was made and never started: the command never ran (safe to try again)"}
                if result == "not_started" else {})})
-        runner(["docker", "rm", "-f", cname], check=False, timeout=60)   # recorded: the container may go
+        runner(["docker", "rm", "-f", "-v", cname], check=False, timeout=60)   # recorded: the container may go
         if result == "uncertain":
             ctx.event("job.uncertain", app=app, env=env, job=job, run=run_id, slot=slot_iso, release=spec["release"])
         elif result == "interrupted":
@@ -1543,12 +1673,8 @@ def execute(p, ctx, app: str, env: str, job: str, *, slot: int | None = None, tr
 #   not_started  Compose failed before any container existed: nothing ran, safe to try again (retry_safe)
 #   uncertain    started, and then nothing can tell how it ended (pctl and its container are both gone)
 #   skipped / missed / retrying   bookkeeping, not runs
-RAN = ("started", "ok", "failed", "timeout", "interrupted", "not_started", "uncertain")
-FINAL = ("ok", "failed", "timeout", "interrupted", "not_started", "uncertain")
-SLOT_LOOKBACK = 200
-RETRY_AFTER = (1, 5, 15, 30)     # minutes from a try that never started to the next one
-RETRY_MAX = len(RETRY_AFTER) + 1 # tries of a slot whose runs never started (retry_safe), counting the first
-RETRY_WINDOW = 3600              # a slot older than this is not retried
+# Which of them close a run, use a slot or leave it free is jobstate.py's.
+FINAL, RETRY_MAX = jobstate.FINAL, jobstate.RETRY_MAX
 
 
 def job_probe(cname: str, runner) -> dict | None:
@@ -1583,10 +1709,8 @@ def state_of(st: dict) -> dict:
 
 
 def open_runs(p, ctx, app: str, env: str, job: str) -> list[dict]:
-    """"started" records with no final record for the same run, oldest first."""
-    hist = history(p, ctx, app, env, job, SLOT_LOOKBACK)
-    done = {h.get("run") for h in hist if h.get("result") in FINAL}
-    return [h for h in hist if h.get("result") == "started" and h.get("run") not in done]
+    """The starts of runs whose end is not proven, oldest first."""
+    return sorted(kept_state(p, ctx, app, env, job)["open"].values(), key=lambda r: str(r.get("ts")))
 
 
 def settle_runs(p, ctx, app: str, env: str, job: str, runner=None) -> list[dict]:
@@ -1614,7 +1738,16 @@ def _settle(p, ctx, app: str, env: str, job: str, runner) -> list[dict]:
     out = []
     for st in open_runs(p, ctx, app, env, job):
         cname, over = str(st.get("container") or ""), False
+        if any(h.get("run") == st["run"] and h.get("result") in FINAL for h in history(p, ctx, app, env, job, 1000)):
+            with _keeping(p, ctx, app, env, job, look=True):    # its end is on record, only not in the state: the disk was full, or an
+                pass                                            # older release wrote it
+            runner(["docker", "rm", "-f", "-v", cname], check=False, timeout=60)
+            continue
         seen = job_probe(cname, runner)
+        if bool(st.get("unknown")) != (seen is None):           # since when Docker does not say: once, not every minute
+            with _keeping(p, ctx, app, env, job) as kept:
+                if st["run"] in kept["open"]:
+                    kept["open"][st["run"]]["unknown"] = p.iso() if seen is None else None
         if seen and seen["running"] and time_left(p, ctx, app, env, st, job) <= 0:
             runner(["docker", "stop", "--time", "10", cname], check=False, timeout=60)
             seen, over = job_probe(cname, runner), True
@@ -1624,7 +1757,7 @@ def _settle(p, ctx, app: str, env: str, job: str, runner) -> list[dict]:
         if seen["state"] == "created":
             rec = _record(p, ctx, app, env, job, {**base, "result": "not_started", "retry_safe": True,
                                                   "why": f"{NEVER_RAN} (safe to try again)"})
-            runner(["docker", "rm", "-f", cname], check=False, timeout=60)
+            runner(["docker", "rm", "-f", "-v", cname], check=False, timeout=60)
         elif seen["state"] == "exited":
             code, oom = 124 if over else seen["exit"], seen["oom"]
             result = "timeout" if over else "ok" if code == 0 and not oom else (
@@ -1632,7 +1765,7 @@ def _settle(p, ctx, app: str, env: str, job: str, runner) -> list[dict]:
             rec = _record(p, ctx, app, env, job, {**base, "result": result, "exit": code, "oom": oom, "retry_safe": False,
                                                   "settled": ("stopped, its time was over" if over else "from the container's exit code") +
                                                              " (its pctl was gone)"})
-            runner(["docker", "rm", "-f", cname], check=False, timeout=60)
+            runner(["docker", "rm", "-f", "-v", cname], check=False, timeout=60)
             if result != "ok":
                 ctx.event("job.interrupted" if result == "interrupted" else "job.failed", app=app, env=env, job=job, exit=code,
                           release=st.get("release"), trigger=st.get("trigger"), settled=True, **({"timed_out": True} if over else {}))
@@ -1649,30 +1782,38 @@ def _settle(p, ctx, app: str, env: str, job: str, runner) -> list[dict]:
 
 
 def retry_slot(p, ctx, app: str, env: str, job: str, minute: int) -> int | None:
-    """The newest slot that may be tried again: every run of it never started (not_started, retry_safe), fewer than
-    RETRY_MAX tries, RETRY_AFTER the last of them, within RETRY_WINDOW of its time or of the first try. None otherwise.
-    A failed, interrupted or uncertain run is never retried."""
-    hist = history(p, ctx, app, env, job, SLOT_LOOKBACK)
-    runs = [h for h in hist if h.get("result") in RAN and h.get("slot")]
-    if not runs:
-        return None
-    slot_iso = runs[-1]["slot"]
-    mine = [h for h in runs if h.get("slot") == slot_iso]
-    finals = [h for h in mine if h.get("result") in FINAL]
-    if not finals or any(h.get("result") == "started" and h.get("run") not in {f.get("run") for f in finals}
-                         for h in mine):
-        return None
-    if not all(h.get("result") == "not_started" for h in finals) or len(finals) >= RETRY_MAX:
-        return None
+    """The newest slot that may be tried again (jobstate.retry): every run of it never started."""
+    return jobstate.retry(kept_state(p, ctx, app, env, job), minute)
+
+
+def resolve_run(p, ctx, app: str, env: str, job: str, run: str, by: str, runner=None) -> dict:
+    """A person says that a run is over, of which Docker does not: only that lets the job's next run start. What Docker does say is
+    believed before the person."""
+    runner = runner or p.run
+    if not JOB_NAME_RE.match(job or ""):
+        raise JobError(f"invalid job name {job!r}")
+    mine = {r["run"]: r for r in open_runs(p, ctx, app, env, job)}
+    if run not in mine:
+        raise JobError(f"{app}/{env}/{job} has no open run {run!r}" + (f": open is {', '.join(mine)}" if mine else ": none is open"))
+    lock = os.fdopen(p.open_lock(_jdir(ctx, app, env) / f".{job}.lock"), "r+b")
     try:
-        latest = max(str(h["ts"]) for h in hist if h.get("slot") == slot_iso and (h in finals or h.get("result") == "retrying"))
-        slot, first, latest = (int(p.parse_iso(x) // 60) for x in (slot_iso, finals[0]["ts"], latest))
-    except Exception:  # noqa: BLE001
-        return None
-    if 0 <= minute - latest < RETRY_AFTER[len(finals) - 1]:
-        return None
-    since = first if slot < first <= minute else slot              # a slot that was caught up later has its hour from then
-    return slot if 0 <= minute - since <= RETRY_WINDOW // 60 else None
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            raise JobError(f"the pctl that started a run of {app}/{env}/{job} is still at work: it records how it ends") from None
+        done = {r.get("run"): r for r in _settle(p, ctx, app, env, job, runner)}
+        if run in done:
+            return done[run]
+        st, cname = mine[run], str(mine[run].get("container") or "")
+        if (seen := job_probe(cname, runner)) and seen["running"]:
+            raise JobError(f"{cname} still runs: wait for its end, or stop it (docker stop {cname}); the next tick records how it ended")
+        rec = _record(p, ctx, app, env, job, {**{k: st.get(k) for k in ("run", "slot", "trigger", "release", "container")},
+                                              "result": "uncertain", "retry_safe": False, "resolved": by,
+                                              "why": f"{by} said that it is over; Docker did not say how it ended"})
+        ctx.event("job.resolved", app=app, env=env, job=job, run=run, by=by)
+        return rec
+    finally:
+        lock.close()
 
 
 # ---------------------------------------------------------------------------------------------- reading
@@ -1689,6 +1830,7 @@ def status(p, ctx, app: str | None = None, now: float | None = None) -> list[dic
             hist = history(p, ctx, a, env, name, 50)
             runs = [h for h in hist if h.get("result") in FINAL]
             last = runs[-1] if runs else None
+            open_ = open_runs(p, ctx, a, env, name)
             try:
                 nxt = next_slot(Cron(j["schedule"]), minute, _tz(j.get("timezone")))
             except JobError:
@@ -1699,6 +1841,7 @@ def status(p, ctx, app: str | None = None, now: float | None = None) -> list[dic
                         "next_run": p.iso(nxt * 60) if nxt is not None else None,
                         "last": ({k: last.get(k) for k in ("ts", "result", "exit", "seconds", "trigger", "release", "why")}
                                  if last else None),
+                        "open": [{k: r.get(k) for k in ("run", "ts", "slot", "container", "unknown")} for r in open_],
                         "recent": {"ok": sum(h["result"] == "ok" for h in runs),
                                    "failed": sum(h["result"] in ("failed", "timeout") for h in runs),
                                    "interrupted": sum(h["result"] == "interrupted" for h in runs),
@@ -1717,6 +1860,15 @@ def findings(p, ctx, now: float | None = None) -> list[dict]:
         key, name = f"{r['app']}/{r['env']}", r["job"]
         last = r["last"]
         cmd = f"pctl jobs history {r['app']} {r['env']} {name}"
+        for run in (o for o in r["open"] if o["unknown"] and now - p.parse_iso(o["unknown"]) >= UNSAID_FOR):
+            out.append(issues.finding(
+                "high", f"{key}: whether a run of scheduled job {name} has ended cannot be told",
+                [f"run {run['run']} started {run['ts']}; Docker has not said since {run['unknown']} whether {run['container']} still works",
+                 "no run is started beside it, so the job does not run meanwhile; it goes on by itself when Docker answers"],
+                [{"text": "Docker hangs, or cannot say anything about this one container", "confidence": "medium"}],
+                [issues.act(f"docker inspect {run['container']}", "safe", "does Docker answer?"),
+                 issues.act(f"sudo pctl jobs resolve {r['app']} {r['env']} {name} {run['run']}", "changes-state",
+                            "only when you know that it is over: the next run may start then")], subject=key))
         if last and last["result"] == "uncertain":
             out.append(issues.finding(
                 "high", f"{key}: scheduled job {name} ended in an unknown state",

@@ -49,7 +49,17 @@ container and its exit code must outlive a pctl that is killed).
   (0.27, R14-335: the next slot's run started beside it). Every run is recorded as `started` (run id, slot, container name)
   before its container exists; if that record cannot be written, nothing runs. A slot with a `started` or
   finished run is never started again by the platform, whoever asks (`job.duplicate_refused`); a run you start by
-  hand (`pctl jobs run`) has no slot and always runs.
+  hand (`pctl jobs run`) has no slot and always runs, unless one is going.
+- **What decides that is kept apart from the history** (0.28). `<job>.state.json`, beside the history, holds the runs whose end is not
+  proven and the slots a run was started for. It is written whole before a container exists, and does not depend on how many records
+  follow. Up to 0.27 the newest 200 lines of the history were asked: a run that still worked after 200 skipped slots was
+  forgotten and another started beside it, and a slot ran again when the clock was put back after about a hundred runs, or after
+  27 with much output. A state that is damaged or lost is made again from the history (`job.state_rebuilt`); what neither can tell counts
+  as run. Going back to 0.27 and forward again is safe: what it wrote in the history is read in.
+- **While Docker does not answer, nothing starts beside a run that is open** (0.28). The slot is `not_started` with that reason and is tried
+  again like any other that never started; the doctor names the run after five minutes (high). When you know that it is over and
+  Docker still does not say so (it hangs on that one container), say it yourself: `pctl jobs resolve APP ENV JOB RUN`. Before every
+  start Docker is also asked for containers of the job that no record here knows: one that works is waited for.
 - **What a nonzero exit means.** A run that exited non-zero ran: its side effects may have happened, so it is
   `failed` and never retried by the platform. Only a run whose command is known never to have started is
   `not_started` (`retry_safe: true`) and tried again 1, 5, 15 and 30 minutes later (five tries in all), within an
@@ -79,6 +89,11 @@ container and its exit code must outlive a pctl that is killed).
   `job.evidence_kept` (high) and try again next time; the runner reads its exit code. 0.24 removed it whatever
   happened to the note, and an independent review showed the slot then ran twice. A container removed by hand
   (root, `docker rm -f`) while it runs leaves no note: the run is `uncertain`.
+- **A server made from a copy** (0.28): after `pctl recovery restore`, a takeover by a standby, or when the disk runs in another machine, nobody here
+  knows which slots the other server ran after the copy was made. They are recorded as `missed` with `unknown`, `job.missed` tells you, and none
+  is started by itself, `catch_up` or not, the slot of that very minute included; the next one runs as usual. Up to 0.27 the newest of them was caught
+  up, and ran twice when the lost server had run it. A server that its provider put back from a snapshot cannot notice that:
+  run `sudo pctl jobs copied` there before anything else.
 - **Previews never run jobs**, just as they never receive production secrets.
 
 `paas-jobs.timer` runs `pctl jobs tick` every minute. The tick is idempotent per minute and starts each due run as
@@ -199,7 +214,10 @@ exited 0, `not_started` only for one that never started; a settle leaves no run 
 at work, and no run starts beside one. 0.23 (68261d5) ran a slot launched twice twice; the first version of the run identity
 recorded a run whose Docker stopped answering as `not_started` and one made but never started as `ok`, and the
 frozen 0.24.0 candidate (536b9bd) one whose container teardown removed as `not_started`
-(release/evidence/apex3/jobs_model-*.txt).
+(release/evidence/apex3/jobs_model-*.txt). Up to 0.27 the model had no clock, no past and no answer that gets lost between two questions, so it found
+nothing in code that could run a slot twice. A second search has them (0.28): hundreds of skipped slots, a history that is cut back, each
+answer of Docker's lost in turn, a restore. It finds the three faults of 0.27 in at most three steps
+(`--tree` with that release), and a test plants each of them again and wants it found.
 
 ## Evidence
 
@@ -212,6 +230,7 @@ Every slot is accounted for in the job's history (`/var/lib/paas/apps/<app>/<env
 | `not_started` | no container was made, or it was made and never started; nothing ran (`retry_safe`) |
 | `uncertain` | it started, then pctl and its container were both gone: the outcome cannot be known |
 | `skipped` | the previous run was still going |
+| `skipped`, with "a slot runs once" | the slot had been used: a clock that was put back, a unit started twice |
 | `missed` | the server was down (or the timer stopped) when its slots came: how many, the first and the last; however long it was down, up to 400 days (for a job that runs every minute the count before the last day stops at 2,000) |
 | `retrying` | a slot whose run never started was launched again |
 
@@ -230,6 +249,8 @@ pctl jobs                                  # every job of every live release: sc
 pctl jobs list shop
 pctl jobs history shop production cleanup  # -n 50 for more
 sudo pctl jobs run shop production cleanup # now, in the foreground, recorded like a scheduled run (deploy role)
+sudo pctl jobs resolve shop production cleanup 1f2e3d4c  # that run is over, though Docker does not say so (deploy role)
+sudo pctl jobs copied                      # this server was put back from a snapshot of its provider (admin)
 ```
 
 In Bridge, an environment's **Jobs** tab shows the same, with each job's recent runs and their output. **Run now**

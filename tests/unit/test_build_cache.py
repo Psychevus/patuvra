@@ -195,7 +195,7 @@ class AroundABuild(OnDisk):
     def test_the_limits_are_applied_after_a_build(self):
         self.ctx.p["build_cache_total_gb"] = 0.0015
 
-        def build(pctl, ctx, job, log_print=None):
+        def build(pctl, ctx, job, log_print=None, away=None):
             self.disk("shop")
             return {"state": "ok", "sha": job["commit"]}
         old = self.disk("blog", days=2)
@@ -213,7 +213,7 @@ class AroundABuild(OnDisk):
 
     def test_the_reserve_can_be_turned_off(self):
         self.du.free, self.ctx.p["build_disk_reserve_gb"] = 2 * GB, 0
-        out, P = self.work(lambda pctl, ctx, job, log_print=None: {"state": "ok", "sha": job["commit"]})
+        out, P = self.work(lambda pctl, ctx, job, log_print=None, away=None: {"state": "ok", "sha": job["commit"]})
         self.assertEqual(len(out["built"]), 1)
 
     def test_a_failed_container_build_prunes_too_and_still_fails(self):

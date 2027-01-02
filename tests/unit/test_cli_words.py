@@ -3,6 +3,7 @@ documentation. Until 0.25 the doctor told a person in the middle of an incident 
 pctl answered with a usage error. Names in capitals, in <> and in {} stand for a value."""
 import ast
 import contextlib
+import importlib.util
 import io
 import os
 import re
@@ -23,7 +24,7 @@ END = re.compile(r"\u2500| < | -- |[?;,`\"()]|: |\.(?=\s|$)|  | \u2192 | -> | - 
 WORDS = {"and", "or", "then", "when", "once", "if", "to", "with", "on", "in", "from", "for", "is", "says", "again", "also", "which", "that",
          "after", "before", "shows", "it", "the", "a", "an", "as", "does", "do", "has", "was", "not", "by", "of", "now", "names", "this", "now",
          "instead", "needs", "itself", "answers", "asks", "run", "runs", "can", "will", "would", "still", "writes", "reads", "makes", "commands",
-         "reaches", "holds", "lists", "deploys", "pairs", "builds", "starts", "them", "command", "could", "cannot", "never", "always", "at", "exits", "while", "only", "keeps", "must", "may", "takes", "calls", "said"}
+         "reaches", "holds", "lists", "deploys", "pairs", "builds", "starts", "them", "command", "could", "cannot", "never", "always", "there", "brings", "at", "exits", "while", "only", "keeps", "must", "may", "takes", "calls", "said"}
 """Words of prose that follow a command's name; a command whose own argument is one of them (`backup run`) is tried first."""
 
 
@@ -65,7 +66,7 @@ def _is_value(w: str) -> bool:
     return VALUE in w or bool(re.fullmatch(r"[A-Z][A-Z0-9_/.-]*|\S*\.\.+|<[^>]*>|\{[^}]*\}", w))
 
 
-def takes(words: list[str]) -> bool:
+def takes(words: list[str], parser=None) -> bool:
     """Whether the parser takes these words, with each value replaced by something of the kind it wants there. A command
     without its arguments, or an option without its value, is a mention of it ("see pctl rollback"), which is fine too:
     what is missing is added until it is whole."""
@@ -76,7 +77,7 @@ def takes(words: list[str]) -> bool:
             err = io.StringIO()
             with contextlib.redirect_stderr(err), contextlib.redirect_stdout(io.StringIO()):
                 try:
-                    PARSER.parse_args(cli.either_order(tries))
+                    (parser or PARSER).parse_args(cli.either_order(tries))
                     return True
                 except SystemExit as e:
                     if e.code == 0:                                          # --help
@@ -84,6 +85,8 @@ def takes(words: list[str]) -> bool:
             said = err.getvalue()
             if m := re.search(r"arguments are required: (.*)", said):
                 more = [w for x in m[1].split(", ") for w in ([x.split("/")[-1], fill] if x.startswith("-") else [fill])]
+            elif m := re.search(r"one of the arguments (--[\w-]+)", said):
+                more = [m[1], fill]
             elif re.search(r"expected (?:one|at least one) argument", said):
                 more = [fill]
             elif (m := re.search(r"invalid choice: '([^']*)' \(choose from '?([\w-]+)", said)) and m[1] == fill and \
@@ -97,8 +100,12 @@ def takes(words: list[str]) -> bool:
     return False
 
 
-PARSER = cli.build_parser()
+spec = importlib.util.spec_from_file_location("laptop_program", ROOT / "console" / "pctl.py")
+LAPTOPS = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(LAPTOPS)
+PARSER, LAPTOP = cli.build_parser(), LAPTOPS.parser()                       # on the server, and for a laptop (docs/laptop.md)
 NAMES = set(next(a for a in PARSER._actions if a.dest == "cmd").choices)
+ONLY_THERE = set(next(a for a in LAPTOP._actions if a.dest == "cmd").choices) - NAMES
 
 
 def wrong(line: str) -> list[str]:
@@ -110,6 +117,8 @@ def wrong(line: str) -> list[str]:
         while (short := re.sub(r"\[[^\[\]]*\]", " ", text)) != text:
             text = short
         words = [re.split(r"\||/(?=--)", w)[0].rstrip("\\") for w in re.sub(r"\s\.{2,3}$", "", text.split("[")[0].rstrip()).split()]
+        if words[0] in ONLY_THERE and takes(words[:1], LAPTOP):
+            continue
         if words[0] not in NAMES:
             if words[0] not in WORDS | {"help", "operation"}:                        # `help` is either_order's; "a pctl operation"
                 out.append(cmd)

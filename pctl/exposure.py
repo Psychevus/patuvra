@@ -5,6 +5,7 @@ import contextlib
 import json
 import subprocess
 
+import egressrule
 import safefs
 import ufwrules
 
@@ -20,7 +21,8 @@ def managed_public(ctx) -> set[tuple[str, int]]:
             out.add(("udp", int(st["port"])))
     if ctx.p.get("direct_https"):            # the TLS ingress (pctl ingress): web traffic without a tunnel
         out |= {("tcp", 80), ("tcp", 443)}
-    return out
+    import ports                             # those that apps have by their paas.toml, within the server's own app_ports
+    return out | {("tcp", n) for n in ports.open_now(ctx)}
 
 
 def managed_private(ctx) -> set[tuple[str, str, int]]:
@@ -42,6 +44,8 @@ def socket_finding(proto: str, local: str, *, allowed: set[int], managed: set[tu
     if not port.isdigit() or is_loopback(addr):
         return None
     n = int(port)
+    if (addr, n) == (egressrule.SERVER, egressrule.PORT):
+        return None                          # paas-names, on an address of this machine's own loopback that no network leads to (docs/egress.md)
     if (proto, n) in managed or (proto, addr.strip("[]"), n) in private:
         return None                          # the private-access endpoint and listener (pctl access status)
     if n in allowed or (proto == "udp" and n in (68, 546)):
@@ -154,8 +158,9 @@ def audit(p, ctx, emit: bool = True) -> dict:
     # the registry answers root only, and the apps of one data service do not reach each other
     if fw_known:
         import regfence
+        import egress
         import svcfence
-        for look in (lambda: regfence.finding(ctx), lambda: svcfence.finding(p, ctx)):
+        for look in (lambda: regfence.finding(ctx), lambda: svcfence.finding(p, ctx), lambda: egress.finding(p, ctx)):
             with contextlib.suppress(OSError, subprocess.SubprocessError):
                 if f := look():
                     findings.append(f)

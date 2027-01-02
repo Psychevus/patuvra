@@ -5,9 +5,8 @@ copies was malformed, and the backup said "ok". SQLite's own backup function rea
 on writing (four of four intact, 0.2 s for 115 MB). So before the files' snapshot each SQLite file (by its first 16
 bytes, whatever its name) is copied that way into a directory of root's, which rides the same snapshot:
 
-    find(dirs)                      [(directory, relative path, size)], in each directory the one written last first
-    copy_all(p, dirs, stage)        {"copies": [{"path", "copy", "bytes"}], "failed": [{"path", "error"}]}
-    copy_these(p, found, stage)     the same for what find() returned
+    is_one(name, dfd)               (when it was written last, its size) of a SQLite file, None of any other
+    copy_these(p, found, stage)     {"copies": [{"path", "copy", "bytes"}], "failed": [{"path", "error"}]} for what livecopy.find() found
     check(copy)                     [] or what PRAGMA quick_check says is wrong with a restored copy
     put_back(copy, base, rel)       the copy in place of the plain file, without that file's -wal, -shm and -journal
 
@@ -42,23 +41,13 @@ SHIPPING = "sqlite-standby"         # in root's ledger: copies on their way to t
 _FLAGS = {"newns": 0x00020000, "newnet": 0x40000000, "newipc": 0x08000000, "bind": 4096, "rec": 16384, "private": 1 << 18}
 
 
-def find(dirs: list[str], since: int = 0) -> list[tuple[str, str, int]]:
-    """(directory, relative path, size) of every SQLite file below `dirs`; in each directory the one written last is first.
-    since: only those made, replaced or written after that moment (ns)."""
-    out: list[tuple[str, str, int]] = []
-    for base in dirs:
-        if not os.path.isdir(base) or os.path.islink(base):
-            continue
-        here = []
-        for root, _dirs, files, dfd in os.fwalk(base, follow_symlinks=False):
-            for name in files:
-                if (seen := _database(name, dfd, since)):
-                    here.append((*seen, os.path.relpath(os.path.join(root, name), base)))
-        out += [(base, rel, size) for _at, size, rel in sorted(here, reverse=True)]
-    return out
+def room(fs: os.statvfs_result) -> int:
+    """What a copy may take of this file system: all but KEEP, and of a small one all but a twentieth. (A twentieth of every one was 50 GB
+    of a disk of 1 TB: with less free, a backup failed for want of the room for 60 MB.)"""
+    return fs.f_bavail * fs.f_frsize - min(KEEP, fs.f_blocks * fs.f_frsize // 20)
 
 
-def _database(name: str, dfd: int, since: int) -> tuple[int, int] | None:
+def is_one(name: str, dfd: int, since: int = 0) -> tuple[int, int] | None:
     """(when it was written last, its size), None: no SQLite file."""
     try:
         if since:
@@ -84,18 +73,7 @@ def discard(stage: Path) -> None:
     shutil.rmtree(stage, ignore_errors=True)
 
 
-def copy_all(p, dirs: list[str], stage: Path) -> dict:
-    """A consistent copy of every SQLite file below `dirs`, each in its own directory of `stage` (made anew)."""
-    return copy_these(p, find(dirs), stage)
-
-
-def room(fs: os.statvfs_result) -> int:
-    """What a copy may take of this file system: all but KEEP, and of a small one all but a twentieth. (A twentieth of every one was 50 GB
-    of a disk of 1 TB: with less free, a backup failed for want of the room for 60 MB.)"""
-    return fs.f_bavail * fs.f_frsize - min(KEEP, fs.f_blocks * fs.f_frsize // 20)
-
-
-def copy_these(p, files: list[tuple[str, str, int]], stage: Path) -> dict:
+def copy_these(p, files: list[tuple[str, str, int]], stage: Path, how: str = "copy") -> dict:
     discard(stage)
     stage.mkdir(mode=0o700, parents=True)
     copies, failed, of = [], [], collections.Counter()
@@ -111,7 +89,7 @@ def copy_these(p, files: list[tuple[str, str, int]], stage: Path) -> dict:
         d = stage / hashlib.sha256(os.fsencode(path)).hexdigest()[:32]      # the same file, the same name, every time
         d.mkdir(mode=0o700)
         try:
-            _child("copy", base, rel, d)
+            _child(how, base, rel, d)
             copies.append({"path": path, "copy": str(d / COPY), "bytes": (d / COPY).stat().st_size})
         except (OSError, ValueError, subprocess.SubprocessError) as e:
             shutil.rmtree(d, ignore_errors=True)
@@ -214,8 +192,8 @@ def _jail(base: str, out: str, uid: int, gid: int) -> tuple[str, str]:
     return "/src", "/out"
 
 
-def _open(sqlite3, quote, base: str, rel: str):
-    con = sqlite3.connect(f"file:{quote(os.path.join(base, rel))}?mode=ro", uri=True, timeout=60)
+def _open(sqlite3, quote, base: str, rel: str, mode: str = "ro"):
+    con = sqlite3.connect(f"file:{quote(os.path.join(base, rel))}?mode={mode}", uri=True, timeout=60)
     con.execute("PRAGMA trusted_schema=OFF")
     return con
 
@@ -226,8 +204,8 @@ def main(argv: list[str]) -> int:
     what, base, rel, out, uid, gid = argv
     if os.geteuid() == 0:
         base, out = _jail(base, out, int(uid), int(gid))
-    con = _open(sqlite3, quote, base, rel)
-    if what == "copy":
+    con = _open(sqlite3, quote, base, rel, "rw" if what == "finish" else "ro")
+    if what in ("copy", "finish"):
         dst = sqlite3.connect(os.path.join(out, COPY))
         dst.execute("PRAGMA journal_mode=OFF")
         con.backup(dst, pages=-1)                      # in one step: a step at a time starts anew after every write

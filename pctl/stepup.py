@@ -24,8 +24,9 @@ PURPOSE = "again"                              # webauthn.new_challenge: good fo
 # Bridge's requests that ask, and what each does in the words of the question
 WAYS_IN = {"/api/account/passkey/begin": "adding a passkey", "/api/people/invite": "inviting someone",
            "/api/people/reset": "resetting someone's sign-in", "/api/people/update": "giving an account more access",
+           "/api/org/invite": "inviting someone", "/api/org/person": "giving an account more access", "/api/org/change": "giving an organization more apps",
            "/api/people/sso": "setting up single sign-on", "/api/mcp/key": "making an MCP key",
-           "/api/mcp/decide": "letting an MCP client in"}
+           "/api/mcp/decide": "letting an MCP client in", "/api/laptop/decide": "letting a laptop in"}
 SERVER = {"/api/integrations/connect": "connecting a service", "/api/integrations/disconnect": "disconnecting a service",
           "/api/platform/settings/apply": "changing the platform's settings"}
 PATHS = {**WAYS_IN, **SERVER}
@@ -63,7 +64,10 @@ def asks(db: dict, path: str, body: dict) -> bool:
     """Lowering, turning off and declining never wait."""
     if path == "/api/people/update":
         return widens(db["users"].get(str(body.get("id") or "")) or {}, body)
-    if path == "/api/mcp/decide":
+    if path.startswith("/api/org/"):
+        import orgapi
+        return path in PATHS and orgapi.widens(db, path, body)
+    if path in ("/api/mcp/decide", "/api/laptop/decide"):
         return bool(body.get("allow"))
     return path in PATHS
 

@@ -1,0 +1,11 @@
+2026-12-30, a server in the lab (Ubuntu 24.04 in a container, installed from 0.25.0 and brought to this tree), after R15-54:
+twelve visitors who ask again as soon as they have their answer, and the number of copies changed under them with scaling.change.
+
+loadapp/production: 2 copies instead of 1: a trial
+loadapp/production: 3 copies instead of 2: a trial
+loadapp/production: 1 copy instead of 3: a trial
+loadapp/production: 2 copies instead of 1: a trial
+loadapp/production: 1 copy instead of 2: a trial
+{"answers": 259, "errors": 0, "first": []}
+
+Before it: autoscale_e2e-before-R15-54.jsonl, its line every_visitor (12 requests got 502 at the change from one copy to two; 2991 were answered).

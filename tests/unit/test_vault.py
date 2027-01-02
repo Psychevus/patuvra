@@ -4,6 +4,7 @@ corrupted read-back, a replaced bot, a forged volume or proof, the 48-hour delet
 import base64
 import contextlib
 import hashlib
+import http.server
 import importlib.util
 import io
 import json
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tarfile
 import tempfile
+import threading
 import unittest
 import urllib.request
 from pathlib import Path
@@ -38,6 +40,37 @@ HAVE = all(shutil.which(b) for b in ("age", "age-keygen", "restic", "ssh-keygen"
 
 def sh(*a, **kw):
     return subprocess.run(a, check=True, capture_output=True, text=True, **kw).stdout
+
+
+class TheRepositoryOnThisServer(unittest.TestCase):
+    def test_its_password_does_not_leave_through_a_proxy(self):
+        """rest-server on loopback has no TLS. With http_proxy in root's environment the vault asked it through that proxy, which got the repository's
+        password (R15-132)."""
+        asked = []
+
+        class H(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                asked.append((self.path, self.headers["Authorization"]))
+                self.send_response(200)
+                self.send_header("Content-Length", "2")
+                self.end_headers()
+                self.wfile.write(b"ok")
+
+            def log_message(self, *a):
+                pass
+        servers = [http.server.ThreadingHTTPServer(("127.0.0.1", 0), H) for _ in range(2)]
+        for s in servers:
+            t = threading.Thread(target=s.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
+            t.start()
+            self.addCleanup(t.join)
+            self.addCleanup(s.server_close)
+            self.addCleanup(s.shutdown)
+        port, proxy = (s.server_address[1] for s in servers)
+        env = {**{k: f"http://127.0.0.1:{proxy}" for k in ("http_proxy", "HTTP_PROXY", "all_proxy")}, "no_proxy": "", "NO_PROXY": ""}
+        with mock.patch.dict(os.environ, env):
+            for at in ("127.0.0.1", "localhost"):
+                self.assertEqual(vault.RestSource(f"http://me:word@{at}:{port}/repo/").read("config"), b"ok")
+        self.assertEqual(asked, [("/repo/config", "Basic bWU6d29yZA==")] * 2)            # through a proxy the path is the whole address
 
 
 @unittest.skipUnless(HAVE, "needs age, restic and ssh-keygen")

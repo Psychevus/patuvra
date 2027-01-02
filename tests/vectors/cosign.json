@@ -1,0 +1,226 @@
+{
+ "about": "What a registry (distribution 3, no referrers API) held after cosign v3.1.7 had signed in it: acme/app and acme/ed in its form of today, acme/old in that of 2.x, acme/report and acme/oldreport with a report about the image and no signature. The private keys are gone.",
+ "keys": {
+  "a": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEjP4OxqbywjfWn5r3DHRMeiyb+6NU\n8YUpD52+xRP2gdwBZlqdc4TJoh5rLWiZn12neUXGtV93KeF2uhk4LeddtQ==\n-----END PUBLIC KEY-----\n",
+  "b": "-----BEGIN PUBLIC KEY-----\nMFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEA6jfNhKPJxDE7fEZA5UM4bRvk9iM\nbf9/inWMPjToRH4bsz7YTlsvwS4nYPcVo3DEgCjiCkyZeKJtfrLaAuBe4Q==\n-----END PUBLIC KEY-----\n",
+  "e": "-----BEGIN PUBLIC KEY-----\nMCowBQYDK2VwAyEA1qNdTKrQkdFS82glVCJbKwhXZ9hKpZ9P6Fvv9j7YKtU=\n-----END PUBLIC KEY-----\n"
+ },
+ "paths": {
+  "acme/app/manifests/sha256:294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.index.v1+json\", \"manifests\": [{\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"amd64\"}}, {\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"arm64\"}}]}"
+  ],
+  "acme/app/manifests/sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": {\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"sha256:21e01384d7bfa107d085fa6589f3b7ca6b300feef75d392ea6f1b4b66bb68692\", \"size\": 204}, \"layers\": [{\"mediaType\": \"application/vnd.oci.image.layer.v1.tar+gzip\", \"digest\": \"sha256:33174a26665cd48fda1da6a8143e144397209e851f13a787de48c2bbca34fc5d\", \"size\": 94}]}"
+  ],
+  "acme/app/blobs/sha256:21e01384d7bfa107d085fa6589f3b7ca6b300feef75d392ea6f1b4b66bb68692": [
+   "application/octet-stream",
+   "{\"architecture\": \"arm64\", \"os\": \"linux\", \"config\": {\"User\": \"1000\", \"Cmd\": [\"/app\"]}, \"rootfs\": {\"type\": \"layers\", \"diff_ids\": [\"sha256:1b581ed3082a13495d15a5a57eed0d1a5e6198d83733e6004f09fc2968df4792\"]}}"
+  ],
+  "acme/app/manifests/sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": {\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"sha256:8925b56cf0632f829c20b813cf07ca72cd95adce21b6e3dead845cb377b3c9f7\", \"size\": 204}, \"layers\": [{\"mediaType\": \"application/vnd.oci.image.layer.v1.tar+gzip\", \"digest\": \"sha256:5a113e572d75bb755840c3e2ebce2387123a40fdc78c503cfedc55d75a935393\", \"size\": 96}]}"
+  ],
+  "acme/app/blobs/sha256:8925b56cf0632f829c20b813cf07ca72cd95adce21b6e3dead845cb377b3c9f7": [
+   "application/octet-stream",
+   "{\"architecture\": \"amd64\", \"os\": \"linux\", \"config\": {\"User\": \"1000\", \"Cmd\": [\"/app\"]}, \"rootfs\": {\"type\": \"layers\", \"diff_ids\": [\"sha256:b73b30b6dc58e44015f87f253e7073bbfb9252b7f9d50ab4127b3bff5d649a41\"]}}"
+  ],
+  "acme/app/manifests/sha256-294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"size\":1011,\"digest\":\"sha256:9734a1909e1400c90ccce3487beebcf08b3d48f5d7ac355ca8fb8b87b0c4952b\",\"annotations\":{\"dev.sigstore.bundle.content\":\"dsse-envelope\",\"dev.sigstore.bundle.predicateType\":\"https://sigstore.dev/cosign/sign/v1\",\"org.opencontainers.image.created\":\"2026-12-30T17:22:00Z\"},\"artifactType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}]}"
+  ],
+  "acme/app/manifests/sha256:9734a1909e1400c90ccce3487beebcf08b3d48f5d7ac355ca8fb8b87b0c4952b": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"size\":2,\"digest\":\"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"artifactType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"},\"layers\":[{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\",\"size\":659,\"digest\":\"sha256:2a4686007fe5849d35d45c4f131da8c10698db745845e4b8ba27d2a32a910497\",\"annotations\":{\"org.opencontainers.image.title\":\"sha256-2a4686007fe5849d35d45c4f131da8c10698db745845e4b8ba27d2a32a910497.sigstore.json\"}}],\"annotations\":{\"dev.sigstore.bundle.content\":\"dsse-envelope\",\"dev.sigstore.bundle.predicateType\":\"https://sigstore.dev/cosign/sign/v1\",\"org.opencontainers.image.created\":\"2026-12-30T17:22:00Z\"},\"subject\":{\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"size\":517,\"digest\":\"sha256:294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88\"},\"artifactType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}"
+  ],
+  "acme/app/blobs/sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a": [
+   "application/octet-stream",
+   "{}"
+  ],
+  "acme/app/blobs/sha256:2a4686007fe5849d35d45c4f131da8c10698db745845e4b8ba27d2a32a910497": [
+   "application/octet-stream",
+   "{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\",\"verificationMaterial\":{\"publicKey\":{\"hint\":\"jVN44NdrmDWexFI31etiHXDY2vDDK3RtIJ778tJxlhM=\"}},\"dsseEnvelope\":{\"payload\":\"eyJfdHlwZSI6Imh0dHBzOi8vaW4tdG90by5pby9TdGF0ZW1lbnQvdjEiLCJzdWJqZWN0IjpbeyJkaWdlc3QiOnsic2hhMjU2IjoiMjk0YTY1MmM3OTNiNmY3ODlkMTM0Nzg2ZjNmYTY2ODg0ZDkwMGI4YzU2Mzg5MjA2ZDIzODhlM2U2YzFiNWY4OCJ9LCJhbm5vdGF0aW9ucyI6e319XSwicHJlZGljYXRlVHlwZSI6Imh0dHBzOi8vc2lnc3RvcmUuZGV2L2Nvc2lnbi9zaWduL3YxIiwicHJlZGljYXRlIjp7fX0=\",\"payloadType\":\"application/vnd.in-toto+json\",\"signatures\":[{\"sig\":\"MEUCIFMEBVBM9irL+V7KnYr5s6NOwU+2ya1gkKEgufN4+WufAiEA0H92Zn07m/Lg1EIrXYIZM0EwfVcplTFbxfxVBmMLPr8=\"}]}}"
+  ],
+  "acme/app/manifests/1": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.index.v1+json\", \"manifests\": [{\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"amd64\"}}, {\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"arm64\"}}]}"
+  ],
+  "acme/old/manifests/sha256:294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.index.v1+json\", \"manifests\": [{\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"amd64\"}}, {\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"arm64\"}}]}"
+  ],
+  "acme/old/manifests/sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": {\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"sha256:21e01384d7bfa107d085fa6589f3b7ca6b300feef75d392ea6f1b4b66bb68692\", \"size\": 204}, \"layers\": [{\"mediaType\": \"application/vnd.oci.image.layer.v1.tar+gzip\", \"digest\": \"sha256:33174a26665cd48fda1da6a8143e144397209e851f13a787de48c2bbca34fc5d\", \"size\": 94}]}"
+  ],
+  "acme/old/blobs/sha256:21e01384d7bfa107d085fa6589f3b7ca6b300feef75d392ea6f1b4b66bb68692": [
+   "application/octet-stream",
+   "{\"architecture\": \"arm64\", \"os\": \"linux\", \"config\": {\"User\": \"1000\", \"Cmd\": [\"/app\"]}, \"rootfs\": {\"type\": \"layers\", \"diff_ids\": [\"sha256:1b581ed3082a13495d15a5a57eed0d1a5e6198d83733e6004f09fc2968df4792\"]}}"
+  ],
+  "acme/old/manifests/sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": {\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"sha256:8925b56cf0632f829c20b813cf07ca72cd95adce21b6e3dead845cb377b3c9f7\", \"size\": 204}, \"layers\": [{\"mediaType\": \"application/vnd.oci.image.layer.v1.tar+gzip\", \"digest\": \"sha256:5a113e572d75bb755840c3e2ebce2387123a40fdc78c503cfedc55d75a935393\", \"size\": 96}]}"
+  ],
+  "acme/old/blobs/sha256:8925b56cf0632f829c20b813cf07ca72cd95adce21b6e3dead845cb377b3c9f7": [
+   "application/octet-stream",
+   "{\"architecture\": \"amd64\", \"os\": \"linux\", \"config\": {\"User\": \"1000\", \"Cmd\": [\"/app\"]}, \"rootfs\": {\"type\": \"layers\", \"diff_ids\": [\"sha256:b73b30b6dc58e44015f87f253e7073bbfb9252b7f9d50ab4127b3bff5d649a41\"]}}"
+  ],
+  "acme/old/manifests/sha256-294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88.sig": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"size\":233,\"digest\":\"sha256:3bfc6f875587150b5b99910a86aa6c1101028b0784b6ee611d9170fb8bc54ff0\"},\"layers\":[{\"mediaType\":\"application/vnd.dev.cosign.simplesigning.v1+json\",\"size\":239,\"digest\":\"sha256:d6dee39c942a92610007fa4bd4574f749193b8129fd465d65755f7f711c16d30\",\"annotations\":{\"dev.cosignproject.cosign/signature\":\"MEUCIFAtbas+/gVlKiuZRP79o8p2aM9qMKpO5gT96dgJ4bjQAiEA/JUNcCmRumVtoq9C88yGMZ0eURnyW/QdzL21gOeLcUQ=\"}}]}"
+  ],
+  "acme/old/blobs/sha256:3bfc6f875587150b5b99910a86aa6c1101028b0784b6ee611d9170fb8bc54ff0": [
+   "application/octet-stream",
+   "{\"architecture\":\"\",\"created\":\"0001-01-01T00:00:00Z\",\"history\":[{\"created\":\"0001-01-01T00:00:00Z\"}],\"os\":\"\",\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:d6dee39c942a92610007fa4bd4574f749193b8129fd465d65755f7f711c16d30\"]},\"config\":{}}"
+  ],
+  "acme/old/blobs/sha256:d6dee39c942a92610007fa4bd4574f749193b8129fd465d65755f7f711c16d30": [
+   "application/octet-stream",
+   "{\"critical\":{\"identity\":{\"docker-reference\":\"127.0.0.1:5055/acme/old\"},\"image\":{\"docker-manifest-digest\":\"sha256:294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88\"},\"type\":\"cosign container image signature\"},\"optional\":null}"
+  ],
+  "acme/old/manifests/1": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.index.v1+json\", \"manifests\": [{\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"amd64\"}}, {\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"arm64\"}}]}"
+  ],
+  "acme/ed/manifests/sha256:294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.index.v1+json\", \"manifests\": [{\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"amd64\"}}, {\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"arm64\"}}]}"
+  ],
+  "acme/ed/manifests/sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": {\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"sha256:21e01384d7bfa107d085fa6589f3b7ca6b300feef75d392ea6f1b4b66bb68692\", \"size\": 204}, \"layers\": [{\"mediaType\": \"application/vnd.oci.image.layer.v1.tar+gzip\", \"digest\": \"sha256:33174a26665cd48fda1da6a8143e144397209e851f13a787de48c2bbca34fc5d\", \"size\": 94}]}"
+  ],
+  "acme/ed/blobs/sha256:21e01384d7bfa107d085fa6589f3b7ca6b300feef75d392ea6f1b4b66bb68692": [
+   "application/octet-stream",
+   "{\"architecture\": \"arm64\", \"os\": \"linux\", \"config\": {\"User\": \"1000\", \"Cmd\": [\"/app\"]}, \"rootfs\": {\"type\": \"layers\", \"diff_ids\": [\"sha256:1b581ed3082a13495d15a5a57eed0d1a5e6198d83733e6004f09fc2968df4792\"]}}"
+  ],
+  "acme/ed/manifests/sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": {\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"sha256:8925b56cf0632f829c20b813cf07ca72cd95adce21b6e3dead845cb377b3c9f7\", \"size\": 204}, \"layers\": [{\"mediaType\": \"application/vnd.oci.image.layer.v1.tar+gzip\", \"digest\": \"sha256:5a113e572d75bb755840c3e2ebce2387123a40fdc78c503cfedc55d75a935393\", \"size\": 96}]}"
+  ],
+  "acme/ed/blobs/sha256:8925b56cf0632f829c20b813cf07ca72cd95adce21b6e3dead845cb377b3c9f7": [
+   "application/octet-stream",
+   "{\"architecture\": \"amd64\", \"os\": \"linux\", \"config\": {\"User\": \"1000\", \"Cmd\": [\"/app\"]}, \"rootfs\": {\"type\": \"layers\", \"diff_ids\": [\"sha256:b73b30b6dc58e44015f87f253e7073bbfb9252b7f9d50ab4127b3bff5d649a41\"]}}"
+  ],
+  "acme/ed/manifests/sha256-294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"size\":1011,\"digest\":\"sha256:6da6a922e8c5fa30aa915206bbde74692124cf54d6fb5c72e1e927ad1990d854\",\"annotations\":{\"dev.sigstore.bundle.content\":\"dsse-envelope\",\"dev.sigstore.bundle.predicateType\":\"https://sigstore.dev/cosign/sign/v1\",\"org.opencontainers.image.created\":\"2026-12-30T17:22:02Z\"},\"artifactType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}]}"
+  ],
+  "acme/ed/manifests/sha256:6da6a922e8c5fa30aa915206bbde74692124cf54d6fb5c72e1e927ad1990d854": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"size\":2,\"digest\":\"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"artifactType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"},\"layers\":[{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\",\"size\":651,\"digest\":\"sha256:7d9171ebfcfbe6da67e1ae355a92612df041ce04c1262141b35cfd85f2aa0468\",\"annotations\":{\"org.opencontainers.image.title\":\"sha256-7d9171ebfcfbe6da67e1ae355a92612df041ce04c1262141b35cfd85f2aa0468.sigstore.json\"}}],\"annotations\":{\"dev.sigstore.bundle.content\":\"dsse-envelope\",\"dev.sigstore.bundle.predicateType\":\"https://sigstore.dev/cosign/sign/v1\",\"org.opencontainers.image.created\":\"2026-12-30T17:22:02Z\"},\"subject\":{\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"size\":517,\"digest\":\"sha256:294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88\"},\"artifactType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}"
+  ],
+  "acme/ed/blobs/sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a": [
+   "application/octet-stream",
+   "{}"
+  ],
+  "acme/ed/blobs/sha256:7d9171ebfcfbe6da67e1ae355a92612df041ce04c1262141b35cfd85f2aa0468": [
+   "application/octet-stream",
+   "{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\",\"verificationMaterial\":{\"publicKey\":{\"hint\":\"HTnxUce7IZK36cS8CFNDEW3NsVGMz77IWPV6mT1Mwk8=\"}},\"dsseEnvelope\":{\"payload\":\"eyJfdHlwZSI6Imh0dHBzOi8vaW4tdG90by5pby9TdGF0ZW1lbnQvdjEiLCJzdWJqZWN0IjpbeyJkaWdlc3QiOnsic2hhMjU2IjoiMjk0YTY1MmM3OTNiNmY3ODlkMTM0Nzg2ZjNmYTY2ODg0ZDkwMGI4YzU2Mzg5MjA2ZDIzODhlM2U2YzFiNWY4OCJ9LCJhbm5vdGF0aW9ucyI6e319XSwicHJlZGljYXRlVHlwZSI6Imh0dHBzOi8vc2lnc3RvcmUuZGV2L2Nvc2lnbi9zaWduL3YxIiwicHJlZGljYXRlIjp7fX0=\",\"payloadType\":\"application/vnd.in-toto+json\",\"signatures\":[{\"sig\":\"RSBUwEDszmBWjGRba23j7Ch+NETYu3eG2OCsYq0iEmG88vPCrZo3k96DuRziuLu5OKA+9rBMmSx2Te8xSo37Ag==\"}]}}"
+  ],
+  "acme/ed/manifests/1": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.index.v1+json\", \"manifests\": [{\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"amd64\"}}, {\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"arm64\"}}]}"
+  ],
+  "acme/plain/manifests/sha256:294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.index.v1+json\", \"manifests\": [{\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"amd64\"}}, {\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"arm64\"}}]}"
+  ],
+  "acme/plain/manifests/sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": {\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"sha256:21e01384d7bfa107d085fa6589f3b7ca6b300feef75d392ea6f1b4b66bb68692\", \"size\": 204}, \"layers\": [{\"mediaType\": \"application/vnd.oci.image.layer.v1.tar+gzip\", \"digest\": \"sha256:33174a26665cd48fda1da6a8143e144397209e851f13a787de48c2bbca34fc5d\", \"size\": 94}]}"
+  ],
+  "acme/plain/blobs/sha256:21e01384d7bfa107d085fa6589f3b7ca6b300feef75d392ea6f1b4b66bb68692": [
+   "application/octet-stream",
+   "{\"architecture\": \"arm64\", \"os\": \"linux\", \"config\": {\"User\": \"1000\", \"Cmd\": [\"/app\"]}, \"rootfs\": {\"type\": \"layers\", \"diff_ids\": [\"sha256:1b581ed3082a13495d15a5a57eed0d1a5e6198d83733e6004f09fc2968df4792\"]}}"
+  ],
+  "acme/plain/manifests/sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": {\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"sha256:8925b56cf0632f829c20b813cf07ca72cd95adce21b6e3dead845cb377b3c9f7\", \"size\": 204}, \"layers\": [{\"mediaType\": \"application/vnd.oci.image.layer.v1.tar+gzip\", \"digest\": \"sha256:5a113e572d75bb755840c3e2ebce2387123a40fdc78c503cfedc55d75a935393\", \"size\": 96}]}"
+  ],
+  "acme/plain/blobs/sha256:8925b56cf0632f829c20b813cf07ca72cd95adce21b6e3dead845cb377b3c9f7": [
+   "application/octet-stream",
+   "{\"architecture\": \"amd64\", \"os\": \"linux\", \"config\": {\"User\": \"1000\", \"Cmd\": [\"/app\"]}, \"rootfs\": {\"type\": \"layers\", \"diff_ids\": [\"sha256:b73b30b6dc58e44015f87f253e7073bbfb9252b7f9d50ab4127b3bff5d649a41\"]}}"
+  ],
+  "acme/plain/manifests/1": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.index.v1+json\", \"manifests\": [{\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"amd64\"}}, {\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"arm64\"}}]}"
+  ],
+  "acme/report/manifests/sha256:294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.index.v1+json\", \"manifests\": [{\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"amd64\"}}, {\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"arm64\"}}]}"
+  ],
+  "acme/report/manifests/sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": {\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"sha256:21e01384d7bfa107d085fa6589f3b7ca6b300feef75d392ea6f1b4b66bb68692\", \"size\": 204}, \"layers\": [{\"mediaType\": \"application/vnd.oci.image.layer.v1.tar+gzip\", \"digest\": \"sha256:33174a26665cd48fda1da6a8143e144397209e851f13a787de48c2bbca34fc5d\", \"size\": 94}]}"
+  ],
+  "acme/report/blobs/sha256:21e01384d7bfa107d085fa6589f3b7ca6b300feef75d392ea6f1b4b66bb68692": [
+   "application/octet-stream",
+   "{\"architecture\": \"arm64\", \"os\": \"linux\", \"config\": {\"User\": \"1000\", \"Cmd\": [\"/app\"]}, \"rootfs\": {\"type\": \"layers\", \"diff_ids\": [\"sha256:1b581ed3082a13495d15a5a57eed0d1a5e6198d83733e6004f09fc2968df4792\"]}}"
+  ],
+  "acme/report/manifests/sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": {\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"sha256:8925b56cf0632f829c20b813cf07ca72cd95adce21b6e3dead845cb377b3c9f7\", \"size\": 204}, \"layers\": [{\"mediaType\": \"application/vnd.oci.image.layer.v1.tar+gzip\", \"digest\": \"sha256:5a113e572d75bb755840c3e2ebce2387123a40fdc78c503cfedc55d75a935393\", \"size\": 96}]}"
+  ],
+  "acme/report/blobs/sha256:8925b56cf0632f829c20b813cf07ca72cd95adce21b6e3dead845cb377b3c9f7": [
+   "application/octet-stream",
+   "{\"architecture\": \"amd64\", \"os\": \"linux\", \"config\": {\"User\": \"1000\", \"Cmd\": [\"/app\"]}, \"rootfs\": {\"type\": \"layers\", \"diff_ids\": [\"sha256:b73b30b6dc58e44015f87f253e7073bbfb9252b7f9d50ab4127b3bff5d649a41\"]}}"
+  ],
+  "acme/report/manifests/sha256-294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"manifests\":[{\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"size\":1018,\"digest\":\"sha256:655ad146bed4ac12c9cd9c24160b9f29bc6753490f0745225e7c087952840881\",\"annotations\":{\"dev.sigstore.bundle.content\":\"dsse-envelope\",\"dev.sigstore.bundle.predicateType\":\"https://cosign.sigstore.dev/attestation/v1\",\"org.opencontainers.image.created\":\"2026-12-30T17:22:03Z\"},\"artifactType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}]}"
+  ],
+  "acme/report/manifests/sha256:655ad146bed4ac12c9cd9c24160b9f29bc6753490f0745225e7c087952840881": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.empty.v1+json\",\"size\":2,\"digest\":\"sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a\",\"artifactType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"},\"layers\":[{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\",\"size\":783,\"digest\":\"sha256:6f259f22da08a5518e8c24b1b93554d7cc0d7af21c5d581c22231550f71ba9e6\",\"annotations\":{\"org.opencontainers.image.title\":\"sha256-6f259f22da08a5518e8c24b1b93554d7cc0d7af21c5d581c22231550f71ba9e6.sigstore.json\"}}],\"annotations\":{\"dev.sigstore.bundle.content\":\"dsse-envelope\",\"dev.sigstore.bundle.predicateType\":\"https://cosign.sigstore.dev/attestation/v1\",\"org.opencontainers.image.created\":\"2026-12-30T17:22:03Z\"},\"subject\":{\"mediaType\":\"application/vnd.oci.image.index.v1+json\",\"size\":517,\"digest\":\"sha256:294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88\"},\"artifactType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\"}"
+  ],
+  "acme/report/blobs/sha256:44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a": [
+   "application/octet-stream",
+   "{}"
+  ],
+  "acme/report/blobs/sha256:6f259f22da08a5518e8c24b1b93554d7cc0d7af21c5d581c22231550f71ba9e6": [
+   "application/octet-stream",
+   "{\"mediaType\":\"application/vnd.dev.sigstore.bundle.v0.3+json\",\"verificationMaterial\":{\"publicKey\":{\"hint\":\"jVN44NdrmDWexFI31etiHXDY2vDDK3RtIJ778tJxlhM=\"}},\"dsseEnvelope\":{\"payload\":\"eyJfdHlwZSI6Imh0dHBzOi8vaW4tdG90by5pby9TdGF0ZW1lbnQvdjAuMSIsInN1YmplY3QiOlt7Im5hbWUiOiIxMjcuMC4wLjE6NTA1NS9hY21lL3JlcG9ydCIsImRpZ2VzdCI6eyJzaGEyNTYiOiIyOTRhNjUyYzc5M2I2Zjc4OWQxMzQ3ODZmM2ZhNjY4ODRkOTAwYjhjNTYzODkyMDZkMjM4OGUzZTZjMWI1Zjg4In19XSwicHJlZGljYXRlVHlwZSI6Imh0dHBzOi8vY29zaWduLnNpZ3N0b3JlLmRldi9hdHRlc3RhdGlvbi92MSIsInByZWRpY2F0ZSI6eyJEYXRhIjoie1wic2NhblwiOiBcImNsZWFuXCJ9IiwiVGltZXN0YW1wIjoiMjAyNi0xMi0zMFQxNzoyMjowMloifX0=\",\"payloadType\":\"application/vnd.in-toto+json\",\"signatures\":[{\"sig\":\"MEUCIQCYauUlOd4HbKKNX12Y0VbMqi5du09WgQTDGkDzbw4+rwIgbte60PFA1w4CNEw84YxdokxeOazUjWaIohCWhSeWTkk=\"}]}}"
+  ],
+  "acme/report/manifests/1": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.index.v1+json\", \"manifests\": [{\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"amd64\"}}, {\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"arm64\"}}]}"
+  ],
+  "acme/oldreport/manifests/sha256:294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.index.v1+json\", \"manifests\": [{\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"amd64\"}}, {\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"arm64\"}}]}"
+  ],
+  "acme/oldreport/manifests/sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": {\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"sha256:21e01384d7bfa107d085fa6589f3b7ca6b300feef75d392ea6f1b4b66bb68692\", \"size\": 204}, \"layers\": [{\"mediaType\": \"application/vnd.oci.image.layer.v1.tar+gzip\", \"digest\": \"sha256:33174a26665cd48fda1da6a8143e144397209e851f13a787de48c2bbca34fc5d\", \"size\": 94}]}"
+  ],
+  "acme/oldreport/blobs/sha256:21e01384d7bfa107d085fa6589f3b7ca6b300feef75d392ea6f1b4b66bb68692": [
+   "application/octet-stream",
+   "{\"architecture\": \"arm64\", \"os\": \"linux\", \"config\": {\"User\": \"1000\", \"Cmd\": [\"/app\"]}, \"rootfs\": {\"type\": \"layers\", \"diff_ids\": [\"sha256:1b581ed3082a13495d15a5a57eed0d1a5e6198d83733e6004f09fc2968df4792\"]}}"
+  ],
+  "acme/oldreport/manifests/sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"config\": {\"mediaType\": \"application/vnd.oci.image.config.v1+json\", \"digest\": \"sha256:8925b56cf0632f829c20b813cf07ca72cd95adce21b6e3dead845cb377b3c9f7\", \"size\": 204}, \"layers\": [{\"mediaType\": \"application/vnd.oci.image.layer.v1.tar+gzip\", \"digest\": \"sha256:5a113e572d75bb755840c3e2ebce2387123a40fdc78c503cfedc55d75a935393\", \"size\": 96}]}"
+  ],
+  "acme/oldreport/blobs/sha256:8925b56cf0632f829c20b813cf07ca72cd95adce21b6e3dead845cb377b3c9f7": [
+   "application/octet-stream",
+   "{\"architecture\": \"amd64\", \"os\": \"linux\", \"config\": {\"User\": \"1000\", \"Cmd\": [\"/app\"]}, \"rootfs\": {\"type\": \"layers\", \"diff_ids\": [\"sha256:b73b30b6dc58e44015f87f253e7073bbfb9252b7f9d50ab4127b3bff5d649a41\"]}}"
+  ],
+  "acme/oldreport/manifests/sha256-294a652c793b6f789d134786f3fa66884d900b8c56389206d2388e3e6c1b5f88.att": [
+   "application/vnd.oci.image.manifest.v1+json",
+   "{\"schemaVersion\":2,\"mediaType\":\"application/vnd.oci.image.manifest.v1+json\",\"config\":{\"mediaType\":\"application/vnd.oci.image.config.v1+json\",\"size\":233,\"digest\":\"sha256:0114079675ab4f951f729348b068e4d54a18bc909d963a084450753e87a315f6\"},\"layers\":[{\"mediaType\":\"application/vnd.dsse.envelope.v1+json\",\"size\":617,\"digest\":\"sha256:6c1788630acf70359230f008f4611e55298fe9ff7aa17ede6dba8f301c919589\",\"annotations\":{\"dev.cosignproject.cosign/signature\":\"\",\"predicateType\":\"https://cosign.sigstore.dev/attestation/v1\"}}]}"
+  ],
+  "acme/oldreport/blobs/sha256:0114079675ab4f951f729348b068e4d54a18bc909d963a084450753e87a315f6": [
+   "application/octet-stream",
+   "{\"architecture\":\"\",\"created\":\"0001-01-01T00:00:00Z\",\"history\":[{\"created\":\"0001-01-01T00:00:00Z\"}],\"os\":\"\",\"rootfs\":{\"type\":\"layers\",\"diff_ids\":[\"sha256:6c1788630acf70359230f008f4611e55298fe9ff7aa17ede6dba8f301c919589\"]},\"config\":{}}"
+  ],
+  "acme/oldreport/blobs/sha256:6c1788630acf70359230f008f4611e55298fe9ff7aa17ede6dba8f301c919589": [
+   "application/octet-stream",
+   "{\"payload\":\"eyJfdHlwZSI6Imh0dHBzOi8vaW4tdG90by5pby9TdGF0ZW1lbnQvdjAuMSIsInN1YmplY3QiOlt7Im5hbWUiOiIxMjcuMC4wLjE6NTA1NS9hY21lL29sZHJlcG9ydCIsImRpZ2VzdCI6eyJzaGEyNTYiOiIyOTRhNjUyYzc5M2I2Zjc4OWQxMzQ3ODZmM2ZhNjY4ODRkOTAwYjhjNTYzODkyMDZkMjM4OGUzZTZjMWI1Zjg4In19XSwicHJlZGljYXRlVHlwZSI6Imh0dHBzOi8vY29zaWduLnNpZ3N0b3JlLmRldi9hdHRlc3RhdGlvbi92MSIsInByZWRpY2F0ZSI6eyJEYXRhIjoie1wic2NhblwiOiBcImNsZWFuXCJ9IiwiVGltZXN0YW1wIjoiMjAyNi0xMi0zMFQxNzoyMjowM1oifX0=\",\"payloadType\":\"application/vnd.in-toto+json\",\"signatures\":[{\"sig\":\"MEQCIDuqft82Zmys+3D4g41m9AMAD5tdzWcAnSGBk3XwYMDzAiAV8nR7trMzg7Sbx3VYSySIKL3yepWYaOdq/rAmFIFyHw==\"}]}"
+  ],
+  "acme/oldreport/manifests/1": [
+   "application/vnd.oci.image.index.v1+json",
+   "{\"schemaVersion\": 2, \"mediaType\": \"application/vnd.oci.image.index.v1+json\", \"manifests\": [{\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:7e58e0268a95c69210a9a8e4187f9ce7abbda6518bf0c23be9be55d66371d3ba\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"amd64\"}}, {\"mediaType\": \"application/vnd.oci.image.manifest.v1+json\", \"digest\": \"sha256:bdb4cbfad4e47c839898e0b270e0a543dad4fcc541d64e450d86e3677029e889\", \"size\": 417, \"platform\": {\"os\": \"linux\", \"architecture\": \"arm64\"}}]}"
+  ]
+ }
+}

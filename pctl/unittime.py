@@ -19,11 +19,16 @@ EVERY = 60                   # seconds from one time to the next that `going_on`
 _asked = float("-inf")
 
 
-def allow(seconds: float = LONG) -> None:
-    """The unit may go on for so long from now, and AFTER. Nothing happens outside a unit, and in one that has no `NotifyAccess=main`."""
-    if seconds >= LONG and (to := os.environ.get("PAAS_NOTIFY_SOCKET")):
-        with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:        # sd_notify(3); nobody listens: the limit stays
-            s.sendto(b"EXTEND_TIMEOUT_USEC=%d" % ((seconds + AFTER) * 1_000_000), "\0" + to[1:] if to.startswith("@") else to)
+def allow(seconds: float = LONG, word: bytes = b"") -> None:
+    """The unit may go on for so long from now, and AFTER (or another `word` of sd_notify(3)). Nothing happens outside a unit, and in one that has no `NotifyAccess=main`."""
+    if (to := os.environ.get("PAAS_NOTIFY_SOCKET")) and seconds >= LONG:
+        with contextlib.suppress(OSError), socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(word or b"EXTEND_TIMEOUT_USEC=%d" % ((seconds + AFTER) * 1_000_000), "\0" + to[1:] if to.startswith("@") else to)
+
+
+def ready() -> None:
+    """This service (`Type=notify`) does from now on what it is there for. Whoever starts its unit waits for this."""
+    allow(word=b"READY=1")
 
 
 def going_on() -> None:

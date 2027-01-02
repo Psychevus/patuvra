@@ -7,7 +7,8 @@ record says is nowhere else in one piece, so root keeps a copy of its own beside
 when the record itself cannot be read, and the watchdog writes the record again. One that can be read and says what pctl
 never writes stays refused: that is no damage. Where neither can be used, the backup fails and the doctor says so.
 
-    keep(p, ctx, svc)        the copy, written after the record (services.save)
+    write(p, ctx, svc)       the record, and what somebody else wrote into it since `svc` was read (services.save)
+    keep(p, ctx, svc)        the copy, written after the record
     read(ctx, f, name)       the record as it stands in the file, or the copy
     forget(ctx, name)        the service was deleted
     settle(p, ctx)           root, once a minute: a damaged record is written again, a copy that is behind follows
@@ -39,6 +40,48 @@ def _load(f: Path) -> dict | None:
     except (OSError, ValueError):
         return None
     return d if isinstance(d, dict) and d else None
+
+
+_NONE = object()
+
+
+class Record(dict):
+    """A record as it was read. It remembers how it was: so what its holder changed is told from what somebody else has written since."""
+
+    def __init__(self, was: dict) -> None:
+        super().__init__(was)
+        self.seen()
+
+    def seen(self) -> None:
+        self.was = json.loads(json.dumps(self))
+
+
+def merged(was: dict, mine: dict, now: dict) -> dict:
+    """What `now` says, with every change that leads from `was` to `mine`."""
+    out = {}
+    for k in [*now, *(k for k in mine if k not in now)]:
+        a, b, c = (d.get(k, _NONE) for d in (was, mine, now))
+        got = merged(a, b, c) if all(isinstance(x, dict) for x in (a, b, c)) else c if a == b else b
+        if got is not _NONE:
+            out[k] = got
+    return out
+
+
+def write(p, ctx, svc: dict) -> None:
+    """A backup reads the record, dumps for an hour and writes it; a deploy that seeds a database takes as long. Up to 0.27 the last one to write took
+    the other's changes away: a database bound meanwhile, more memory, point-in-time recovery, whose a Supabase plane is (R15-95). A service that
+    was deleted meanwhile has no record any more, and gets none."""
+    f, read_before = _record(ctx, svc["name"]), isinstance(svc, Record)
+    if read_before and not f.exists():
+        return
+    f.parent.mkdir(parents=True, exist_ok=True)
+    with p.flocked(f.with_name(".service.lock")):
+        now = _load(f) if read_before else None
+        new = merged(svc.was, svc, now) if now else svc
+        p.write_atomic(f, json.dumps(new, indent=1))
+        keep(p, ctx, new)
+    if read_before:
+        svc.seen()
 
 
 def keep(p, ctx, svc: dict) -> None:

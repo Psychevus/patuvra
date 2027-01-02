@@ -197,10 +197,14 @@ def _records_for_bridge(p, ctx) -> None:
     with aside.part(p, ctx, "Valkey's numbers"):       # its memory and keys for Bridge, which cannot read them (services.py)
         import services as _svc
         _svc.record_valkey_info(p, ctx)
-    with aside.part(p, ctx, "the archives' reach"):    # to which moments a database can be restored: the same
-        import pitr
+    with aside.part(p, ctx, "Valkey's logs"):          # into the archives of the services that keep one, each minute
+        import aoflog
         import services as _svc
-        pitr.record(_svc, p, ctx)
+        aoflog.care_all(_svc, p, ctx)
+    with aside.part(p, ctx, "the archives' reach"):    # to which moments a database can be restored: the same
+        import moments
+        import services as _svc
+        moments.record(_svc, p, ctx)
     with aside.part(p, ctx, "what the journal did not take"):
         import loglost
         loglost.record(p, ctx)

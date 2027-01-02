@@ -1,0 +1,11 @@
+{"check": "joined", "ok": true}
+{"check": "apart", "ok": true}
+{"check": "roles", "ok": true}
+{"check": "out", "ok": true}
+{"measured": {"cpu_s": 9.94, "cpu_by_the_shell_s": 9.8, "twin_cpu_s": 1.56, "requests": 137, "asked": 137, "bytes": 548, "read": 548, "storage": 31461376, "written": 31457280, "memory": 565248, "docker_stats": 565248, "twin_requests": 0}}
+{"check": "figures", "ok": true}
+{"check": "test_event", "ok": true}
+{"check": "hour", "ok": true}
+{"check": "export", "ok": true}
+{"check": "ended", "ok": true}
+{"check": "reach", "ok": true}

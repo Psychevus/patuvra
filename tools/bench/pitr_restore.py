@@ -115,7 +115,7 @@ def main() -> int:
            input="adminpw\n", check=True)
         svc.save(pctl, ctx, rec)
         svc.start(pctl, ctx, NAME)
-        X = lambda sql, db="postgres", timeout=3600: svc._exec(pctl, rec, sql, db=db, timeout=timeout)  # noqa: E731
+        X = lambda sql, db="postgres", timeout=3600: svc._exec(pctl, rec, f'SET search_path = "$user", public; {sql}', db=db, timeout=timeout)  # noqa: E731
         X('CREATE ROLE "app" LOGIN PASSWORD \'pw\'; CREATE DATABASE "app" OWNER "app";')
         cur = svc.load(ctx, NAME)
         cur["databases"]["app"] = {"role": "app", "created": pctl.iso(), "checks": []}

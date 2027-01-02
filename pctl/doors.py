@@ -14,6 +14,7 @@ import issues
 PASSES, AGAIN = 3, 6 * 3600                    # looks in a row, a minute apart: a restart or an upgrade is not an outage
 STATE = "doors.json"
 READY = "http://127.0.0.1:20241/ready"          # cloudflared's own: 200 with a connection to Cloudflare, 503 without one
+STATE_OF_IT = "http://127.0.0.1:20241/diag/tunnel"      # ... and each connection's protocol and the address of Cloudflare's edge it goes to
 UNITS = {"tunnel": "paas-tunnel.service", "https": "paas-ingress.service"}
 NAMES = {"tunnel": "the Cloudflare Tunnel", "https": "direct HTTPS"}
 HELP = re.compile(r"^\s*See '|https?://|\bPlease try\b|^\S+ ERR\s{2,}|^\s*$")       # advice around an error, not the error
@@ -35,17 +36,30 @@ def connections() -> int | None:
     import urllib.error
     import urllib.request
     try:
-        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(READY, timeout=3) as r:
-            raw = r.read(4096)
-    except urllib.error.HTTPError as e:                       # 503 with the same answer
-        with e:
-            raw = e.read(4096)
-    except (OSError, ValueError):
+        try:
+            r = urllib.request.build_opener(urllib.request.ProxyHandler({})).open(READY, timeout=3)
+        except urllib.error.HTTPError as e:                   # 503 with the same answer
+            r = e
+        with r:
+            return int(json.loads(r.read(4096))["readyConnections"])
+    except (OSError, ValueError, KeyError, TypeError):
         return None
+
+
+def tunnel_connections() -> list[dict]:
+    """[{"protocol": "quic" | "http2", "address"}], one for each address the connector is connected to; [] when it does not say."""
+    import ipaddress
+    import urllib.request
+    out = []
     try:
-        return int(json.loads(raw)["readyConnections"])
-    except (ValueError, KeyError, TypeError):
-        return None
+        with urllib.request.build_opener(urllib.request.ProxyHandler({})).open(STATE_OF_IT, timeout=3) as r:
+            for c in json.loads(r.read(65536)).get("connections") or []:
+                row = {"protocol": "quic" if c.get("protocol") == 1 else "http2", "address": str(ipaddress.ip_address(str(c.get("edgeAddress"))))}
+                if c.get("isConnected") is True and row not in out:         # Go leaves zero values out: no "protocol" is 0, HTTP/2
+                    out.append(row)
+    except (OSError, ValueError, AttributeError, TypeError):
+        return []
+    return out[:8]
 
 
 def last_words(p, door: str) -> str:
@@ -61,11 +75,11 @@ def last_words(p, door: str) -> str:
 def tunnel(p) -> tuple[bool | None, str]:
     """(it carries requests, in words): what `pctl domain` answers. None: it runs, and does not say yet."""
     d = _show(p)["tunnel"]
-    if d.get("ActiveState") != "active":
-        return False, f"does not run ({d.get('SubState') or 'unknown'})" + (f": {w}" if (w := last_words(p, "tunnel")) else "")
-    n = connections()
+    runs = d.get("ActiveState") == "active"
+    n = connections() if runs else 0
     if n == 0:
-        return False, "runs, without a connection to Cloudflare" + (f": {w}" if (w := last_words(p, "tunnel")) else "")
+        why = "runs, without a connection to Cloudflare" if runs else f"does not run ({d.get('SubState') or 'unknown'})"
+        return False, why + (f": {w}" if (w := last_words(p, "tunnel")) else "")
     return (None, "active") if n is None else (True, f"active, {n} connection{'s' if n != 1 else ''} to Cloudflare")
 
 

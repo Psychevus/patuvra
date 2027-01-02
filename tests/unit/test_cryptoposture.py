@@ -87,9 +87,10 @@ class Posture(unittest.TestCase):
 
     def test_restic_is_symmetric_and_names_the_transport_honestly(self):
         r = self.run_with(SSHD_PQ)
-        it = self.by(r, "restic")
-        self.assertEqual(it["class"], "symmetric")
-        self.assertIn("depends on the provider", it["note"])
+        self.assertEqual(self.by(r, "restic")["class"], "symmetric")
+        way = self.by(r, "restic-way")               # an item of its own since 0.28: asked at the provider (test_keyexchange), not guessed
+        self.assertEqual((way["class"], way["note"]), ("harvest-risk", "not measured"))
+        self.assertIn("has not asked", way["evidence"])
 
     def test_wireguard_needs_a_psk_on_every_peer_to_count(self):
         self.assertEqual(self.by(self.run_with(SSHD_PQ), "wireguard")["class"], "inactive")

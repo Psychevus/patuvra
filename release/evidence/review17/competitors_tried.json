@@ -1,0 +1,135 @@
+{
+ "tried": "2026-12-31",
+ "where": "systemd containers with Ubuntu 24.04 on one machine (4 CPUs, 15 GB); kernel without IPv6 and without IPVS",
+ "load": "6 clients, 30 requests a second together, a connection for each, 10 s of patience",
+ "steps": {
+  "good": "v1 is replaced by v2",
+  "ends": "the new version ends at once",
+  "deaf": "the new version runs and answers on no port that is asked"
+ },
+ "platforms": [
+  {
+   "name": "Coolify 4.7.13",
+   "health_check": "off (its default)",
+   "good": {
+    "200 v1": 813,
+    "200 v2": 654,
+    "502": 3,
+    "timeout": 3
+   },
+   "ends": {
+    "said": "finished",
+    "200 v2": 691,
+    "502": 107,
+    "404": 45,
+    "timeout": 12
+   },
+   "deaf": {
+    "said": "finished",
+    "200 v2": 708,
+    "502": 667,
+    "timeout": 3
+   }
+  },
+  {
+   "name": "Coolify 4.7.13",
+   "health_check": "on, path /",
+   "good": {
+    "200 v1": 924,
+    "200 v2": 666,
+    "timeout": 3
+   },
+   "ends": {
+    "said": "failed",
+    "200 v2": 690
+   },
+   "deaf": {
+    "said": "failed",
+    "200 v2": 3006
+   }
+  },
+  {
+   "name": "Dokploy 0.32.1",
+   "health_check": "none (its default)",
+   "mode": "ENDPOINT_MODE=dnsrr, the app's endpoint too",
+   "good": {
+    "200 v1": 216,
+    "200 v2": 456
+   },
+   "ends": {
+    "said": "error",
+    "200 v2": 684,
+    "502": 72
+   },
+   "deaf": {
+    "said": "done",
+    "200 v2": 180,
+    "502": 552
+   }
+  },
+  {
+   "name": "CapRover 1.17.0",
+   "health_check": "none (it has no setting but the raw service override)",
+   "mode": "the app's endpoint dnsrr",
+   "good": {
+    "200 v1": 21,
+    "200 v2": 62
+   },
+   "ends": {
+    "said": "Deploy is done",
+    "200 v2": 690
+   },
+   "deaf": {
+    "said": "Deploy is done",
+    "502": 42,
+    "timeout": 2
+   }
+  },
+  {
+   "name": "this platform, 0.28 in work",
+   "health_check": "required",
+   "good": {
+    "200 v1": 162,
+    "200 v2": 348
+   },
+   "ends": {
+    "said": "failed at health",
+    "200 v2": 576
+   },
+   "deaf": {
+    "said": "failed at proxy-verify",
+    "200 v2": 1170
+   }
+  }
+ ],
+ "app_container": {
+  "Coolify, Dokploy, CapRover": "cap_drop none, security_opt none, read_only false, no memory limit, no limit of processes; the image's own user (root for busybox)",
+  "this platform": "user 10001, cap_drop ALL, no-new-privileges, read_only, 64 MB, 256 processes"
+ },
+ "panel": {
+  "Coolify": "www-data in its container, with the SSH key of root of this server and of every other one",
+  "Dokploy": "root, /var/run/docker.sock",
+  "CapRover": "root, /var/run/docker.sock",
+  "this platform": "an account without rights; a broker checks each request (docs/threat-model.md)"
+ },
+ "idle_memory_mb": {
+  "Coolify": {
+   "panel": 412,
+   "proxy": 31,
+   "database": 50,
+   "agent": 8,
+   "redis": 6
+  },
+  "Dokploy": {
+   "panel": 239,
+   "proxy": 35,
+   "database": 114
+  },
+  "CapRover": {
+   "panel": 50,
+   "proxy": 12,
+   "certbot": 3
+  }
+ },
+ "not_counted": "requests lost by Swarm's own load balancer: the kernel lacks it"
+}

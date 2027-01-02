@@ -13,6 +13,8 @@ import tempfile
 import unittest
 from pathlib import Path
 
+import asroot
+
 ROOT = Path(__file__).resolve().parents[2]
 
 
@@ -148,7 +150,7 @@ class StateReads(unittest.TestCase):
                 self.assertEqual(self.read(script, var, fixed, f).stdout.strip(), "")
 
 
-@unittest.skipUnless(os.geteuid() == 0, "net-safe-apply runs as root")
+@asroot.needed("the program goes on for root only")
 class NetChanges(unittest.TestCase):
     def run_it(self, keep: Path):
         # netplan is not needed: the script stops at validation, after it made its record directory

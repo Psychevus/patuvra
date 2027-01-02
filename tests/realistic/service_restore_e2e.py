@@ -153,7 +153,7 @@ def restore(ctx, name, **k):
 
 
 def postgres(ctx) -> None:
-    X = lambda sql, db="postgres": svc._exec(pctl, svc.load(ctx, PG), sql, db=db).strip()  # noqa: E731
+    X = lambda sql, db="postgres": svc._exec(pctl, svc.load(ctx, PG), f'SET search_path = "$user", public; {sql}', db=db).strip()  # noqa: E731
     count = lambda: int(X("SELECT count(*) FROM orders", "shop_production"))  # noqa: E731
     svc.create(pctl, ctx, "postgres", PG, memory="256m")
     for app in ("shop", "blog"):
@@ -255,11 +255,11 @@ def cut_off_over_data(ctx, X, count) -> None:
 
 
 def rows(ctx) -> str:
-    return svc._exec(pctl, svc.load(ctx, PI), "SELECT count(*) FROM o", db="shop_production").strip()
+    return svc._exec(pctl, svc.load(ctx, PI), "SELECT count(*) FROM public.o", db="shop_production").strip()
 
 
 def recovery_window(ctx) -> None:
-    X = lambda sql, db="postgres": svc._exec(pctl, svc.load(ctx, PI), sql, db=db).strip()  # noqa: E731
+    X = lambda sql, db="postgres": svc._exec(pctl, svc.load(ctx, PI), f'SET search_path = "$user", public; {sql}', db=db).strip()  # noqa: E731
 
     def archived(upto: int) -> None:                     # make the engine archive what it holds now, not in a minute
         X(f'SET ROLE "shop_production"; INSERT INTO o (t) SELECT g FROM generate_series({upto - 16}, {upto}) g;', "shop_production")

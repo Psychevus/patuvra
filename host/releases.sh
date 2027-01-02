@@ -10,7 +10,7 @@
 # wrote its modules one by one over the ones that ran: an upgrade that was cut off left half of each release, on which
 # no pctl command worked, and after a power cut no app came up (UPG-01 of the reassessment of 0.25.0).
 RELEASE_PARTS=(pctl console templates host edge docs install.sh release-signers LICENSE)
-COMMANDS=(pctl paas-console-front paas-routewatch paas-intake paas-metrics-export)       # the links in /usr/local/sbin
+COMMANDS=(pctl paas-console-front paas-routewatch paas-intake paas-metrics-export paas-logrelay paas-names paas-ports)       # the links in /usr/local/sbin
 SBIN=${PAAS_SBIN:-/usr/local/sbin}
 
 release_files() { (cd "$1" && find . -type f ! -name MANIFEST ! -path '*/__pycache__/*' -print0 | LC_ALL=C sort -z); }

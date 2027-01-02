@@ -86,6 +86,8 @@ class Docs(unittest.TestCase):
 
     def test_every_pctl_command_named_exists(self):
         cmds = commands()
+        there = re.findall(r'cmd\("([a-z]+)"', (ROOT / "console" / "pctl.py").read_text())
+        cmds.update({verb: None for verb in there if verb not in cmds})     # the laptop's own (docs/laptop.md)
         unknown = set()
         for f in pages():
             for m in re.finditer(r"`(?:sudo )?pctl ([a-z][a-z-]*)(?: ([a-z][a-z-]*))?", f.read_text()):

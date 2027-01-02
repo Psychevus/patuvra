@@ -4,8 +4,10 @@ Up to 0.25 the installer wrote its modules one by one over the ones that ran (UP
 Run: python3 -m unittest discover -s tests/unit -v"""
 import json
 import os
+import shutil
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import types
@@ -15,6 +17,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 import installed  # noqa: E402
 import stateformat  # noqa: E402
 
@@ -61,6 +64,21 @@ class Releases(unittest.TestCase):
         self.assertEqual(installed.damage(d), [])
         self.assertFalse(self.lib.joinpath("current").exists())                 # nothing uses it yet
 
+    def test_a_checkpoint_holds_every_release_without_what_python_makes_of_it(self):
+        """R15-111: with three releases beside each other a checkpoint had grown to 22 MB, half of it bytecode, and fifty are kept."""
+        rid = self.stage(self.src("1.0.0"))
+        fake = self.t / "server"
+        (fake / "usr/local").mkdir(parents=True)
+        shutil.copytree(self.lib, fake / "usr/local/lib/patuvra", symlinks=True)
+        self.assertTrue(list(fake.rglob("*.pyc")))
+        line = next(x for x in (ROOT / "host/checkpoint.sh").read_text().splitlines() if "control-plane.tar.gz" in x and x.startswith("tar "))
+        subprocess.run(["bash", "-c", line.replace("tar -C /", 'tar -C "$FAKE"', 1)], env={**os.environ, "FAKE": str(fake), "B": str(self.t)}, timeout=60)
+        with tarfile.open(self.t / "control-plane.tar.gz") as t:
+            names = t.getnames()
+        self.assertIn(f"usr/local/lib/patuvra/releases/{rid}/pctl/entry.py", names)
+        self.assertIn(f"usr/local/lib/patuvra/releases/{rid}/MANIFEST", names)
+        self.assertEqual([n for n in names if "__pycache__" in n], [])
+
     def test_a_damaged_release_is_found_and_written_again_beside_it(self):
         src = self.src("1.0.0")
         rid = self.stage(src)
@@ -95,7 +113,7 @@ class Releases(unittest.TestCase):
     def test_changing_to_another_one_is_one_step_for_every_command(self):
         a, b = self.stage(self.src("1.0.0")), self.stage(self.src("2.0.0"))
         first = self.sh(f"use_release {a}").stdout
-        self.assertEqual(first, f"{a} runs, pctl, paas-console-front, paas-routewatch, paas-intake, paas-metrics-export\n")
+        self.assertEqual(first, f"{a} runs, pctl, paas-console-front, paas-routewatch, paas-intake, paas-metrics-export, paas-logrelay, paas-names, paas-ports\n")
         self.assertEqual(self.sh(f"use_release {a}").stdout, "")                 # nothing to change: nothing said
         cmd = [sys.executable, "-I", str(self.sbin / "pctl")]
         seen, stop = set(), threading.Event()
@@ -246,7 +264,7 @@ class StateFormat(unittest.TestCase):
         os.mkfifo(self.path)
         self.assertIsNone(stateformat.refusal(self.path))
 
-    @unittest.skipUnless(os.geteuid() == 0, "needs root")
+    @asroot.needed("only root's pctl refuses a state of a later release")
     def test_root_s_commands_refuse_and_two_still_answer(self):
         import contextlib
         import io

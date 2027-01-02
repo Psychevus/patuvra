@@ -451,6 +451,12 @@ class AuditSockets(unittest.TestCase):
             self.assertEqual(self.f("tcp", local)["kind"], "exposed_socket", local)
         self.assertIsNotNone(self.f("tcp", "0.0.0.0:51820"))          # 51820 is managed for UDP only
 
+    def test_the_name_server_for_apps_with_a_list_is_the_platforms_own(self):
+        for proto in ("tcp", "udp"):
+            self.assertIsNone(self.f(proto, "169.254.53.53:15353", firewalled=False))      # the line in ufw for containers makes it "open"
+            self.assertEqual(self.f(proto, "0.0.0.0:15353", firewalled=False)["severity"], "high")
+            self.assertEqual(self.f(proto, "169.254.53.53:15354", firewalled=False)["severity"], "high")
+
     def test_wording_and_severity(self):
         self.assertIn("bound on all interfaces, blocked by ufw", self.f("tcp", "0.0.0.0:9000")["detail"])
         self.assertEqual(self.f("tcp", "10.0.0.5:9000")["detail"], "tcp 10.0.0.5:9000 (blocked by ufw)")

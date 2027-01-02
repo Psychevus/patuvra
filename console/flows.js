@@ -106,5 +106,5 @@ function loadSituation(force) {
 }
 // sentence case for a server's lower-case reason, but never for a host name or a command
 const sentence = (t) => (!t || /^[\w-]+\.[a-z]/i.test(t) || /^(?:pctl|sudo) /.test(t) ? t : cap(t));
-const ENGINE = { postgres: ["PostgreSQL", "P"], valkey: ["Valkey", "V"], supabase: ["Supabase plane", "S"] };
+const ENGINE = { postgres: ["PostgreSQL", "P"], mariadb: ["MariaDB", "M"], valkey: ["Valkey", "V"], s3: ["S3 buckets", "B"], supabase: ["Supabase plane", "S"] };
 const engine = (k) => ENGINE[k] || [k, String(k || "?")[0].toUpperCase()];   // a kind this console predates still renders

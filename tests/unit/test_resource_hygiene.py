@@ -24,6 +24,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 
+import loopport  # noqa: E402
 import pctl  # noqa: E402
 import samples  # noqa: E402
 
@@ -78,11 +79,8 @@ class IdleExit(unittest.TestCase):
     the front had ended)."""
 
     def test_the_front_closes_its_listener_when_it_goes_idle(self):
-        import socket
         import console
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
+        port = loopport.kept(self.addCleanup)
 
         watchers = []
 

@@ -1,0 +1,145 @@
+An ARM64 server that is emulated (Ubuntu 24.04 arm64, qemu-system-aarch64 with TCG on an amd64 host), 2026-12-30: tried by hand, NOT a release gate.
+Emulation runs ARM64 programs; it says nothing about speed, real hardware, or a kernel with 16K or 64K pages. The gate on a real ARM64 server stays open (W-B-ARM64).
+ghcr.io's file host cannot be reached from this lab, so the catalog's Gitea could not be fetched here.
+
+aarch64
+Ubuntu 24.04.5 LTS
+docker 29.10.2 arm64
+
+
+
+$ uname -m
+17:27:27
+aarch64
+exit 0
+
+$ pctl setup --apply
+17:27:28
+standalone setup: 4/4 in place
+  ok  A signing key for desired state on this server: platform-host (SHA256:S+vQ1ET2wpHTEFHQUis5X1Ia+NE1v4Lka3WGoGCx7l8)
+  ok  A state repository on this server: /srv/git/state.git at e44c4923ac7d
+  ok  A registry on the loopback address for images built here: paas-registry on 127.0.0.1:5000
+  ok  platform.toml points at them: repo_url = /srv/git/state.git
+applied: nothing (already in place)
+exit 0
+
+$ ./install.sh --finish
+17:27:32
+
+==> Switching automation on
+[bootstrap] changed: 0.27.0-9b93f7c9ee1c runs
+[bootstrap] changed: enable paas-reconcile.timer
+[bootstrap] changed: enable paas-watchdog.timer
+[bootstrap] changed: enable paas-metrics.timer
+[bootstrap] changed: enable paas-backup.timer
+[bootstrap] changed: enable paas-audit.timer
+[bootstrap] changed: enable paas-maintenance.timer
+[bootstrap] changed: enable paas-vault.timer
+[bootstrap] changed: enable paas-jobs.timer
+[bootstrap] changed: enable paas-standby-ship.timer
+[bootstrap] changed: enable paas-standby-warm.timer
+[bootstrap] changed: enable paas-image-gc.timer
+[bootstrap] changed: enable paas-proof.timer
+[bootstrap] changed: broker-access: 14 entries set
+[bootstrap] done: mode=production docker=29.10.2 changed=14
+
+proxy: up (live switches)  memory committed 0 B/2.5 GB  available 4.3 GB
+automation: on (11/11 timers)  console: listening on loopback
+no apps deployed yet (the next step: pctl guide)
+exit 0
+
+$ pctl catalog fetch gitea
+17:36:07
+{"ts": "2026-12-30T17:36:18Z", "level": "error", "msg": "catalog.fetch_failed", "app": "gitea", "error": "ghcr.io does not answer: [Errno -2] Name or service not known"}
+{"ts": "2026-12-30T17:36:18Z", "level": "error", "msg": "gitea: ghcr.io does not answer: [Errno -2] Name or service not known"}
+exit 1
+
+$ pctl catalog launch gitea --name git
+17:36:19
+{"ts": "2026-12-30T17:36:32Z", "level": "error", "msg": "fetch the image first: pctl catalog fetch gitea"}
+exit 1
+
+$ pctl import compose /root/c.yml --name web --yes
+17:36:33
+{"ts": "2026-12-30T17:36:51Z", "level": "info", "msg": "import.started", "app": "web", "services": 1, "by": "root"}
+{"ts": "2026-12-30T17:37:32Z", "level": "info", "msg": "import.committed", "app": "web", "commit": "137131731ba0", "services": 1}
+web: committed 137131731ba0, live
+exit 0
+
+$ pctl status
+17:40:29
+proxy: up (live switches)  memory committed 512 MB/2.5 GB  available 4.2 GB
+automation: on (11/11 timers)  console: listening on loopback
+web/production    04038fced194  healthy        10.3 MB  web.arm.example  [private]
+exit 0
+
+$ pctl doctor
+17:40:41
+[critical] Outbound HTTPS over IPv6 fails  (platform)
+    observed: gaierror: [Errno -2] Name or service not known
+    next:     pctl net --probe  [safe]
+[critical] Outbound HTTPS over IPv4 fails  (platform)
+    observed: gaierror: [Errno -2] Name or service not known
+    next:     pctl net --probe  [safe]
+[medium] Backups are not configured  (platform)
+    observed: no backup target (backup_env, /etc/paas/backup.env by default): the nightly backup skips itself until one is set
+    next:     write /etc/paas/backup.env for an R2 bucket with monthly repositories (docs/runbooks/backup-restore.md), then sudo pctl backup run  [changes-state]
+[medium] No IPv4 resolver answers  (platform)
+    observed: 127.0.0.53
+    next:     pctl net --probe  [safe]
+[low] The system's security updates are switched off  (platform)
+    observed: apt-daily.timer, which looks for them, is disabled; apt-daily-upgrade.timer, which installs them, is disabled. How to switch them on: docs/runbooks/patching.md, "When the system's own updates stop"
+    next:     apt-config dump | grep Periodic  [safe]
+[info] This server keeps and signs its own desired state (platform-host)  (platform)
+    observed: standalone setup: the state repository and its signing key are on this host
+    observed: signatures catch a tampered repository, not a compromised host
+    observed: the history of desired state is in the backups
+    next:     move the state repository and the signing key off the host (docs/repositories.md)  [changes-state]
+[info] No release has been tried on this server's processor  (platform)
+    observed: no release has been tried on this server's processor (arm64): the release gate runs on amd64
+    observed: keep nothing here that you cannot lose
+exit 1
+
+$ pctl broker-access check
+17:41:22
+broker-access: the broker reaches everything it is given
+exit 0
+
+$ docker ps --format {{.Names}} {{.Image}} {{.Status}}
+17:41:31
+web-production-04038fced194-web-1 127.0.0.1:5000/import/web/web Up 2 minutes (healthy)
+paas-registry registry:3 Up 19 minutes
+paas-edge-caddy-1 caddy:2-alpine Up 22 minutes (healthy)
+exit 0
+/web-production-04038fced194-web-1 sha256:6e5bf6e6409f03049c41cf4b4c29fbd27b21c8551a900bdbceef3c3a5890b9df
+/paas-registry sha256:4f303374c1a09ef0f84555981da3b20cf9dd1530de5d86d58ac850f509ae57c8
+/paas-edge-caddy-1 sha256:6e5bf6e6409f03049c41cf4b4c29fbd27b21c8551a900bdbceef3c3a5890b9df
+
+Error response from daemon: No such image: 127.0.0.1:5000/import/web/web:latest
+
+Error response from daemon: No such image: caddy:2-alpine
+
+Error response from daemon: No such image: registry:3
+
+$ systemctl --failed --no-legend
+17:41:54
+● fwupd-refresh.service loaded failed failed Refresh fwupd metadata and update motd
+exit 0
+ALL-DONE
+
+== the installation, its end
+   It lists what is set up and the one next step: where desired state lives, how visitors reach your apps
+   (a Cloudflare Tunnel, or direct HTTPS with `sudo pctl ingress`), automation, a first app, backups.
+     pctl readiness           the stricter list: what production still lacks
+     pctl doctor              anything that needs attention, with the reason and the next step
+3. When the state repository is set, switch automation on:
+     cd /root/p && sudo ./install.sh --finish
+
+Upgrade later:                sudo ./install.sh --upgrade   (newest signed release; goes back by itself if it fails)
+Remove it again:              sudo host/uninstall.sh        (shows what goes, asks, keeps your data unless --purge-data)
+
+real	31m45.950s
+user	18m25.074s
+sys	8m19.303s
+exit 0
+Wed Dec 30 17:20:21 UTC 2026

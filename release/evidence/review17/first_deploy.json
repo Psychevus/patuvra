@@ -1,0 +1,55 @@
+{
+ "what": "a fresh server to the first app that answers",
+ "taken": "2026-12-30T23:06:50Z",
+ "where": "container lab on 4 shared processors, Docker there before, packages and images through a proxy",
+ "server": {
+  "cpus": 4,
+  "memory_mib": 16087,
+  "os": "Ubuntu 24.04.5 LTS",
+  "machine": "x86_64",
+  "kernel": "6.18.44-fc-v5796"
+ },
+ "docker_before": true,
+ "steps": [
+  {
+   "step": "what the server has",
+   "at_s": 0.0,
+   "took_s": 0.1
+  },
+  {
+   "step": "A trial",
+   "at_s": 0.1,
+   "took_s": 0.0
+  },
+  {
+   "step": "Checking this host",
+   "at_s": 0.1,
+   "took_s": 2.3
+  },
+  {
+   "step": "Configuration",
+   "at_s": 2.4,
+   "took_s": 0.0
+  },
+  {
+   "step": "Installing Patuvra",
+   "at_s": 2.4,
+   "took_s": 26.5
+  },
+  {
+   "step": "Desired state on this server, automation, direct HTTPS",
+   "at_s": 28.9,
+   "took_s": 7.4
+  },
+  {
+   "step": "A first app",
+   "at_s": 36.3,
+   "took_s": 6.9
+  }
+ ],
+ "installed_s": 43.3,
+ "answers_s": 43.3,
+ "own_s": 52.4,
+ "own_took_s": 9.1,
+ "ok": true
+}

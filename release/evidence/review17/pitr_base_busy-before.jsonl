@@ -1,0 +1,6 @@
+{"check": "checkpoint_at_the_start", "ok": false, "caught": 2, "failed": 2, "error": ["base backup failed: pg_basebackup: error: unexpected termination of replication stream: ERROR:  requested WAL segment 00000001000000000000001F has already been removed\npg_basebackup: error: background process terminated unexpectedly\npg_basebackup: removing data directory \"/wal/base/20270101T205505Z\""], "slots_left": "0"}
+{"check": "busy_base", "ok": true, "error": null, "base": "20270101T205522Z", "seconds": 25.3, "writer_batches": 19, "writer_errors": 0}
+{"check": "self_contained", "ok": true, "streamed_segments": 26, "rows": 274432, "loaded_before": 196608, "unpack_error": null, "log": null}
+{"check": "restorable", "ok": true, "base": "20270101T205522Z", "rows": 274432, "want": 274432, "seconds": 16.8}
+{"check": "behind", "ok": false, "said": "", "rows_without_a_word": "1", "rows_afterwards": "2"}
+rc=1

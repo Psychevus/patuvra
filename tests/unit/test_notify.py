@@ -15,6 +15,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
@@ -117,6 +118,18 @@ class Findings(unittest.TestCase):
                                                "93% used, 2.1 GiB free Next: pctl gc --apply", "high"))
         self.assertEqual(notify.message({"event": "doctor.finding", "severity": "critical", "title": "x"})[2], "urgent")
 
+    def test_what_is_less_serious_now_is_not_told_as_gone(self):
+        """After the update that calls it medium the owner read "no longer found by the doctor" of a thing that the doctor still names."""
+        t0 = 1_800_000_000
+        f = lambda sev: {"severity": sev, "title": "IPv6 address without a default route", "observations": ["x"]}
+        pctl.alert_findings(self.ctx, [f("high")], at=t0)
+        self.assertEqual(pctl.alert_findings(self.ctx, [f("medium")], at=t0 + 3600)["resolved"], ["IPv6 address without a default route"])
+        said = self.events("doctor.resolved")
+        self.assertEqual([notify.message(e)[1] for e in said], ["still there, no longer serious (medium): pctl doctor"])
+        self.assertEqual(pctl.alert_findings(self.ctx, [f("high")], at=t0 + 7200)["sent"], ["IPv6 address without a default route"])
+        pctl.alert_findings(self.ctx, [], at=t0 + 10800)
+        self.assertEqual(notify.message(self.events("doctor.resolved")[-1])[1], "no longer found by the doctor")
+
     def test_a_growing_number_in_the_title_is_the_same_finding(self):
         t0 = 1_800_000_000
         f = lambda h, sev="high": {"severity": sev, "title": f"Last backup is {h} h old", "observations": ["x"]}
@@ -208,7 +221,7 @@ class Cli(unittest.TestCase):
             ctx.event("deploy.failed", app="shop", env="production", reason="no space left")
         self.assertEqual([h["Title"] for _, h, _ in Receiver.got], ["Test Box: Deploy failed"])
 
-    @unittest.skipUnless(os.geteuid() == 0, "changing notifications needs the admin role (root here)")
+    @asroot.needed("changing notifications is an admin's")
     def test_set_test_and_off(self):
         url = f"http://127.0.0.1:{self.srv.server_address[1]}/my-private-topic"
         r = self.pctl("notify", "--set", url, "--format", "ntfy")

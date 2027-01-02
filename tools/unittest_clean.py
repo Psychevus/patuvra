@@ -13,15 +13,15 @@ Runs `python3 -m unittest discover -s tests/unit` and fails when the suite fails
   how many tests at most, and what covers them instead.
 
 * with --env, a test ran nothing of the platform (it only reads the repository's text) and release/text-tests.json does
-  not name it (TST-10: one test in nine did, and they made up the number that suggests coverage). That list has its own
-  number at the end of the run; --lint runs only those, in seconds.
+  not name it (TST-10: one test in nine did, and they made up the number that suggests coverage), or one that it names runs
+  something. That list has its own number at the end of the run; --lint runs only those, in seconds.
 
 * with --env, a test changed the server it runs on: a file of the installed platform written or removed, a unit started
   (tools/testrun.py says what is seen). The suite runs as root on installed servers too (R14-200).
 
 Without --env all three are counted and said; the run does not fail for them.
 
-    tools/unittest_clean.py [--env ci|guest] [--jobs N] [extra unittest arguments]
+    tools/unittest_clean.py [--env ci|user|guest] [--jobs N] [extra unittest arguments]
     tools/unittest_clean.py --fast            after each change, in about two minutes on four cores: all but LONG
     tools/unittest_clean.py --lint
 
@@ -73,13 +73,14 @@ def offending(output: str, allow: list[re.Pattern]) -> list[str]:
 
 def environment(name: str) -> list[dict]:
     """The skips an environment may have. A name the file does not have, or an entry that does not say what covers the
-    tests instead, is an error: never "no limit"."""
+    tests instead, is an error: never "no limit". An entry may name its `tests` in place of
+    their number: then it is those, or the tests of those classes, and no other."""
     envs = json.loads(SKIPS.read_text())["environments"]
     if name not in envs:
         raise SystemExit(f"release/expected-skips.json has no environment {name!r} (it has {', '.join(sorted(envs))})")
     for e in envs[name]:
-        if not e.get("reason") or not isinstance(e.get("most"), int) or not e.get("covered"):
-            raise SystemExit(f"release/expected-skips.json, {name}: each entry has a reason, most and covered: {e}")
+        if not e.get("reason") or isinstance(e.get("most"), int) == bool(e.get("tests")) or not e.get("covered"):
+            raise SystemExit(f"release/expected-skips.json, {name}: each entry has a reason, most (or the tests by name) and covered: {e}")
     return envs[name]
 
 
@@ -94,17 +95,23 @@ def unexpected(skipped: list, expected: list[dict]) -> list[str]:
     """What was skipped beyond the list. An entry's `reason` is the text of the skip, whole; `most` counts tests, and
     classes that were skipped whole count as one."""
     out = []
-    known = {e["reason"]: e["most"] for e in expected}
+    known = {e["reason"]: e.get("most") for e in expected}
+    named = {e["reason"]: tuple(f"{t}." for t in e["tests"]) for e in expected if e.get("tests")}
     for why, tests in by_reason(skipped).items():
         if why not in known:
             out.append(f"not expected here: {why} ({len(tests)}: {', '.join(tests[:3])}{' ...' if len(tests) > 3 else ''})")
+        elif why in named:
+            if others := [t for t in tests if not f"{t}.".startswith(named[why])]:
+                out.append(f"not the tests that are named: {why} ({', '.join(others[:3])})")
         elif len(tests) > known[why]:
             out.append(f"{len(tests)} tests skipped where {known[why]} are expected: {why} ({', '.join(tests[:3])} ...)")
     return out
 
 
 def text_tests() -> list[str]:
-    return json.loads(TEXT.read_text())["tests"]
+    """The lints, and those that stand for something that another suite does (`run_elsewhere`)."""
+    d = json.loads(TEXT.read_text())
+    return [*d["tests"], *d.get("run_elsewhere", {})]
 
 
 # What a test may find in its environment is what is the same everywhere. One that needed a GITHUB_TOKEN passed on every
@@ -170,7 +177,7 @@ def suite(tmp: Path, jobs: int, only: list[str] | None, args: list[str], without
         return run(0, only, False)
     modules = sorted((f.stem for f in UNIT.glob("test_*.py") if f.stem not in without), key=lambda m: (list(SLOW).index(m) if m in SLOW else len(SLOW), m))
     parts = [(m, f"{k}/{SLOW[m]}" if SLOW.get(m, 1) > 1 else "") for m in modules for k in range(1, SLOW.get(m, 1) + 1)]
-    worst, text, total = 0, [], {"ran": 0, "skipped": [], "nothing": [], "touched": []}
+    worst, text, total = 0, [], {"ran": 0, "skipped": [], "nothing": [], "touched": [], "did": []}
     with concurrent.futures.ThreadPoolExecutor(jobs) as pool:
         runs = {pool.submit(run, i, [m], True, part): f"{m} {part}".strip() for i, (m, part) in enumerate(parts)}
         for f in concurrent.futures.as_completed(runs):
@@ -185,6 +192,7 @@ def suite(tmp: Path, jobs: int, only: list[str] | None, args: list[str], without
                 total["ran"] += got["ran"]
                 total["skipped"] += got["skipped"]
                 total["touched"] += got["touched"]
+                total["did"] += got.get("did", [])
                 total["nothing"] = None if got["nothing"] is None or total["nothing"] is None else total["nothing"] + got["nothing"]
     return worst, "".join(text), total
 
@@ -246,6 +254,8 @@ def main(argv: list[str]) -> int:
                   f"{len(nothing)} only read its text", file=sys.stderr)
             if env and (new := sorted(nothing - set(text_tests()))):
                 over += [f"{t} runs nothing of the platform: test what it does, or add it to release/text-tests.json" for t in new]
+            if env and (old := sorted(set(got.get("did", ())) & set(text_tests()))):          # up to 0.27, 15 of 140: a test that runs something now, or is gone
+                over += [f"{t} runs something of the platform and is on the list of those that do not: take it off release/text-tests.json" for t in old]
     if over:
         print(f"\nskips, text tests and what a test did to its server ({env or 'no environment named'}, release/expected-skips.json, release/text-tests.json):",
               file=sys.stderr)

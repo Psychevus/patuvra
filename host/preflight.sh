@@ -24,6 +24,11 @@ echo "platform preflight ($(hostname -s), $(date -u +%FT%TZ))"
 [[ $EUID -eq 0 ]] && ok "running as root" || bad "must run as root"
 . /etc/os-release; . "$(dirname "${BASH_SOURCE[0]}")/os.sh"
 os_supported && ok "$(os_label)" || bad "$(os_wanted)"
+case $(os_arch) in
+  amd64) ok "x86_64" ;;
+  arm64) warn "ARM64: no release has been tried on this processor (docs/install.md, \"ARM64\")" ;;
+  *) bad "x86_64 is the supported processor (found $(uname -m))" ;;
+esac
 chk "cgroup v2" test "$(stat -fc %T /sys/fs/cgroup)" = cgroup2fs
 # 252 (Debian 12) has every unit setting and systemd-run option the platform uses; Ubuntu 24.04 has 255
 chk "systemd >= 252" bash -c '[ "$(systemctl --version | awk "NR==1{print \$2}")" -ge 252 ]'

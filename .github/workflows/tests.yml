@@ -27,6 +27,21 @@ jobs:
         # listed for this machine (release/expected-skips.json)
         run: sudo env GIT_CONFIG_GLOBAL=/dev/null PAAS_CRYPTO_DIFFERENTIAL=1 PAAS_TEST_CADDY="$PAAS_TEST_CADDY" python3 tools/unittest_clean.py --env ci --jobs 4
 
+  unit-user:
+    name: unit tests as an ordinary user
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+      - name: what the suite needs beyond a plain Ubuntu (restic, age, the proxy, PostgreSQL)
+        run: echo "PAAS_TEST_CADDY=$(sudo tools/ci/unit-tools.sh | tail -1)" >> "$GITHUB_ENV"
+      - name: the same suite without root
+        # as a developer runs it: a test that fails here and not above hides what it needs. Those that cannot be tried
+        # without root skip themselves and are named one by one in release/expected-skips.json; the run above has them
+        run: env GIT_CONFIG_GLOBAL=/dev/null PAAS_CRYPTO_DIFFERENTIAL=1 PAAS_TEST_CADDY="$PAAS_TEST_CADDY" python3 tools/unittest_clean.py --env user --jobs 4
+
   hygiene:
     name: publication hygiene
     runs-on: ubuntu-24.04

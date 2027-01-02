@@ -22,6 +22,7 @@ spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
 import console  # noqa: E402
+import loopport  # noqa: E402
 
 WG_HOST, WG_IP, ADMIN_IP, STRANGER_IP = "wg.example.org", "127.0.0.2", "127.0.0.3", "127.0.0.4"
 
@@ -143,9 +144,7 @@ class Origins(unittest.TestCase):
 
     def test_the_front_passes_the_connection_end_to_end(self):
         tok = console.mint_token(self.b.run_dir, "read", 600)
-        with socket.socket() as probe:
-            probe.bind(("127.0.0.1", 0))
-            port = probe.getsockname()[1]
+        port = loopport.kept(self.addCleanup)
         threading.Thread(target=console.serve_front, kwargs={"port": port, "idle": 60, "broker_path": self.path,
                          "console_dir": ROOT / "console"}, daemon=True).start()
         import http.client

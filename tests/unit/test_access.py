@@ -3,6 +3,8 @@ Run as root on a host with ssh-keygen and setpriv: python3 -m unittest tests/uni
 import json, os, shutil, subprocess, tempfile, unittest
 from pathlib import Path
 
+import asroot
+
 REPO = Path(__file__).resolve().parents[2]
 SCRIPT = REPO / "host/ssh-access.sh"
 
@@ -49,7 +51,7 @@ class CheckKey(unittest.TestCase):
         self.assertEqual(self.check(self.d / "win.pub").returncode, 0)
 
 
-@unittest.skipUnless(os.geteuid() == 0, "the script wants root")
+@asroot.needed("the script wants root")
 class Confirm(unittest.TestCase):
     def confirm(self, first: str) -> subprocess.CompletedProcess:
         """`confirm` on a server whose journal has thousands of lines after the login, as one on the internet has."""

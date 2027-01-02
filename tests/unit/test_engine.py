@@ -12,6 +12,8 @@ from pathlib import Path
 from types import SimpleNamespace
 from unittest import mock
 
+import asroot
+import relfix
 from lifecycle import APP, ENV, HOST, V1, V2, V3, V4, Sim, dm
 
 KEY = f"{APP}/{ENV}"
@@ -898,8 +900,8 @@ class CollectingGarbage(Engine):
             self.pctl.materialize_secrets(self.ctx, self.spec_of(rid))
             self.w.compose_up(self.spec_of(rid)["project"], False)
         self.pctl.journal(self.ctx, APP, ENV, release=V2, project=self.spec_of(V2)["project"], phase="starting")
-        self.canary.save(self.pctl, self.ctx, APP, ENV, {"release": V3, "project": self.spec_of(V3)["project"], "weight": 10, "secret": "s" * 32,
-                                                         "upstream": self.pctl.upstream_for(self.spec_of(V3)), "previous": V1})
+        self.canary.save(self.pctl, self.ctx, APP, ENV, relfix.canary_record(
+            V3, V1, project=self.spec_of(V3)["project"], upstream=self.pctl.upstream_for(self.spec_of(V3))))
         gone = self.pctl.gc(self.ctx)
         self.assertEqual(self.left_over(""), [V1, V2, V3])
         self.assertEqual({d.name for d in (self.ctx.run / "secrets").iterdir()}, {self.spec_of(r)["project"] for r in (V1, V2, V3)})
@@ -913,7 +915,7 @@ class CollectingGarbage(Engine):
         self.deploy(V1)
         self.pctl.probe_canary = lambda *a: (200, V2)
         self.assertEqual(self.deploy(V2), "canary")
-        self.canary.forget(self.ctx, APP, ENV)
+        self.canary._end(self.pctl, self.ctx, APP, ENV, self.canary.load(self.pctl, self.ctx, APP, ENV), "a regression")
         self.assertIn(V2, self.w.proxy.config)
         job = self.extra("shop-job", running=False, **{"paas.release": V3, "paas.job": "nightly"})
         with mock.patch.object(self.pctl, "converge_routes", side_effect=self.pctl.PctlError("the proxy does not answer")):
@@ -991,7 +993,7 @@ class GoingBack(Engine):
 
     def test_a_canary_retreats_first(self):                                                                    # B06, B04
         self.deploy(V1)
-        self.canary.save(self.pctl, self.ctx, APP, ENV, {"release": V2, "project": "x", "previous": V1})
+        self.canary.save(self.pctl, self.ctx, APP, ENV, relfix.canary_record(V2, V1, project="x"))
         for reason, automatic in (("manual", False), ("watchdog", True)):
             with mock.patch.object(self.canary, "abort") as abort:
                 self.assertEqual(self.rollback(reason=reason), V1)
@@ -1016,6 +1018,14 @@ class GoingBack(Engine):
 
 
 class Destroying(Engine):
+    def test_what_an_app_wrote_where_nothing_is_mounted_is_not_deleted_with_its_old_release(self):
+        """R15-88: a job's volumes without a name go with it; an app's may hold what somebody misses."""
+        self.deploy(V1)
+        self.forget()
+        self.deploy(V2)
+        gone = self.did("rm", "-f")
+        self.assertTrue(gone and not any("-v" in c for c in gone), gone)
+
     def test_volumes_only_when_asked_and_only_this_environments(self):                                         # C11, C12
         for purge in (False, True):
             self.deploy(V1)
@@ -1024,6 +1034,7 @@ class Destroying(Engine):
                                 lambda c: answer("v-prod\n" if f"label=paas.env={ENV}" in c else "v-prod\nv-other-env\n")))
             self.pctl.destroy(self.ctx, APP, ENV, purge_volumes=purge)
             self.assertEqual([c[-1] for c in self.did("volume", "rm")], ["v-prod"] if purge else [])
+            self.assertEqual({"-v" in c for c in self.did("rm", "-f")}, {purge}, "nor one without a name, which an app may have written to, unless it is to go")
             self.assertEqual((self.w.containers, self.active()), ({}, None))
 
     def test_nothing_of_the_old_one_counts_for_the_new_one(self):
@@ -1032,7 +1043,7 @@ class Destroying(Engine):
         import failures
         self.deploy(V1)
         failures.mark(self.pctl, self.ctx, APP, ENV, V2, "health")
-        self.canary.save(self.pctl, self.ctx, APP, ENV, {"release": V2, "project": "x", "previous": V1})
+        self.canary.save(self.pctl, self.ctx, APP, ENV, relfix.canary_record(V2, V1, project="x"))
         for f in ("pending.json", "retry.json", "reported.json", "rollback-stuck.json", "desired-state-failed"):
             (self.edir / f).write_text(json.dumps({V2: {"attempts": 9, "next": 1e12}}))
         self.ctx.env_dir(APP, ENV).joinpath("approvals").mkdir(exist_ok=True)
@@ -1244,6 +1255,7 @@ class CutOffRemoval(Engine):
         self.assertNotIn(f"{self.PROJECT}_default", self.left)
 
 
+@asroot.asks
 class DestroyTyped(Engine):
     def typed(self, *a, tty=False, says=""):
         import contextlib

@@ -46,7 +46,7 @@ class Boundaries(unittest.TestCase):
         self.assertLessEqual(imports("pctl/roles.py"), {"__future__", "contextlib", "grp", "os", "pwd"})
 
     def test_the_command_line_reaches_the_platform_only_through_the_bound_module(self):
-        for f in ("cli", "cmd_apps", "cmd_service", "cmd_platform"):
+        for f in ("cli", "cmd_apps", "cmd_service", "cmd_platform", "cmd_people"):
             mods = imports(f"pctl/{f}.py")
             self.assertNotIn("pctl", mods, f)               # never a second copy of pctl.py by import
             self.assertNotIn("subprocess", mods, f)         # commands are run by pctl.py (pctl.run), not here
@@ -64,7 +64,7 @@ class Boundaries(unittest.TestCase):
 
     def test_a_command_is_not_longer_than_a_screen_or_two(self):
         """main() had 1,424 lines, one branch for each command; the longest function here is held from now on."""
-        for f in ("cli", "cmd_apps", "cmd_service", "cmd_platform"):
+        for f in ("cli", "cmd_apps", "cmd_service", "cmd_platform", "cmd_people"):
             t = ast.parse((ROOT / "pctl" / f"{f}.py").read_text())
             for n in ast.walk(t):
                 if isinstance(n, ast.FunctionDef) and n.name != "build_parser":

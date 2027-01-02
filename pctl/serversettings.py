@@ -5,11 +5,13 @@ Everything about trust stays out of reach here: the state repository, its signer
 the domain, direct HTTPS and certificates have their own commands (pctl setup, pctl domain, pctl ingress) and are
 never changed from a web page. Bridge's broker cannot write /etc itself; it runs `pctl config set` through systemd,
 which checks everything again (pctl.py, config command)."""
+import contextlib
 import json
 import math
 import os
 import re
 import tomllib
+from pathlib import Path
 
 from product import PRODUCT
 import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
@@ -24,13 +26,8 @@ def _cpus() -> int:
 
 
 def _mem_total() -> int:
-    try:
-        with safefs.ropen("/proc/meminfo") as f:           # closed on the early return too
-            for line in f:
-                if line.startswith("MemTotal:"):
-                    return int(line.split()[1]) * 1024
-    except OSError:
-        pass
+    with contextlib.suppress(OSError):
+        return next((int(x.split()[1]) * 1024 for x in safefs.read_text(Path("/proc/meminfo")).splitlines() if x.startswith("MemTotal:")), 0)
     return 0
 
 

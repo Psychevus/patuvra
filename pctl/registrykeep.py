@@ -16,7 +16,7 @@ import standalone
 PASSES = 2                          # of the watchdog in a row, before a silent one is started again or a person is told
 TRIES, WINDOW, AGAIN = 3, 3600, 6 * 3600
 WAIT, LIMIT = 5, 120                # seconds: for its answer; for Docker to start it (the platform's lock is held)
-WHY = {"silent": "it runs and does not answer", "off": "it did not run", "gone": "its container was gone"}
+WHY = {"silent": "it runs and does not answer", "off": "it did not run", "gone": "its container was gone", "cut": "Docker had forgotten its network"}
 
 
 def answers(at: str = standalone.REGISTRY, wait: float = WAIT) -> bool:
@@ -31,7 +31,7 @@ def answers(at: str = standalone.REGISTRY, wait: float = WAIT) -> bool:
 
 
 def look(p, ctx, known: str = "") -> tuple[str, str] | None:
-    """(its container's name, "well", "silent", "off" or "gone"). None: this server's images come from elsewhere, or from a
+    """(its container's name, "well", "silent", "off", "cut" or "gone"). None: this server's images come from elsewhere, or from a
     registry here that the platform did not start. `known`: what it was called last; a name that is not there costs a process."""
     if not any(str(x).startswith(standalone.REGISTRY) for x in ctx.policy["allowed_registries"]):
         return None
@@ -42,6 +42,8 @@ def look(p, ctx, known: str = "") -> tuple[str, str] | None:
             if not standalone.registry_recreatable(x):
                 return None
             state = x["State"]
+            if standalone.registry_cut_off(x):
+                return name, "cut"
             return name, "off" if not state.get("Running") else "well" if not state.get("Paused") and answers() else "silent"
         if x and name in standalone.REGISTRY_NAMES:       # no container has the name, and Docker answers for the volume that has it
             left = left or name
@@ -49,7 +51,7 @@ def look(p, ctx, known: str = "") -> tuple[str, str] | None:
 
 
 def _start(p, name: str, how: str) -> str:
-    """What went wrong, or nothing."""
+    """What went wrong, or nothing. Without a network it is made again there (standalone.registry_cut_off)."""
     try:
         if how == "silent":
             p.run(["docker", "restart", "--time", "10", name], timeout=LIMIT)
@@ -75,7 +77,7 @@ def keep(p, ctx, seen: dict, server=None) -> list[str]:
         return []                                             # a server under load is slow for a moment, or for longer (overload.py)
     tries = seen["tries"] = [t for t in seen.get("tries") or [] if clock.within(t, WINDOW, now)]
     out = []
-    if how == "off" or len(tries) < TRIES:                    # to start it costs nothing
+    if how in ("off", "cut") or len(tries) < TRIES:           # to start it costs nothing
         failed = _start(p, name, how)
         if how == "silent" or how == "gone" and failed:       # a restart ends what is on its way; an image that does not arrive
             tries.append(now)                                 # is waited for with the platform's lock

@@ -157,6 +157,7 @@ const PROOF = [
   ["restored", "Restored", "The backup restored into an isolated, network-less instance of the same engine image."],
   ["bytes", "Bytes", "What was restored is byte-for-byte what was backed up (SHA-256)."],
   ["content", "Content", "Every table's rows hash to the fingerprint taken inside the backup's own snapshot, not just the same row count."],
+  ["files", "Files", "Every file came back with the name, size, checksum, type, tags and owner the store had for it, and an engine served a sample of each bucket.", "s3"],
   ["schema", "Schema", "Columns, constraints, indexes, views, functions, triggers, types, extensions, policies and privileges are identical."],
   ["sequences", "Sequences", "No sequence is behind the data it numbers: new rows cannot collide with restored ones."],
   ["roles", "Roles", "Every role, attribute, membership and password verifier is identical."],
@@ -166,11 +167,13 @@ const PROOF = [
 function proofLevels(s) {
   const dr = s.drill; if (!dr || !dr.ok) return null;
   const got = new Set(dr.proved || []);
-  if (got.has("counts")) return h("p", { class: "proof-levels-note warn-text" }, s.kind !== "valkey"
+  if (got.has("counts")) return h("p", { class: "proof-levels-note warn-text" }, s.kind === "s3"
+    ? "Proven by the number of files only: more than 2,000 came or went while the backup ran." : s.kind !== "valkey"
     ? "Proven by row counts only: this backup predates content proofs. The next backup records fingerprints." : "Proven by key count (Valkey keeps no schema or roles).");
   // an app reaches a Supabase plane through its API with JWT keys, not with a database role: no app login to prove there
   const plane = s.kind === "supabase", bound = s.health && (s.health.bound_by || []).length;
-  const want = PROOF.filter(([k, , , only]) => got.has(k) || ((!only || only === s.kind) && (!k.startsWith("app-") || (bound && !plane))));
+  const tables = new Set(["content", "schema", "sequences", "roles", "app-checks"]);          // what a store of files has none of
+  const want = PROOF.filter(([k, , , only]) => got.has(k) || ((!only || only === s.kind) && !(s.kind === "s3" && tables.has(k)) && (!k.startsWith("app-") || (bound && !plane))));
   const app = ((dr.checks || []).find((c) => c.app) || {}).app || {};
   const seqNote = ((dr.checks || []).find((c) => c.sequences_note) || {}).sequences_note;
   return h("div", null, h("ol", { class: "proof-levels", "aria-label": "What the last drill proved" }, want.map(([k, label, why]) =>

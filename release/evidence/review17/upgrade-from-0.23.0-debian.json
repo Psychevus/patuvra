@@ -1,0 +1,84 @@
+{
+ "suite": "upgrade",
+ "from": "0.23.0",
+ "to": "0.28.0",
+ "part": "path",
+ "digest": "678ae811c175a7476dfb7e0f32be9580e52e61156add59b6a28f0c7d9402098d",
+ "day": "2027-01-02",
+ "where": "a container with systemd",
+ "os": "Debian GNU/Linux 12 (bookworm)",
+ "machine": "x86_64",
+ "kernel": "6.18.44-fc-v5796",
+ "docker": "29.10.2",
+ "total": 11,
+ "passed": 11,
+ "ok": true,
+ "steps": [
+  {
+   "id": "release_repo",
+   "name": "repository with the previous release (0.23.0) and this one (0.28.0), signed",
+   "ok": true,
+   "seconds": 8
+  },
+  {
+   "id": "install_previous",
+   "name": "the previous release, installed and set up",
+   "ok": true,
+   "seconds": 65
+  },
+  {
+   "id": "apps_in_use",
+   "name": "apps in use: a web app and one with a database of 20,000 rows",
+   "ok": true,
+   "seconds": 79
+  },
+  {
+   "id": "failed_upgrade_goes_back",
+   "name": "a failed upgrade goes back to the previous release: files, /etc/paas, apps, data",
+   "ok": true,
+   "seconds": 35
+  },
+  {
+   "id": "upgrade_under_load",
+   "name": "upgrade to this tree while visitors keep arriving: no failed request",
+   "ok": true,
+   "seconds": 22
+  },
+  {
+   "id": "nothing_lost",
+   "name": "nothing lost: data, apps, releases, services",
+   "ok": true,
+   "seconds": 1
+  },
+  {
+   "id": "timers_back",
+   "name": "timers run again; no platform unit failed during the upgrade",
+   "ok": true,
+   "seconds": 1
+  },
+  {
+   "id": "doctor_after",
+   "name": "doctor after the upgrade: nothing high or critical, nothing new",
+   "ok": true,
+   "seconds": 3
+  },
+  {
+   "id": "deploy_after",
+   "name": "a deploy after the upgrade records the database",
+   "ok": true,
+   "seconds": 28
+  },
+  {
+   "id": "asks_and_done",
+   "name": "what the upgrade asks of this server: a row for each app, done when it is",
+   "ok": true,
+   "seconds": 1
+  },
+  {
+   "id": "rollback_offline",
+   "name": "back to the release before: one command, no network, Bridge in use",
+   "ok": true,
+   "seconds": 17
+  }
+ ]
+}

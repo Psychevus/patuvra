@@ -18,3 +18,12 @@ def trust(case, pctl) -> None:
 def ways(way: dict) -> tuple[dict, dict]:
     """The two parts of the proxy's way to an app (routing.to_app): the first try, and the one that waits for the app."""
     return way["routes"][0]["handle"][0], way["errors"]["routes"][0]["handle"][0]
+
+
+def canary_record(release: str, previous: str = "0" * 63 + "f", **more) -> dict:
+    """A whole record of a running canary (canary.start). Up to 0.27 a reader took any object with a release in it for one, and
+    fixtures wrote no more than that."""
+    return {"release": release, "previous": previous, "project": f"shop-production-{release[:12]}", "upstream": f"shop-production-{release[:12]}-web-1:3000",
+            "steps": [10, 50], "step": 0, "weight": 10, "step_seconds": 300, "min_requests": 50, "require_traffic": False, "slo": None,
+            "secret": "5e" * 16, "started": 1_800_000_000.0, "step_started": 1_800_000_000.0, "source": "git", "reason": "deploy", "risk": "low",
+            "t0": 1_800_000_000.0, "secrets": 0, "evidence": [], **more}

@@ -16,7 +16,8 @@
 #   poc/install-test.sh --compare-with TREE   the previous release's files as well, whose commands are timed beside this tree's
 #   poc/install-test.sh --upgrade-from TREE   instead of the install test: the previous release (TREE: a directory or
 #                                     a .tar.gz of that release's files) installed and in use, upgraded to this tree
-#                                     (poc/upgrade-test-guest.sh), then the machine loses its power (poc/power-cut.sh)
+#                                     (poc/upgrade-test-guest.sh), then the machine loses its power (poc/power-cut.sh).
+#                                     PAAS_UPGRADE_PART=path: the way there and back alone, from an older release (release/upgrades.json)
 #   poc/install-test.sh --lost-server a server in use is lost with everything on it, and comes back from its recovery kit
 #                                     and its backup repository (poc/lost-server-guest.sh)
 #   poc/install-test.sh --guest SCRIPT [--carry PATH:NAME]...   run another script of this tree in the VM (as root), with
@@ -37,8 +38,7 @@ export PAAS_POC_MEM_MB=${PAAS_POC_MEM_MB:-4096}
 export PAAS_POC_CPUS=${PAAS_POC_CPUS:-2}
 D=$PAAS_POC_DIR
 export PAAS_POC_OS=${PAAS_POC_OS:-ubuntu2404}   # or debian12 (poc/vm/create.sh)
-IMG=ubuntu-24.04-server-cloudimg-amd64.img
-[[ $PAAS_POC_OS == debian12 ]] && IMG=debian-12-generic-amd64.qcow2
+. "$(dirname "${BASH_SOURCE[0]}")/vm/image.sh"      # IMG
 # Reuse an already verified cloud image instead of downloading it again.
 if [[ -z ${PAAS_POC_IMAGES:-} && -f /var/lib/paas-poc/images/$IMG ]]; then export PAAS_POC_IMAGES=/var/lib/paas-poc/images; fi
 KEEP=0 REUSE=0 ACCEPT=0 DESTROY=0 BROWSER=0 FAULTS=0 REALISTIC=0 FROM="" LAST="" GUEST="" CARRY=()
@@ -131,9 +131,11 @@ previous_tree() {   # previous_tree TREE: the previous release's files, as publi
 set +e
 if [[ -n $FROM ]]; then
   previous_tree "$FROM"
-  $S "sudo bash /opt/platform/poc/upgrade-test-guest.sh"
+  [[ "${PAAS_UPGRADE_PART:-all}${PAAS_UPGRADE_AS:-}" =~ ^[a-z0-9.]+$ ]] || { echo "PAAS_UPGRADE_PART is all or path, PAAS_UPGRADE_AS a version" >&2; exit 2; }
+  $S "sudo PAAS_UPGRADE_PART=${PAAS_UPGRADE_PART:-all} PAAS_UPGRADE_AS=${PAAS_UPGRADE_AS:-} bash /opt/platform/poc/upgrade-test-guest.sh"
   rc=$?
-  "$REPO/poc/power-cut.sh" || rc=1            # the machine is killed in the middle of its deploys, and comes back
+  # the machine is killed in the middle of its deploys, and comes back; not for one of the older ways (release/upgrades.json)
+  [[ ${PAAS_UPGRADE_PART:-all} == path ]] || "$REPO/poc/power-cut.sh" || rc=1
   $S 'sudo tar -C /var/lib/paas-test -czf - upgrade 2>/dev/null' > "$D/logs/upgrade-test.tgz" 2>/dev/null || true
   guest_versions upgrade
 elif [[ -n $GUEST ]]; then

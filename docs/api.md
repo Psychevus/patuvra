@@ -1,6 +1,7 @@
 # Bridge HTTP API
 
-Everything Bridge shows comes from this API, so anything Bridge does can be scripted. It is served by the console
+Everything Bridge shows comes from this API, so anything Bridge does can be scripted. A program that is to go on working for years takes the
+[versioned API](api-v1.md) instead, which is smaller and has keys of its own. It is served by the console
 (`pctl console`, `paas-console.socket`) on the same address as Bridge: loopback `127.0.0.1:7070` by default, or
 the published name (`pctl ingress --console`, the Cloudflare Tunnel). Code: `pctl/console.py`.
 
@@ -47,10 +48,15 @@ Cloudflare Access are not asked, so scripts are not either ([team.md](team.md)).
 | `GET /api/app` | `app`, `env` | one environment: releases, containers, routes, history |
 | `GET /api/mcp` | | remote MCP: on or off, its address, and the connected AI clients (never their tokens) |
 | `GET /api/mcp/request` | `id` | an AI client's waiting sign-in: its name, who vouches for it, where the browser returns, what this session may grant |
+| `GET /api/orgs` | | the organizations ([organizations.md](organizations.md)): all of them for an admin, else those the account is in, with their people only for a manager |
+| `GET /api/servers` | | the other servers of this Bridge ([servers.md](servers.md)), each with what it said last (`said`), when (`at`), and, when it does not answer, why and since when (`failed`, `since`) |
+| `GET /api/usage` | `month`, `since`, `until`, `by`, `org` | what each app used ([usage.md](usage.md)); an account limited to some apps gets those, without `customer` |
+| `GET /api/laptops` | | the laptops that signed in with `pctl login` ([laptop.md](laptop.md)): one's own, for an admin everybody's; never their keys |
+| `GET /api/laptop/request` | `code` | the laptop that shows this code: its name, where it asks from, whether this browser is there too, what this session may give it |
 | `GET /api/diff` | `app`, `env`, `from`, `to`, optional `back` | what changed between two releases; with `back=1` what a rollback from the live release `from` to `to` changes now, what `stays` as it is, and why it would be `refused` |
-| `GET /api/logs` | `app`, `env`, `service`, `n` | the last lines of a service's log, redacted; without `service` the one visitors reach |
+| `GET /api/logs` | `app`, `env`, `service`, `n`, `q`, `since`, `until` | the last lines of a service's log, redacted; without `service` the one visitors reach. With `q` (a text), `since` or `until` (`2h`, or a time) root looks back in time: `lines`, `looked_at`, `back_to`, `complete`, `why`, `lost` ([logs.md](logs.md)) |
 | `GET /api/build-log` | `app`, `sha` | the log of a build on this server (latest, or of a commit) |
-| `GET /api/events` | `limit` | the event journal, newest first |
+| `GET /api/events` | `limit` | the event journal, oldest first |
 | `GET /api/signals` | `app`, `env`, `minutes` | traffic per release: requests, errors, latency |
 | `GET /api/traffic` | `minutes` (1 to 180, default 30) | live traffic for the Overview: requests and 5xx errors per minute for every routed app environment (plus `other` for hosts no route owns), the last minute as `per_second`, and the window's latency percentiles; only complete minutes, read from the proxy's own access log |
 | `GET /api/metrics` | `scope` (`host` or `APP/ENV`), `range` (`1h`, `6h`, `24h`, `7d`, `30d`) | resource history from the minutely samples: CPU, memory, disk and load of the host, or CPU and memory of one environment, averaged per bucket with the peak, and the limits |
@@ -69,8 +75,8 @@ Cloudflare Access are not asked, so scripts are not either ([team.md](team.md)).
 | `GET /api/platform/settings` | | the server settings Bridge may change (`pctl config`): value, default, bounds, whether `platform.toml` sets it, when a change takes effect |
 | `GET /api/ask/status` | | Ask Bridge: whether it is on (`cloud`) or `off`, the connected AI provider and model, the actions it can prepare |
 | `GET /api/ask` | `id` | one question in progress: `status` (`loading`, `thinking`, `writing`, `done`, `error`), the answer so far, the steps it took, a prepared action (`proposal`) |
-| `GET /api/canary` | `app` (optional) | running canaries: share of traffic, step, time left in the step, the live comparison against the previous release and the evidence of finished steps ([canary.md](canary.md)) |
-| `GET /api/jobs` | `app`, and `env` + `job` for its history | the scheduled jobs of the live releases: schedule, time zone, next run, last result, recent counts of failed, skipped and missed runs ([jobs.md](jobs.md)) |
+| `GET /api/canary` | `app` (optional) | running canaries: share of traffic, step, time left in the step, its `objective` and the `segment` (0.28), the live comparison against the previous release and the evidence of finished steps ([canary.md](canary.md)) |
+| `GET /api/jobs` | `app`, and `env` + `job` for its history | the scheduled jobs of the live releases: schedule, time zone, next run, last result, the runs that are `open` (their end is not proven; `unknown`: since when Docker does not say), recent counts of failed, skipped and missed runs ([jobs.md](jobs.md)) |
 | `GET /api/actions` | | changes an agent (Ask Bridge, an MCP client) prepared that wait for a person, each valid for 15 minutes |
 | `GET /api/app/settings` | `app`, `env` | what Bridge can change for one environment (memory, CPUs, host names, private, variables), the state repository's version of it (`base`) and how a change is made (`mode`) |
 
@@ -79,6 +85,7 @@ Cloudflare Access are not asked, so scripts are not either ([team.md](team.md)).
 |---|---|---|
 | `POST /api/rollback` | `app`, `env`, `release` | switches back to an earlier release |
 | `POST /api/approve` | `app`, `env`, `release` | lets a release held by the risk gate continue |
+| `POST /api/servers/act` | `action`, `server`, `app`, `env`, `confirm`, `release`, `schema_changed_ok` | asks another server for a change: `deploy`, `approve` (with `release`), `rollback` or `restart`; `confirm` is `SERVER/app/env`. `action` = `look` alone asks all of them how they are |
 | `POST /api/onboarding/approve` | `app`, `env`, `release` | the same, from the launch screen |
 | `POST /api/preview-link` | `app`, `env` | a one-time link that opens a preview or private environment in this browser |
 | `POST /api/autodeploy/retry` | `app` | tries the current commit of an automatic deploy again |
@@ -87,6 +94,8 @@ Cloudflare Access are not asked, so scripts are not either ([team.md](team.md)).
 | `POST /api/actions/confirm` | `id` | carries out a change an agent prepared (`pctl confirm`) |
 | `POST /api/actions/dismiss` | `id` | drops a prepared change |
 | `POST /api/mcp/decide` | `id`, `allow`, `role` (`read` or `deploy`) | answers an AI client's sign-in; the answer has the address to send the browser back to. Declining works from any session, allowing needs deploy or admin and never grants more than the session has; [asks you again](#when-bridge-asks-you-again) |
+| `POST /api/laptop/decide` | `code`, `allow`, `role` (`read` or `deploy`), `days` (1 to 90) | lets a laptop in, or not; never with more than the session has; [asks you again](#when-bridge-asks-you-again) |
+| `POST /api/laptop/end` | `id` (or `all`) | ends a laptop's key: one's own, an admin anybody's |
 | `POST /api/mcp/revoke` | `id` (or `all`) | disconnects an AI client: its tokens stop working at once |
 
 ## Asking (role read)
@@ -129,6 +138,13 @@ Cloudflare Access are not asked, so scripts are not either ([team.md](team.md)).
 | `POST /api/people/update` | `id`, `role`, `active`, `apps` | changes an account's role, turns it off (which ends its sessions) or limits it to some apps (`{"shop": "deploy"}`; `{}` lifts it; ends its sessions); never the last active admin, never your own; more access (a higher role, turning it on, more apps) [asks you again](#when-bridge-asks-you-again) |
 | `POST /api/people/remove` | `id` | removes an account and ends its sessions |
 | `POST /api/people/reset` | `id`, `days` | clears every way the account signs in, ends its sessions and returns a link to set new ones; [asks you again](#when-bridge-asks-you-again) |
+| `POST /api/org/make` | `org`, `name`, `customer`, `apps` | an organization with these apps (admin) |
+| `POST /api/org/change` | `org`, `name`, `customer`, `apps` | its name, its customer number, exactly these apps (admin); an app more [asks you again](#when-bridge-asks-you-again) |
+| `POST /api/org/remove` | `org` | the organization ends; its apps and accounts stay (admin) |
+| `POST /api/org/invite` | `org`, `email`, `name`, `role` (`read`, `deploy`, `manager`), `apps`, `days` | a link for somebody new, who sees this organization only (admin, or a manager of it); [asks you again](#when-bridge-asks-you-again) |
+| `POST /api/org/person` | `org`, `id`, `role`, `apps` | somebody's role in it, and another one on single apps (`none`, `read`, `deploy`); an admin adds an account that is here already the same way; more access [asks you again](#when-bridge-asks-you-again) |
+| `POST /api/org/leave` | `org`, `id` | takes somebody out: from then on they see nothing of it |
+| `POST /api/org/withdraw` | `org`, `id` | an open invitation to it stops working |
 | `POST /api/people/revoke-invite` | `id` | the invitation's link stops working |
 | `POST /api/people/sso` | `issuer`, `client_id`, `client_secret`, `label`, `domains`, `join_role`, `allow_unverified_email` | turns single sign-on on after reading the provider's discovery document; an empty `client_secret` keeps the stored one; [asks you again](#when-bridge-asks-you-again) |
 | `POST /api/people/sso-off` | | turns single sign-on off |

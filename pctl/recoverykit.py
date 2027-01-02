@@ -35,6 +35,8 @@ KEY_FILE_MAX = 256 * 1024
 KEY_FILES_MAX = 400
 # this server's own pairing with a standby and the certificates it can ask for again; nothing a new machine can use
 LEFT_OUT = {"standby": "the pairing with a standby server (pair the new one: pctl standby pair)",
+            "build": "the way to a build machine (give the builds to it again: pctl build remote)",
+            "servers": "the way to the other servers of this Bridge (add them again: pctl servers add)",
             "tls": "certificates, which are issued again"}
 # they change when somebody signs in or adds a device: in the kit, and no reason to ask for a new one
 CHANGING = ("keys/users/", "keys/weblogin")
@@ -106,6 +108,7 @@ def _by_hand(tgt: dict, held: list[str]) -> str:
             f"   {restic} dump --tag recovery-point latest recovery-point.json\n"
             "4. The databases are snapshots of their own, one for each:\n"
             f"   {restic} dump --tag db:<database> latest services/<service>/<database>.dump > <database>.dump      (pg_restore)\n"
+            f"   {restic} dump --tag db:<database> latest services/<service>/<database>.sql > <database>.sql      (MariaDB: mariadb --binary-mode <database>)\n"
             f"   {restic} dump --tag svc:<service> latest services/<service>/dump.rdb > dump.rdb      (Valkey)\n"
             "5. An app's secrets: age -d -i keys/host.agekey apps/<app>/secrets.<environment>.env.age, in the state repository\n\n")
 

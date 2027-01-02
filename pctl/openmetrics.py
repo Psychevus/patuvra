@@ -147,6 +147,8 @@ def _up(p, ctx, d: Doc, st: dict) -> None:
     """Whether each part is there at all. An app that had lost its containers had no container that was unhealthy, and with
     Docker down nothing had: every alert on the containers stayed silent. What nobody can know now is left out."""
     import aside
+    import objectives
+    import scaling
     if "docker" not in st:
         return
     d.add("paas_docker_up", "gauge", "1 when Docker answers", 1 if st["docker"] else 0)
@@ -160,6 +162,14 @@ def _up(p, ctx, d: Doc, st: dict) -> None:
             well = sum(c.get("state") == "running" and (c.get("health") or "healthy") == "healthy" for c in a.get("containers") or [])
             d.add("paas_app_up", "gauge", "1 when every container of the live release runs and is healthy", 1 if well >= want else 0,
                   {"app": a["app"], "env": a["env"]})
+            if scale := scaling.row(ctx, spec):
+                d.add("paas_app_copies", "gauge", "copies of the app that run now, where their number follows the load", scale["copies"],
+                      {"app": a["app"], "env": a["env"]})
+            for name, g in ((objectives.row(p, ctx, spec) or {}).get("goals") or {}).items():
+                lab = {"app": a["app"], "env": a["env"], "objective": name}
+                d.add("paas_objective_breached", "gauge", "1 while the app does not keep an objective of its own", 1 if g["breached"] else 0, lab)
+                if g["used"] is not None:
+                    d.add("paas_objective_used_ratio", "gauge", "How much of the bad answers that the objective allows in a day there were in the last one", g["used"], lab)
     with aside.part(p, ctx, "the data services in the metrics"):
         import services
         import svcrevive
@@ -234,21 +244,16 @@ def _canaries(p, ctx, d: Doc) -> None:
 
 
 def write(p, ctx, text: str | None = None) -> Path:
+    import safefs                                # root's half only: the server of this file runs by itself, on the standard library
     text = text if text is not None else build(p, ctx)
     out_dir = Path(os.environ.get("PAAS_METRICS_DIR") or OUT_DIR)
-    out_dir.mkdir(parents=True, exist_ok=True)
-    os.chmod(out_dir, 0o755)
+    safefs.ensure_dir(out_dir, 0o755)
     target = out_dir / OUT_FILE
-    tmp = target.with_suffix(".tmp")
-    tmp.write_text(text)
-    os.chmod(tmp, 0o644)
-    os.replace(tmp, target)
+    safefs.write_atomic(target, text, (), mode=0o644)
     extra = (ctx.p.get("metrics_textfile_dir") or "").strip()
     if extra and Path(extra).is_dir():
-        t2 = Path(extra) / f"{OUT_FILE}.tmp"
-        t2.write_text(text)
-        os.chmod(t2, 0o644)
-        os.replace(t2, Path(extra) / OUT_FILE)
+        # the collector's own account often owns this directory: a link that waits at a name root is known to write would be followed
+        safefs.write_atomic(Path(extra) / OUT_FILE, text, (), mode=0o644)
     return target
 
 

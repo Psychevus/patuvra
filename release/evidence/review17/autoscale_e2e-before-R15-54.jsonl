@@ -1,0 +1,8 @@
+{"check": "one", "ok": true}
+{"check": "room", "ok": true}
+{"check": "more", "ok": true}
+{"check": "carries", "ok": true}
+{"check": "release", "ok": true}
+{"check": "fewer", "ok": true}
+{"check": "every_visitor", "ok": false, "bad": ["18:52:13 HTTP Error 502: Bad Gateway", "18:52:13 HTTP Error 502: Bad Gateway", "18:52:13 HTTP Error 502: Bad Gateway", "18:52:13 HTTP Error 502: Bad Gateway", "18:52:13 HTTP Error 502: Bad Gateway", "18:52:13 HTTP Error 502: Bad Gateway", "18:52:13 HTTP Error 502: Bad Gateway", "18:52:13 HTTP Error 502: Bad Gateway", "18:52:13 HTTP Error 502: Bad Gateway", "18:52:13 HTTP Error 502: Bad Gateway"], "failed": 12, "answered": 2991}
+{"measured": {"answers_a_second": {"one copy": 4.0, "four": 17.5}, "seconds_until": {"two": 184, "four": 63, "one again": 240}, "answers": 2991}}

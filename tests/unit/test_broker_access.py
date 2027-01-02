@@ -21,6 +21,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 import brokeraccess as ba  # noqa: E402
 import safefs  # noqa: E402
 
@@ -95,7 +96,8 @@ class Widening(unittest.TestCase):
             self.assertEqual(safefs.widened(shared / "x.json", 0o600), 0o660)
 
 
-@unittest.skipUnless(os.geteuid() == 0 and shutil.which("setpriv"), "needs root and setpriv")
+@asroot.needed("it becomes another user")
+@unittest.skipUnless(shutil.which("setpriv"), "needs setpriv")
 class AsAnotherUser(unittest.TestCase):
     def setUp(self):
         self.old_umask = os.umask(0o077)                  # pctl's own (cli.py)
@@ -390,8 +392,9 @@ class HostControlAfterAnUpgrade(unittest.TestCase):
     def setUp(self):
         import socket
         import threading
-        if os.geteuid() != 0 or not shutil.which("setpriv"):
-            self.skipTest("needs root and setpriv (the check acts as another user)")
+        asroot.need(self, "it becomes another user")
+        if not shutil.which("setpriv"):
+            self.skipTest("needs setpriv")
         self.tmp = Path(tempfile.mkdtemp(dir="/var/tmp"))
         os.chmod(self.tmp, 0o711)
         self.ctx = SimpleNamespace(state=self.tmp / "state", run=self.tmp / "run", build_root=self.tmp / "build",

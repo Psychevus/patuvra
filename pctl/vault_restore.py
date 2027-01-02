@@ -354,14 +354,14 @@ _gy = 4 * pow(5, _p - 2, _p) % _p
 _G = (_recover_x(_gy, 0), _gy, 1, _recover_x(_gy, 0) * _gy % _p)
 
 
-def ed25519_verify(public: bytes, msg: bytes, sig: bytes) -> bool:
+def ed25519_verify(public: bytes, msg: bytes, sig: bytes, dom: bytes = b"") -> bool:
     if len(public) != 32 or len(sig) != 64:
         return False
     A, R = _decompress(public), _decompress(sig[:32])
     s = int.from_bytes(sig[32:], "little")
     if A is None or R is None or s >= _q:
         return False
-    h = int.from_bytes(hashlib.sha512(sig[:32] + public + msg).digest(), "little") % _q
+    h = int.from_bytes(hashlib.sha512(dom + sig[:32] + public + msg).digest(), "little") % _q
     P, Q = _mul(s, _G), _add(R, _mul(h, A))
     return (P[0] * Q[2] - Q[0] * P[2]) % _p == 0 and (P[1] * Q[2] - Q[1] * P[2]) % _p == 0
 

@@ -6,6 +6,7 @@
 #                                       platform's users and Docker's id range given other numbers), new, restored
 #   poc/lost-server-guest.sh fill DIR   only the first half; DIR gets what is kept elsewhere
 #   poc/lost-server-guest.sh back DIR   only the second half, on another machine
+# The restored server is exported then (`pctl export`), lost again, and made a third time from the kit and the export alone.
 # Every step is recorded; the result is $OUT/result.json (poc/release-gate.sh reads it).
 set -uo pipefail
 P=${PAAS_REPO:-/opt/platform}
@@ -143,7 +144,7 @@ kit() {   # it counts once somebody opened it and typed its code
 lost() {
   get notes /sqlite | tee "$KEPT/sqlite.at-the-end"          # what it had when it was lost: later than any backup
   cd "$P"; host/uninstall.sh --purge-data --confirm "$(hostname)"
-  systemctl stop another-program; rm -rf /srv/git /srv/media /root/state /root/kit*
+  systemctl stop another-program || true; rm -rf /srv/git /srv/media /root/state /root/kit*
   ! command -v docker >/dev/null || [[ -z $(docker ps -aq) && -z $(docker volume ls -q | grep -E '^(paas|patuvra)') ]]     # gone with it
   for u in $(getent passwd | cut -d: -f1 | grep '^paas-'); do userdel "$u"; done
   for g in $(getent group | cut -d: -f1 | grep '^paas-'); do groupdel "$g"; done
@@ -153,16 +154,22 @@ lost() {
     ! systemctl is-active -q docker || systemctl restart docker
   fi
 }
+lost_again() { lost; new_server; }
 new_server() {   # on Ubuntu its first setup was done too, before somebody thought of the restore: a state repository and a history of its own
   cd "$P"; ./install.sh --domain new.example --name "New Server" --yes
   if (. /etc/os-release; [[ $ID == ubuntu ]]); then pctl setup --apply; ./install.sh --finish; fi
 }
-the_plan() {   # says what it would do, and does nothing
-  local before; before=$(find /etc/paas /var/lib/paas -type f | sort | sha256sum)
+the_plan() {   # says what it would do, and does nothing. The new server's own timers write their first records in these minutes: they wait
+  local before timers; mapfile -t timers < <(systemctl list-units --plain --no-legend --state=active 'paas-*.timer' | cut -d' ' -f1)
+  # shellcheck disable=SC2064
+  trap "systemctl start ${timers[*]}" EXIT
+  systemctl stop "${timers[@]}"; wait_for 60 at_rest
+  before=$(find /etc/paas /var/lib/paas -type f | sort)
   pctl recovery restore --kit "$KEPT/kit.tgz" --repository "$KEPT/repository" | tee "$OUT/plan"
   grep -q 'Nothing was changed' "$OUT/plan"; grep -q 'orders' "$OUT/plan"; grep -q 'notes' "$OUT/plan"
-  [[ $before == "$(find /etc/paas /var/lib/paas -type f | sort | sha256sum)" ]]
+  diff <(echo "$before") <(find /etc/paas /var/lib/paas -type f | sort)
 }
+at_rest() { [[ -z $(systemctl list-units --plain --no-legend --state=activating 'paas-*.service') ]]; }
 cut_off() {   # killed in the middle: what changes this server refuses, and the same command goes on
   date +%s > "$OUT/restore.started"
   pctl --json recovery restore --kit "$KEPT/kit.tgz" --repository "$KEPT/repository" --yes > "$OUT/cut.json" 2> "$OUT/cut.err" & local pid=$!
@@ -261,6 +268,40 @@ print(ref, "whole,", len(m["layers"]), "layers")
 PY
 }
 
+exported() {   # all of it in open formats while its apps go on: what the owner takes along who leaves, and what a new server is made of without a backup
+  pctl service stop archive; rm -rf "$KEPT/export"
+  facts > "$KEPT/facts.export"
+  pctl --json export --to "$KEPT/export" | tee "$OUT/export.json"
+  json 'd["ok"], d["failed"], 0 <= d["paused_s"] < 11' < "$OUT/export.json" | grep -x '(True, \[\], True)'
+  json 'd["moments"]["volumes/paas.notes.production.data.tar"]' < "$KEPT/export/manifest.json" | tee "$OUT/export.moment"; grep -q "'at'" "$OUT/export.moment"
+  [[ -z $(docker ps -q --filter status=paused) ]]; get notes / >/dev/null
+  pctl export --check "$KEPT/export"
+  # read with nothing of this platform: tar, and the file of an app that writes all the time is whole
+  mkdir -p "$OUT/by-hand"; tar -xf "$KEPT/export/volumes/paas.notes.production.data.tar" -C "$OUT/by-hand"; whole "$OUT/by-hand/ledger.db"; rm -r "$OUT/by-hand"
+  ! grep -rqa "AGE-SECRET-KEY" "$KEPT/export"
+}
+from_the_export() {   # with the kit and without the backups; a file that was changed on the way is found before anything of it is used
+  mv "$KEPT/repository" "$KEPT/repository.away"
+  local db="$KEPT/export/services/orders/roles.sql"
+  cp -p "$db" "$OUT/roles.sql"; echo "ALTER ROLE postgres PASSWORD 'mine';" >> "$db"
+  if pctl recovery restore --kit "$KEPT/kit.tgz" --repository "export:$KEPT/export" > "$OUT/changed" 2>&1; then echo "it took a changed export"; return 1; fi
+  grep "services/orders/roles.sql is not what was written" "$OUT/changed"
+  cp -p "$OUT/roles.sql" "$db"
+  pctl recovery restore --kit "$KEPT/kit.tgz" --repository "export:$KEPT/export" | tee "$OUT/export.plan"; grep -q 'Nothing was changed' "$OUT/export.plan"
+  pctl --json recovery restore --kit "$KEPT/kit.tgz" --repository "export:$KEPT/export" --yes | tee "$OUT/export.restore"
+  json '(d["ok"], d["restored"])' < "$OUT/export.restore" | grep -x "(True, 'complete')"
+  for a in notes shop; do wait_for 60 get "$a" /; done
+  facts > "$OUT/facts.from-export"; diff "$KEPT/facts.export" "$OUT/facts.from-export"
+  get notes /sqlite | json '(d["check"], d["balanced"])' | grep -x "('ok', True)"
+  pctl service start archive; wait_for 60 docker exec paas-svc-archive pg_isready -q -U postgres
+  [[ $(docker exec paas-svc-archive psql -X -qAt -U postgres -c 'SELECT count(*) FROM old') == 1234 ]]
+  pctl broker-access check
+  # the export is no backup of this server: the next one is made, and it is the old repository's
+  mv "$KEPT/repository.away" "$KEPT/repository"
+  pctl --json backup run | json 'd["status"]' | grep -x ok
+  pctl rollback shop production; pctl resume shop production; pctl reconcile
+}
+
 if [[ $WHAT == all || $WHAT == fill ]]; then
   step "the platform is installed and set up" install_it
   step "in use: SQLite, PostgreSQL, a cache, a stopped database, images built here" in_use
@@ -281,6 +322,9 @@ if [[ $WHAT == all || $WHAT == back ]]; then
   step "one app's files out of the lost server's backup, beside what it has now" one_app
   step "rollback, deploy and backup work on the new server" goes_on
   step "what it loses later comes back from its backups: an app's volume, the images of its registry" gone_and_back
+  step "everything is exported while the apps write, and stands for itself" exported
+  step "the server is lost again, and another machine is set up" lost_again
+  step "another server from the export alone" from_the_export
 fi
 printf '{"suite": "lost-server", "ok": %s, "steps": [%s]}\n' "$([[ $FAILS == 0 ]] && echo true || echo false)" "$(IFS=,; echo "${STEPS[*]}")" > "$OUT/result.json"
 echo "$((N - FAILS)) of $N steps passed"

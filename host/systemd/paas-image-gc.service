@@ -9,6 +9,8 @@ Type=oneshot
 # first seen more than image_gc_grace_days ago; then the registry's own collector, under the deploy lock and the
 # registry's push locks, and the registry restarted (docs/image-gc.md). Skipped while paused (pctl automation).
 ExecStart=/usr/local/sbin/pctl image-gc --apply
+# known faults in the images, when image_scan is on (docs/image-scan.md): what goes wrong is in its record, for the doctor
+ExecStart=-/usr/local/sbin/pctl scan --timer
 TimeoutStartSec=2h
 # what takes longer by a limit of its own asks for more (pctl/unittime.py)
 NotifyAccess=main

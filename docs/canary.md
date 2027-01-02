@@ -13,6 +13,8 @@ canary_min_requests = 50       # requests per release and step before a step can
 canary_require_traffic = false # true: never pass a step on thin evidence
 canary_slo_error_rate = 0.01   # optional objective: at most 1 % of answers may be 5xx
 canary_slo_p95_ms = 800        # optional objective: p95 latency at most 800 ms
+canary_step_rules = [{}, { slo_error_rate = 0.005, seconds = 900 }]     # optional: what one step asks for otherwise
+canary_segment = { header = "X-Beta", value = "yes" }                   # optional: who gets the canary at every step
 ```
 
 ## What happens
@@ -67,13 +69,59 @@ objective meets it. To keep false alarms under 1 % even so, each look is held to
 Each step's evidence in the release's history carries the objective and its verdict. A step with too few canary
 requests to judge the objective waits, as thin evidence does.
 
+### One for each step
+
+What is good enough for a few visitors may not be for half of them. `canary_step_rules` has one table for each of `canary_steps`, in the same order,
+`{}` for a step without its own. A table may say `slo_error_rate`, `slo_p95_ms`, `seconds`, `min_requests` and `require_traffic`; what it does not say is the
+release's own (the `canary_*` setting).
+
+```toml
+canary_steps = [5, 25, 60]
+canary_slo_error_rate = 0.02
+canary_step_rules = [
+  { seconds = 120, min_requests = 20 },                      # a short look: does it answer at all
+  {},                                                        # the release's own
+  { slo_error_rate = 0.005, slo_p95_ms = 500, seconds = 1800 },
+]
+```
+
+## Who gets it first
+
+`canary_segment` names one header or one cookie with its value. Whoever sends it gets the canary at every step, everybody else by the share. With a segment the
+first step may be `0`: then nobody but the segment has the new release, and it goes on to a share of all visitors only when it did well there. Test programs, your own
+browser or the staff's app can go first in this way.
+
+```toml
+canary_steps = [0, 10, 50]
+canary_segment = { cookie = "beta", value = "1" }          # or { header = "X-Beta", value = "yes" }
+```
+
+The value is compared exactly. **It is not a lock**: anybody can send a header or a cookie, so a release that nobody else may see belongs into a private environment. Headers that
+have a meaning already (`Host`, `Authorization`, `X-Forwarded-*`, …) are refused.
+
+## What each decision was made on
+
+`pctl canary history APP [ENV]` lists the canaries that ended. For each step it shows what was seen on both sides, the test it was held to with its limit and its p value, what was
+decided (`on to 50%`, `promoted`, `taken back`, `held`), when, and by whom:
+
+```
+2026-12-30T18:04:52Z  shop/production  3f1c22ab9e40  taken back: objective broken: 5xx rate 5.9% (34 of 581) above the objective 1.00%: p = 5.9e-16
+  step 2, 40%, 300 s: on to 60% by watchdog (error rate and p95 within thresholds)
+    5xx against the release before: 4 of 161, allowed 3.97%, p = 0.89 (fails below 0.01)
+    5xx against the objective: 4 of 161, allowed 20.00%, p = 1 (fails below 0.001)
+    p95 10.0 ms, at most 59.4 ms
+```
+
+It is part of the release's history (`canary` in its line, with `--json` all of it), so it stays as long as the release does.
+
 ## Trying it before your share comes
 
 Any browser with the cookie `paas_canary=always` gets the canary on every request.
 
 ## By hand
 
-* `pctl canary status [APP]` lists running canaries: share, step, time left, and the live comparison.
+* `pctl canary status [APP]` lists running canaries: share, step, time left, this step's objective, and the live comparison.
+* `pctl canary history APP [ENV]` tells how earlier ones ended, and why.
 * `pctl canary promote APP ENV` skips the remaining steps (deploy role).
 * `pctl canary abort APP ENV --reason "..." [--schema-changed-ok]` retreats now (deploy role); see below for a
   database that changed.
@@ -113,9 +161,20 @@ aborted the canary first thing and skipped the rule ("a step forward"): an indep
 removed and the older code given every request for a release that then only waited for approval. A previous release
 whose stored specification is missing or refused counts as "could not be compared", never as "no database".
 
-Order of a retreat that goes ahead: the database decision, then the failed mark (a crash after it retreats again
-and never redeploys the canary), then the routes, then the canary's containers, then the history and the events.
+Order of a retreat that goes ahead: the database decision, then the failed mark (a crash after it finishes the retreat
+and never redeploys the canary), then the canary's end in its record, then the routes, then the canary's containers, then the history and the events.
 0.23 changed the routes and removed the canary first and compared the database last.
+
+**When the platform's own record of a canary is lost or damaged** (0.28; `pctl/canarystate.py`) the canary does not end. It is
+written down twice, in the environment's directory and in root's ledger (first there), each time with a number that grows, and the
+front door's last routes say a third time what share was served. A file that is gone, torn, lacks a field, or is older than
+the other is written again from what counts. Beside each stands a small note (`canary.both`, `ENV.canary.both`) that says which
+record both have; it is taken away before a hold is written. So a hold that only one of them took, on a full disk or because the
+power went between the two, is not lost with that one: the other, from before it, does not count alone. When what was decided last cannot be told from them, the canary goes on at the share
+the front door served, held for you: `deploy.canary_record_lost` is sent (urgent), and the doctor, `pctl canary status` and
+Bridge say so. Promote it, or retreat it (`pctl canary abort`, under the rule above). Its end is written down before
+the front door is told, so a server that stops in the middle finishes it when it is back, and an old file that is put back does
+not start it again. Up to 0.27 a record that was gone meant "no canary": everybody went to the previous release, held or not.
 
 To make retreats safe on purpose, use expand/contract migrations: a release only adds (columns, tables, indexes)
 and the release after it, once nothing older can come back, removes. Say it with `[migration] kind = "expand"`: the platform
@@ -126,7 +185,10 @@ schema that nobody declared always needs a person's word.
 (the watchdog's or a person's retreat with or without `--schema-changed-ok`, a newer release that waits for approval,
 is blocked or is admitted, the database changing) from a canary declared unknown, expand or destructive: the canary is
 removed only when the rule allows it, and a newer release that is not admitted touches nothing. On the 0.24.0 tree it
-finds R11-61 at depth 1 (`release/evidence/apex3/models-0.25.txt`).
+finds R11-61 at depth 1 (`release/evidence/apex3/models-0.25.txt`). With `--records N` it searches what is written down of a canary
+instead: up to N passes of the watchdog, decisions of a person, files that are lost, torn or put back from before, and a hold for
+which there is room in one of the two files only.
+On the 0.27.0 tree that finds a lost share, a lost hold and a canary that comes back, each within two events.
 
 ## Limits
 

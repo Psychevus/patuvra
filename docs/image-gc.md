@@ -76,6 +76,7 @@ record; root writes the last collection's time, outcome and error to `/var/lib/p
 |---|---|---|
 | `image_gc` | `true` | `false`: the timer does nothing (`pctl automation pause image-gc --reason TEXT` also stops it) |
 | `image_gc_grace_days` | `7` | never an image first seen less than this many days ago |
+| `image_scan` | `false` | `true`: the same timer looks at the images that run for known faults ([image-scan.md](image-scan.md)) |
 | `registry_container` | found on the server | the loopback registry's container name; unset: `paas-registry`, or `poc-registry` where poc/seed.sh started it |
 | `keep_releases` | `5` | how many rollback targets keep their release directory, and so their images |
 

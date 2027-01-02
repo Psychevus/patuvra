@@ -32,7 +32,8 @@ keys, not the data; the data has to be in a repository that is not on this serve
 
    It names the recovery point, its age, the apps, databases and volumes, and what will be missing. The repository was
    copied somewhere else (an external disk, the [vault](../vault.md))? Add `--repository /path/to/repo`. Another point:
-   `pctl recovery restore rp-20261222T… --kit kit.tgz`.
+   `pctl recovery restore rp-20261222T… --kit kit.tgz`. There is no repository, but an export
+   ([export.md](../export.md))? `--repository export:/path/to/export`.
 5. Do it, first without starting anything if the old server may still be alive:
 
    ```bash

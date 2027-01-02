@@ -1,0 +1,8 @@
+{"check": "one", "ok": true}
+{"check": "room", "ok": true}
+{"check": "more", "ok": true}
+{"check": "carries", "ok": true}
+{"check": "release", "ok": true}
+{"check": "fewer", "ok": true}
+{"check": "every_visitor", "ok": true}
+{"measured": {"answers_a_second": {"one copy": 4.0, "four": 17.7}, "seconds_until": {"two": 171, "four": 64, "one again": 250}, "answers": 2963}}

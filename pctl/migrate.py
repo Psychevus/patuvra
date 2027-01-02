@@ -22,6 +22,8 @@ import re
 import shlex
 from pathlib import Path
 
+import dbmigrate
+import machine
 import startcmd
 import yamlsub
 import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
@@ -45,9 +47,10 @@ PLAN_MEMORY = {"free": "512m", "starter": "512m", "standard": "2048m", "pro": "4
 STRATEGY = {"canary": "canary", "bluegreen": "blue-green", "rolling": "blue-green", "immediate": "recreate"}
 DB_ADDONS = (("heroku-postgresql", "postgres", "DATABASE_URL"), ("heroku-redis", "valkey", "REDIS_URL"),
              ("rediscloud", "valkey", "REDISCLOUD_URL"), ("dokku-postgres", "postgres", "DATABASE_URL"),
-             ("dokku-redis", "valkey", "REDIS_URL"))
+             ("dokku-redis", "valkey", "REDIS_URL"), ("dokku-mysql", "mariadb", "DATABASE_URL"), ("dokku-mariadb", "mariadb", "DATABASE_URL"),
+             ("jawsdb", "mariadb", "JAWSDB_URL"), ("jawsdb-maria", "mariadb", "JAWSDB_MARIA_URL"), ("cleardb", "mariadb", "CLEARDB_DATABASE_URL"))
 DB_IMAGES = (("postgres", "postgres"), ("postgis", "postgres"), ("timescale", "postgres"), ("redis", "valkey"),
-             ("valkey", "valkey"))
+             ("valkey", "valkey"), ("mysql", "mariadb"), ("mariadb", "mariadb"), ("percona", "mariadb"))
 
 
 class MigrateError(Exception):
@@ -224,7 +227,7 @@ def _db(pl: dict, kind: str, var: str, name: str, where: str) -> None:
     if var in pl["secrets"]:
         pl["secrets"].remove(var)
     pl["env"].pop(var, None)
-    pl["changed"].append(f"{where}: {'PostgreSQL' if kind == 'postgres' else 'Redis'} becomes a {kind} service on this "
+    pl["changed"].append(f"{where}: {'MySQL' if kind == 'mariadb' else dbmigrate.SERVED[kind]} becomes a {kind} service on this "
                          f"server, bound as {var} (its own database and role per environment, in backups and drills)")
 
 
@@ -563,13 +566,13 @@ def from_kamal(text: str) -> dict:
             pl["dockerfile"] = str(b["dockerfile"]).lstrip("./")
         if b.get("context") and str(b["context"]) not in (".", "./"):
             pl["context"] = str(b["context"]).strip("./") or None
-        if b.get("remote") or b.get("arch") not in (None, "amd64", ["amd64"]):
+        if b.get("remote") or b.get("arch") not in (None, machine.ARCH, [machine.ARCH]):
             pl["unsupported"].append("builder.remote / arch: builds run on this server")
     for name_, acc in (d.get("accessories") or {}).items():
         img = str((acc or {}).get("image") or "").split("/")[-1].split(":")[0]
         kind = next((k for prefix, k in DB_IMAGES if img.startswith(prefix)), None)
         if kind:
-            _db(pl, kind, "DATABASE_URL" if kind == "postgres" else "REDIS_URL", str(name_), f"accessory {name_}")
+            _db(pl, kind, "REDIS_URL" if kind == "valkey" else "DATABASE_URL", str(name_), f"accessory {name_}")
         else:
             pl["unsupported"].append(f"accessory {name_} ({img or 'unknown image'}): import it with Launch > Compose file")
     pl["release_note"] = "Kamal hooks (.kamal/hooks/pre-deploy): if one migrates, put the command in [release]"

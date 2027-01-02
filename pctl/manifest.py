@@ -11,6 +11,9 @@ import tempfile
 from pathlib import Path
 
 import composefile
+import copycount
+import egressrule
+import imagetrust
 import safefs
 
 # What the watchdog may do on its own when a crash loop calls for a rollback and the database can be compared only in
@@ -33,6 +36,7 @@ STATEFUL_IMAGE_RE = re.compile(r"^(postgres|postgis|timescaledb|mysql|mariadb|pe
                                r"clickhouse(-server)?|elasticsearch|opensearch|rabbitmq|nats|minio|etcd|cassandra|neo4j|couchdb|"
                                r"influxdb|questdb|meilisearch|typesense|qdrant|weaviate)$")
 MIN_MEMORY, MIN_CPUS = "16m", 0.05
+WAY = {"ports": " (the web comes in by `hosts` in paas.toml, another protocol by [env.<env>.ports.<name>])"}      # what to do instead
 RAW_FORBIDDEN = re.compile(r"""["']?\b(include|extends|env_file|label_file|volumes_from)\b["']?\s*:""")
 SANDBOX_ROOT = Path("/run/paas-parse")       # root's: nothing else may write it
 COMPAT = ("vercel",)
@@ -259,19 +263,19 @@ def sandboxed(p, cmd: list[str], src: Path, extra_env: dict | None = None, text:
     # chmodded through. The broker parses in its own.
     work = _sandbox_work(p)
     try:
-        os.chmod(work, 0o755)
+        safefs.ensure_dir(work, 0o755)
         given = {f.name: safefs.read_bounded(f, 4 << 20) if text is None or f.name != "compose.yaml" else text.encode()
                  for f in src.iterdir() if f.is_file() and not f.is_symlink() and f.name in ("compose.yaml", "paas.toml")}
         if extra_env:
             given[".env"] = "".join(f"{k}={val}\n" for k, val in extra_env.items()).encode()
         for name, data in given.items():
             # a fresh name in a fresh directory: an entry already there is someone else's (refused, not followed)
-            fd = os.open(work / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o644)
+            fd = os.open(work / name, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
             try:
-                os.fchmod(fd, 0o644)
                 view = memoryview(data)
                 while view:
                     view = view[os.write(fd, view):]
+                os.fchmod(fd, 0o644)                  # for the parser, once it is whole
             finally:
                 os.close(fd)
         env = {"PATH": "/usr/bin:/bin", "HOME": "/nonexistent", "DOCKER_CONFIG": str(work / ".docker")}
@@ -369,12 +373,14 @@ def check_policy(p, ctx, app: str, paas: dict, envc: dict, compose: dict) -> lis
         if name in envc["secrets_for"] and not envc.get("secrets_env"):   # files: readable by one uid only
             secret_uids.add(str(s.get("user", "")).split(":")[0])
         for k in set(s) - SERVICE_KEYS:
-            v.append(f"{where}: {k!r} is not allowed")
+            v.append(f"{where}: {k!r} is not allowed{WAY.get(k, '')}")
         img = str(s.get("image", ""))
         if not re.fullmatch(r"[a-z0-9.:/_-]+@sha256:[0-9a-f]{64}", img):
             v.append(f"{where}: image must be pinned by digest (@sha256:...)")
         if not img.startswith(regs):
             v.append(f"{where}: registry not allowed ({img.split('/')[0]})")
+        elif why := imagetrust.why_not(ctx, app, img):
+            v.append(f"{where}: its image {why}")
         uid = str(s.get("user", "")).split(":")[0]
         if not uid.isdigit():
             v.append(f"{where}: 'user' must be a numeric non-root uid")
@@ -432,8 +438,11 @@ def check_policy(p, ctx, app: str, paas: dict, envc: dict, compose: dict) -> lis
         v.append(f"compat must be one of {', '.join(COMPAT)}, not {envc['compat']!r}")
     if envc.get("recovery", "integrity") not in RECOVERY_MODES:
         v.append(f"recovery must be one of {', '.join(RECOVERY_MODES)}, not {envc['recovery']!r}")
-    if envc.get("egress", "open") not in ("open", "none"):
-        v.append(f"egress must be \"open\" or \"none\", not {envc['egress']!r}")
+    v += egressrule.violations(envc.get("egress", "open"))
+    if "egress_try" in envc and not (isinstance(envc["egress_try"], bool) and isinstance(envc.get("egress"), list)):
+        v.append("egress_try is true or false, beside a list of destinations in `egress`")
+    import ports
+    v += ports.violations(ctx, paas, envc, services, composefile.once(compose))
     v += p.variable_violations(envc.get("variables"))
     v += secrets_env_violations(p, envc.get("secrets_env"), envc["secrets_for"])
     for name, s in compose.get("services", {}).items():
@@ -471,6 +480,8 @@ def check_policy(p, ctx, app: str, paas: dict, envc: dict, compose: dict) -> lis
     if "private" in envc and not isinstance(envc["private"], bool):
         v.append("private must be true or false")
     v += replicas_violations(envc, compose, paas)
+    import objectives
+    v += objectives.violations(envc)
     sec = envc.get("secrets")
     if sec and not envc.get("preview") and sec != f"secrets.{envc.get('_env', '')}.env.age":
         v.append(f"secrets file must be named 'secrets.<env>.env.age' in the app directory (got {sec!r})")
@@ -507,12 +518,29 @@ def replicas(envc: dict) -> int:
     return n if isinstance(n, int) and not isinstance(n, bool) and 1 <= n <= MAX_REPLICAS else 1
 
 
+def scaling_violations(envc: dict) -> list[str]:
+    out, n, most = [], envc.get("replicas", 1), envc.get("replicas_max")
+    if most is None:
+        return ["scale_* settings need replicas_max"] if any(k in envc for k in ("scale_cpu", "scale_requests", "scale_down_after")) else []
+    if isinstance(most, bool) or not isinstance(most, int) or not 2 <= most <= MAX_REPLICAS or isinstance(n, int) and most <= n:
+        out.append(f"replicas_max must be a whole number from 2 to {MAX_REPLICAS}, more than replicas")
+    for key, least, top, what in (("scale_cpu", 10, 95, "percent of a copy's cpus"), ("scale_requests", 0, 100_000, "requests a second for one copy"),
+                                  ("scale_down_after", 60, 86400, "seconds")):
+        v = envc.get(key, least)
+        if isinstance(v, bool) or not isinstance(v, int) or not least <= v <= top:
+            out.append(f"{key} must be a whole number from {least} to {top} ({what})")
+    return out
+
+
 def replicas_violations(envc: dict, compose: dict | None = None, paas: dict | None = None) -> list[str]:
-    if "replicas" not in envc:
+    if bad := scaling_violations(envc):
+        return bad
+    if "replicas" not in envc and "replicas_max" not in envc:
         return []
-    n = envc["replicas"]
+    n = envc.get("replicas", 1)
     if isinstance(n, bool) or not isinstance(n, int) or not 1 <= n <= MAX_REPLICAS:
         return [f"replicas must be a whole number from 1 to {MAX_REPLICAS}"]
+    n = envc.get("replicas_max", n)
     if n > 1 and envc.get("preview"):
         return ["replicas: a preview runs one copy"]
     if n > 1 and envc.get("strategy") == "recreate":
@@ -532,9 +560,9 @@ def _lasting(compose: dict) -> int:
 
 def expected_containers(p, spec: dict) -> int:
     """Containers a release runs: one for each service that goes on, and every copy of the routed service."""
-    return _lasting(spec.get("compose") or {}) + p.replicas(spec.get("env_config") or {}) - 1
+    return _lasting(spec.get("compose") or {}) + copycount.now(p, spec) - 1
 
 
-def services_memory(p, compose: dict, envc: dict) -> int:
+def services_memory(p, compose: dict, envc: dict, copies: int | None = None) -> int:
     """What is set aside for it. A part that ends has its room before the one that waits for it needs any."""
-    return p.parse_size(envc["memory"]) * (_lasting(compose) + p.replicas(envc) - 1)
+    return p.parse_size(envc["memory"]) * (_lasting(compose) + (copies or p.replicas(envc)) - 1)

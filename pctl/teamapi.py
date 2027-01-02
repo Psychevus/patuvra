@@ -57,7 +57,7 @@ class Team:
         except safefs.Damaged as e:
             raise us.UserError(DAMAGED.format(e)) from None
 
-    def _event(self, name: str, **kw) -> None:
+    def _event(self, name: str, /, **kw) -> None:
         with contextlib.suppress(Exception):
             self.pctl.Ctx().event(name, **kw)
 
@@ -297,7 +297,9 @@ class Team:
             raise us.UserError(DAMAGED.format(why))
         db, st = self._db(), self._st()
         now = time.time()
-        return {"users": sorted((us.public(u) for u in db["users"].values()),
+        import orgs
+        within = lambda uid: [{"id": i, "name": o["name"], "role": o["people"][uid]["role"]} for i, o in sorted(orgs.of(db).items()) if uid in o["people"]]  # noqa: E731
+        return {"users": sorted(({**us.public(u), "orgs": within(u["id"])} for u in db["users"].values()),
                                 key=lambda u: (u["status"] != "active", -us.RANK[u["role"]], (u["email"] or u["id"]).lower())),
                 "invites": sorted((us.public_invite(h, i) for h, i in db["invites"].items() if i.get("exp", 0) > now),
                                   key=lambda i: -(i["created"] or 0)),
@@ -444,7 +446,7 @@ class Team:
                     raise us.UserError("this account signs in without a password")
                 if not wl.verify_password(u["password"], str(body.get("current") or "")):
                     raise us.UserError("the current password is not right")
-                why = wl.check_password_strength(str(body.get("password") or ""))
+                why = wl.too_weak(str(body.get("password") or ""))
                 if why:
                     raise us.UserError(f"new password: {why}")
                 u["password"] = wl.hash_password(str(body["password"]))

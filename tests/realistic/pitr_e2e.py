@@ -122,7 +122,7 @@ def main() -> int:
            "-v", f"{rec['volume']}:{cat['data']}", "--entrypoint", "sh", image, "-c", init, input="adminpw\n", check=True)
         svc.save(pctl, ctx, rec)
         svc.start(pctl, ctx, NAME)
-        X = lambda sql, db="postgres": svc._exec(pctl, rec, sql, db=db)  # noqa: E731
+        X = lambda sql, db="postgres": svc._exec(pctl, rec, f'SET search_path = "$user", public; {sql}', db=db)  # noqa: E731
         X('CREATE ROLE "shop_production" LOGIN PASSWORD \'pw\'; CREATE DATABASE "shop_production" OWNER "shop_production";'
           'REVOKE ALL ON DATABASE "shop_production" FROM PUBLIC; GRANT CONNECT, TEMPORARY ON DATABASE "shop_production" TO "shop_production";')
         cur = svc.load(ctx, NAME)

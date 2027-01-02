@@ -673,21 +673,21 @@ class IntoTheEngine(unittest.TestCase):
     def test_the_engines_own_database_is_filled_and_every_other_one_made(self):
         asked = []
 
-        def pipe(src, dst, **kw):
-            asked.append(dst[dst.index("pg_restore"):])
-            return "d", 1, b""
-        with mock.patch.object(services, "_pipe", pipe), mock.patch.object(services, "table_counts", lambda *a: {}), \
+        def archive(S, p, svc, db, src, create, src_env=None):
+            asked.append((db, create))
+            return "d", 1
+        with mock.patch.object(services.pgload, "archive", archive), mock.patch.object(services, "table_counts", lambda *a: {}), \
                 mock.patch.object(services, "_app_access", lambda *a: None):
             for db in ("postgres", "shop"):
                 r = services._load_pg_db(pctl, None, {"name": "main"}, {"database": db, "snapshot": "s", "sha256": "d", "tables": {}}, "t", {}, "h")
                 self.assertTrue(r["ok"], r)
-        self.assertEqual([(a[a.index("-d") + 1], "--create" in a) for a in asked], [("postgres", False), ("postgres", True)])
+        self.assertEqual(asked, [("postgres", False), ("shop", True)])
 
     def test_a_dump_that_only_the_repository_knows_is_read_and_says_so(self):
         """What a release before 0.26 left there after its files were saved (hostrestore._last_dumps). A record that lacks its sum is another
         thing: it is damaged, and proves nothing."""
         it = {"database": "shop", "snapshot": "s", "unrecorded": True}
-        with mock.patch.object(services, "_pipe", lambda *a, **k: ("d", 1, b"")), mock.patch.object(services, "table_counts", lambda *a: {"a": 2, "b": 5}), \
+        with mock.patch.object(services.pgload, "archive", lambda *a, **k: ("d", 1)), mock.patch.object(services, "table_counts", lambda *a: {"a": 2, "b": 5}), \
                 mock.patch.object(services, "_app_access", lambda *a: self.app):
             self.app = None
             self.assertEqual(services._load_pg_db(pctl, None, {"name": "main"}, it, "t", {}, "h"),

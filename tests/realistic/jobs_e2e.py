@@ -16,6 +16,11 @@ What it proves, one line of JSON per check and exit 1 on any failure:
   counts     while a job runs, pctl.containers() still counts only the release's services (watchdog, drift)
   retire     tearing the release down stops a job still running on it, and the run is recorded as interrupted
              (R9-3: 0.21.0 recorded it as failed and raised job.failed)
+  once       a slot that ran is not run again after 101 later runs, when the clock is put back (J-01)
+  remembered a run whose pctl was killed is known for as long as its container works, 201 skipped slots later (J-02)
+  unknown    Docker does not say whether the last run still works: no other starts beside it (J-03)
+  goes-on    once that is known, the job runs again
+  found      a run at work that no record here knows is found by asking Docker, and is waited for (0.28)
   tick       the minute tick starts a due job through the launcher and records nothing twice
   release    a release command runs once with the release's secret and read-only root, argv untouched, and a
              non-zero exit comes back as a failure with its output
@@ -25,9 +30,13 @@ Docker logs go to json-file here (the platform uses journald); everything else i
 from __future__ import annotations
 
 import argparse
+import contextlib
 import importlib.util
 import json
+import os
 import re
+import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -83,7 +92,9 @@ def main() -> int:
         "slow": {"schedule": "@daily", "command": ["sleep", "30"], "timezone": "UTC", "service": "web", "timeout": 10,
                  "catch_up": False},
         "long": {"schedule": "@daily", "command": ["sleep", "20"], "timezone": "UTC", "service": "web", "timeout": 600,
-                 "catch_up": False}}
+                 "catch_up": False},
+        "nap": {"schedule": "0 0 29 2 *", "command": ["sleep", "21600"], "timezone": "UTC", "service": "web", "timeout": 21600,
+                "catch_up": False}}
     envc = {**pctl.ENV_DEFAULTS, "memory": "96m", "secrets_for": ["web"], "preview": False, "_env": env}
     meta = {"route_service": "web", "port": 8080, "health_path": "/", "backup_volumes": [], "jobs": table}
     # a real sealed secrets file: jobs decrypt it and render their files themselves, as root does since 0.20 (R7-1)
@@ -177,6 +188,83 @@ def main() -> int:
         left = subprocess.run(["docker", "ps", "-aq", "--filter", "label=paas.job=slow"], capture_output=True, text=True).stdout.split()
         check("timeout", r["result"] == "timeout" and time.monotonic() - t0 < 28 and not left,
               seconds=round(time.monotonic() - t0, 1), leftover=left)
+
+        # what the platform remembers of a job's runs, with the containers Docker really started as the witness (J-01 to J-03)
+        def starts(job_: str, since: float) -> int:
+            r_ = subprocess.run(["docker", "events", "--since", str(int(since)), "--until", str(int(time.time()) + 1), "--filter", "event=start",
+                                 "--filter", f"label=paas.job={job_}", "--format", "{{.Actor.Attributes.name}}"], capture_output=True, text=True, timeout=30)
+            return len(r_.stdout.split())
+
+        def at_work(job_: str) -> list[str]:
+            return subprocess.run(["docker", "ps", "--format", "{{.Names}}", "--filter", f"label=paas.job={job_}"], capture_output=True, text=True).stdout.split()
+
+        def left_alone(job_: str, slot: int) -> str:
+            """A run whose pctl is killed while its container works: as with a unit that is killed whole."""
+            pid = os.fork()
+            if not pid:
+                os.setsid()
+                with contextlib.suppress(BaseException):
+                    jobs.execute(pctl, ctx, app, env, job_, slot=slot, trigger="schedule")
+                os._exit(0)
+            for _ in range(120):
+                if at_work(job_):
+                    break
+                time.sleep(0.25)
+            os.killpg(pid, signal.SIGKILL)
+            os.waitpid(pid, 0)
+            return (at_work(job_) or [""])[0]
+
+        def tried(slot: int, runner=None) -> dict:
+            """What the next minute does; a run that begins (it must not) sleeps for hours, so nobody waits for it."""
+            got: dict = {}
+            t_ = threading.Thread(target=lambda: got.update(jobs.execute(pctl, ctx, app, env, "nap", slot=slot, trigger="schedule", runner=runner)), daemon=True)
+            t_.start()
+            t_.join(8)
+            return got or {"result": "it began"}
+
+        def end_naps() -> None:
+            for c in at_work("nap"):
+                subprocess.run(["docker", "rm", "-f", c], capture_output=True)
+            time.sleep(1)
+            jobs.settle_runs(pctl, ctx, app, env, "nap")
+        s0, t0 = int(time.time() // 60) - 1000, time.time()
+        jobs.execute(pctl, ctx, app, env, "argv", slot=s0, trigger="schedule")
+        for n in range(1, 102):                       # 101 later minutes, each with its two records and the output an app writes
+            for result in ("started", "ok"):
+                jobs._record(pctl, ctx, app, env, "argv", {"result": result, "run": f"{n:08x}", "slot": pctl.iso((s0 + n) * 60), "output": "x" * 200})
+        again = jobs.execute(pctl, ctx, app, env, "argv", slot=s0, trigger="schedule")      # the clock was put back
+        check("once", starts("argv", t0) == 1 and again["result"] == "skipped", started=starts("argv", t0), second=again["result"])
+
+        t0 = time.time()
+        name = left_alone("nap", s0)
+        for n in range(1, 202):                       # what each minute that finds it at work writes; the last ones for real
+            if n < 199:
+                jobs._record(pctl, ctx, app, env, "nap", {"result": "skipped", "why": "the previous run is still going", "slot": pctl.iso((s0 + n) * 60)})
+            else:
+                r = tried(s0 + n)
+        check("remembered", at_work("nap") == [name] and r["result"] == "skipped", got=r["result"], at_work=at_work("nap"), started=starts("nap", t0))
+        end_naps()
+
+        name = left_alone("nap", s0 + 300)
+        asked = []
+
+        def silent_once(cmd, **kw):                   # Docker does not answer the question, and is back when the run is started
+            if cmd[:2] == ["docker", "inspect"] and name in cmd and len(asked) < 2:
+                asked.append(1)
+                return subprocess.CompletedProcess(cmd, 1, "", "Cannot connect to the Docker daemon at unix:///var/run/docker.sock")
+            return pctl.run(cmd, **kw)
+        r = tried(s0 + 301, silent_once)
+        check("unknown", at_work("nap") == [name] and r["result"] in ("skipped", "not_started"), at_work=at_work("nap"), got=r["result"], why=r.get("why"))
+        end_naps()
+        r = jobs.execute(pctl, ctx, app, env, "argv", slot=s0 + 400, trigger="schedule")
+        check("goes-on", r["result"] == "ok", got=r["result"])
+
+        name = left_alone("nap", s0 + 500)
+        shutil.rmtree(ctx.env_dir(app, env) / "jobs")         # every record is lost with the disk, the container works on
+        r = tried(s0 + 501)
+        known = [x["run"] for x in jobs.open_runs(pctl, ctx, app, env, "nap")]
+        check("found", at_work("nap") == [name] and r["result"] == "skipped" and known == [name[-8:]], got=r["result"], at_work=at_work("nap"), known=known)
+        end_naps()
 
         bg = threading.Thread(target=lambda: seen.update(retired=jobs.execute(pctl, ctx, app, env, "long")))
         bg.start()

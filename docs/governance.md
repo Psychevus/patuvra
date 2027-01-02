@@ -8,13 +8,17 @@ person. The register's items are named; their status is in docs/register.md.
 | Signed release tags | in place | every release tag is an SSH signature by a key listed in `release-signers`; `tools/release/verify.sh` and the installers refuse anything else (docs/release-keys.md) |
 | Release evidence before publishing | in place | `tools/release/publish.sh` makes no tag for a tree its VM release gate did not seal (`tools/release/evidence.py check`) |
 | Key rotation and revocation | exercised on test releases | REL-KEYROTATE: a rotation takes two releases; a removed key verifies nothing |
-| Main never rewritten or deleted | in place since 2026-12-19 (REL-PROTECTED) | the ruleset below; `tools/release/publish.sh` reads it back from GitHub and refuses to publish without it |
-| Release tags never moved or deleted | in place since 2026-12-19 (REL-PROTECTED) | as above, for `v*` tags |
-| Required checks before main moves | **ready, to be applied by the owner** (REL-PROTECTED) | the ruleset below asks for every check of the `tests` and `codeql` workflows; a release's commit runs them on `candidate/VERSION` before main takes it. Until it is applied, `tools/release/publish.sh` refuses to publish |
+| Main never rewritten or deleted | read as in place on 2026-12-19 and 2026-12-29 (REL-PROTECTED) | the ruleset below; `tools/release/publish.sh` reads it back from GitHub and refuses to publish without it |
+| Release tags never moved or deleted | read as in place on 2026-12-19 and 2026-12-29 (REL-PROTECTED) | as above, for `v*` tags |
+| Required checks before main moves | read as in place on 2026-12-29 (REL-PROTECTED) | the ruleset below asks for every check of the `tests` and `codeql` workflows; a release's commit runs them on `candidate/VERSION` before main takes it. Without it `tools/release/publish.sh` refuses to publish |
 | Signed commits on main | **not in place** | the release commits on main are not signed; the release tag that names them is. Requiring signed commits blocks the current flow |
 | Independent review of changes | **not in place** | one maintainer; the internal reviews are not independent (X-AUDIT) |
 | Release authority separation | **not in place** | the same person builds, gates and signs; the gate's evidence binds the tree, not the person |
-| Offline secondary signing key | **external blocker** (REL-STANDBY-KEY) | the owner makes it on their own machine; its public line goes into `release-signers` in a release the current key signs |
+| Offline secondary signing key | **external blocker** (REL-STANDBY-KEY) | the owner makes it on their own machine; `tools/release/keys.py add` lists its public half, and it counts from the next release on that the current key signs (docs/release-keys.md, "The second key") |
+| Published files are the tag's | in place since 0.28 | `publish.sh` reads a release back and compares every file with what the tag makes; the `release` workflow does the same once the release is published, and on demand for an older one |
+
+What GitHub enforces is a setting there and can change without a commit here: a day in this table is the day it was read. What
+holds now is what `tools/release/rulesets.py check Psychevus/patuvra` answers.
 
 ## The rulesets
 
@@ -23,7 +27,7 @@ GitHub enforces. To apply them to a repository that does not have them, with a t
 rights (never one kept on a server):
 
 ```
-python3 -c 'import json; d=json.load(open("tools/release/rulesets.json")); json.dump(d["main"], open("/tmp/main.json","w")); json.dump(d["tags"], open("/tmp/tags.json","w"))'
+tools/release/rulesets.py show main > /tmp/main.json && tools/release/rulesets.py show tags > /tmp/tags.json
 gh api -X POST repos/Psychevus/patuvra/rulesets --input /tmp/main.json
 gh api -X POST repos/Psychevus/patuvra/rulesets --input /tmp/tags.json
 gh api repos/Psychevus/patuvra/rulesets          # read back: both listed, enforcement "active"
@@ -53,6 +57,21 @@ first removing the ruleset, which GitHub records in the repository's audit log.
 
 A public repository shows its rulesets to anyone, but who may bypass them only to an administrator: run by anyone else,
 the check says that it could not see that part.
+
+### The stricter profile
+
+With a second maintainer the same file has more to offer (`"strict"` in `tools/release/rulesets.json`): a change to main
+needs a pull request approved by somebody other than who pushed last, an approval ends with the next push, every commit is
+signed, main stays a straight line, and the checks have to pass on the newest main.
+
+```
+tools/release/rulesets.py check Psychevus/patuvra --profile strict       # names each part that is not in place; changes nothing
+tools/release/rulesets.py show main --profile strict > /tmp/main.json    # the whole ruleset, to be applied as above
+```
+
+It is the owner's decision and act. `publish.sh` does not ask for it, because with one maintainer the second approval never
+comes and main would be shut for good. Two things change with it: the release commit has to be signed, and it reaches main
+through a pull request instead of the push above.
 
 ## Emergency recovery
 

@@ -101,6 +101,53 @@ def reading(p, repo: Path):
         yield
 
 
+def _stamps(p, repo: Path, app: str) -> list:
+    """What says that an app's files are still those that were read: Git writes a file anew and never into the old one."""
+    d = repo / "apps" / app
+    with reading(p, repo), contextlib.suppress(OSError):
+        return [(f.name, s.st_ino, s.st_size, s.st_mtime_ns) for at in (d, d / "previews") if at.is_dir() for f in sorted(at.iterdir()) for s in (f.lstat(),)]
+    return []
+
+
+def of_one_commit(p, repo: Path, app: str, made):
+    """What `made()` says of an app's files, all of them from one commit. The Compose file takes its parser a second, too long to keep
+    a checkout waiting for: a commit that arrived in that second gave the settings of one and the services of the other (`pctl explain`)."""
+    for last in (False, False, True):
+        was = _stamps(p, repo, app)
+        try:
+            out = made()
+        except p.PctlError:
+            if last or _stamps(p, repo, app) == was:
+                raise
+            continue
+        if last or _stamps(p, repo, app) == was:
+            return out
+
+
+def there(p, ctx, app: str, name: str = "paas.toml") -> bool:
+    """Has the state repository this file of the app? Git takes a file away before it writes the new one: whoever looks in between saw no app."""
+    f = ctx.repo / "apps" / app / name
+    try:
+        with reading(p, ctx.repo):
+            return f.is_file()
+    except p.PctlError:                            # half written, and it stays so: what is there is what can be said
+        return f.is_file()
+
+
+def copied(p, ctx, app: str, repo: Path) -> None:
+    """The app's files as they are in Git now, into a scratch repository, where a change is tried out."""
+    src, dst = ctx.repo / "apps" / app, repo / "apps" / app
+    dst.mkdir(parents=True)
+    with reading(p, ctx.repo):
+        for f in src.iterdir():
+            if f.is_symlink():
+                continue
+            if f.is_file():
+                shutil.copyfile(f, dst / f.name)
+            elif f.is_dir() and f.name == "previews":
+                shutil.copytree(f, dst / f.name, symlinks=True)
+
+
 def table(p, path: Path, who: str) -> dict:
     """A TOML file of the state repository, or platform.toml. Those who read an app's files expect a PctlError for one that is of no use, and go
     on with the other apps: a table written twice in one app's paas.toml was a TOMLDecodeError instead, `pctl explain` ended in
@@ -374,7 +421,8 @@ def _sync(p, ctx) -> str:
     if os.path.isabs(url):                         # the state repository is on this server: its pushes reach the disk
         import standalone
         state_locks(p, ctx)
-        standalone.durable(p, ctx, Path(url), first=lambda: own_files(repo))
+        import brokeraccess
+        standalone.durable(p, ctx, Path(url), first=lambda: own_files(repo) and brokeraccess.repositories(ctx))
     if not looked or looked != p.git(ctx, "-C", str(repo), "rev-parse", "-q", "--verify", f"origin/{branch}", check=False).stdout.strip():
         p.git(ctx, "-C", str(repo), "fetch", "--quiet", "origin", branch)
     target = p.git(ctx, "-C", str(repo), "rev-parse", f"origin/{branch}").stdout.strip()
@@ -503,8 +551,11 @@ def _pass(p, ctx, run: _Run) -> dict | None:
     """None: others had their turn, and it has to begin anew."""
     if away := _docker_away(p, ctx):
         return away
+    import canary
+    recovered = p.recover(ctx)
+    canary.settle(p, ctx)                    # one whose retreat or promotion was cut off ends here too, not with the watchdog's next minute
     summary = {"commit": None, "deployed": [], "unchanged": [], "failed": [], "standing": [], "pending": [], "removed": [],
-               "waiting": [], "orphans": [], "recovered": p.recover(ctx), "gc": p.gc(ctx)}
+               "waiting": [], "orphans": [], "recovered": recovered, "gc": p.gc(ctx)}
     for k, v in run.earlier.items():
         summary[k] = v + summary[k]
     last_file = ctx.state / "last_reconcile.json"
@@ -641,7 +692,7 @@ def _pass(p, ctx, run: _Run) -> dict | None:
         if (app, env) in wanted:
             continue
         if p.PREVIEW_RE.match(env) and ((app, env) in expired or
-                                        not (ctx.repo / "apps" / app / "previews" / f"{env}.toml").exists()):
+                                        not there(p, ctx, app, f"previews/{env}.toml")):
             if end(app, env) and gave_way():
                 return None
         elif not any(x.startswith(f"{app}: ") for x in errors):          # an app whose manifest is unreadable is not gone

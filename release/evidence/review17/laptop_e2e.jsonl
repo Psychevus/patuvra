@@ -1,0 +1,9 @@
+{"check": "file", "ok": true}
+{"check": "let_in", "ok": true}
+{"check": "follow", "ok": true}
+{"check": "secrets", "ok": true}
+{"check": "many", "ok": true}
+{"measured": {"lines": 77, "median_s": 0.3, "slowest_s": 2.07, "with_14_median_s": 0.41, "hostctl_memory": 38445056, "hostctl_memory_max": 100663296}}
+{"check": "prompt", "ok": true}
+{"check": "back", "ok": true}
+{"check": "revoked", "ok": true}

@@ -32,6 +32,7 @@ concurrency:
 env:
   DEPLOY_URL: https://panel.example.com   # the server's public address
   DOCKERFILE: Dockerfile                  # a <Dockerfile>.dockerignore next to it applies
+  PLATFORM: linux/amd64                   # the server's processor (linux/arm64 for an ARM64 server)
   CI_WORKFLOW: ci.yml                     # must pass before the deploy; empty: no CI gate
 jobs:
   deploy:
@@ -51,7 +52,7 @@ jobs:
         with:
           context: .
           file: ${{ env.DOCKERFILE }}
-          platforms: linux/amd64
+          platforms: ${{ env.PLATFORM }}
           provenance: false
           sbom: false
           build-args: |

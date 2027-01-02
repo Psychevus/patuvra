@@ -128,7 +128,7 @@ class Waits(Pair):
         import console
         pages = {n: {} for n in ("status", "capacity", "cached")}
         fake = types.SimpleNamespace(**{n: (lambda *a, _v=v, **k: _v) for n, v in pages.items()}, read_events=lambda c, n: [], doctor_findings=lambda *a, **k: [],
-                                     list_apps=lambda r: [], read_json=lambda *a: (a + (None,))[1], VERSION="0.27.0", in_broker=lambda: False)
+                                     list_apps=lambda r: [], read_json=lambda *a: (a + (None,))[1], VERSION="0.27.0", in_broker=lambda: False, PctlError=ValueError)
         fake.status = lambda c: {"host": {}, "proxy": True, "ts": "x", "apps": []}
         ctx = types.SimpleNamespace(repo=self.t / "none", state=self.ctx.state, p={"domain": "x.test", "require_signed_commits": True})
         api = console.Api(fake, None)

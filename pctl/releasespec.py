@@ -7,6 +7,10 @@ from pathlib import Path
 
 import appsecrets
 import composefile
+import copycount
+import egress
+import egressrule
+import logshare
 import newvolumes
 import safefs
 
@@ -103,6 +107,10 @@ def build_spec(p, ctx, app: str, env: str, *, repo: Path | None = None) -> dict:
     """Resolve desired state for app/env from the repo into a self-contained spec."""
     repo = repo or ctx.repo
     p.validate_target(app, env)
+    return p.of_one_commit(repo, app, lambda: _build_spec(p, ctx, app, env, repo))
+
+
+def _build_spec(p, ctx, app: str, env: str, repo: Path) -> dict:
     paas = p.load_paas(repo, app)
     preview = p.list_previews(repo, app).get(env) if p.PREVIEW_RE.match(env) else None     # a preview's file is no business of production
     if p.PREVIEW_RE.match(env) and preview is None:
@@ -179,10 +187,9 @@ def render_override(p, ctx, spec: dict) -> dict:
             svc_nets["paas_app"] = {}
         o = {
             "labels": {"paas.managed": "true", "paas.app": app, "paas.env": env,
-                       "paas.release": rid, "paas.service": name, **({"paas.once": "true"} if name in once else {})},
-            "logging": {"driver": "journald",
-                        "options": {"tag": f"paas/{app}/{env}/{name}",
-                                    "labels": "paas.app,paas.env,paas.release"}},
+                       "paas.release": rid, "paas.service": name, **({"paas.once": "true"} if name in once else {}),
+                       logshare.LABEL: f"paas/{app}/{env}/{name}"},
+            "logging": logshare.once(f"paas/{app}/{env}/{name}") if name in once else logshare.FILE,
             "security_opt": ["no-new-privileges:true"],
             "cap_drop": ["ALL"],
             # tiny init as PID 1: forwards SIGTERM and reaps zombies. Without it, runtimes
@@ -213,13 +220,15 @@ def render_override(p, ctx, spec: dict) -> dict:
             "restart": "no" if name in once else "unless-stopped",
             "networks": svc_nets, **composefile.called(s),
         }
+        if egress.listed(envc) is not None:
+            o["dns"] = [egressrule.SERVER]                    # the one that knows the list
         if name in envc["secrets_for"] and secret_keys:
             o["secrets"] = [{"source": k, "target": k} for k in secret_keys]
         at = newvolumes.mounts(spec, name) + ([dict(m) for m in meta.get("host_dirs") or []] if name == meta["route_service"] else [])   # granted ones: host_dir_mounts
         if at:
             o["volumes"] = at
-        if name == meta["route_service"] and p.replicas(envc) > 1:
-            o["scale"] = p.replicas(envc)                         # every `compose up` (deploy, restore, boot) runs N
+        if name == meta["route_service"] and (n := copycount.now(p, spec)) > 1:
+            o["scale"] = n                                        # every `compose up` (deploy, restore, boot) runs N
         for sname in sorted({b["service"] for b in (meta.get("bindings") or {}).values()}):
             o["networks"][f"paas_svc_{sname}"] = {}          # the service's internal network: no egress, no host port
         hosts = bound_plane_hosts(ctx, meta)
@@ -245,11 +254,11 @@ def render_override(p, ctx, spec: dict) -> dict:
            "networks": {"paas_app": {"name": net, "external": True}}}
     for sname in sorted({b["service"] for b in (meta.get("bindings") or {}).values()}):
         out["networks"][f"paas_svc_{sname}"] = {"name": f"paas-svc-{sname}", "external": True}
-    own, sealed = {"default": None, **(compose.get("networks") or {})}, envc.get("egress", "open") == "none"
+    own, sealed = {"default": None, **(compose.get("networks") or {})}, envc.get("egress") == "none"
     for n, said in own.items():
         # compose also attaches every service to the project's own networks ("default" at least): in a sealed environment those
         # must not route out either, or the seal is decorative (found on the first sealed deploy: 1.1.1.1:443 connected)
-        o = {**(said or {}), "internal": True} if sealed else {}
+        o = {**(said or {}), "internal": True} if sealed else egress.options(envc.get("egress"), f"{project}_{n}", bool((said or {}).get("internal")))
         if meta.get("bindings") and (name := composefile.network(project, n, sealed or bool((said or {}).get("internal")))) != f"{project}_{n}":
             o["name"] = name                               # its parts find each other there, before they look in the data service's
         if o:
@@ -355,7 +364,7 @@ def compat_environment(spec: dict) -> dict:
 
 def upstream_for(p, spec: dict) -> str:
     """The routed containers, comma-separated when the environment runs replicas (upstreams())."""
-    n = p.replicas(spec.get("env_config") or {})
+    n = copycount.now(p, spec)
     return ",".join(f"{spec['project']}-{spec['meta']['route_service']}-{i}:{spec['meta']['port']}" for i in range(1, n + 1))
 
 

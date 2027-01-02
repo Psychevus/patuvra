@@ -25,7 +25,7 @@ def data(p, ctx) -> dict:
     import backuprun
     import services
     out = {"databases": 0, "volumes": 0, "unread": []}
-    for k, count in (("databases", lambda: sum(1 for s in services.all_services(ctx) if s.get("kind") != "valkey")),    # a cache
+    for k, count in (("databases", lambda: sum(1 for s in services.all_services(ctx) if s.get("kind") != "valkey")),    # a cache; a store of buckets is data
                      ("volumes", lambda: len(backuprun.volumes(p, ctx)) + sum(len(v) for v in backuprun.not_backed_up(p, ctx).values()))):
         try:
             out[k] = count()
@@ -66,17 +66,20 @@ def judge(bk: dict, d: dict | None = None, now: float | None = None) -> dict:
             days = max(0, int(((now if now is not None else dt.datetime.now(dt.timezone.utc).timestamp()) - t) // 86400))
     level = ("none" if not bk.get("configured") else "never" if not complete and not copy else "local" if not away else
              "keys" if not (bk.get("keys_escrowed") or copy) else "proven" if proven else "unproven")
+    was = bk.get("inherited") if level == "never" and isinstance(bk.get("inherited"), dict) else None
+    theirs = f"the newest backup is of {was['from']}, which this server took over from: " + str(
+        (was.get("run") or {}).get("ts") or "none that is known") if was else ""
     said = {"none": "No: no backup is configured, and none was ever made",
-            "never": "No: backups are configured, and none was complete yet",
+            "never": f"No: this server has made none of its own yet; {theirs}" if was else "No: backups are configured, and none was complete yet",
             "local": "Not if this server is lost: the backups exist only on this server",
             "keys": "Not if this server is lost: the keys that open the backups are only on this server",
             "unproven": "Yes, as far as anybody has looked: the backups and what opens them are off this server; nothing was restored from them yet",
             "proven": "Yes: the backups and what opens them are off this server, last restored as a test "
                       + ("today" if days == 0 else f"{days} day{'' if days == 1 else 's'} ago" if days is not None else f"on {proven}")}[level]
-    title = {"none": "Backups are not configured", "never": "No successful backup recorded", "local": "Backups never leave this host",
+    title = {"none": "Backups are not configured", "never": "No backup of this server's own since it took over" if was else "No successful backup recorded", "local": "Backups never leave this host",
              "keys": "The keys that unlock the backups exist only on this host", "unproven": "No restore has been tested yet", "proven": ""}[level]
-    severity = {"none": "high" if held or unread else "medium", "never": "medium", "local": "medium", "keys": "medium", "unproven": "low"}.get(level)
-    why = [x for x in (f"this server holds {held}, and nowhere else is a copy" if held and level in ("none", "never") else
+    severity = {"none": "high" if held or unread else "medium", "never": "high" if was else "medium", "local": "medium", "keys": "medium", "unproven": "low"}.get(level)
+    why = [x for x in (theirs, f"this server holds {held}, and nowhere else is a copy" + (" of what was written since" if was else "") if held and level in ("none", "never") else
                        f"this server holds {held}" if held and level == "local" else "",
                        f"the {unread} of this server could not be read" if unread and level in ("none", "never", "local") else "") if x]
     return {"level": level, "safe": level in SAFE, "severity": severity, "title": title, "said": said, "why": why,

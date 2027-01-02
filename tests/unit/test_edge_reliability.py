@@ -67,13 +67,14 @@ class TestListeners(Ctx):
                                    "canary": {"upstream": "203.0.113.6:80", "release": "r3", "weight": 10, "secret": "s"}}}
         for live in (True, False):
             edge = pctl.render_caddy(self.ctx, routes, live=live)["apps"]["http"]["servers"]["edge"]
-            split, others = edge["errors"]["routes"]
+            over, split, others = edge["errors"]["routes"]
+            self.assertEqual(over, routing.handed_over([split, others]), "asked first: who was cut off gets no 502 (test_edge_handover)")
             self.assertEqual((split["match"], split["handle"][0]["headers"]), ([{"host": ["b.poc.test", "www.poc.test"]}], {"X-Paas-Unreached": ["{paas_served}"]}))
             self.assertEqual((others["handle"][0]["headers"], others["handle"][0]["status_code"]), ({"X-Paas-Unreached": ["{http.vars.paas_rel}"]}, "{http.error.status_code}"))
             self.assertEqual(others["match"], [{"vars_regexp": {"{http.vars.paas_rel}": {"pattern": "."}}}], "an answer that is about no release goes out as it was")
             mine = next(r for r in edge["routes"] if r.get("match") == [{"host": ["a.poc.test"]}])
             self.assertEqual(mine["handle"][0]["paas_rel"], "{file./srv/live/a.production.rel}" if live else "r1")
-        self.assertEqual(len(pctl.render_caddy(self.ctx, {})["apps"]["http"]["servers"]["edge"]["errors"]["routes"]), 1)
+        self.assertEqual(len(pctl.render_caddy(self.ctx, {})["apps"]["http"]["servers"]["edge"]["errors"]["routes"]), 2)
 
     def test_an_answer_that_was_waited_for_names_the_release_that_gave_it(self):
         """A request that began before a rollback, or before a deploy that stops the old one first, may be answered by the other release."""

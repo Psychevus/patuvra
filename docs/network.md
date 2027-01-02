@@ -75,6 +75,12 @@ GHCR without a NAT64/DNS64 path. Doctor reports this instead of discovering it d
 * **Findings** (doctor and Bridge): `ipv6_unfiltered` (critical), `firewall_parity`,
   `exposed_listener`, `no_default_route`, `gateway_unreachable`, `docker_ipv6`, `egress_broken`,
   `dns_unreachable`, `pmtu`, `source_address`.
+  `no_default_route` is medium for IPv6 on a server that has IPv4: a program that asks for an IPv6 address is refused at once and
+  uses IPv4. It is high when this server takes visitors itself (`pctl ingress`), or when IPv4 is what has no route. It says whether
+  the interface's configuration asks for one, which gateway it was by before (or which single address has a route by itself, as a
+  gateway outside of the prefix does), and the command that puts it back. What makes
+  programs wait is a gateway that does not answer (3 s for each address) or one behind which packets get lost (until their own timeout):
+  `gateway_unreachable` and `egress_broken`.
 * **Events**: `network.changed` (addresses, prefixes, gateways or uplink differ from the last snapshot,
   e.g. a provider edited the configuration while the machine was off), `network.degraded`,
   `network.recovered`.

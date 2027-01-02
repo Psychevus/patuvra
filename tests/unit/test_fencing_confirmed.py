@@ -103,9 +103,10 @@ class ForcedPromotionSays(unittest.TestCase):
         self.assertIn("FAILED", said)
 
     def test_an_unconfirmed_fence_says_so(self):
+        """Since 0.28 only a person who takes the risk gets here (test_takeover_proof.py)."""
         self.fence_script(0)
         p = ts.FakeP()
-        r = self.go(p, ts.FakeSvc(p, ["main", "shop"]))
+        r = self.go(p, ts.FakeSvc(p, ["main", "shop"]), force=True)
         self.assertEqual(r["fencing"], "stonith-unconfirmed")
         self.assertIn("NOT confirmed", r["steps"][0])
 

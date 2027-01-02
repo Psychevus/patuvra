@@ -17,11 +17,14 @@ from pathlib import Path
 
 import test_upgrade as base
 
+import asroot
+
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = all(shutil.which(t) for t in ("git", "ssh-keygen", "curl"))
 
 
-@unittest.skipUnless(TOOLS and os.geteuid() == 0, "needs root, git, ssh-keygen and curl")
+@asroot.needed("installs releases as on a server")
+@unittest.skipUnless(TOOLS, "needs git, ssh-keygen and curl")
 class Upgrade(unittest.TestCase):
     """install.sh --upgrade, with test_upgrade's throwaway repository: v0.1.0 and v0.2.0 by the release key, v0.3.0
     by a stranger, 0.1.0 installed."""
@@ -109,7 +112,8 @@ echo "$@" >> "$GET_OUT"
 """
 
 
-@unittest.skipUnless(TOOLS and os.geteuid() == 0, "needs root, git and ssh-keygen")
+@asroot.needed("installs releases as on a server")
+@unittest.skipUnless(TOOLS, "needs git, ssh-keygen and curl")
 class GetSh(unittest.TestCase):
     """get.sh against a mirror it reaches as https://mirror.invalid/patuvra (git maps the name to a local bare
     repository): v0.1.0 and v0.2.0 by the release key; this copy of get.sh comes from v0.2.0."""

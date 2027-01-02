@@ -14,9 +14,9 @@ def routes() -> set[tuple[str, str]]:
         out |= {(method, p) for p in re.findall(r'"(/api/[a-z0-9/_-]+)"\s*:', table)}
     schema = re.search(r"\nBODY_SCHEMA = \{(.*?)\n\}", src, re.S).group(1)
     out |= {("POST", p) for p in re.findall(r'"(/api/session/[a-z/-]+)"\s*:', schema)}
-    team = (ROOT / "pctl" / "teamapi.py").read_text()          # People and account routes live there
-    for name in ("PEOPLE_POST", "ACCOUNT_POST"):
-        block = re.search(rf"\n{name} = \((.*?)\)\n", team, re.S).group(1)
+    # what is about people, one's account and organizations lives beside the code that does it
+    for name, file in (("PEOPLE_POST", "teamapi.py"), ("ACCOUNT_POST", "teamapi.py"), ("ADMINS", "orgapi.py"), ("MANAGERS", "orgapi.py")):
+        block = re.search(rf"\n{name} = \((.*?)\)\n", (ROOT / "pctl" / file).read_text(), re.S).group(1)
         out |= {("POST", p) for p in re.findall(r'"(/api/[a-z0-9/_-]+)"', block)}
     return out
 

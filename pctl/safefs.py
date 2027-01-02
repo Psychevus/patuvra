@@ -262,6 +262,26 @@ def ensure_dir(path, mode: int, uid: int | None = None, gid: int | None = None, 
         os.close(fd)
 
 
+def not_dockers(path, uid: int) -> bool:
+    """Docker makes the directory that a mount names and that is not there, as the root of its containers (UID, as this host counts it), and nobody can
+    use that one. An empty one of theirs goes, and True is the answer; anything else stays."""
+    p = Path(path)
+    try:
+        fd = open_dir(p.parent, UNTRUSTED, create=False)
+    except OSError:
+        return False
+    try:
+        st = os.stat(p.name, dir_fd=fd, follow_symlinks=False)
+        if not uid or st.st_uid != uid or not stat.S_ISDIR(st.st_mode):
+            return False
+        os.rmdir(p.name, dir_fd=fd)
+        return True
+    except OSError:
+        return False                                  # not there, or not empty: whoever needs it says what is wrong with it
+    finally:
+        os.close(fd)
+
+
 def set_file(path, mode: int, uid: int | None = None, gid: int | None = None) -> os.stat_result:
     """prepare_file below the registered trees; elsewhere the file opened without following its last component."""
     if tree_of(path, UNTRUSTED) is not None:
@@ -308,6 +328,20 @@ def fopen(path, how: str, trees, mode: int = 0o600):
     """A Python file object for "w", "wb", "a", "ab" (created 0600 unless `mode`), opened as open_file does."""
     flags = {"w": os.O_WRONLY | os.O_CREAT | os.O_TRUNC, "a": os.O_WRONLY | os.O_CREAT | os.O_APPEND}[how[0]]
     return os.fdopen(open_file(path, flags, mode, trees), how)
+
+
+def append_whole(fd: int, line: bytes) -> None:
+    """One record at the end of a record file: all of it and on the disk, or an error. Up to 0.27 a write that a full disk cut short passed for
+    a whole one: the record was lost, and the next one with it, written into the same line. The rest is not written
+    after it (another process may have written meanwhile): the caller hears of it, and the next append begins a line of its own."""
+    if size := os.fstat(fd).st_size:
+        with contextlib.suppress(OSError):               # opened for writing only: nothing is known of its end
+            if os.pread(fd, 1, size - 1) != b"\n":
+                line = b"\n" + line
+    n = os.write(fd, line)
+    if n != len(line):
+        raise OSError(errno.ENOSPC, f"only {n} of a record's {len(line)} bytes were written: is the disk full?")
+    os.fsync(fd)
 
 
 def write_atomic(path, data: str | bytes, trees, mode: int = 0o600, uid: int | None = None) -> None:

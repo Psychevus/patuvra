@@ -645,6 +645,6 @@ class Asked(Server):
     def test_a_deploy_that_drops_no_name_costs_no_look_at_the_other_apps(self):
         self.reconcile(old=f"{A} {B}", new=C)
         self.git(old=f"{A} {B} {D}")
-        with mock.patch.object(hostclaims, "_asks", side_effect=AssertionError("asked")):
+        with mock.patch.object(hostclaims, "asked", side_effect=AssertionError("asked")):
             spec = self.build_spec(self.ctx, "old", "production")
             self.assertEqual(holds.decision(pctl, self.ctx, "old", "production", spec)["kind"], "deploy")

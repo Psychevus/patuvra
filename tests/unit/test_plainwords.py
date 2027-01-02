@@ -9,6 +9,8 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import asroot  # noqa: E402
 import cli  # noqa: E402
 import pctl  # noqa: E402
 import plainwords as w  # noqa: E402
@@ -31,6 +33,7 @@ class Terminal(io.StringIO):
         return True
 
 
+@asroot.asks
 class WhoReads(unittest.TestCase):
     DATA = {"ts": "t", "memory": {"budget": 4 << 30, "committed": 1 << 30, "available_now": 2 << 30},
             "forecast": {"mem_used": {"status": "collecting", "hours_covered": 7.6, "days_to_limit": None},

@@ -137,6 +137,77 @@ class Findings(unittest.TestCase):
         self.assertIn("no_default_route", self.kinds(snap(default6=False)))
         self.assertIn("gateway_unreachable", self.kinds(snap(gw_state="FAILED")))
 
+    def no_route(self, managed=None, **more):
+        s = snap(default6=False)
+        s["families"]["6"].update(more)
+        return next(f for f in n.findings(s, None, {22}, managed) if f["kind"] == "no_default_route")
+
+    def test_an_address_without_a_route_is_told_as_what_it_is(self):
+        """The owner had a mail a day that said programs wait for timeouts: they are refused in 2 ms and use IPv4."""
+        f = self.no_route()
+        self.assertEqual(f["severity"], "medium")
+        self.assertNotIn("timeout", f["detail"])
+        self.assertIn("use IPv4: nothing of the platform waits for it", f["detail"])
+        self.assertNotIn("command", f)                                  # no gateway is known: none is made up
+        self.assertIn("take the IPv6 gateway from the provider's panel", f["next"])
+        f = self.no_route(managed={("tcp", 80), ("tcp", 443)})           # visitors come to this server's own address
+        self.assertEqual(f["severity"], "high")
+        self.assertIn("AAAA", f["detail"])
+        s = snap()
+        s["families"]["4"].update(default_route=None, up=False)
+        f = next(f for f in n.findings(s, None, {22}) if f["kind"] == "no_default_route")
+        self.assertEqual((f["severity"], "remove the address" in f["next"]), ("high", False))
+
+    def test_the_way_back_is_named_with_the_gateway_that_is_known(self):
+        put = "sudo ip -6 route replace default via 2001:db8:c:2ff:ff:ff:ff:ff dev ens3 onlink"
+        file = "/run/systemd/network/10-netplan-ens3.network"
+        f = self.no_route(planned={"file": file, "via": "2001:db8:c:2ff:ff:ff:ff:ff"})
+        self.assertEqual(f["command"], put)
+        self.assertIn(f"{file} asks for one by 2001:db8:c:2ff:ff:ff:ff:ff", f["detail"])
+        self.assertIn("after the next start too", f["next"])
+        f = self.no_route(planned={"file": file, "via": None}, was={"via": "2001:db8:c:2ff:ff:ff:ff:ff", "until": "2026-12-22T11:45:04Z"})
+        self.assertEqual(f["command"], put)
+        self.assertIn(f"{file} asks for none; until 2026-12-22T11:45:04Z it was by 2001:db8:c:2ff:ff:ff:ff:ff", f["detail"])
+        self.assertIn("lasts until the next start", f["next"])
+        self.assertNotIn("command", self.no_route(was={"via": "$(reboot)", "until": "x"}))
+
+    def test_a_gateway_that_was_set_up_and_never_used(self):
+        """R15-89: what the live server had: the address, a route to the gateway by itself, and no route through it. The finding said "take the gateway from
+        the provider's panel" while it stood in the routing table."""
+        own, gw = "2001:db8:c:218::75cd:173e", "2001:db8:c:2ff:ff:ff:ff:ff"
+        routes = [{"dst": own, "dev": "eth0", "protocol": "kernel"}, {"dst": gw, "dev": "eth0", "protocol": "static"}, {"dst": "fe80::/64", "dev": "eth0", "protocol": "kernel"},
+                  {"dst": "2001:db8:9::1", "dev": "wg0", "protocol": "static"}]
+        self.assertEqual(n.lone_neighbour(routes, "eth0", {own}), gw)
+        self.assertEqual(n.lone_neighbour([{"dst": f"{gw}/128", "dev": "eth0"}], "eth0", {own}), gw)
+        for more in ({"dst": "2001:db8:c::2", "dev": "eth0", "protocol": "static"},):
+            self.assertIsNone(n.lone_neighbour([*routes, more], "eth0", {own}), "two: which it is cannot be told")
+        for r in ({"dst": "2001:db8:5::/64", "dev": "eth0"}, {"dst": gw, "dev": "eth0", "gateway": "fe80::1"}, {"dst": own, "dev": "eth0"}, {"dst": "fe80::1", "dev": "eth0"}, {}):
+            self.assertIsNone(n.lone_neighbour([r], "eth0", {own}), r)
+        f = self.no_route(near=gw)
+        self.assertEqual(f["command"], f"sudo ip -6 route replace default via {gw} dev ens3 onlink")
+        self.assertIn(f"compare {gw} with the IPv6 gateway in the provider's panel", f["next"])
+        self.assertIn(f"has a route to one other address by itself, {gw}", f["detail"])
+        self.assertIn("lasts until the next start", f["next"])
+        self.assertIn("by 2001:db8:1::1", (g := self.no_route(near=gw, was={"via": "2001:db8:1::1", "until": "x"}))["detail"])
+        self.assertTrue("2001:db8:1::1" in g["command"] and gw not in g["detail"], "one that is known goes first")
+        self.assertNotIn("command", self.no_route(near="$(reboot)"))
+
+    def test_what_the_interface_was_set_up_with_is_read_from_networkd(self):
+        unit = ("[Match]\nName=ens3\n\n[Network]\nAddress=2001:db8:c:218::173e/128\n{}\n[Route]\nDestination=203.0.113.0/24\nGateway=198.51.100.1\n\n"
+                "[Route]\nDestination=2001:db8:c:2ff:ff:ff:ff:ff/128\nScope=link\n{}")
+        link = 'ADMIN_STATE=configured\nNETWORK_FILE=/run/n/ens3.network\nNETWORK_FILE_DROPINS="{}"\nDNS=\n'
+        more = "\n[Route]\nDestination=::/0\nGateway=2001:db8:c:2ff:ff:ff:ff:ff\nGatewayOnLink=true\n"
+        gw = {"file": "/run/n/ens3.network", "via": "2001:db8:c:2ff:ff:ff:ff:ff"}
+        for files, fam, want in (
+                ({"f": unit.format("", more)}, "6", gw), ({"f": unit.format("", more)}, "4", {**gw, "via": None}),
+                ({"f": unit.format("", "")}, "6", {**gw, "via": None}),
+                ({"f": unit.format("Gateway=2001:db8:c:2ff:ff:ff:ff:ff", "")}, "6", gw),
+                ({"f": unit.format("", ""), "d": more}, "6", gw), ({}, "6", None)):
+            there = {"/sys/class/net/ens3/ifindex": "2\n", f"{n.LINKS}/2": link.format("/etc/n/a.conf" if "d" in files else "") if files else "",
+                     "/run/n/ens3.network": files.get("f", ""), "/etc/n/a.conf": files.get("d", "")}
+            with self.subTest(files=files, fam=fam), mock.patch.object(n, "_read", lambda f: there.get(f, "")):
+                self.assertEqual(n.planned_route(fam, "ens3"), want)
+
     def test_docker_ipv6_networks(self):
         self.assertIn("docker_ipv6", self.kinds(snap(docker_v6=["appnet"])))
 
@@ -215,6 +286,29 @@ class OneAfterTheOther(unittest.TestCase):
         evs = [{"ts": f"2026-12-23T0{i}:00:00Z", "event": e, "title": t} for i, (e, t) in enumerate(self.events)]
         self.assertNotIn("net:v4", situation.onsets(evs))
         self.assertIn("net:v6", situation.onsets([{"ts": "2026-12-23T00:00:00Z", "event": "network.degraded", "title": "Outbound HTTPS over IPv6 fails"}, *evs]))
+
+    def test_the_gateway_that_is_lost_is_kept_for_the_one_who_puts_it_back(self):
+        whole = self.snap = snap()
+        whole["families"]["6"]["default_route"]["via"] = "2001:db8:c:2ff:ff:ff:ff:ff"
+        seen = self.look()["ts"]
+        self.snap = snap(default6=False)
+        first = self.look()
+        self.snap = snap(default6=False)
+        for r in (first, self.look()):
+            self.assertEqual(r["snapshot"]["families"]["6"]["was"], {"via": "2001:db8:c:2ff:ff:ff:ff:ff", "until": seen})
+            self.assertIn("via 2001:db8:c:2ff:ff:ff:ff:ff dev ens3 onlink", next(f for f in r["findings"] if f["kind"] == "no_default_route")["command"])
+        self.snap = whole
+        self.assertNotIn("was", self.look()["snapshot"]["families"]["6"])
+
+    def test_what_is_only_less_serious_now_has_not_recovered(self):
+        self.look()
+        f = Path(self.ctx.state, "network.json")
+        r = json.loads(f.read_text())
+        r["findings"].append({"severity": "high", "kind": "no_default_route", "title": "IPv6 address without a default route"})
+        f.write_text(json.dumps(r))
+        self.snap = snap(default6=False)
+        self.look()
+        self.assertNotIn("network.recovered", [e for e, _ in self.events])
 
     def test_a_new_address_is_probed_by_the_timer_even_after_a_look_by_hand(self):
         self.look()

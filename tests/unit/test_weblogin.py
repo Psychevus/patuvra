@@ -67,9 +67,11 @@ class Password(unittest.TestCase):
         self.assertNotEqual(wl.hash_password("correct horse battery")["salt"], rec["salt"])
 
     def test_strength(self):
-        self.assertIsNotNone(wl.check_password_strength("short"))
-        self.assertIsNotNone(wl.check_password_strength("aaaaaaaaaaaaaaaa"))
-        self.assertIsNone(wl.check_password_strength("a good long phrase"))
+        self.assertIsNotNone(wl.too_weak("short"))
+        self.assertIsNotNone(wl.too_weak("aaaaaaaaaaaaaaaa"))
+        self.assertIsNone(wl.too_weak("a good long phrase"))
+        for pw in ("s3cretword", "zzzzyyyyzzzzyyyy", "Q" * 2000):
+            self.assertFalse([w for w in wl.too_weak(pw).split() if w in pw or pw in w], "the reason is printed: it holds nothing of the password")
 
     def test_host_and_role_are_validated(self):
         with self.assertRaises(wl.WebLoginError):

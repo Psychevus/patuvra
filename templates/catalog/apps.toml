@@ -1,6 +1,6 @@
 # Ready-made apps (`pctl catalog`, Bridge > Launch > Ready-made apps). Each entry is reviewed by hand:
 #
-# * the image is pinned to the digest of its linux/amd64 manifest; `pctl catalog fetch` copies exactly those bytes
+# * the image is pinned to the digest of its linux/amd64 manifest, and of its linux/arm64 one in digest_arm64 (tools/release/machines.py --write); `pctl catalog fetch` copies exactly those bytes
 #   (every blob checked against its digest) into this server's own registry, and the app runs from there, so a
 #   changed tag upstream can never change what runs here;
 # * it runs as a numeric non-root user with a read-only root filesystem, no capabilities and only its own named
@@ -19,6 +19,7 @@ homepage = "https://github.com/louislam/uptime-kuma"
 image = "ghcr.io/louislam/uptime-kuma"
 tag = "2.5.13-slim-rootless"
 digest = "sha256:095cd15bbd8cb5dee65bdfa52456eabbe0e6b8985341250d6632769b08ba30b2"
+digest_arm64 = "sha256:2c518ada637f94e1a39817d2a8cf64429ca4e5801bb2a00b429e1777493edda1"
 user = "1000:1000"
 port = 3001
 health_path = "/api/entry-page"
@@ -40,6 +41,7 @@ homepage = "https://about.gitea.com"
 image = "ghcr.io/go-gitea/gitea"
 tag = "28.4.0-rootless"
 digest = "sha256:0a28ed70ce0509217a48ce8da8d1ed1c8fcabdb54918b5d55540cfc6352a2d12"
+digest_arm64 = "sha256:49d23f30d87bda56381cd6d37798764c5fced57b9ae004f1f231b00e6b4fb185"
 user = "1000:1000"
 port = 3000
 health_path = "/api/healthz"

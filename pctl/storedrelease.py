@@ -11,6 +11,7 @@ from pathlib import Path
 
 import clock
 import composefile
+import copycount
 import safefs
 
 
@@ -237,8 +238,13 @@ def seal_legacy(p, ctx, again: bool = False) -> dict:
 
 
 def stored_spec(p, ctx, app: str, env: str, rid: str) -> dict | None:
-    """A stored release's spec for what root reads of it outside a deploy (routes, memory, jobs' timetable, a canary's
-    judgement): None when it is missing or is not one root wrote (an event says why)."""
+    """A stored release's spec for what root reads of it outside a deploy (routes, memory, a canary's judgement), with how many
+    copies of it run now: None when it is missing or is not one root wrote (an event says why)."""
+    return copycount.with_copies(ctx, p.spec_as_stored(ctx, app, env, rid))
+
+
+def spec_as_stored(p, ctx, app: str, env: str, rid: str) -> dict | None:
+    """The same for whom the number of copies is nothing to (a job)."""
     if not p.RID_RE.match(rid or ""):
         return None
     spec, ctb = _stored(p, ctx, app, env, rid)
@@ -287,7 +293,7 @@ def load_release(p, ctx, app: str, env: str, rid: str) -> dict:
     else:
         meta.pop("host_dirs", None)
     spec["violations"] += bad
-    return spec
+    return copycount.with_copies(ctx, spec)
 
 
 def rotate_history(p, path: Path, max_bytes: int = 1_000_000, keep_lines: int = 1000, keep=None) -> None:

@@ -9,7 +9,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 UNITS = sorted((ROOT / "host").rglob("*.service"))
-PY_ENTRY = ("pctl/entry.py", "pctl/pctl.py", "pctl/console.py", "pctl/routewatch.py", "pctl/intake.py", "pctl/openmetrics.py")
+PY_ENTRY = ("pctl/entry.py", "pctl/pctl.py", "pctl/console.py", "pctl/routewatch.py", "pctl/intake.py", "pctl/openmetrics.py", "pctl/logrelay.py")
 
 
 class EntryPoints(unittest.TestCase):

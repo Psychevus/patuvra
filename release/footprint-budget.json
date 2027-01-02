@@ -12,7 +12,8 @@
    "platform": 100,
    "without_engine": 165,
    "unit:paas-docker-guard": 30,
-   "unit:paas-routes": 25
+   "unit:paas-routes": 25,
+   "unit:paas-logs": 25
   },
   "bridge-open": {
    "bridge": 60

@@ -39,6 +39,7 @@ EMAIL_RE = re.compile(r"^[A-Za-z0-9.!#$%&'*+/=?^_`{|}~-]{1,64}@(?=.{1,253}$)(?:[
 INVITE_DAYS, MAX_INVITE_DAYS = 3, 14
 MAX_USERS, MAX_PASSKEYS = 200, 10
 OWNER = "owner"
+FOR_ORGS = "org_invites"       # where the file keeps invitations to an organization: a release that knows none would make an account that sees every app of one (R15-86)
 
 
 class UserError(Exception):
@@ -110,6 +111,8 @@ def unreadable(path: Path | None = None) -> str:
 
 
 def _filled(db: dict | None, legacy: dict | None) -> dict:
+    if db and FOR_ORGS in db:
+        db["invites"] = {**(db.get("invites") or {}), **(db.pop(FOR_ORGS) or {})}
     if db is None:
         owner = _legacy_owner(legacy)
         db = {"users": {OWNER: owner} if owner else {}}
@@ -122,6 +125,9 @@ def _filled(db: dict | None, legacy: dict | None) -> dict:
 def save(db: dict, path: Path | None = None) -> None:
     p = path or STATE
     p.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
+    apart = {h: i for h, i in (db.get("invites") or {}).items() if i.get("org")}
+    if apart:
+        db = {**db, "invites": {h: i for h, i in db["invites"].items() if h not in apart}, FOR_ORGS: apart}
     safefs.replace_in_dir(p, json.dumps(db, indent=1))
 
 
@@ -173,13 +179,14 @@ def public(u: dict) -> dict:
             "passkeys": [{"id": redaction.ours(k["id"]), "name": k.get("name") or "Passkey", "created": k.get("created"),
                           "last_used": k.get("last_used"), "synced": bool(k.get("backed_up"))}
                          for k in u.get("passkeys") or []],
-            "sso": bool(u.get("sso")), "reset_pending": bool(u.get("reset_pending")), "apps": dict(u.get("apps") or {})}
+            "sso": bool(u.get("sso")), "reset_pending": bool(u.get("reset_pending")), "apps": {a: r for a, r in (u.get("apps") or {}).items() if a},
+            "limited": bool(u.get("apps"))}
 
 
 def public_invite(h: str, inv: dict) -> dict:
     return {"id": inv["id"], "email": inv["email"], "role": inv["role"], "name": inv.get("name") or "",
             "created": inv.get("created"), "expires": inv.get("exp"), "by": inv.get("by"),
-            "reset": bool(inv.get("user"))}
+            "reset": bool(inv.get("user")), "org": (inv.get("org") or {}).get("id")}
 
 
 def active(u: dict | None) -> bool:
@@ -281,6 +288,9 @@ def _new_user(db: dict, inv: dict, name: str) -> dict:
          "status": "active", "created": int(_now()), "by": inv.get("by"), "handle": None,
          "password": None, "totp": None, "passkeys": [], "sso": None}
     db["users"][uid] = u
+    if inv.get("org"):
+        import orgs
+        orgs.joined(db, u, inv["org"])
     return u
 
 
@@ -295,7 +305,7 @@ def accept_password(db: dict, token: str, name: str, password: str, code: str, n
                     steps: dict | None = None) -> dict:
     """`steps`: where the sign-in keeps each account's last used code: the one that joins is used."""
     h, inv = invitation(db, token)
-    why = wl.check_password_strength(password or "")
+    why = wl.too_weak(password or "")
     if why:
         raise UserError(f"password: {why}")
     step = wl.match_step(inv["totp"], code or "", now or _now()) if inv.get("totp") else None
@@ -387,7 +397,9 @@ def set_role(db: dict, ident: str, role: str) -> dict:
     if role != "admin":
         _guard_last_admin(db, u)
     else:
+        import orgs
         u.pop("apps", None)               # an admin administers the whole server
+        orgs.forget(db, u["id"])          # and is in no organization: has all of them
     u["role"] = role
     return u
 
@@ -398,21 +410,22 @@ def set_apps(db: dict, ident: str, apps) -> dict:
     u = find(db, ident)
     if not u:
         raise UserError(f"no account {ident!r}")
+    import orgs
     try:
         lim = appscope.normalize(apps, u["role"])
     except appscope.ScopeError as e:
         raise UserError(str(e)) from None
-    if lim:
-        u["apps"] = lim
+    if lim or any(u["id"] in o["people"] for o in orgs.of(db).values()):
+        u["apps"] = lim or dict(orgs.NOTHING)            # nothing but what its organizations have, also once it leaves them
     else:
         u.pop("apps", None)
     return u
 
 
 def apps_now(db: dict, uid: str) -> dict:
-    """The apps a session of this account is limited to right now ({} = not limited)."""
-    u = db["users"].get(uid) or {}
-    return dict(u.get("apps") or {}) if u.get("role") != "admin" else {}
+    """The apps a session of this account is limited to right now ({} = not limited), those of its organizations with them."""
+    import orgs
+    return orgs.access(db, db["users"].get(uid) or {})
 
 
 def set_active(db: dict, ident: str, on: bool) -> dict:
@@ -430,6 +443,8 @@ def remove(db: dict, ident: str) -> dict:
     if not u:
         raise UserError(f"no account {ident!r}")
     _guard_last_admin(db, u)
+    import orgs
+    orgs.forget(db, u["id"])
     for h, inv in list(db["invites"].items()):
         if inv.get("user") == u["id"]:
             db["invites"].pop(h)

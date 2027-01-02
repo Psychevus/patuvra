@@ -90,6 +90,11 @@ def network_intel(p, ctx, max_age: int = 600, force: bool = False, probe: bool =
         return prev
     snap = netintel.snapshot()
     changed = bool(prev.get("fingerprint")) and prev["fingerprint"] != network_fingerprint(snap)
+    for fam, i in snap["families"].items():            # the gateway that a family had is kept while it has none: what to put back
+        had = ((prev.get("snapshot") or {}).get("families") or {}).get(fam) or {}
+        if i.get("addresses") and not i.get("default_route"):
+            via = (had.get("default_route") or {}).get("via")
+            i["was"] = {"via": via, "until": prev.get("ts")} if via else had.get("was")
     pr, pr_ts, pr_epoch = prev.get("probe"), prev.get("probe_ts"), float(prev.get("probe_epoch", 0))
     broken = [x for x in prev.get("findings", []) if x["kind"] == "egress_broken"]
     if probe and (force or changed or not pr or p.now() - pr_epoch >= (min(probe_age, max_age) if broken else probe_age)):
@@ -107,7 +112,7 @@ def network_intel(p, ctx, max_age: int = 600, force: bool = False, probe: bool =
     was, is_ = ({x["title"]: x["kind"] for x in fs if x["severity"] in ("critical", "high")} for fs in (prev.get("findings", []), found))
     for title in is_.keys() - was.keys():
         ctx.event("network.degraded", kind=is_[title], title=title)
-    for title in was.keys() - is_.keys():             # each by itself: an open port must not keep an outage alive
+    for title in was.keys() - {x["title"] for x in found}:      # each by itself: an open port must not keep an outage alive
         ctx.event("network.recovered", kind=was[title], title=title, stack=snap["stack"])
     return out
 
@@ -305,13 +310,14 @@ def request_path(p, ctx) -> dict:
             "last_refresh": {"ts": last_refresh["ts"], "changes": last_refresh.get("changes", [])} if last_refresh else None}
 
 
-def crypto_posture(p, ctx) -> dict:
-    """What each channel protects and with which algorithms, measured on this host (docs/crypto.md)."""
-    import cryptoposture, vault, wgaccess
+def crypto_posture(p, ctx, asked: dict | None = None) -> dict:
+    """What each channel protects and with which algorithms, measured on this host (docs/crypto.md). `asked`: what the other
+    ends say now (farends.measure, for `pctl crypto`); else root's record of the last day."""
+    import cryptoposture, keyexchange, vault, wgaccess
     target = None
     with contextlib.suppress(Exception):
         target = p.backup_status(ctx).get("target")
-    return cryptoposture.posture(ctx, vault, vault.vr, wgaccess, target)
+    return cryptoposture.posture(ctx, vault, vault.vr, wgaccess, target, asked or keyexchange.recorded(ctx.state))
 
 
 def readiness(p, ctx) -> dict:

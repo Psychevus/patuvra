@@ -109,6 +109,13 @@ class WhoseWords(unittest.TestCase):
         self.assertEqual(of(record(kept, self.ENDED))["class"], "starts_as_root")
         self.assertEqual(diagnose.kept("a\nb", ""), "a\nb")
 
+    def test_a_port_that_nobody_listens_on(self):
+        """The web's own check had passed: a sentence about the health check sent the owner to the wrong setting (R15-61)."""
+        got = of(record(error="ports.mqtt: nothing in broker takes a connection on port 1883 (production-broker-1: connection refused)", stage="health"))
+        self.assertIn("a port that its paas.toml gives to others", got["title"])
+        self.assertEqual(got["confidence"], "high")
+        self.assertTrue(any("`service` and `to`" in a for a in got["actions"]))
+
     def test_a_release_that_the_proxy_did_not_get_an_answer_from(self):
         """The error names no container then, and the record says which service serves the web."""
         logs = 'web-1  | Error: no such table: settings\ndb-1   | {"t":{"$date":"2026-12-25"},"s":"I",  "c":"NETWORK","msg":"connection refused"}\n'
@@ -322,19 +329,22 @@ class Classes(unittest.TestCase):
         self.assertEqual(diagnose.own_words(log.split("\n", 1)[1]), "Aborting due to java.lang.OutOfMemoryError: Java heap space")
         self.assertEqual(of(record(log, error="container shop-web-1 exited 2 times"))["class"], "own_memory")
 
-    def test_every_class_says_how_sure_it_is(self):
-        for c, _, sure, *_ in diagnose.FAILURE_CLASSES:
-            with self.subTest(c):
-                self.assertIn(sure, ("high", "medium", "low"))
-        for c in diagnose.GENERIC[:2]:
-            self.assertEqual({k: s for k, _, s, *_ in diagnose.FAILURE_CLASSES}[c], "low")
+    def test_what_could_be_anything_is_said_with_little_confidence(self):
+        """An app that said `integration data breaks v1.37.0` was told "with high confidence" what it was: each verdict says how sure it is, and the two
+        that fit any failure are never sure."""
+        for text, sure in (("Error: Cannot find module 'express'", {"high", "medium"}), ("Traceback (most recent call last):\n  boom", {"low"}), ("connect ECONNREFUSED 10.0.0.1:5432", {"high", "medium"})):
+            got = of(record(text))
+            self.assertIn(got["confidence"], sure, got)
+        unsure = {c for c, _, sure, *_ in diagnose.FAILURE_CLASSES if diagnose.classify_failure("", stage="") and sure == "low"}
+        self.assertLessEqual(set(diagnose.GENERIC[:2]), unsure)
+        self.assertEqual({sure for _, _, sure, *_ in diagnose.FAILURE_CLASSES} - {"high", "medium", "low"}, set())
 
     def test_a_record_with_nothing_in_it(self):
         for rec in ({}, {"result": "failed"}, {"stage": None, "logs": None, "error": None}):
             self.assertEqual(of(rec)["class"], "unknown")
 
     def test_the_old_name_still_answers(self):
-        self.assertIs(intel.classify_failure, diagnose.classify_failure)
+        self.assertEqual(intel.classify_failure("Error: Cannot find module 'express'", "shop", "production")["class"], "missing_part")
 
 
 class TheHealthCheckItself(unittest.TestCase):

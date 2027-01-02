@@ -193,7 +193,7 @@ class Python(unittest.TestCase):
 
     def test_uv_is_installed_from_a_pinned_hash(self):
         df = dockerfile(plan({"uv.lock": "", "pyproject.toml": '[project]\nname="a"\nversion="1"\n', "main.py": ""}))
-        self.assertIn(f"uv=={r.UV[0]} --hash=sha256:{r.UV[1]}", df)
+        self.assertIn(f"uv=={r.UV[0]} --hash=sha256:{r.UV[1]} --hash=sha256:{r.UV[2]}", df)
 
     def test_version_from_python_version_or_requires_python(self):
         for files, want in (({".python-version": "3.12.4\n"}, 12), ({"runtime.txt": "python-3.14.0"}, 14),

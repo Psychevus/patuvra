@@ -7,6 +7,7 @@ from __future__ import annotations
 import re
 
 import composefile
+import egress
 
 _GONE = re.compile(r"network \S+ not found")
 
@@ -33,8 +34,8 @@ def app(p, ctx, spec: dict, cs: list[dict]) -> tuple[list[str], list[dict]]:
     What was done, and the containers that are left: Compose makes such a network anew only together with the parts that
     are to find each other in it, so where one of those is gone they are removed for it."""
     import services as S
-    meta, env, egress, parts = spec["meta"], {"app": spec["app"], "env": spec["env"]}, spec["env_config"].get("egress", "open"), spec["compose"]["services"]
-    front = p.net_name(**env, egress=egress)
+    meta, env, parts = spec["meta"], {"app": spec["app"], "env": spec["env"]}, spec["compose"]["services"]
+    front = p.net_name(**env, egress=spec["env_config"].get("egress", "open"))
     data = {s["network"] for b in (meta.get("bindings") or {}).values() if (s := S.load(ctx, b["service"])) and not (s.get("stopped") or s.get("purging"))}
     out, left = [], []
     for c in cs:
@@ -47,7 +48,7 @@ def app(p, ctx, spec: dict, cs: list[dict]) -> tuple[list[str], list[dict]]:
         for net in sorted(want - set(there)):
             try:
                 if net == front:
-                    p.ensure_network(ctx, net, {f"paas.{k}": v for k, v in env.items()}, internal=egress == "none")
+                    egress.network(p, ctx, spec)
                 said = join(p, ctx, name, net, *(w for a in ([part] if part else []) + own.get(net, []) for w in ("--alias", a)), **env)
             except p.PctlError as e:
                 said = f"{name}: it is not in its network {net}: {p.redact(str(e))[:200]}"

@@ -6,7 +6,7 @@ a build, and the build worker (paas-build.service) runs it:
 
     git archive of exactly that commit ─► throwaway VM: fresh system disk, the app's own cache disk ─► BuildKit
     ─► OCI archive back over SSH ─► each blob checked against its digest ─► loopback registry
-    ─► autodeploy checks the image again (tree, repository, commit, linux/amd64) ─► the normal deploy
+    ─► autodeploy checks the image again (tree, repository, commit, processor) ─► the normal deploy
 
 The VM:
   * A KVM guest, started for one build and stopped after it, run by an unprivileged user in its own systemd unit with
@@ -22,6 +22,9 @@ The VM:
 The base is Ubuntu's cloud image (checked against Ubuntu's signed checksums) with Docker and Buildx from Ubuntu's
 archive. `pctl build setup` prepares it, and the worker prepares it again when it is older than build_base_max_days
 (default 30), so security updates reach the builder.
+
+Builds can run on another machine as well, over a pinned SSH link (docs/remote-builds.md): buildaway.py is this server's
+end of it, buildserve.py that machine's, and what isolates the build there is this module.
 
 A host without hardware virtualization can opt in to a container instead (platform.toml build_isolation =
 "container", then `pctl build setup`): rootless BuildKit, pinned by digest, in a throwaway container inside Docker's
@@ -52,10 +55,14 @@ import time
 from pathlib import Path
 from words import plural
 import brokeraccess
+import buildaway
 import buildcache
 import buildwhy
 import clock
+import desired
 import leftout
+import machine
+import making
 import safefs
 import unittime
 
@@ -70,9 +77,9 @@ TABLE = "paas_buildhost"
 USER = "paas-build"
 MAC = "52:54:00:5a:b1:1d"
 CLOUD = "https://cloud-images.ubuntu.com/releases/24.04/release"
-CLOUD_IMG = "ubuntu-24.04-server-cloudimg-amd64.img"
+CLOUD_IMG = f"ubuntu-24.04-server-cloudimg-{machine.ARCH}.img"
 KEYRING = "/usr/share/keyrings/ubuntu-cloudimage-keyring.gpg"
-QEMU = "/usr/bin/qemu-system-x86_64"
+QEMU = machine.QEMU.get(machine.ARCH, machine.QEMU["amd64"])
 LOCAL_REGISTRY = "127.0.0.1:5000"
 HEX40 = re.compile(r"^[0-9a-f]{40}$")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}$")
@@ -271,10 +278,10 @@ def build_command(job: dict, *, target: str | None = None) -> str:
     is quoted; paths were validated."""
     c = job["cfg"]
     if job.get("recipe"):                       # the generated Dockerfile, and its files as the named context
-        args = ["docker", "buildx", "build", "--progress=plain", "--platform", "linux/amd64",
+        args = ["docker", "buildx", "build", "--progress=plain", "--platform", machine.platform(),
                 "-f", f"{RECIPE_DIR}/Dockerfile", "--build-context", f"{RECIPE_CTX}=/work/{RECIPE_DIR}"]
     else:
-        args = ["docker", "buildx", "build", "--progress=plain", "--platform", "linux/amd64",
+        args = ["docker", "buildx", "build", "--progress=plain", "--platform", machine.platform(),
                 "-f", f"src/{c['dockerfile']}"]
     args += ["--build-arg", f"REVISION={job['commit']}"]
     if c.get("build_env"):
@@ -369,7 +376,8 @@ def with_runs(pctl, ctx, app: str, cfg: dict) -> dict:
     if cfg.get("builder") == "dockerfile":
         return cfg
     try:
-        paas, services = pctl.load_paas(ctx.repo, app), pctl.normalize_compose(ctx.repo / "apps" / app).get("services") or {}
+        with desired.reading(pctl, ctx.repo):          # both of one commit
+            paas, services = pctl.load_paas(ctx.repo, app), pctl.normalize_compose(ctx.repo / "apps" / app).get("services") or {}
     except (pctl.PctlError, OSError):
         return cfg
     ad, routed = paas.get("autodeploy") or {}, str(paas.get("route_service"))
@@ -396,6 +404,13 @@ def kick_worker() -> None:
         subprocess.run(["systemctl", "start", "--no-block", WORKER_UNIT], capture_output=True, timeout=20)
 
 
+def place(ctx) -> str:
+    """Where a build of this server runs, in a sentence."""
+    with contextlib.suppress(BuildError):
+        return (elsewhere(ctx) or {}).get("host") or "this server"
+    return "this server"
+
+
 def lookup(ctx, app: str, cfg: dict, commit: str, tree: str, *, subject: str = "", retry: bool = False,
            dry_run: bool = False, registry=None, queue: str | None = None,
            fetch_ref: str | None = None) -> tuple[dict | None, str, str]:
@@ -406,9 +421,9 @@ def lookup(ctx, app: str, cfg: dict, commit: str, tree: str, *, subject: str = "
         if not dry_run:
             kick_worker()                     # idempotent: a worker that stopped (memory, reboot) starts again
         if job.get("started"):
-            return None, "building", f"building {commit[:12]} on this server since {job.get('started_at')}: " \
+            return None, "building", f"building {commit[:12]} on {place(ctx)} since {job.get('started_at')}: " \
                                      f"pctl build log {app}"
-        return None, "waiting-for-build", f"{commit[:12]} is queued for a build on this server" + \
+        return None, "waiting-for-build", f"{commit[:12]} is queued for a build on {place(ctx)}" + \
             (f" ({job['note']})" if job.get("note") else "")
     recs = records(ctx, app)
     reg = registry
@@ -426,9 +441,9 @@ def lookup(ctx, app: str, cfg: dict, commit: str, tree: str, *, subject: str = "
         return None, "build-failed", (f"the build of {commit[:12]} failed: {last.get('detail')}. Log: pctl build log "
                                       f"{app}. Push a fix, or build it again: pctl autodeploy run {app} --retry")
     if dry_run:
-        return None, "waiting-for-build", f"would queue a build of {commit[:12]} on this server"
+        return None, "waiting-for-build", f"would queue a build of {commit[:12]} on {place(ctx)}"
     request(ctx, app, cfg, commit, tree, subject=subject, queue=queue, fetch_ref=fetch_ref)
-    return None, "waiting-for-build", f"{commit[:12]} is queued for a build on this server"
+    return None, "waiting-for-build", f"{commit[:12]} is queued for a build on {place(ctx)}"
 
 
 # ------------------------------------------------------------------------------------------------- the VM
@@ -503,10 +518,12 @@ table inet {TABLE} {{
 
 def qemu_args(ctx, P: Paths, *, disk: Path, cache: Path | None, seed: Path | None) -> list[str]:
     port = opt(ctx, "build_vm_ssh_port")
-    a = [QEMU, "-name", "paas-build", "-machine", "q35,accel=kvm", "-cpu", "host", "-smp", str(opt(ctx, "build_vm_cpus")),
+    a = [QEMU.program, "-name", "paas-build", "-machine", f"{QEMU.machine},accel=kvm", "-cpu", "host", "-smp", str(opt(ctx, "build_vm_cpus")),
          "-m", str(opt(ctx, "build_vm_memory_mb")), "-S", "-nodefaults", "-no-user-config", "-display", "none",
          "-drive", f"file={disk},if=none,id=sys,format=qcow2,cache=unsafe,discard=unmap",
          "-device", "virtio-blk-pci,drive=sys,bootindex=0"]               # boot this, never the cache disk
+    if QEMU.firmware:
+        a += ["-bios", QEMU.firmware]
     if cache:                                     # the serial names it in the guest: /dev/disk/by-id/virtio-paascache
         a += ["-drive", f"file={cache},if=none,id=cache,format=qcow2,cache=writeback,discard=unmap",
               "-device", "virtio-blk-pci,drive=cache,serial=paascache"]
@@ -841,7 +858,7 @@ runcmd:
   - [sh, -c, "DEBIAN_FRONTEND=noninteractive apt-get purge -y snapd lxd-installer >/dev/null 2>&1 || true"]
   - [sh, -c, "rm -f /etc/netplan/50-cloud-init.yaml && apt-get clean && rm -rf /var/lib/apt/lists/*"]
   - [touch, /etc/cloud/cloud-init.disabled]
-  - [sh, -c, "docker version --format 'docker {{{{.Server.Version}}}}' && docker buildx version && echo PAAS-BASE-READY > /dev/ttyS0"]
+  - [sh, -c, "docker version --format 'docker {{{{.Server.Version}}}}' && docker buildx version && echo PAAS-BASE-READY > /dev/{QEMU.serial}"]
 power_state:
   mode: poweroff
   timeout: 120
@@ -857,9 +874,9 @@ def setup(pctl, ctx, *, refresh: bool = False, log=print, locked: bool = False) 
         return setup_container(ctx, P, log=log, locked=locked)
     off = container_off(P, log)                      # container builds were switched off: nothing of them stays
     note = "container builds switched off and removed; " if off else ""
-    for tool in (QEMU, "/usr/bin/qemu-img", "/usr/bin/cloud-localds", "/usr/bin/gpgv"):
+    for tool in (QEMU.program, *filter(None, [QEMU.firmware]), "/usr/bin/qemu-img", "/usr/bin/cloud-localds", "/usr/bin/gpgv"):
         if not Path(tool).exists():
-            raise BuildError(f"{note}{tool} is missing: apt-get install qemu-system-x86 qemu-utils cloud-image-utils "
+            raise BuildError(f"{note}{tool} is missing: apt-get install {QEMU.packages} qemu-utils cloud-image-utils "
                              f"gpgv")
     if not Path(KEYRING).exists():
         raise BuildError(f"{note}{KEYRING} (the key Ubuntu signs its cloud images with) is missing: apt-get install "
@@ -1186,7 +1203,7 @@ def ctr_command(job: dict, *, target: str | None = None, keep_mb: int | None = N
     df = Path(RECIPE_DIR) / "Dockerfile" if job.get("recipe") else Path("src") / c["dockerfile"]
     args = ["buildctl-daemonless.sh", "build", "--progress=plain", "--frontend=dockerfile.v0",
             "--local", f"context={w}/{_ctxdir(c)}", "--local", f"dockerfile={w}/{df.parent}",
-            "--opt", f"filename={df.name}", "--opt", "platform=linux/amd64",
+            "--opt", f"filename={df.name}", "--opt", f"platform={machine.platform()}",
             "--opt", f"build-arg:REVISION={job['commit']}"]
     if job.get("recipe"):
         args += ["--local", f"{RECIPE_CTX}={w}/{RECIPE_DIR}", "--opt", f"context:{RECIPE_CTX}=local:{RECIPE_CTX}"]
@@ -1201,7 +1218,7 @@ def ctr_command(job: dict, *, target: str | None = None, keep_mb: int | None = N
                  "--output", "type=oci,dest=-,compression=zstd,compression-level=3,force-compression=true"]
     out = f"set -eu; cd {w}; tar -xf -; " + shlex.join(args) + (" >&2" if target else "")
     if keep_mb:                                  # pruned after a failed build too: failing builds only ever added to it
-        out += " || rc=$?; " + shlex.join(["buildctl-daemonless.sh", "prune", "--keep-storage", str(int(keep_mb))]) + \
+        out += f" || rc=$?; echo '{TIDYING}' >&2; " + shlex.join(["buildctl-daemonless.sh", "prune", "--keep-storage", str(int(keep_mb))]) + \
             " >&2 || true; exit ${rc:-0}"
     return out
 
@@ -1214,27 +1231,37 @@ def ctr_probe_command(probe: str) -> str:
     return (f"set -eu; buildkitd --version; mkdir {d}; printf %s {shlex.quote(dockerfile)} >{d}/Dockerfile; "
             + shlex.join(["buildctl-daemonless.sh", "build", "--progress=plain", "--frontend=dockerfile.v0",
                           "--no-cache", "--local", f"context={d}", "--local", f"dockerfile={d}",
-                          "--opt", "platform=linux/amd64"]) + " 2>&1")
+                          "--opt", f"platform={machine.platform()}"]) + " 2>&1")
+
+
+TIDYING = "==> tidying the cache of this app"           # in the log: what comes after it is not why a build failed
+
+
+def _said(log, start: int) -> str:
+    """The end of what went into the log from there on, without the tidying after the build."""
+    with contextlib.suppress(OSError), open(f"/proc/self/fd/{log.fileno()}", "rb") as f:       # opened by its descriptor (safefs), the log has no name to read it by
+        f.seek(start)
+        return f.read().decode(errors="replace").split(f"\n{TIDYING}\n")[0][-4000:]
+    return ""
 
 
 def _ctr_run(ctx, P: Paths, app: str | None, image: str, aa: str, script: str, *, stdin, stdout, log,
              timeout: int) -> None:
     log.write(f"\n==> container: {script}\n".encode())
     log.flush()
-    start = log.tell()
+    start, soon = log.tell(), time.monotonic() + making.STILL
     ctr_stop()                                                   # a leftover of a killed build
     try:
-        p = subprocess.run(ctr_args(ctx, P, app, image, aa, script), stdin=stdin, stdout=stdout, stderr=log,
-                           timeout=timeout, env=_docker_direct())
+        while True:
+            p = subprocess.run(ctr_args(ctx, P, app, image, aa, script), stdin=stdin, stdout=stdout, stderr=log,
+                               timeout=timeout, env=_docker_direct())
+            if p.returncode != 125 or not making.gives_way(_run, CTR, _said(log, start), soon):             # 125: Docker never started it, and nothing was read or written
+                break
+            start = log.tell()
     finally:
         ctr_stop()
     if p.returncode != 0:
-        last = ""
-        with contextlib.suppress(OSError):
-            with safefs.ropen(log.name, "rb") as f:
-                f.seek(start)
-                lines = [ln.strip() for ln in f.read()[-4000:].decode(errors="replace").splitlines()]
-            last = next((ln for ln in reversed(lines) if ln and not ln.startswith("#")), "")
+        last = next((ln for ln in reversed([ln.strip() for ln in _said(log, start).splitlines()]) if ln and not ln.startswith("#")), "")
         raise BuildError(f"the build container exited with {p.returncode}" + (f": {last}" if last else ""))
 
 
@@ -1284,7 +1311,7 @@ QMP_LINE_MAX = 1 << 20                  # QEMU's monitor answers in lines of a f
 
 
 def import_image(tar: Path, app: str, tag: str, reg, tmpdir: Path) -> tuple[str, bytes, int]:
-    """Copy the linux/amd64 image of an OCI archive into the registry, each blob checked against its digest.
+    """Copy the image for this server's processor out of an OCI archive into the registry, each blob checked against its digest.
     Returns (manifest digest, config bytes, image size)."""
     import intake
     with tarfile.open(tar) as tf:
@@ -1333,12 +1360,12 @@ def import_image(tar: Path, app: str, tag: str, reg, tmpdir: Path) -> tuple[str,
                 continue
             if (d.get("annotations") or {}).get("vnd.docker.reference.type") == "attestation-manifest":
                 continue
-            if p and (p.get("os"), p.get("architecture")) != ("linux", "amd64"):
+            if p and not machine.is_ours(p):
                 continue
             manifest, mdigest = read(d["digest"]), d["digest"]
             break
         if not manifest:
-            raise BuildError("no linux/amd64 image in the build's archive")
+            raise BuildError(f"no {machine.platform()} image in the build's archive")
         m, blobs = intake.parse_manifest(manifest.decode())
         config = read(m["config"]["digest"])
         with intake.registry_lock(root=True):              # what has() found stays until the manifest (image-gc)
@@ -1374,8 +1401,8 @@ def _push(tf, files, reg, app, tag, manifest, mdigest, m, blobs, config, tmpdir)
 
 def check_config(config: bytes, job: dict) -> None:
     c = json.loads(config)
-    if (c.get("os"), c.get("architecture")) != ("linux", "amd64"):
-        raise BuildError(f"the image is {c.get('os')}/{c.get('architecture')}, not linux/amd64")
+    if not machine.is_ours(c):
+        raise BuildError(f"the image is {machine.named(c)}, not {machine.platform()}")
     labels = (c.get("config") or {}).get("Labels") or {}
     want = {"paas.tree": job["tree"], "org.opencontainers.image.revision": job["commit"],
             "org.opencontainers.image.source": job["cfg"]["source_url"]}
@@ -1450,6 +1477,34 @@ def recipe_summary(plan: dict) -> dict:
             "images": recipes.images(plan)}
 
 
+def _with_env(ctx, job: dict, src: Path, log) -> None:
+    """The build variables as one more file of the source's tar."""
+    import autodeploy as ad
+    if not job["cfg"].get("build_env"):
+        return
+    env = ad.build_env_of(ctx, job["app"], {"envs": job["cfg"]["envs"]})["env"]
+    log.write(f"build variables: {', '.join(sorted(env)) or 'none'}\n".encode())
+    data = dotenv(env).encode()
+    with os.fdopen(safefs.open_file(src, os.O_RDWR, 0o600, _TREES), "r+b") as fo, \
+            tarfile.open(fileobj=fo, mode="a") as tf:
+        ti = tarfile.TarInfo("buildenv")
+        ti.size, ti.mode, ti.mtime = len(data), 0o600, int(time.time())
+        tf.addfile(ti, io.BytesIO(data))
+
+
+def _away_build(ctx, away: dict, job: dict, src: Path, img: Path, log, minutes: int, step, rec: dict) -> None:
+    """On the machine that this server's builds were given to: the source there, the image back."""
+    t = time.time()
+    _with_env(ctx, job, src, log)
+    log.flush()
+    with safefs.fopen(img, "wb", _TREES) as f:
+        got = buildaway.build(ctx, away, job, minutes, src, f, log, lambda then: step("", 0, then), Paths(ctx).root)
+    rec.update(isolation=got["isolation"], base=got["base"])
+    for name, s in got["steps"].items():
+        step(name, time.time() - s, "bringing the image in")
+    step("link", t + sum(got["steps"].values()), "bringing the image in")          # the way there and back
+
+
 def _vm_build(ctx, P: Paths, job: dict, src: Path, img: Path, log, timeout: int, step) -> None:
     """Start a fresh VM, send the source, build, bring the OCI archive back to img."""
     import autodeploy as ad
@@ -1464,7 +1519,7 @@ def _vm_build(ctx, P: Paths, job: dict, src: Path, img: Path, log, timeout: int,
     guest(ctx, P, "sudo -n rm -rf /work && sudo -n install -d -o build -g build -m 0700 /work", timeout=60, log=log)
     with src.open("rb") as f:                         # src/ the commit, recipe/ a recipe's files when there is one
         guest(ctx, P, "tar -x -C /work --no-same-owner", stdin=f, timeout=300, log=log)
-    if job["cfg"].get("build_env"):
+    if job["cfg"].get("build_env") and not job.get("served"):         # one that is built for another server has them in its source
         env = ad.build_env_of(ctx, app, {"envs": job["cfg"]["envs"]})["env"]
         log.write(f"build variables: {', '.join(sorted(env)) or 'none'}\n".encode())
         r, w = os.pipe()
@@ -1489,20 +1544,12 @@ def _vm_build(ctx, P: Paths, job: dict, src: Path, img: Path, log, timeout: int,
 
 def _container_build(ctx, P: Paths, job: dict, src: Path, img: Path, log, timeout: int, step) -> None:
     """The opt-in alternative to the VM: each step a throwaway container, the source on stdin, the image on stdout."""
-    import autodeploy as ad
     app = job["app"]
     t = time.time()
     image, aa = ctr_ready(ctx, P)
     log.write(f"rootless BuildKit {image.rsplit('@', 1)[0].rsplit(':', 1)[-1]}, {aa}, network {CTR}\n".encode())
-    if job["cfg"].get("build_env"):
-        env = ad.build_env_of(ctx, app, {"envs": job["cfg"]["envs"]})["env"]
-        log.write(f"build variables: {', '.join(sorted(env)) or 'none'}\n".encode())
-        data = dotenv(env).encode()
-        with os.fdopen(safefs.open_file(src, os.O_RDWR, 0o600, _TREES), "r+b") as fo, \
-                tarfile.open(fileobj=fo, mode="a") as tf:
-            ti = tarfile.TarInfo("buildenv")
-            ti.size, ti.mode, ti.mtime = len(data), 0o600, int(time.time())
-            tf.addfile(ti, io.BytesIO(data))
+    if not job.get("served"):
+        _with_env(ctx, job, src, log)
     step("container", t, "the check stage" if job["cfg"].get("check_target") else "the Dockerfile build")
     if job["cfg"].get("check_target"):
         t = time.time()
@@ -1518,25 +1565,39 @@ def _container_build(ctx, P: Paths, job: dict, src: Path, img: Path, log, timeou
     step("build", t, "bringing the image in")
 
 
-def build(pctl, ctx, job: dict, log_print=None) -> dict:
-    """One build, start to finish, in a fresh VM. Never raises: the record says what happened."""
+def leftovers(P: Paths) -> None:
+    """What a build or a setup that was killed left behind goes, and the directories are there."""
+    for old in [*P.tmp.glob("*"), *P.root.glob(".make-*")]:
+        with contextlib.suppress(OSError):
+            if time.time() - old.lstat().st_mtime > 3600:
+                shutil.rmtree(old) if old.is_dir() and not old.is_symlink() else old.unlink()
+    P.make()
+    P.tmp.mkdir(mode=0o700, exist_ok=True)            # a server whose builds run elsewhere was never prepared for them
+
+
+def elsewhere(ctx) -> dict | None:
+    """The machine that this server's builds were given to (`pctl build remote`)."""
+    try:
+        return buildaway.conf(ctx)
+    except buildaway.Refused as e:
+        raise BuildError(str(e)) from e
+
+
+def build(pctl, ctx, job: dict, log_print=None, away: dict | None = None) -> dict:
+    """One build, start to finish, in a fresh VM, or on the machine `away`. Never raises: the record says what happened."""
     import autodeploy as ad
     import intake
     import recipes
     P = Paths(ctx)
     app, commit = job["app"], job["commit"]
     rid = f"{commit[:12]}-{int(time.time())}"
-    for old in [*P.tmp.glob("*"), *P.root.glob(".make-*")]:      # left by a build or a setup that was killed
-        with contextlib.suppress(OSError):
-            if time.time() - old.lstat().st_mtime > 3600:
-                shutil.rmtree(old) if old.is_dir() and not old.is_symlink() else old.unlink()
-    P.make()
+    leftovers(P)
     (P.logs / app).mkdir(parents=True, exist_ok=True)
     logf = P.logs / app / f"{rid}.log"
-    mode = isolation(ctx)
+    mode = "away" if away else isolation(ctx)
     rec = {"id": rid, "sha": commit, "tree": job["tree"], "subject": job.get("subject", ""), "state": "building",
-           "at": _now(), "t": time.time(), "log": str(logf), "isolation": mode,
-           "base": _read(P.ctr_meta if mode == "container" else P.base_meta, {}).get("created")}
+           "at": _now(), "t": time.time(), "log": str(logf), **({"on": away["host"]} if away else {
+               "isolation": mode, "base": _read(P.ctr_meta if mode == "container" else P.base_meta, {}).get("created")})}
     if job.get("preview"):
         rec["preview"] = job["preview"]
     steps: dict[str, float] = {}
@@ -1544,14 +1605,16 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
     src = P.tmp / f"{rid}.src.tar"
     img = P.tmp / f"{rid}.oci.tar"
     timeout = int(job["cfg"].get("build_timeout") or opt(ctx, "build_timeout_min")) * 60
-    unittime.allow(2 * timeout)        # the check stage and the build have it each, and so has the next in the queue: four hours for all of them cut one off
+    unittime.allow(2 * timeout + (buildaway.MARGIN_S if away else 0))        # the check stage and the build have it each, and so has the next in the queue: four hours for all of them cut one off
 
     phase = "fetching the source"
 
     def step(name: str, t: float, then: str) -> None:
         nonlocal phase
-        steps[name] = round(time.time() - t, 1)
         phase = then
+        if not name:
+            return
+        steps[name] = round(time.time() - t, 1)
         if log_print:
             log_print(f"  {name}: {steps[name]}s")
 
@@ -1561,7 +1624,7 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
         # had set its entries (found on the live server)
         os.fchmod(log.fileno(), safefs.shared_mode(logf, 0o600, acl_of=log.fileno()))
         log.write(f"build of {app} {commit} (tree {job['tree']}) from {job['cfg'].get('repo_name') or job['cfg']['github']}, {rec['at']}"
-                  f"{' in a container (build_isolation)' if mode == 'container' else ''}\n".encode())
+                  f"{' in a container (build_isolation)' if mode == 'container' else ' on ' + away['host'] if away else ''}\n".encode())
         try:
             t = time.time()
             plan = source_tar(ctx, app, job, src)
@@ -1573,13 +1636,15 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
                 rec.update(recipe=job["recipe"], runs=job["cfg"].get("runs") or [])
                 log.write(("\n" + recipes.describe(plan) + "\n\n--- the Dockerfile it wrote ---\n"
                            + plan["files"]["Dockerfile"] + "--- end ---\n\n").encode())
-            step("source", t, "starting the build container" if mode == "container" else "starting the build VM")
+            step("source", t, f"asking {away['host']}" if away else "starting the build container" if mode == "container" else "starting the build VM")
             need = memory_needed(ctx)
-            if mem_available_mb() < need:
+            if not away and mem_available_mb() < need:
                 raise BuildError(f"not enough free memory to start the build {mode.replace('vm', 'VM')} "
                                  f"({mem_available_mb()} MiB available, {need} MiB needed); it is tried again on the "
                                  f"next push or retry")
-            if mode == "container":
+            if away:
+                _away_build(ctx, away, job, src, img, log, timeout // 60, step, rec)
+            elif mode == "container":
                 _container_build(ctx, P, job, src, img, log, timeout, step)
             else:
                 _vm_build(ctx, P, job, src, img, log, timeout, step)
@@ -1596,6 +1661,12 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
             rec.update(state="ok", digest=digest, image=f"{LOCAL_REGISTRY}/{app}@{digest}", size=size,
                        detail=f"built in {round(time.time() - t0)}s")
             log.write(f"\n==> image {digest} ({size / 1e6:.0f} MB), {rec['detail']}\n".encode())
+        except buildaway.Away as e:
+            tries = int(job.get("tries") or 0) + e.lost
+            rec.update(state="failed" if tries >= LOST_MAX else "waiting", detail=_short(str(e)) + (f", {LOST_MAX} times" if tries >= LOST_MAX else ""), tries=tries)
+        except buildaway.Refused as e:
+            phase = e.phase or phase
+            rec.update(state="failed", detail=_short(str(e)))
         except subprocess.TimeoutExpired:
             rec.update(state="failed", detail=f"the build took longer than {timeout // 60} minutes (build_timeout)")
         except (BuildError, ad.AutodeployError, OSError, ValueError, subprocess.SubprocessError, tarfile.TarError) as e:
@@ -1610,20 +1681,30 @@ def build(pctl, ctx, job: dict, log_print=None) -> dict:
                 rec["detail"] = f"{phase}: {rec['detail']}"[:300 - len(note)] + note
                 rec["phase"] = phase
                 log.write(f"\n==> failed: {rec['detail']}\n".encode())
-            if mode == "vm" and vm_active():          # a container pruned its cache before it ended
-                # A failed build leaves its layers too: up to 0.25 only a build that worked was followed by this, so an
-                # app that failed again and again filled its whole cache disk.
-                with contextlib.suppress(Exception):
-                    guest(ctx, P, f"docker buildx prune -f --keep-storage {round(cache_keep(ctx) / 1e6)}mb "
-                                  ">/dev/null; df -h /cache 2>/dev/null | tail -1", timeout=300, log=log)
-            with contextlib.suppress(Exception):
-                ctr_stop() if mode == "container" else vm_stop(ctx, P)
+            if not away:
+                ended(ctx, P, mode, log)
             src.unlink(missing_ok=True)
             img.unlink(missing_ok=True)
         rec.update(seconds=round(time.time() - t0), steps=steps)
+    if rec["state"] == "waiting":                   # it is asked for again: a try that did not begin is no build
+        if not rec["tries"]:
+            logf.unlink(missing_ok=True)
+        return rec
     _truncate(logf)
     _save_record(P, app, rec)
     return rec
+
+
+def ended(ctx, P: Paths, mode: str, log) -> None:
+    """After a build in this server's VM or container, however it went."""
+    if mode == "vm" and vm_active():          # a container pruned its cache before it ended
+        # A failed build leaves its layers too: up to 0.25 only a build that worked was followed by this, so an
+        # app that failed again and again filled its whole cache disk.
+        with contextlib.suppress(Exception):
+            guest(ctx, P, f"docker buildx prune -f --keep-storage {round(cache_keep(ctx) / 1e6)}mb "
+                          ">/dev/null; df -h /cache 2>/dev/null | tail -1", timeout=300, log=log)
+    with contextlib.suppress(Exception):
+        ctr_stop() if mode == "container" else vm_stop(ctx, P)
 
 
 def _short(s: str) -> str:
@@ -1669,6 +1750,7 @@ def pending(P: Paths) -> list[tuple[Path, dict]]:
     return sorted(((f, j) for f, j in jobs if j), key=lambda fj: (bool(fj[1].get("preview")), fj[1].get("t") or 0))
 
 
+LOST_MAX = 3                     # a build whose machine was lost each time is given up: it may be what takes that machine down
 HELD = "build-waiting.json"      # in the state tree: why nothing is built here now, and since when (attention.held_builds)
 SETUP_RETRY = 600                # seconds until a setup that failed is tried again by itself
 
@@ -1705,6 +1787,38 @@ def _prepared(pctl, ctx, P: Paths, log) -> str:
     return why
 
 
+def not_now(pctl, ctx, P: Paths, away: dict | None) -> tuple[str, str, str] | None:
+    """What a build has to wait for: (as its request says it, as the worker answers, as the doctor says it). None: it can begin."""
+    if away:
+        try:
+            buildaway.hello(ctx, away)
+        except (buildaway.Away, buildaway.Refused) as e:
+            return f"waiting for the build machine: {e}", f"build machine: {e}", f"builds run on {away['host']}: {e}"
+    elif mem_available_mb() < (need := memory_needed(ctx)):
+        return (f"waiting for {need} MiB of free memory", f"memory: {mem_available_mb()} MiB available, {need} MiB needed",
+                f"a build needs {need} MiB of free memory, and this server does not have that now")
+    if shutil.disk_usage(P.root).free < disk_reserve(ctx):
+        tidy_caches(pctl, ctx, locked=True)                      # what the caches hold is the first thing to give back
+        free = shutil.disk_usage(P.root).free
+        if free < disk_reserve(ctx):
+            note = f"{free / 1e9:.1f} GB of the disk free, {disk_reserve(ctx) / 1e9:.0f} GB needed"
+            return f"waiting for free disk space: {note}", f"disk: {note}", f"a build needs free disk space: {note}"
+    return None
+
+
+def ready(pctl, ctx, P: Paths, log) -> str:
+    """This server can build, with a base that has the updates of the last weeks: "" or why not."""
+    was_ready = isolation(ctx) == "vm" and P.base.exists()
+    if why := _prepared(pctl, ctx, P, log):
+        return why
+    if was_ready and not clock.within(_read(P.base_meta, {}).get("t") or 0, opt(ctx, "build_base_max_days") * 86400):
+        try:
+            setup(pctl, ctx, refresh=True, log=log, locked=True)
+        except Exception as e:  # noqa: BLE001 - the old base still builds; say so and go on
+            ctx.event("build.base_refresh_failed", reason=_short(str(e))[:200])
+    return ""
+
+
 def work(pctl, ctx, log=None) -> dict:
     """Build every queued request one at a time, the apps' branches before previews, oldest first; then hand over to
     autodeploy."""
@@ -1714,40 +1828,36 @@ def work(pctl, ctx, log=None) -> dict:
         if not got:
             return {"skipped": "a build is already running"}
         try:
-            was_ready = isolation(ctx) == "vm" and P.base.exists()
-            if why := _prepared(pctl, ctx, P, log or (lambda s: None)):
+            try:
+                away = elsewhere(ctx)
+            except BuildError as e:
+                _held(pctl, ctx, str(e))
+                return {**out, "waiting": str(e)}
+            if not away and (why := ready(pctl, ctx, P, log or (lambda s: None))):
                 return {**out, "waiting": why}
-            if was_ready and not clock.within(_read(P.base_meta, {}).get("t") or 0, opt(ctx, "build_base_max_days") * 86400):
-                try:
-                    setup(pctl, ctx, refresh=True, log=log or (lambda s: None), locked=True)
-                except Exception as e:  # noqa: BLE001 - the old base still builds; say so and go on
-                    ctx.event("build.base_refresh_failed", reason=_short(str(e))[:200])
             while True:
                 jobs = pending(P)
                 if not jobs:
                     _held(pctl, ctx, None)
                     break
                 qf, job = jobs[0]
-                need = memory_needed(ctx)
-                if mem_available_mb() < need:
-                    _write(qf, {**job, "note": f"waiting for {need} MiB of free memory"})
-                    out["waiting"] = f"memory: {mem_available_mb()} MiB available, {need} MiB needed"
-                    _held(pctl, ctx, f"a build needs {need} MiB of free memory, and this server does not have that now")
+                if lacking := not_now(pctl, ctx, P, away):
+                    _write(qf, {**job, "note": lacking[0][:300]})
+                    out["waiting"] = lacking[1]
+                    _held(pctl, ctx, lacking[2])
                     break                                       # the next autodeploy run starts the worker again
-                if shutil.disk_usage(P.root).free < disk_reserve(ctx):
-                    tidy_caches(pctl, ctx, locked=True)                      # what the caches hold is the first thing to give back
-                    free = shutil.disk_usage(P.root).free
-                    if free < disk_reserve(ctx):
-                        note = f"{free / 1e9:.1f} GB of the disk free, {disk_reserve(ctx) / 1e9:.0f} GB needed"
-                        _write(qf, {**job, "note": f"waiting for free disk space: {note}"})
-                        out["waiting"] = f"disk: {note}"
-                        _held(pctl, ctx, f"a build needs free disk space: {note}")
-                        break
                 _held(pctl, ctx, None)
                 _write(qf, {**job, "started": time.time(), "started_at": _now(), "note": None})
                 ctx.event("build.started", app=job["app"], commit=job["commit"][:12],
                           **({"preview": job["preview"]} if job.get("preview") else {}))
-                rec = build(pctl, ctx, job, log_print=log)
+                rec = build(pctl, ctx, job, log_print=log, away=away)
+                cur = _read(qf, None) or {}
+                if rec["state"] == "waiting":
+                    if cur.get("commit") == job["commit"]:          # else a newer push took its place
+                        _write(qf, {**job, "note": f"waiting for the build machine: {rec['detail']}"[:300], "tries": rec["tries"]})
+                    out["waiting"] = f"build machine: {rec['detail']}"
+                    _held(pctl, ctx, f"builds run on {away['host']}: {rec['detail']}")
+                    break
                 tidy_caches(pctl, ctx, locked=True)
                 ctx.event("build.finished" if rec["state"] == "ok" else "build.failed", app=job["app"],
                           commit=job["commit"][:12], seconds=rec.get("seconds"), reason=rec.get("detail", "")[:200],
@@ -1782,9 +1892,14 @@ def run_once(pctl, ctx, app: str, cfg: dict, ref: str, log=print) -> dict:
     P = Paths(ctx)
     log(f"building {app} {ref} at {commit[:12]} ({subject})")
     with worker_lock(P, wait=True):
-        if not (P.ctr_meta if isolation(ctx) == "container" else P.base).exists():
+        if away := elsewhere(ctx):
+            try:
+                buildaway.hello(ctx, away)
+            except (buildaway.Away, buildaway.Refused) as e:
+                raise BuildError(f"builds run on {away['host']}: {e}") from e
+        elif not (P.ctr_meta if isolation(ctx) == "container" else P.base).exists():
             setup(pctl, ctx, log=log, locked=True)
-        rec = build(pctl, ctx, job, log_print=log)
+        rec = build(pctl, ctx, job, log_print=log, away=away)
         tidy_caches(pctl, ctx, locked=True)
     log(f"{rec['state']}: {rec.get('detail')}  (log: pctl build log {app} {commit[:12]})")
     return rec
@@ -1857,7 +1972,8 @@ def write_eject(r: dict, dest: Path) -> list[str]:
 
 # ------------------------------------------------------------------------------------------------- status
 def stop(ctx) -> None:
-    """Stop a running build, VM or container."""
+    """Stop a running build: on another machine, in the VM or the container."""
+    buildaway.stop(ctx, Paths(ctx).root)
     vm_stop(ctx, Paths(ctx))
     ctr_stop()
 
@@ -1874,6 +1990,10 @@ def _volume_mb(app: str) -> int:
 def status(pctl, ctx, apps: list[str]) -> dict:
     P = Paths(ctx)
     mode = isolation(ctx)
+    try:
+        on, wrong = buildaway.conf(ctx), None
+    except buildaway.Refused as e:
+        on, wrong = None, str(e)
     meta = _read(P.ctr_meta if mode == "container" else P.base_meta, {})
     rows = []
     for app in apps:
@@ -1885,7 +2005,7 @@ def status(pctl, ctx, apps: list[str]) -> dict:
             cache = round(f.stat().st_blocks * 512 / 1e6) if f.exists() else 0
         rows.append({"app": app, "queued": queued(ctx, app), "last": recs[0] if recs else None, "cache_mb": cache})
     running = ctr_active() if mode == "container" else vm_active()
-    return {"isolation": mode, "base": meta or None, "running": running,
+    return {"isolation": mode, "on": on, **({"wrong": wrong} if wrong else {}), "base": meta or None, "running": running,
             "vm_running": running if mode == "vm" else False, "memory_available_mb": mem_available_mb(),
             "memory_needed_mb": memory_needed(ctx), "vm_memory_mb": opt(ctx, "build_vm_memory_mb"),
             "cache_cap_mb": round(buildcache.cap(ctx.p, shutil.disk_usage(_there(P.root)).total) / 1e6),
@@ -1905,6 +2025,10 @@ def human(st: dict) -> str:
     need = st.get("memory_needed_mb", st.get("vm_memory_mb"))
     lines = [f"builder: {base}; {what} {'running' if st.get('running', st.get('vm_running')) else 'stopped'}; "
              f"{st['memory_available_mb']} MiB free, a build waits for {need} MiB"]
+    if st.get("wrong"):
+        lines = [f"builder: {st['wrong']}"]
+    elif on := st.get("on"):
+        lines = [f"builder: {on['host']}, over SSH (pctl build remote says how it is now; --off builds here again)"]
     for r in st["apps"]:
         q, last = r.get("queued"), r.get("last")
         if q and q.get("started"):
@@ -1970,6 +2094,14 @@ def _epoch(s: str | None) -> float:
     return 0.0
 
 
+SERVED = "served.json"           # beside the records: the caches of builds for other servers, whose apps this one does not know (buildserve.py)
+
+
+def served(P: Paths) -> dict[str, dict]:
+    got = _read(P.root / SERVED, {})
+    return {str(k): v for k, v in got.items() if isinstance(v, dict)} if isinstance(got, dict) else {}
+
+
 def caches(ctx) -> dict:
     """{"caches": [{app, kind, name, bytes, used}], "unread": why or None}. `used` is when the app was last built."""
     P = Paths(ctx)
@@ -1984,8 +2116,11 @@ def caches(ctx) -> dict:
             out += _cache_volumes()
         except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError, BuildError) as e:
             unread = f"the cache volumes could not be read: {str(e)[:160]}"
+    others = served(P)
     for c in out:
-        if QUEUE_RE.match(c["app"]):
+        if c["app"] in others:
+            c["used"] = max(c["used"], float(others[c["app"]].get("t") or 0))
+        elif QUEUE_RE.match(c["app"]):
             c["used"] = max([c["used"], *(float(r.get("t") or 0) for r in records(ctx, c["app"])[:1])])
     return {"caches": out, "unread": unread}
 
@@ -1997,7 +2132,7 @@ def cache_plan(pctl, ctx, *, now: float | None = None) -> dict:
     du = shutil.disk_usage(_there(P.root))
     apps, why = None, None
     try:
-        apps = set(pctl.list_apps(ctx.repo))
+        apps = {*pctl.list_apps(ctx.repo), *served(P)}
     except (pctl.PctlError, OSError) as e:
         why = f"the apps could not be read, so none counts as gone: {str(e)[:160]}"
     limit = buildcache.cap(ctx.p, du.total)

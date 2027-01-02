@@ -30,7 +30,7 @@ class App(unittest.TestCase):
         gone = cmd[:3] == ["docker", "network", "connect"] and cmd[-2] in self.no_net
         return subprocess.CompletedProcess(cmd, int(gone), "", f"Error response from daemon: network {cmd[-2]} not found\n" if gone else "")
 
-    def make(self, ctx, net, labels, internal=False):
+    def make(self, ctx, net, labels, internal=False, link=None):
         self.made.append((net, labels, internal))
 
     def app(self, there, part="web", egress="open", binds=("orders",), parts=None, **state):

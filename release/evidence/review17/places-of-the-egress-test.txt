@@ -1,0 +1,15 @@
+R15-125: tests/realistic/egress_e2e.py on a server whose name is not in its hosts file (an installed Ubuntu 24.04, 2027-01-01).
+
+The test's "internet" is a network namespace where no name server answers. http.server.HTTPServer asks for the server's own name before it listens, and the two
+ports were opened one after the other.
+
+when each port listened, in such a namespace (resolv.conf: timeout 2 s, 3 attempts)
+  port 80 after 6.0 s, port 8443 after 12.0 s; with the usual 5 s and 2 attempts 10 s and 20 s
+
+the whole test there, resolv.conf without options
+  before   12 of 13: "allowed" red, {"api.egress-e2e.example:8443": ["", 0.1], "11.99.88.3:8443": ["", 0.1]}: word for word what step 110 of gate round 2 had said
+           on its Ubuntu VM; "stopped", half a minute later, reached 11.99.88.3:8443
+  now      13 of 13
+
+On a server that finds its name in the hosts file (the container lab, and the VM of the first trials) both ports listen at once, so that it was never seen there.
+Bridge's own web servers ask for no name: they are given their sockets by systemd.

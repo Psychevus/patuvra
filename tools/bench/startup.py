@@ -41,7 +41,7 @@ import urllib.request
 from pathlib import Path
 
 SOCK_DIRS = ("/run/paas-console", "/run/paas-guard", "/run/paas-hostctl")   # tmpfs over each, in the namespace
-COMMANDS = ("pctl", "paas-console-front", "paas-routewatch", "paas-intake", "paas-metrics-export")
+COMMANDS = ("pctl", "paas-console-front", "paas-routewatch", "paas-intake", "paas-metrics-export", "paas-logrelay", "paas-names", "paas-ports")
 
 
 def links_of(tree: Path) -> dict[str, str]:

@@ -15,8 +15,10 @@ Exit 1 when anything failed.
 from __future__ import annotations
 
 import argparse
+import contextlib
 import json
 import os
+import re
 import signal
 import subprocess
 import sys
@@ -29,7 +31,8 @@ MANIFEST = HERE / "manifest.json"
 PLACES = ("host", "poc", "none")
 NOT_TESTS = {"run_gate.py", "manifest.json", "__init__.py"}
 FIELDS = {"name", "where", "args", "timeout", "needs", "before", "after", "note", "via", "why_not", "instead", "kind",       # kind: "measurement" (numbers, no verdict)
-          "checks"}                          # how many verdicts it must give at least (TST-07)
+          "checks",                          # how many verdicts it must give at least (TST-07)
+          "timers"}                          # the server's own timers whose work it waits for: the gate holds them all
 CHECK_KEYS = ("check", "case", "scenario", "sample", "name", "test")
 DEFAULT_OUT = "/var/lib/paas-test/realistic"
 
@@ -88,6 +91,9 @@ def problems(entries: list[dict], here: Path = HERE, repo: Path = REPO) -> list[
             out.append(f"{n}: timeout must be whole seconds, 30 to 7200")
         if not all(isinstance(a, str) for a in e.get("args", [])):
             out.append(f"{n}: args must be strings")
+        for t in e.get("timers", []):
+            if not re.fullmatch(r"paas-[a-z-]+\.timer", str(t)) or not (repo / "host" / "systemd" / t).is_file():
+                out.append(f"{n}: {t!r} is no timer of the platform")
         for need in e.get("needs", []):
             if need not in NEEDS:
                 out.append(f"{n}: unknown need {need!r} (known: {', '.join(NEEDS)})")
@@ -166,8 +172,36 @@ def _shell(cmd: str, timeout: int = 300) -> tuple[int, str]:
         return 124, f"{cmd}: timed out after {timeout}s"
 
 
+def _systemctl(*args: str) -> str:
+    return subprocess.run(["systemctl", *args], capture_output=True, text=True, timeout=300, check=True).stdout
+
+
+@contextlib.contextmanager
+def timers_on(names: list[str]):
+    """The gate holds the server's timers while these tests run, as their work disturbs most of them. What a timer does by itself is what a few of them wait
+    for: it runs as long as such a test does, and is held again after the last run of it. One that runs anyway is left alone."""
+    on = {line.split()[0] for line in _systemctl("list-units", "paas-*.timer", "--state=active", "--plain", "--no-legend").splitlines() if line.strip()} if names else set()
+    held = [t for t in names if t not in on]
+    if held:
+        _systemctl("start", *held)
+    try:
+        yield
+    finally:
+        if held:
+            _systemctl("stop", *held)
+            for _ in range(120):
+                if "activating" not in _systemctl("show", "-p", "ActiveState", "--value", *(t.removesuffix("timer") + "service" for t in held)):
+                    break
+                time.sleep(1)
+
+
 def run(e: dict, extra: list[str] | None = None) -> tuple[dict, str]:
     """Runs one test as the gate does. Returns its record and its whole output."""
+    with timers_on(e.get("timers", [])):
+        return _run(e, extra)
+
+
+def _run(e: dict, extra: list[str] | None) -> tuple[dict, str]:
     name = e["name"]
     path = HERE / name
     argv = ([sys.executable, "-I", str(path)] if name.endswith(".py") else ["bash", str(path)])
@@ -209,8 +243,18 @@ def run(e: dict, extra: list[str] | None = None) -> tuple[dict, str]:
 
 
 def append(out_dir: Path, rec: dict) -> None:
+    """Numbered: 1 for a test's first result in this file. The evidence takes one result for a test on a machine, and a
+    second one only as the next try of it (tools/release/evidence.py last_tries)."""
     out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    with open(out_dir / "realistic.jsonl", "a") as f:
+    path, before = out_dir / "realistic.jsonl", 0
+    if path.is_file():
+        for line in path.read_text(errors="replace").splitlines():
+            try:
+                before += json.loads(line).get("test") == rec["test"]
+            except (ValueError, AttributeError):        # a line cut off: evidence.py refuses the file, not this
+                continue
+    rec["attempt"] = before + 1
+    with open(path, "a") as f:
         f.write(json.dumps(rec) + "\n")
 
 

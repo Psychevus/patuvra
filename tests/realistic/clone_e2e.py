@@ -102,7 +102,7 @@ def database(pg: str) -> None:
                     sh("docker", "exec", name, "psql", "-U", "postgres", "-c", "select 1").returncode == 0:
                 break
             time.sleep(1)
-        X = lambda sql, db="postgres": svc._exec(pctl, s, sql, db=db)  # noqa: E731
+        X = lambda sql, db="postgres": svc._exec(pctl, s, f'SET search_path = "$user", public; {sql}', db=db)  # noqa: E731
         X('CREATE ROLE "shop_production" LOGIN; CREATE DATABASE "shop_production" OWNER "shop_production";')
         X('SET ROLE "shop_production"; CREATE TABLE orders (id serial PRIMARY KEY, total int NOT NULL);'
           'INSERT INTO orders (total) SELECT g FROM generate_series(1, 500) g; CREATE SCHEMA billing;'

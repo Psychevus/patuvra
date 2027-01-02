@@ -5,12 +5,48 @@ name: release
 on:
   push:
     tags: ["v*"]
+  release:                       # publish.sh pushes the tag first and makes the release after it: its files are looked at now
+    types: [published, edited]
   workflow_dispatch:
+    inputs:
+      tag:
+        description: "a released version whose files are to be compared again (v0.28.0)"
+        required: false
 permissions:
   contents: read
 jobs:
+  assets:
+    # R-02 of the review of 0.27.0: up to then the files were made again and printed, and never held against what was
+    # published. A release with a file missing, another one, or one too many fails here by its name.
+    name: the published files are the ones the tag makes
+    if: github.event_name == 'release' || inputs.tag != ''
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      TAG: ${{ github.event.release.tag_name || inputs.tag }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - name: the tag is a release's
+        run: "[[ $TAG =~ ^v[0-9]+\\.[0-9]+\\.[0-9]+$ ]]"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1   # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 0
+      - name: make them again from the tag, with the tag's own tool
+        run: |
+          git fetch --force --no-tags origin "refs/tags/$TAG:refs/tags/$TAG"
+          git -c gpg.format=ssh -c gpg.ssh.allowedSignersFile=release-signers verify-tag "$TAG"
+          git worktree add --detach "$RUNNER_TEMP/tag" "$TAG"
+          python3 -I "$RUNNER_TEMP/tag/tools/release/attest.py" --tag "$TAG" --out "$RUNNER_TEMP/made"
+      - name: every published file is one of them, and none is missing
+        run: |
+          mkdir "$RUNNER_TEMP/published"
+          gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir "$RUNNER_TEMP/published"
+          python3 -I tools/release/assets.py compare "$RUNNER_TEMP/made" "$RUNNER_TEMP/published"
+          tools/release/verify.sh "$RUNNER_TEMP/published"
   proof:
     name: the release is what it says
+    if: github.event_name != 'release' && inputs.tag == ''
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:

@@ -16,6 +16,7 @@ import contextlib
 import json
 import os
 
+import clock
 import issues
 
 UPGRADES = "/var/lib/paas-upgrades"      # root's own: the upgrade's journal is there from its first change to its end
@@ -52,24 +53,28 @@ def evidence_kept_findings(p, ctx, now_: float | None = None) -> list[dict]:
 
 
 def held_canaries(p, ctx) -> list[dict]:
-    """A canary whose retreat the database does not allow keeps its share of traffic and waits."""
+    """A canary that waits for a person, at the share of traffic it has: the database does not allow its retreat, or its record was
+    lost or damaged, and what was decided last about it is not known."""
     import canary
     out = []
     for app, env, st in canary.all_running(p, ctx):
         held = st.get("held")
         if not isinstance(held, dict):
             continue
-        key = f"{app}/{env}"
+        key, lost = f"{app}/{env}", held.get("kind") == "record"
         out.append(issues.finding(
-            "high", f"{key}: canary {str(st.get('release'))[:12]} is held: the database does not allow a retreat",
+            "high", f"{key}: canary {str(st.get('release'))[:12]} is held: " +
+            ("what was decided about it last is not known" if lost else "the database does not allow a retreat"),
             [f"held since {held.get('at')} by {held.get('by')}: {held.get('why')}",
              f"{st.get('weight')} % of the traffic still goes to it; nothing steps it further",
              *[str(c) for c in (held.get("changes") or [])[:3]]],
-            [{"text": "The canary's migration changed the schema the previous release ran on", "confidence": "high"}],
+            [{"text": "The canary's migration changed the schema the previous release ran on", "confidence": "high"} if not lost else
+             {"text": "A file of the platform's own was lost, damaged, or put back from an older copy", "confidence": "high"}],
             [issues.act(f"pctl canary status {app} {env}", "safe", "what changed"),
              issues.act(f"sudo pctl canary promote {app} {env}", "changes-state", "keep the new release"),
+             issues.act(f"sudo pctl canary abort {app} {env}", "changes-state", "go back; refused when the database does not allow it") if lost else
              issues.act(f"sudo pctl canary abort {app} {env} --schema-changed-ok", "destructive",
-                       "go back although the previous release did not run on this schema")], subject=key))
+                        "go back although the previous release did not run on this schema")], subject=key))
     return out
 
 
@@ -274,20 +279,8 @@ def blind_rollbacks(p, ctx) -> list[dict]:
     """Environments whose data the platform cannot compare (SQLite in a volume, a database outside this server): the
     watchdog calls a person instead of going back by itself. Said once, for all of them, while there is
     time to choose, and not in the middle of an incident."""
-    import datastate
-    import epochs
-    apps, why = [], ""
-    for app, env in p.all_active(ctx):
-        act = ctx.active(app, env) or {}
-        spec = p.stored_spec(ctx, app, env, act.get("release", "-"))
-        if not spec or p.PREVIEW_RE.match(env) or not act.get("previous") or datastate.declared(spec) != "unknown" or epochs.of(spec) or \
-                "recovery" in (spec.get("env_config") or {}) or \
-                any((b or {}).get("database") for b in ((spec.get("meta") or {}).get("bindings") or {}).values()):
-            continue
-        unseen = datastate.unseen_data(spec, [spec])
-        if unseen:
-            apps.append(f"{app}/{env}")
-            why = why or unseen[0]
+    seen = blind(p, ctx)
+    apps, why = [k for k, _ in seen], seen[0][1] if seen else ""
     if not apps:
         return []
     return [issues.finding(
@@ -298,6 +291,24 @@ def blind_rollbacks(p, ctx) -> list[dict]:
                            "[migration] kind = \"none\" for releases that change no data, [data] writes and reads, or recovery = "
                            "\"availability\" or \"integrity\" in [env.NAME] to choose (either ends this note)")],
         subject="rollback-data")]
+
+
+def blind(p, ctx) -> list[tuple[str, str]]:
+    """(app/env, which data) of each of them."""
+    import datastate
+    import epochs
+    out = []
+    for app, env in p.all_active(ctx):
+        act = ctx.active(app, env) or {}
+        spec = p.stored_spec(ctx, app, env, act.get("release", "-"))
+        if not spec or p.PREVIEW_RE.match(env) or not act.get("previous") or datastate.declared(spec) != "unknown" or epochs.of(spec) or \
+                "recovery" in (spec.get("env_config") or {}) or \
+                any((b or {}).get("database") for b in ((spec.get("meta") or {}).get("bindings") or {}).values()):
+            continue
+        unseen = datastate.unseen_data(spec, [spec])
+        if unseen:
+            out.append((f"{app}/{env}", unseen[0]))
+    return out
 
 
 def engines(p, ctx) -> list[dict]:
@@ -420,14 +431,26 @@ def held_builds(p, ctx, now_: float | None = None) -> list[dict]:
     return [issues.finding(
         "high", "What was pushed is not built: this server cannot start a build", [f"waiting: {', '.join(apps[:8])}", f"since {rec.get('since')}: {rec.get('why')}"], [],
         [issues.act("sudo pctl build setup", "changes-state", "tries it now, and says what is missing") if rec.get("setup") else
+         issues.act("pctl build remote", "safe", "how the build machine is now") if builder.buildaway.conf_path(ctx).exists() else
          issues.act("pctl build status", "safe", "what a build needs, and what is free")], subject="builds")]
+
+
+def servers_away(p, ctx, now_: float | None = None) -> list[dict]:
+    """A server of this Bridge that does not answer: whether it is that server or only the way to it is not known here."""
+    import servers
+    out = []
+    for r in servers.known(p, ctx):
+        if r.get("failed") and not clock.within(r.get("since"), servers.AWAY, now_ if now_ is not None else p.now()):
+            out.append(issues.finding("high", f"The server {r['name']} does not answer", [f"since {r['since']}: {r['failed']}", f"what Bridge shows of it is from {r['at']}" if r.get("at") else "it never answered"],
+                                      [], [issues.act(f"pctl servers list {r['name']}", "safe", "asks it now")], subject=f"server/{r['name']}"))
+    return out
 
 
 def findings(p, ctx, missed: list | None = None) -> list[dict]:
     """`missed`: where the doctor collects what could not be checked, as (what, why)."""
     out: list[dict] = []
     for f in (from_root, on_trial, engines, cut_off_services, unfinished_upgrade, taken_back, stuck_rollbacks, blind_rollbacks, data_left_ahead, evidence_kept_findings, held_canaries,
-              cut_off_release_commands, older_schema, migration_findings, held_builds):
+              cut_off_release_commands, older_schema, migration_findings, held_builds, servers_away):
         try:
             out += f(p, ctx)
         except Exception as e:  # noqa: BLE001 - one unreadable record must not hide the others; it is logged, and said

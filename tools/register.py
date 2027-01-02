@@ -5,6 +5,7 @@
     python3 tools/register.py check [--previous REF]   refuse a register that breaks the rules below
     python3 tools/register.py render                   write docs/register.md from the register
     python3 tools/register.py summary                  counts by status, and what blocks the next releases
+    python3 tools/register.py status [--evidence FILE] [--out FILE]   after the gate: what its evidence settles, for this commit
     python3 tools/register.py plan                     the unfinished items in the order their dependencies allow
 
 Rules (`check`):
@@ -28,6 +29,7 @@ import json
 import re
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -262,6 +264,83 @@ def generated_problems(reg: dict, root: Path = ROOT) -> list[str]:
     return out
 
 
+def gate_problems(reg: dict, root: Path = ROOT) -> list[str]:
+    """The gate of 0.27.0 had passed and its evidence was in the tree, and its row still said "open" a week later (R15-41). The register is
+    part of what a gate seals, so it cannot know its own gate's end (state() says that); of every older one it can."""
+    out, version = [], str(reg.get("product_version") or "0")
+    for it in reg["items"]:
+        v = it.get("gate")
+        if v and _version_key(v) < _version_key(version) and it["status"] not in ("verified", "excluded") and (root / f"release/evidence/{v}.json").is_file():
+            out.append(f"{it['id']}: release/evidence/{v}.json is in the tree, and the row still says {it['status']}")
+    return out
+
+
+def _tool(name: str):
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(name, ROOT / "tools" / "release" / f"{name}.py")
+    m = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(m)
+    return m
+
+
+def commit_of(root: Path = ROOT) -> tuple[str | None, str | None]:
+    """The commit this tree is, or why it is none: what a status is bound to. Evidence comes after the seal and does not count as a change."""
+    def git(*a):
+        return subprocess.run(["git", "-C", str(root), *a], capture_output=True, text=True)
+    head, dirty = git("rev-parse", "HEAD"), git("status", "--porcelain", "--untracked-files=all", "--", ".", ":(exclude)release/evidence")
+    if head.returncode or dirty.returncode:
+        return None, "this tree is no Git checkout"
+    if dirty.stdout.strip():
+        return None, f"{len(dirty.stdout.strip().splitlines())} file(s) here are not as {head.stdout.strip()[:12]} has them"
+    return head.stdout.strip(), None
+
+
+def state(reg: dict, ev: dict | None, version: str, digest: str, commit: str, day: str, bad: list[str]) -> str:
+    """What holds of a release once its gate has ended: the register as it was frozen, and what the evidence settles of it. Said outside the sealed tree
+    (release/evidence/X.Y.Z/status.md), because a register that says it would be another tree than the one the gate ran on."""
+    suites = {k: v for k, v in ((ev or {}).get("suites") or {}).items() if isinstance(v, dict)}
+    said = "the gate passed on this very tree" if not bad else f"NOT proven: {len(bad)} reason(s) below"
+    out = [f"# State of {version}", "", f"Made by `tools/register.py status` on {day}, after the gate and outside the tree it sealed.", "",
+           "| | |", "|---|---|", f"| Commit | `{commit}` |", f"| Digest of the tree | `{digest}` |",
+           f"| Evidence | sealed {(ev or {}).get('sealed', '-')}, digest `{(ev or {}).get('digest', '-')}` |", f"| Verdict | {said} |",
+           f"| Register | as frozen, of {reg.get('updated')}: {len(reg['items'])} items |", ""]
+    out += [*(f"- {b}" for b in bad), ""] if bad else []
+    out += ["## The gate's suites", "", "| Suite | Passed | Failed | Skipped |", "|---|---|---|---|",
+            *(f"| {n} | {s.get('passed')} | {s.get('failed')} | {s.get('skipped')} |" for n, s in sorted(suites.items())), ""]
+    settled = [it for it in reg["items"] if it.get("gate") == version]
+    out += ["## What it settles", "", *(f"- {it['id']}: `{it['status']}` in the frozen register, " + ("**verified** by this evidence" if not bad else "and it stays so")
+                                        for it in settled), *([] if settled else [f"- no row of the register waits for the gate of {version}"]), ""]
+    left = [it for it in reg["items"] if it["status"] not in ("verified", "implemented", "excluded") and (bad or it not in settled)]
+    out += ["## What it does not settle", "", *(f"- {it['id']} ({it['priority']}, {it['status']}): {it['title']}" for it in left), "",
+            "What the repository's host enforces is not known from here: `tools/release/rulesets.py check OWNER/REPO` reads it.", ""]
+    return "\n".join(out)
+
+
+def status(reg: dict, evidence: Path | None, out: Path | None, root: Path = ROOT) -> int:
+    m, version = _tool("evidence"), str(reg.get("product_version"))
+    commit, why = commit_of(root)
+    if commit is None:
+        print(f"register: {why}: a status names one commit", file=sys.stderr)
+        return 2
+    file = evidence or root / "release" / "evidence" / f"{version}.json"
+    digest = m.digest(root)
+    try:
+        ev = json.loads(file.read_text())
+        ev = ev if isinstance(ev, dict) else {}
+    except (OSError, ValueError) as e:
+        print(f"register: {file}: no evidence to read ({type(e).__name__})", file=sys.stderr)
+        return 2
+    bad = m.problems(ev, version, root, digest)
+    text = state(reg, ev, version, digest, commit, time.strftime("%Y-%m-%d", time.gmtime()), bad)
+    if out:
+        out.parent.mkdir(parents=True, exist_ok=True)
+        out.write_text(text)
+        print(f"wrote {out}: {'NOT proven' if bad else 'the gate passed on this very tree'}")
+    else:
+        print(text)
+    return 1 if bad else 0
+
+
 def render(reg: dict) -> str:
     items = reg["items"]
     counts: dict[str, int] = {}
@@ -306,6 +385,9 @@ def main(argv: list[str] | None = None) -> int:
     sub.add_parser("render")
     sub.add_parser("summary")
     sub.add_parser("plan")
+    s = sub.add_parser("status", help="after the gate: what its evidence settles of the register, for the commit checked out here")
+    s.add_argument("--evidence", type=Path, help="the sealed evidence (default release/evidence/VERSION.json)")
+    s.add_argument("--out", type=Path, help="write it there (release/evidence/VERSION/status.md) instead of printing it")
     a = ap.parse_args(argv)
     reg = load()
     if a.cmd == "render":
@@ -318,6 +400,8 @@ def main(argv: list[str] | None = None) -> int:
                 f.write_text(filled)
                 print(f"wrote {rel} ({name})")
         return 0
+    if a.cmd == "status":
+        return status(reg, a.evidence, a.out)
     if a.cmd == "plan":
         for n, wave in enumerate(waves(reg), 1):
             for it in wave:
@@ -337,7 +421,7 @@ def main(argv: list[str] | None = None) -> int:
     except NoPrevious as e:
         print(f"register: {e}", file=sys.stderr)
         return 2
-    found = problems(reg, prev)
+    found = problems(reg, prev) + gate_problems(reg)
     if not RENDERED.exists() or RENDERED.read_text() != render(reg):
         found.append("docs/register.md is not the rendering of release/register.json: run tools/register.py render")
     for f in found:

@@ -488,6 +488,13 @@ class Broker(unittest.TestCase):
         # a lower role applies at the next request, disabling ends the session
         self.assertEqual(self.req("/api/people/update", "POST", tok=admin, body={"id": lee_id, "role": "read"})[0], 200)
         self.assertEqual(self.req("/api/session", tok=lee)[1]["role"], "read")
+        # a session never becomes more than it was when it began: Bridge says what to do
+        self.assertEqual(self.req("/api/people/update", "POST", tok=admin, body={"id": lee_id, "role": "admin"})[0], 200)
+        self.assertEqual(self.req("/api/session", tok=lee)[1]["role"], "deploy")
+        code, out = self.req("/api/people/remove", "POST", tok=lee, body={"id": "x"})
+        self.assertEqual((code, out["error"]), (403, "your role was raised to admin after you signed in: sign out and in again to use it"))
+        self.assertEqual(self.req("/api/people/update", "POST", tok=admin, body={"id": lee_id, "role": "deploy"})[0], 200)
+        self.assertEqual(self.req("/api/people/remove", "POST", tok=lee, body={"id": "x"}), (403, {"error": "this needs an admin session: sudo pctl console --role admin"}))
         self.assertEqual(self.req("/api/people/update", "POST", tok=admin, body={"id": lee_id, "active": False})[1]["sessions_ended"], 1)
         self.assertEqual(self.req("/api/session", tok=lee)[0], 401)
         # the same code cannot sign in again, and a disabled account cannot sign in at all

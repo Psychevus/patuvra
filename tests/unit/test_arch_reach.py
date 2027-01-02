@@ -25,7 +25,7 @@ spec.loader.exec_module(reach)
 
 # what runs in the broker's process: the console's own modules and what they hand requests to
 BROKER_MODULES = ("console", "teamapi", "mcpremote", "ask", "users", "weblogin", "wgaccess", "access", "appscope",
-                  "oidc", "webauthn")
+                  "oidc", "webauthn", "apiv1", "apikeys")
 ENGINE = ("pctl.deploy", "pctl.rollback", "pctl.teardown", "pctl.stage_release", "pctl.confirm_action",
           "transitions.deploy", "transitions.rollback", "transitions.teardown", "storedrelease.stage_release", "confirmed.confirm_action",
           "rollout.deploy", "canary.advance", "canary.abort", "jobs.step_mark", "jobs.run_release_step", "jobs.settle_before_removal",
@@ -33,7 +33,7 @@ ENGINE = ("pctl.deploy", "pctl.rollback", "pctl.teardown", "pctl.stage_release",
 DATA = ("pctl.backup_run", "backupstate.backup_run", "services.create", "services.backup", "services.drill", "vault.push")
 STATE = ("appsettings.propose", "appsettings.apply", "appsettings.commit_and_reconcile", "envclone.propose",
          "envclone.apply", "composeimport.propose", "composeimport.apply", "onboarding.propose", "onboarding.apply",
-         "autodeploy.commit_state", "autodeploy.commit_files", "standalone.apply")
+         "autodeploy.commit_state", "autodeploy.commit_files", "standalone.apply", "appfiles.propose", "appfiles.apply", "appfiles.remove")
 UNTRUSTED_INPUT = ("/api/onboarding/analyze",)      # parses a repository: stays out of root (see above)
 BUDGET = 3086                                       # lines every other POST route reaches together (0.22.0: 10,083)
 # 3,000 up to R11-31 (2,929 on 9b3ab6d): its fix adds 142, brokeraccess.share and the ACL helpers it uses, reached

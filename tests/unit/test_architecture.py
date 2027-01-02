@@ -23,8 +23,8 @@ LONGEST = 160           # lines of the longest function (0.26: 342; a deploy was
 KNOT = 6                # modules in the largest circle of imports (0.25: 24; 0.26: 12); lower it, never raise it
 # a rule, a format or a parser: works on what it is given, so it is read and tested alone. One of these that needs the
 # platform is two modules: the rule stays here, and what it needs to know is gathered by its caller (decide.py, holds.py)
-LEAVES = {"access", "appscope", "backuplevels", "buildcache", "clihelp", "decide", "diagnose", "gittrust", "issues", "notify", "ownimage", "product", "qr", "redaction", "repocode",
-          "resticcmd", "roles", "safefs", "sqlitecopy", "stateformat", "tlsprobe", "ufwrules", "watch", "words", "written",
+LEAVES = {"access", "appscope", "backuplevels", "buildcache", "burnrule", "canarystate", "clihelp", "decide", "diagnose", "egressrule", "gittrust", "issues", "jobstate", "logwords", "notify", "otlp", "ownimage", "pgrights", "portrule", "product", "qr", "redaction", "repocode",
+          "resticcmd", "roles", "s3sign", "safefs", "sqlitecopy", "sshprobe", "stateformat", "tlsprobe", "ufwrules", "watch", "words", "written",
           "yamlsub"}
 MOVED = {"samples.py": {"metrics_path", "metrics_ro", "metrics_db", "metrics_import", "metrics_collect",
                         "robust_forecast", "linear_forecast", "throttle_window", "throttle_findings", "METRICS_DB"},
@@ -120,7 +120,7 @@ class Knot(unittest.TestCase):
 
     def test_a_rule_takes_facts_not_the_platform(self):
         """`p` is the whole of pctl: a function that takes it can do anything."""
-        for m in ("decide", "issues", "words", "backuplevels", "diagnose"):
+        for m in ("decide", "burnrule", "egressrule", "portrule", "otlp", "issues", "words", "backuplevels", "diagnose"):
             for n in ast.walk(ast.parse((PCTL / f"{m}.py").read_text())):
                 if isinstance(n, ast.FunctionDef):
                     self.assertFalse({a.arg for a in n.args.args} & {"p", "pctl", "ctx"}, f"{m}.{n.name}")

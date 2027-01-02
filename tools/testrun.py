@@ -38,7 +38,10 @@ CHANGES = {"os.remove": ((0, 1),), "os.rmdir": ((0, 1),), "os.mkdir": ((0, 2),),
 ASKS = {"systemctl": {"start", "stop", "restart", "reload", "enable", "disable", "mask", "unmask", "kill", "daemon-reload", "reset-failed", "try-restart",
                       "reload-or-restart", "set-property"},
         "docker": {"run", "create", "start", "stop", "restart", "rm", "kill", "exec", "pull", "push", "build", "tag", "rmi", "load", "update", "pause",
-                   "unpause", "rename", "connect", "disconnect", "prune"}}
+                   "unpause", "rename", "connect", "disconnect", "prune"},
+        # the firewall and the network: up to 0.27 six tests put the registry's fence into the server's own, and an ordinary user's run is what showed it (T-02)
+        "nft": {"-f", "add", "create", "insert", "replace", "delete", "destroy", "flush", "rename"}, "ufw": {"enable", "disable", "allow", "deny", "limit", "reject", "delete", "reset", "reload", "default", "route"},
+        "iptables": {"-A", "-I", "-D", "-R", "-F", "-N", "-X", "-P", "-Z"}, "ip": {"add", "del", "delete", "set", "replace", "flush", "change"}, "sysctl": {"-w", "-p", "--system"}}
 # Not counted. /run/paas-parse: root's parser works only there (it checks that the directory is root's own), each time in a new
 # folder that goes again. /run/sshd: an sshd of the test's own does not start without it.
 FREE = ("/run/paas-parse", "/run/sshd")
@@ -113,8 +116,11 @@ class Result(unittest.TextTestResult):
     watching = False
 
     def startTestRun(self):
+        global ran
         super().startTestRun()
+        ran = False                              # what a module does while it is read is nobody's test: with one module in a process it counted for its first class
         self.nothing: list[str] = []
+        self.did: list[str] = []
         self.touched: list[list[str]] = []
         self.last, self.of_class = None, False
 
@@ -130,8 +136,8 @@ class Result(unittest.TextTestResult):
     def stopTest(self, test):
         global ran
         super().stopTest(test)
-        if self.watching and not (ran or self.of_class):
-            self.nothing.append(test.id())
+        if self.watching:
+            (self.did if ran or self.of_class else self.nothing).append(test.id())
         ran = False
         self.touched += [[test.id(), what] for what in touched]
         touched.clear()
@@ -142,7 +148,7 @@ class Result(unittest.TextTestResult):
         gone = {t for t, _ in skipped}
         self.out.write_text(json.dumps({"ran": self.testsRun, "skipped": skipped,
                                         "nothing": [t for t in self.nothing if t not in gone] if self.watching else None,
-                                        "touched": self.touched + [["after the last test", what] for what in touched]}))
+                                        "did": self.did, "touched": self.touched + [["after the last test", what] for what in touched]}))
 
 
 class Runner(unittest.TextTestRunner):

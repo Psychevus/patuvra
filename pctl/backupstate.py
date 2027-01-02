@@ -18,15 +18,18 @@ BACKUP_STATUS = "backup/status.json"      # the copy Bridge shows, in the state 
 
 
 def backup_env(pctl, ctx) -> dict:
-    path = Path(ctx.p["backup_env"])
-    if not path.exists():
+    path, export = Path(ctx.p["backup_env"]), str(getattr(ctx, "repository", None) or "").startswith(resticcmd.EXPORT)
+    if not path.exists() and not export:
         raise pctl.PctlError(f"backups are not configured ({path} is missing)", hint="docs/runbooks/backup-restore.md, \"Set it up\"")
     env = dict(os.environ)
-    vals = pctl.parse_dotenv(safefs.read_bytes(path))
+    vals = pctl.parse_dotenv(safefs.read_bytes(path)) if path.exists() else {}      # a server without backups has exports all the same
     if getattr(ctx, "repository", None):       # pctl recovery restore --repository: a copy of it, on this machine
         vals = {k: v for k, v in vals.items() if k not in ("RESTIC_EPOCH", "RESTIC_REPOSITORY_BASE")} | {"RESTIC_REPOSITORY": ctx.repository}
     if getattr(ctx, "restic_password", None):  # and the kit's password file, before it is installed
         vals["RESTIC_PASSWORD_FILE"] = ctx.restic_password
+    if export:                                 # what is encrypted in one: the kit's key opens it, until that is installed
+        import openrepo
+        vals[openrepo.IDENTITY] = str(getattr(ctx, "export_identity", None) or ctx.p["age_identity"])
     if monthly_epochs(vals):
         vals["RESTIC_REPOSITORY"] = backup_repository(vals)
     if vals.get("RESTIC_REPOSITORY", "").startswith("sftp:"):          # with the kit's keys while a lost server is put back
@@ -182,6 +185,25 @@ def _backup_ledger_write(pctl, ctx, data: dict) -> None:
     readmodels.cache_file(ctx, "backup_status").unlink(missing_ok=True)      # the doctor's next answer is about this one
 
 
+INHERITED = ("run", "verify", "restore_test", "drill", "proof")
+
+
+def from_a_copy(pctl, ctx, whose: str) -> dict | None:
+    """The state in place came from another server, and its record of the backups with it: from here on that is what the other
+    one did. Up to 0.27 Bridge showed the lost server's backups as this one's until the next hourly audit, and the doctor
+    counted that server's newest snapshot as this one's backup for as long as it was young. The kit is taken over: the keys it
+    holds came along. Returns the newest run of the other server that is known, for whoever asks what there is to go back to."""
+    old = pctl.read_json(ctx.state / BACKUP_STATUS, {}) or {}
+    old = old if isinstance(old, dict) else {}
+    before = old.get("inherited")
+    if not old.get("run") and isinstance(before, dict):         # it had taken over itself, and made none since
+        old, whose = {**before, "kit": old.get("kit")}, str(before.get("from") or whose)
+    data = {k: old[k] for k in ("kit",) if isinstance(old.get(k), dict)}
+    data["inherited"] = {"from": whose, "at": pctl.iso(), **{k: old[k] for k in INHERITED if isinstance(old.get(k), dict)}}
+    _backup_ledger_write(pctl, ctx, data)
+    return data["inherited"].get("run")
+
+
 def backup_record(pctl, ctx) -> dict:
     """The backups' status: root's ledger as root, the copy root writes for it in the broker."""
     if pctl.in_broker():
@@ -246,6 +268,8 @@ def backup_note(pctl, ctx, kind: str, **fields) -> None:
         raise pctl.PctlError("the backups' status is written by root, outside the broker")
     data = backup_ledger_data(pctl, ctx, take_over=True)
     data[kind] = {"ts": pctl.iso(), **fields}
+    if kind == "run" and fields.get("ok"):
+        data.pop("inherited", None)                 # this server has a complete one of its own now
     _backup_ledger_write(pctl, ctx, data)
     try:                                    # what Bridge shows follows every backup, check, restore test and kit
         pctl.record_backup_facts(ctx)
@@ -263,10 +287,15 @@ def backup_target(repo: str, monthly: bool = False) -> dict:
         return {"kind": "unset", "provider": "no repository", "endpoint": "backup.env", "where": "nowhere",
                 "protects_against": [], "does_not_protect_against": ["anything: no backup can be written"]}
     kind = r.split(":", 1)[0] if ":" in r and not r.startswith("/") else "local"
-    host, path = "", ""
+    host, path, port = "", "", ""
+    way = {"local": "none", "sftp": "ssh", **dict.fromkeys(("s3", "rest", "b2", "gs", "azure"), "tls")}.get(kind, "unknown")
     if kind != "local":
         rest = r.split(":", 1)[1]
-        if "://" in rest:
+        if rest.startswith("http://"):                       # restic encrypts what it writes; the names and the way stay open
+            way = "plain"
+        if rest.startswith("//"):                            # sftp://user@host:port/path
+            auth, _, path = rest[2:].partition("/")
+        elif "://" in rest:
             auth, _, path = rest.split("://", 1)[1].partition("/")
         elif kind == "s3":                                   # s3:host/bucket/path, restic's form without a scheme
             auth, _, path = rest.partition("/")
@@ -274,12 +303,14 @@ def backup_target(repo: str, monthly: bool = False) -> dict:
             auth = rest.split(":/", 1)[0]
         auth = auth.rsplit("@", 1)[-1]                       # never keep userinfo (credentials)
         host = auth[: auth.find("]") + 1] if auth.startswith("[") else auth.split(":")[0]
+        port = auth[len(host) + 1:]
     loopback = kind == "local" or host in ("127.0.0.1", "localhost", "[::1]", "::1") or host.startswith("127.")
     provider = "Cloudflare R2" if host.rstrip(".").lower().endswith(".r2.cloudflarestorage.com") else \
         {"s3": "S3-compatible", "b2": "Backblaze B2", "sftp": "SFTP", "rest": "restic REST server",
          "local": "local directory"}.get(kind, kind)
     out = {"kind": kind, "provider": provider, "endpoint": host or "local path",
            "where": "this host" if loopback else "off-server",
+           "transport": way, **({"port": int(port)} if port.isdigit() else {}),
            "protects_against": ["accidental deletion of app data", "a bad deploy or migration that corrupts volumes"],
            "does_not_protect_against": []}
     if loopback:
@@ -339,7 +370,7 @@ def backup_status(pctl, ctx) -> dict:
     out = {"configured": bool(facts.get("configured")), "target": facts.get("target"), "last_run": st.get("run"),
            "last_complete": backuprun.complete(st.get("run")), "last_verify": st.get("verify"), "last_restore_test": st.get("restore_test"), "last_drill": st.get("drill"),
            "proof": st.get("proof"), "recovery_kit": {k: v for k, v in (st.get("kit") or {}).items() if k != "code"} or None, "lock": st.get("lock"), "keys_escrowed": False, "keys_changed_since_kit": False,
-           "protected_volumes": 0}
+           "protected_volumes": 0, "inherited": st.get("inherited")}
     if pctl.in_broker():
         out["recorded_at"] = facts.get("ts")        # root's record (the broker cannot read the files)
     kit, cur = st.get("kit") or {}, facts.get("key_digests") or {}

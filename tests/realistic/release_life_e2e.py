@@ -40,6 +40,7 @@ import compose_import_e2e as ci  # noqa: E402
 import pctl  # noqa: E402
 
 APP, ENV, CHECKS = "lifeapp", "production", 12
+TAKEN = ("image", "user", "healthcheck")               # and where it writes, if it says so: nginx does not start without its cache
 CONF = Path("/etc/paas/platform.toml")
 check, ctl = ci.check, ci.ctl
 HEAD = 'name = "{app}"\nroute_service = "web"\nport = {port}\nhealth_path = "{path}"\n\n[defaults]\nmemory = "96m"\ncpus = 0.5\n\n'
@@ -51,7 +52,7 @@ def a_service(ctx) -> dict:
         spec = pctl.stored_spec(ctx, app, env, ctx.active(app, env)["release"]) or {}
         svc = (spec.get("compose") or {}).get("services", {}).get((spec.get("meta") or {}).get("route_service")) or {}
         if svc.get("healthcheck") and svc.get("user") and not spec["meta"].get("bindings"):
-            return {**{k: svc[k] for k in ("image", "user", "healthcheck")}, "environment": svc.get("environment") or {},
+            return {**{k: svc[k] for k in (*TAKEN, "tmpfs") if k in svc}, "environment": svc.get("environment") or {},
                     "port": spec["meta"]["port"], "path": spec["meta"]["health_path"]}
     raise RuntimeError("no app runs here whose image could be used")
 
@@ -68,7 +69,7 @@ class Life:
         def write(repo: Path) -> None:
             d = repo / "apps" / APP
             d.mkdir(parents=True, exist_ok=True)
-            web = {k: self.like[k] for k in ("image", "user", "healthcheck")}
+            web = {k: self.like[k] for k in (*TAKEN, "tmpfs") if k in self.like}
             (d / "compose.yaml").write_text(json.dumps({"services": {"web": {**web, "environment": {**self.like["environment"], "LIFE": str(self.n), "RUN": self.run}}}}))
             names = json.dumps([f"{APP}{i or ''}.{self.ctx.p['domain']}" for i in range(hosts)])
             (d / "paas.toml").write_text(toml or HEAD.format(app=APP, port=self.like["port"], path=self.like["path"])
@@ -158,7 +159,7 @@ def release_command(a: Life) -> None:
     a.push(rest='[release]\ncommand = ["sleep", "7"]\ntimeout = 60\n', hosts=2)
     stopped = a.deploy_ended(signal.SIGINT)
     held, why = a.deploy(), ctl("explain", APP, ENV)[1]
-    check("cut_off", stopped and held[0] == 1 and "held because of its release command" in held[1] and "Its release command was cut off" in why
+    check("cut_off", stopped and held[0] == 1 and "held because of its release command" in held[1] and re.search("release command was (cut off|stopped part way)", why)
           and f"pctl release-step rerun {APP} {ENV}" in why and a.serves() == before, stopped=stopped, held=held, why=why[-1200:])
     said, rc = ctl("release-step", "rerun", APP, ENV), a.deploy()
     ledger = ctl("release-step", "status", APP, ENV)[1]

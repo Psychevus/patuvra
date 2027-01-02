@@ -1,7 +1,7 @@
 {
  "schema": 1,
- "updated": "2026-12-23",
- "product_version": "0.27.0",
+ "updated": "2027-01-01",
+ "product_version": "0.28.0",
  "statuses": {
   "verified": "implemented and verified by the evidence listed (tests in this repository, measured runs)",
   "implemented": "implemented; its verification is still to run",
@@ -1582,7 +1582,8 @@
    "evidence": [
     "release/evidence/0.21.0.json"
    ],
-   "residual": "sealed for the 0.21.0 tree only (digest c03be341); everything after it (Review #9, R9-1 to R9-7, C-PQ, the benchmarks) is not covered"
+   "residual": "sealed for the 0.21.0 tree only (digest c03be341); everything after it (Review #9, R9-1 to R9-7, C-PQ, the benchmarks) is not covered",
+   "gate": "0.21.0"
   },
   {
    "id": "V-VMGATE-NEXT",
@@ -1595,7 +1596,8 @@
     "release/evidence/review9/gate-0.22.0-r1.txt"
    ],
    "disposition": "round 1 (tree e0a03a0f): 5 of 7, fixed with R9-8 and R9-9; round 2 on 4506c36 sealed 2026-12-15 11:42 UTC",
-   "residual": "sealed for the 0.22.0 tree only (digest 5bf450a2cc1c, round 2, 7 of 7 suites); its footprint was taken with Bridge open, so it is not comparable with 0.21.0's (P-MEM-1); everything after it (Review #10, P-MEM-1) is not covered"
+   "residual": "sealed for the 0.22.0 tree only (digest 5bf450a2cc1c, round 2, 7 of 7 suites); its footprint was taken with Bridge open, so it is not comparable with 0.21.0's (P-MEM-1); everything after it (Review #10, P-MEM-1) is not covered",
+   "gate": "0.22.0"
   },
   {
    "id": "V-VMGATE-0.23",
@@ -1611,7 +1613,8 @@
     "A-CONSOLIDATE",
     "V-REALISTIC-GATE"
    ],
-   "residual": "0.23.0 was sealed and released (round 8) while T35 was skipped on the gate VM (R11-54): this item's T35 was never shown on the 0.23 tree. The 0.24.0 gate (round 2) ran T35, T39 and T40 with the console and they passed; the 0.23 tree itself is not gated again. Excluded in 0.25 (register consistency, §11): the 0.23 tree will not be gated again; T35, T39 and T40 were shown on the 0.24.0 tree instead (V-VMGATE-0.24). Its history is kept as it happened: 0.23.0 was released with T35 sealed as passed while skipped (R11-54)"
+   "residual": "0.23.0 was sealed and released (round 8) while T35 was skipped on the gate VM (R11-54): this item's T35 was never shown on the 0.23 tree. The 0.24.0 gate (round 2) ran T35, T39 and T40 with the console and they passed; the 0.23 tree itself is not gated again. Excluded in 0.25 (register consistency, §11): the 0.23 tree will not be gated again; T35, T39 and T40 were shown on the 0.24.0 tree instead (V-VMGATE-0.24). Its history is kept as it happened: 0.23.0 was released with T35 sealed as passed while skipped (R11-54)",
+   "gate": "0.23.0"
   },
   {
    "id": "V-VMGATE-0.24",
@@ -1626,7 +1629,8 @@
     "release/evidence/apex3/gate-0.24.0-r3.txt"
    ],
    "disposition": "round 1 failed 2026-12-18 12:12 UTC (fixed); round 2 passed and sealed 14:40 UTC; round 3 (after the public CI fix) passed and sealed 17:27 UTC, the released tree",
-   "residual": "sealed for the 0.24.0 tree only; everything after it (the review of 0.24.0, R11-56 onwards) is covered by the 0.25 gate, not this one"
+   "residual": "sealed for the 0.24.0 tree only; everything after it (the review of 0.24.0, R11-56 onwards) is covered by the 0.25 gate, not this one",
+   "gate": "0.24.0"
   },
   {
    "id": "REL-PROTECTED",
@@ -1729,15 +1733,22 @@
    "area": "P1 auth and crypto",
    "priority": "P1",
    "title": "Post-quantum migration plan (hybrid TLS at the edge, signatures)",
-   "status": "partial",
+   "status": "implemented",
    "evidence": [
     "docs/crypto.md",
     "pctl/tlsprobe.py",
     "tests/unit/test_tlsprobe.py",
     "tests/realistic/pq_tls_e2e.py",
-    "release/evidence/review9/pq_tls_e2e.jsonl"
+    "release/evidence/review9/pq_tls_e2e.jsonl",
+    "pctl/quicprobe.py",
+    "pctl/sshprobe.py",
+    "pctl/keyexchange.py",
+    "tests/unit/test_quicprobe.py",
+    "tests/unit/test_keyexchange.py",
+    "tests/realistic/key_exchange_e2e.py",
+    "release/evidence/review17/key_exchange_e2e.jsonl"
    ],
-   "residual": "plan per channel written and TLS measured from the server side (Bridge: X25519 on Ubuntu 24.04, X25519MLKEM768 on 26.04 with the same code; pinned Caddy: X25519MLKEM768); still classical: Bridge on Ubuntu 24.04 and Debian 12 until the host's OpenSSL is 3.5, every signature until OpenSSH and the authenticators ship post-quantum ones (external); the tunnel's key exchange is not measured; no quantum-resistance claim is made anywhere",
+   "residual": "every channel is asked on the host (R15-80): the pinned connector's own offer has X25519MLKEM768 first (measured), what Cloudflare's edge picks of it is read on a server that reaches it (the test networks do not); Bridge and the API calls stay classical on Ubuntu 24.04 and Debian 12 until the host's OpenSSL is 3.5 (measured both ways); every signature stays classical until OpenSSH and the authenticators ship post-quantum ones (external); no quantum-resistance claim is made anywhere",
    "acceptance": "every channel's key exchange measured, the tunnel's included, and hybrid ML-KEM used wherever both ends offer it, stated per channel; signatures stay classical until OpenSSH and the authenticators offer post-quantum ones (external), and no claim goes beyond what is measured"
   },
   {
@@ -1757,17 +1768,19 @@
    "area": "P1 progressive delivery",
    "priority": "P1",
    "title": "Weighted traffic steps, automatic promotion by SLO, feature flags",
-   "status": "partial",
+   "status": "implemented",
    "evidence": [
     "docs/canary.md",
     "tests/unit/test_canary.py",
     "tests/realistic/canary_e2e.py",
     "release/evidence/review9/canary_e2e-objective.jsonl",
     "tools/bench/canary_sim.py",
-    "release/evidence/bench/canary_objective_sim.txt"
+    "release/evidence/bench/canary_objective_sim.txt",
+    "pctl/canarystate.py",
+    "release/evidence/review17/canary_e2e-progressive.jsonl"
    ],
-   "disposition": "later, on demand: per-step objectives and segment canaries (a header or cookie picks who gets the canary)",
-   "residual": "weighted sticky steps (up to 5) and automatic promotion on evidence exist since 0.18; an absolute objective (5xx rate, p95) per release now gates every step; one objective for all steps, latency counted in the edge's buckets; no traffic mirroring or header-based segments; feature flags are not planned (an application concern)",
+   "disposition": "traffic mirroring on demand; feature flags are an application's own concern",
+   "residual": "latency is counted in the edge's buckets; no traffic mirroring; a segment is one header or one cookie with one value, and no access control; feature flags are not planned",
    "acceptance": "an objective per step and canary segments by header or cookie; each promotion records its test, data and decision; a realistic test aborts a canary that fails a step's objective"
   },
   {
@@ -1786,16 +1799,24 @@
    "area": "P1 environment lifecycle",
    "priority": "P1",
    "title": "Data export, residency statement, deletion proofs",
-   "status": "partial",
+   "status": "implemented",
    "evidence": [
     "docs/export.md",
     "pctl/export.py",
+    "pctl/openrepo.py",
+    "pctl/standstill.py",
     "tests/unit/test_export.py",
+    "tests/unit/test_openrepo.py",
+    "tests/unit/test_standstill.py",
     "tests/realistic/export_e2e.py",
-    "release/evidence/sovereignty/export_e2e.jsonl"
+    "tests/realistic/supabase_plane_e2e.py",
+    "poc/lost-server-guest.sh",
+    "release/evidence/review17/export_e2e.jsonl",
+    "release/evidence/review17/lost_server_export.json",
+    "release/evidence/review17/supabase_export_e2e.jsonl"
    ],
-   "disposition": "later: Supabase stacks in the export; deletion stays stated as unprovable",
-   "residual": "pctl export writes configuration, PostgreSQL (plain SQL), Valkey (RDB) and volumes (tar) with a manifest and a residency statement from the server's own configuration; Supabase stacks are listed, not exported; volumes are not a snapshot; no deletion proof is offered (a filesystem cannot give one)",
+   "disposition": "built (R15-66): Supabase stacks, app images and volumes as of one moment are in the export, and a new server was made from an export and the recovery kit alone; deletion stays stated as unprovable",
+   "residual": "no deletion proof is offered (a filesystem cannot give one); apps stand still for the copy, for at most the time that --pause allows, and what did not fit is copied live and named as such in the export",
    "acceptance": "pctl export includes Supabase stacks and a snapshot of volumes; restoring an export on a fresh host brings back apps and data (realistic test); deletion stays stated as not provable"
   },
   {
@@ -1803,20 +1824,35 @@
    "area": "P1 competitive",
    "priority": "P1",
    "title": "Remote builders (build on another machine)",
-   "status": "open",
-   "evidence": [],
-   "disposition": "later: builds already run in a throw-away VM on the host; a remote builder would reuse the standby's pinned SSH link",
-   "acceptance": "a build runs on a second machine over a pinned SSH link, isolated there as on the host, and its image is pushed to the host's registry and deployed; realistic test with two machines"
+   "status": "implemented",
+   "evidence": [
+    "docs/remote-builds.md",
+    "pctl/buildaway.py",
+    "pctl/buildserve.py",
+    "tests/unit/test_remote_builds.py",
+    "tests/realistic/remote_build_e2e.py",
+    "release/evidence/review17/remote_build_e2e.jsonl"
+   ],
+   "disposition": "built (R15-68): a link of its own between two servers, not the standby's: the key may start builds and nothing else; the image comes back over the same link and is pushed to the registry of the server that asked",
+   "acceptance": "a build runs on a second machine over a pinned SSH link, isolated there as on the host, and its image is pushed to the host's registry and deployed; realistic test with two machines",
+   "residual": "one machine that builds for a server at a time, and one build after the other on it; the source, the variables of a build and its secrets are on that machine while it builds, so it has to be as trusted as the server itself"
   },
   {
    "id": "W-B-ARM64",
    "area": "P1 competitive",
    "priority": "P1",
    "title": "ARM64 hosts",
-   "status": "open",
-   "evidence": [],
-   "disposition": "next: multi-architecture pins (install, build VM, recipes) and a VM release gate on an ARM64 host before any claim",
-   "residual": "no ARM64 support is claimed without execution evidence",
+   "status": "partial",
+   "evidence": [
+    "pctl/machine.py",
+    "tools/release/machines.py",
+    "tests/unit/test_machine.py",
+    "poc/vm/image.sh",
+    "release/evidence/review17/arm64-pins.txt",
+    "release/evidence/review17/arm64-emulated.txt"
+   ],
+   "disposition": "next: the VM release gate on an ARM64 host with KVM (poc/release-gate.sh runs there as it is)",
+   "residual": "installed and used on an emulated ARM64 server only, which is not the gate: --try-arm64, and no support is claimed",
    "acceptance": "every pinned binary and image has an arm64 digest beside amd64; the VM release gate passes on an ARM64 host; no support is claimed before that run"
   },
   {
@@ -1824,26 +1860,42 @@
    "area": "P1 competitive",
    "priority": "P1",
    "title": "Fleet: many servers from one Bridge",
-   "status": "open",
-   "evidence": [],
-   "disposition": "later, on demand: one active host with a warm standby is the product; a fleet waits for operators who ask for it",
+   "status": "implemented",
+   "evidence": [
+    "docs/servers.md",
+    "pctl/servers.py",
+    "pctl/serverlink.py",
+    "pctl/sshpair.py",
+    "tests/unit/test_servers.py",
+    "tests/realistic/servers_e2e.py",
+    "release/evidence/review17/servers_e2e.jsonl"
+   ],
+   "disposition": "built (R15-71): one Bridge shows and asks others over an SSH link that both sides know each other on; every server stays authoritative for itself, and none depends on the one that asks",
    "acceptance": "one Bridge shows and operates two or more hosts (status, deploy, rollback) over a mutually authenticated link, each host authoritative for itself; realistic test with two hosts",
    "depends": [
     "W-A-REMOTE-BUILD"
-   ]
+   ],
+   "residual": "an app is not moved or balanced between servers, and settings, secrets and data are changed on the server they belong to; the servers were two on one machine of the test lab"
   },
   {
    "id": "W-D-SCALE",
    "area": "P1 competitive",
    "priority": "P1",
-   "title": "Scaling: replicas (up to 8) on one host",
-   "status": "partial",
+   "title": "Scaling: replicas (up to 8) on one host, by hand or by the load",
+   "status": "implemented",
    "evidence": [
     "tests/realistic/replicas_e2e.py",
-    "release/evidence/review8/replicas_e2e.jsonl"
+    "release/evidence/review8/replicas_e2e.jsonl",
+    "pctl/scalerule.py",
+    "pctl/scaling.py",
+    "tests/unit/test_scaling.py",
+    "tests/realistic/autoscale_e2e.py",
+    "release/evidence/review17/autoscale_e2e.jsonl",
+    "release/evidence/review17/autoscale_e2e-before-R15-54.jsonl",
+    "release/evidence/review17/copies_under_load.txt"
    ],
-   "disposition": "not planned beyond one host: autoscaling across hosts needs a scheduler, which the design leaves to Kubernetes",
-   "residual": "no multi-host scaling or autoscaling",
+   "disposition": "on one host the number of copies follows the measured load (docs/replicas.md, By itself); across hosts it would need a scheduler: W-C-FLEET",
+   "residual": "a copy never runs on another host (W-C-FLEET)",
    "acceptance": "replicas on one host scale between a minimum and a maximum on measured load with a cool-down and inside the memory budget, shown by a load test; across hosts it stays with W-C-FLEET"
   },
   {
@@ -1851,12 +1903,21 @@
    "area": "P1 competitive",
    "priority": "P1",
    "title": "Public API (documented), Terraform provider",
-   "status": "partial",
+   "status": "implemented",
    "evidence": [
-    "docs/api.md"
+    "docs/api.md",
+    "docs/openapi.json",
+    "docs/api-v1.md",
+    "pctl/apiv1.py",
+    "tests/unit/test_apiv1.py",
+    "tests/realistic/api_e2e.py",
+    "release/evidence/review17/api_e2e.jsonl",
+    "integrations/terraform",
+    "tests/interop/terraform.py",
+    "release/evidence/review17/terraform_opentofu_1.13.14.jsonl"
    ],
-   "disposition": "later: a Terraform provider once the API has a versioned compatibility promise",
-   "residual": "no Terraform provider",
+   "disposition": "the versioned API with its document and keys, and a provider for Terraform and OpenTofu, tried with OpenTofu 1.13.14 on an installed server",
+   "residual": "the provider is in no registry: publishing it there is the owner's",
    "acceptance": "an OpenAPI 3.1 document of the versioned API, checked against the routes by the suite, and a Terraform/OpenTofu provider that plans and applies apps and environments, tested against a real server"
   },
   {
@@ -1864,14 +1925,24 @@
    "area": "P1 competitive",
    "priority": "P1",
    "title": "Supply chain: SBOM and provenance, signed tags; Sigstore, in-toto, SLSA level",
-   "status": "partial",
+   "status": "implemented",
    "evidence": [
     "tools/release/sbom.py",
     "tools/release/attest.py",
-    "tools/release/verify.sh"
+    "tools/release/dsse.py",
+    "tools/release/verify.sh",
+    "pctl/imagetrust.py",
+    "pctl/imagesign.py",
+    "pctl/imagecheck.py",
+    "pctl/imagescan.py",
+    "tests/unit/test_image_signatures.py",
+    "tests/unit/test_image_scan.py",
+    "tests/realistic/image_scan_e2e.py",
+    "docs/image-signatures.md",
+    "docs/image-scan.md"
    ],
-   "disposition": "later: a DSSE envelope signed with the release key; a hosted builder or keyless Sigstore would put an outside service in the release path, which is the owner's call",
-   "residual": "the provenance is already an in-toto Statement v1 with an SLSA provenance v1 predicate, covered by the signed SHA256SUMS and rebuilt byte for byte from the tag; it is not in a DSSE envelope of its own, the release is built on the maintainer's machine rather than a hosted build platform, so no SLSA build level is claimed; no Sigstore",
+   "disposition": "the owner's call: a hosted builder or keyless Sigstore would put an outside service in the release path",
+   "residual": "the envelope is made with the maintainer's release key on the maintainer's machine, so no SLSA build level is claimed; keyless signatures of images are not checked, the scanner's own among them (it is pinned by digest and runs without a network); no release with an envelope has been published yet",
    "acceptance": "release provenance in a DSSE envelope signed with the release key and checked by verify.sh; app images checked at admission against a signature policy (refused unsigned when the policy says so); images and dependencies scanned and reported"
   },
   {
@@ -1879,12 +1950,13 @@
    "area": "P1 competitive",
    "priority": "P1",
    "title": "Observability: OpenMetrics, events, Doctor",
-   "status": "partial",
+   "status": "implemented",
    "evidence": [
-    "tests/unit/test_openmetrics.py"
+    "tests/unit/test_openmetrics.py",
+    "tests/unit/test_objectives.py",
+    "tests/unit/test_logsearch.py",
+    "tests/unit/test_telemetry.py"
    ],
-   "disposition": "later: OTLP export of release events and traces; log search stays journald and Bridge's logs",
-   "residual": "no traces, no log search",
    "acceptance": "OTLP export of release events and the edge's request traces, log search over app logs in Bridge, an alert route on an objective's breach; cost when unused measured near zero"
   },
   {
@@ -1892,32 +1964,54 @@
    "area": "P1 competitive",
    "priority": "P1",
    "title": "Networking: TCP/UDP ingress, per-app egress allow-list",
-   "status": "open",
-   "evidence": [],
-   "disposition": "next: TCP ingress for a service port through the edge; per-app egress allow-lists after it",
-   "acceptance": "TCP ingress for a service port through the edge with an allow-list, and per-app egress allow-lists in nftables; realistic tests show a destination not allowed is refused"
+   "status": "implemented",
+   "evidence": [
+    "docs/ports.md",
+    "docs/egress.md",
+    "release/evidence/review17/ports_e2e.jsonl",
+    "release/evidence/review17/egress_e2e.jsonl"
+   ],
+   "acceptance": "TCP ingress for a service port through the edge with an allow-list, and per-app egress allow-lists in nftables; realistic tests show a destination not allowed is refused",
+   "disposition": "done for TCP and for what goes out; UDP is not carried, and docs/ports.md says so"
   },
   {
    "id": "W-I-DATA",
    "area": "P1 competitive",
    "priority": "P1",
    "title": "Data services beyond PostgreSQL (Redis, MySQL, object storage) with PITR-grade recovery",
-   "status": "open",
-   "evidence": [],
-   "disposition": "later: Valkey is in the catalog with backups and drills but no point-in-time recovery; MySQL and object storage after demand",
-   "acceptance": "Valkey point-in-time recovery (AOF), MySQL or MariaDB with backups and point-in-time recovery (binlog), S3-compatible object storage with backups; each drilled on the real engine"
+   "status": "implemented",
+   "evidence": [
+    "docs/services.md",
+    "docs/pitr.md",
+    "pctl/mariadb.py",
+    "pctl/binlog.py",
+    "pctl/aoflog.py",
+    "pctl/objectstore.py",
+    "tests/realistic/mariadb_e2e.py",
+    "tests/realistic/valkey_pitr_e2e.py",
+    "tests/realistic/s3_e2e.py",
+    "release/evidence/review17/mariadb_e2e.jsonl",
+    "release/evidence/review17/valkey_pitr_e2e.jsonl",
+    "release/evidence/review17/s3_e2e.jsonl"
+   ],
+   "disposition": "built: MariaDB with any second back (R15-72), any moment of a Valkey service (R15-76), S3 buckets (R15-77)",
+   "acceptance": "Valkey point-in-time recovery (AOF), MySQL or MariaDB with backups and point-in-time recovery (binlog), S3-compatible object storage with backups; each drilled on the real engine",
+   "residual": "buckets have no point-in-time recovery (versions are per bucket, and in the backup); a standby gets MariaDB from the nightly backup and not from its log; no engine has a replica on the same server"
   },
   {
    "id": "W-J-DX",
    "area": "P1 competitive",
    "priority": "P1",
    "title": "Developer experience: CLI login from a laptop, preview URLs per PR, logs streaming",
-   "status": "partial",
+   "status": "implemented",
    "evidence": [
-    "docs/autodeploy.md"
+    "docs/laptop.md",
+    "docs/autodeploy.md",
+    "release/evidence/review17/laptop_e2e.jsonl",
+    "release/evidence/review17/first_deploy.json"
    ],
-   "disposition": "later: a laptop CLI login through the remote MCP's OAuth, then log streaming over it",
-   "residual": "previews and push-to-deploy exist; no laptop CLI login, no log streaming to a laptop",
+   "disposition": "built: device flow through Bridge and a one-file program for the laptop (R15-62), previews and push-to-deploy since 0.13; how long people take has to be asked of people (X-BETA-PREP)",
+   "residual": "how long a person takes from the first page of the documentation to a first deploy has not been measured with real users",
    "acceptance": "pctl login from a laptop (device flow through Bridge), log streaming to it, and the time from a fresh server to a first deploy measured"
   },
   {
@@ -1925,18 +2019,25 @@
    "area": "P1 competitive",
    "priority": "P1",
    "title": "Organizations, roles per app, audit export, billing hooks",
-   "status": "partial",
+   "status": "implemented",
    "evidence": [
-    "docs/team.md",
-    "docs/access.md",
+    "docs/organizations.md",
+    "docs/usage.md",
     "docs/audit.md",
-    "pctl/auditlog.py",
-    "tests/unit/test_auditlog.py",
+    "docs/team.md",
+    "pctl/orgs.py",
+    "pctl/usage.py",
+    "pctl/auditsign.py",
+    "tests/unit/test_orgs.py",
+    "tests/unit/test_usage.py",
+    "tests/unit/test_auditsign.py",
+    "tests/realistic/org_e2e.py",
+    "release/evidence/review17/org_e2e.jsonl",
     "tests/realistic/audit_journal_e2e.py",
     "release/evidence/sovereignty/audit_journal_e2e.jsonl"
    ],
-   "disposition": "later: organizations and billing hooks, when a second team asks; Forward Secure Sealing stays the operator's choice (its key must live off the server)",
-   "residual": "users, passkeys, SSO and per-app access exist; every event also goes to journald with the sender's trusted fields and `pctl events export` reports file-only and journal-only events (real journald 4 of 4; _SYSTEMD_UNIT needs the VM gate); the journal's own durability and sealing are the operator's journald settings; no organizations or billing hooks",
+   "disposition": "built (R15-65): organizations that own apps, roles per app, a signed audit export, usage per app and hour with a webhook for billing; Forward Secure Sealing stays the operator's choice (its key must live off the server)",
+   "residual": "the platform counts, it does not bill: prices, invoices and payment stay with what receives the usage; organizations share one kernel and one Docker, so they are a line between people, not between tenants who attack each other; the journal's own durability and sealing are the operator's journald settings",
    "acceptance": "organizations with roles per app, a signed audit export, usage events for billing; each tested"
   },
   {
@@ -1946,10 +2047,16 @@
    "title": "Portable cloud: same app spec on another provider, migration tooling",
    "status": "partial",
    "evidence": [
-    "docs/migrate.md"
+    "docs/migrate.md",
+    "docs/standby.md",
+    "pctl/handover.py",
+    "tests/unit/test_handover.py",
+    "tests/realistic/handover_e2e.py",
+    "release/evidence/review17/handover_e2e.jsonl",
+    "release/evidence/review17/takeover_trials.json"
    ],
-   "disposition": "later: moving to another provider is a standby promotion onto a server there, measured first by X-STANDBY-2HOST",
-   "residual": "importers from other platforms exist; moving a running platform to another provider is not tooled",
+   "disposition": "the same move to a server at another provider, with X-STANDBY-2HOST",
+   "residual": "since 0.28 a running platform moves with two commands and without loss (pctl standby hand-over, R15-81), between two installed servers in containers of one machine: 14 and 16 seconds without writes, 26 seconds without an answer. Open: the same between two providers, which needs a second server",
    "acceptance": "moving the platform to a server at another provider by a standby promotion, documented and run, with RPO and RTO measured",
    "depends": [
     "X-STANDBY-2HOST"
@@ -1960,12 +2067,16 @@
    "area": "P1 competitive",
    "priority": "P1",
    "title": "Competitive matrix with a disposition for every gap, refreshed with current sources",
-   "status": "partial",
+   "status": "implemented",
    "evidence": [
-    "release/evidence/review9/competitors-2026-12-15.md"
+    "tools/competitors.py",
+    "release/competitors.json",
+    "docs/comparison.md",
+    "tests/unit/test_competitors.py",
+    "release/evidence/review17/competitors_tried.json"
    ],
-   "disposition": "this register: every open competitive gap carries a disposition; recheck from tags before each release",
-   "residual": "competitor versions and dates rechecked from their own git tags on 2026-12-15 (the 12 Dec matrix line was stale); rows are read from changelogs and docs, never tested hands-on",
+   "disposition": "each gap of ours carries its own on the page (docs/comparison.md, What this platform lacks)",
+   "residual": "read again on 2026-12-31 from the source of the newest tags of Coolify, Dokploy, CapRover, Kamal and Dokku; every cell names its file and words, every \"no\" the words that were searched, and tools/competitors.py verify looks all of them up. Coolify, Dokploy and CapRover were installed and tried under load. To repeat before a release is frozen: tools/competitors.py tags, fetch, verify",
    "acceptance": "every competitor row rechecked from its own tags within 7 days of a release, and the gaps of the three closest platforms tried hands-on"
   },
   {
@@ -2143,7 +2254,7 @@
     "docs/soak.md",
     "release/evidence/review15/soak-6h.txt"
    ],
-   "disposition": "harness ready (2026-12-16): tools/soak/soak.py samples and judges, poc/soak.sh runs it in a disposable VM of its own; test_soak shows the judge fails each criterion on a made-up run that breaks it and holds the records to the code's own bounds; run for 6 hours in a systemd container on 2026-12-22 (release/evidence/review15/soak-6h.txt: every criterion met for 6 hours; not the 72 h). Next: the 72 h run on a disposable VM on the VPS (the owner's go-ahead)",
+   "disposition": "harness ready (2026-12-16): tools/soak/soak.py samples and judges, poc/soak.sh runs it in a disposable VM of its own; test_soak shows the judge fails each criterion on a made-up run that breaks it and holds the records to the code's own bounds; run for 6 hours in a systemd container on 2026-12-22 (release/evidence/review15/soak-6h.txt: every criterion met for 6 hours; not the 72 h). Since R15-36 the judge refuses a container, a hole, a second release and a restarted unit, so that run would not count in any case. Next: the 72 h run of the final candidate on a disposable VM on the VPS (the owner's go-ahead)",
    "acceptance": "72 hours on a disposable VM with synthetic traffic and a deploy every hour: resident services' memory within 5 % of the first hour's, every record file within its bound, failed requests within the canary's budget",
    "depends": [
     "V-VMGATE-0.24"
@@ -2409,10 +2520,11 @@
     "tools/dr/server/dr-setup.sh",
     "poc/dr.sh",
     "tests/unit/test_dr.py",
-    "docs/dr-test.md"
+    "docs/dr-test.md",
+    "release/evidence/review17/takeover_trials.json"
    ],
-   "disposition": "next: poc/dr.sh crash, partition and pause trials on the VPS (the owner's go-ahead), for the harness's own correctness only; X-STANDBY-2HOST then needs two real servers",
-   "residual": "built (2026-12-16): tools/dr/dr.py writes with a token each, makes the failure, promotes, reads back, and reports rpo_writes, rpo_seconds, holes, rto (write, serve, public), split brain and standby_lost; a trial that measured nothing is an error. test_dr.py runs whole trials against a fake pair whose losses are known (crash, partition, pause resumed, counter mode) and works out the arithmetic by hand; poc/dr.sh makes two VMs with a private link between their QEMU processes for crash, partition and pause trials. Not yet run on two VMs (the VPS, the owner's go-ahead); preparing it found R11-28, R11-29 and R11-30",
+   "disposition": "next: poc/dr.sh on a machine with KVM (the VPS, the owner's go-ahead), for the harness's own correctness only; X-STANDBY-2HOST then needs two real servers",
+   "residual": "built (2026-12-16): tools/dr/dr.py writes with a token each, makes the failure, promotes, reads back, and reports rpo_writes, rpo_seconds, holes, rto (write, serve, public), split brain and standby_lost; a trial that measured nothing is an error; test_dr.py runs whole trials against a fake pair whose losses are known. Run on 2026-12-30 and 31 between two installed servers in systemd containers of one machine: crash, partition, pause, partition with a lease, and the planned move twice (docs/dr-test.md, What was measured); that found R15-82 in the tool. Not run on two VMs: this machine has no /dev/kvm",
    "acceptance": "tools/dr/ measures RPO and RTO between two hosts under traffic, run on two disposable VMs for its own correctness; its output is never counted as X-STANDBY-2HOST"
   },
   {
@@ -5400,7 +5512,8 @@
    "evidence": [
     "release/evidence/review15/gate-0.26.0.txt"
    ],
-   "residual": "0.26.0 was never released by itself: nine rounds ran, the last with 356 passed and 3 failed, and none was sealed; all of it is in 0.27.0 and is judged by V-VMGATE-0.27"
+   "residual": "0.26.0 was never released by itself: nine rounds ran, the last with 356 passed and 3 failed, and none was sealed; all of it is in 0.27.0 and is judged by V-VMGATE-0.27",
+   "gate": "0.26.0"
   },
   {
    "id": "R14-140",
@@ -9441,10 +9554,2559 @@
    "area": "Release integrity",
    "priority": "P0",
    "title": "VM release gate on the 0.27.0 tree: all of 0.26.0 (R14-1 to R14-100; a lost server, kills and power cuts, a failed upgrade, a Supabase plane, a trial without a domain) and all of 0.27.0 (R14-101 to R14-371, P-IDLE, every function that was cut into steps, the upgrade, the fault matrix, the reboot and the lost server on Debian)",
-   "status": "open",
+   "status": "verified",
    "acceptance": "every suite of release/gate-suites.json passes on the frozen 0.27.0 tree and the evidence is sealed (release/evidence/0.27.0.json)",
-   "disposition": "next: the frozen tree; what ran in systemd containers is in release/evidence/review14/ to review16/, with what could not be judged there, and is not the gate",
+   "disposition": "next: the frozen tree; what ran in systemd containers is in release/evidence/review14/ to review16/, with what could not be judged there, and is not the gate Passed in round 12 on 2026-12-29: 13 suites, 490 steps, none failed; counted again from the sealed logs in the review of 0.27.0.",
+   "ref": "docs/release-gate.md",
+   "gate": "0.27.0",
+   "evidence": [
+    "release/evidence/0.27.0.json",
+    "release/evidence/0.27.0/upgrade.log"
+   ]
+  },
+  {
+   "id": "V-VMGATE-0.28",
+   "area": "Release integrity",
+   "priority": "P0",
+   "title": "VM release gate on the 0.28.0 tree: all of 0.27.0, and what the review of it changed (R15-1 onwards)",
+   "status": "open",
+   "gate": "0.28.0",
+   "ref": "docs/release-gate.md",
+   "acceptance": "every suite of release/gate-suites.json passes on the frozen 0.28.0 tree and the evidence is sealed (release/evidence/0.28.0.json)",
+   "disposition": "next: the frozen tree, on a machine with KVM the owner names; what ran in systemd containers is in release/evidence/review17/ and is not the gate"
+  },
+  {
+   "id": "R15-1",
+   "area": "Review of 0.27.0",
+   "priority": "P0",
+   "severity": "high",
+   "title": "Review of 0.27.0, J-01: which slot of a scheduled job had run was read from the newest 200 lines of its history. After about a hundred runs (27 when they say much, for the file is cut back by its size) a clock that was put back made the slot run a second time.",
+   "status": "implemented",
+   "evidence": [
+    "pctl/jobstate.py",
+    "pctl/jobs.py",
+    "docs/jobs.md",
+    "tests/unit/test_jobstate.py",
+    "tests/unit/test_jobs.py",
+    "tests/realistic/jobs_e2e.py",
+    "tools/model/jobs_model.py"
+   ],
+   "acceptance": "the slots a run was started for are kept by themselves, whole and small, whatever is cut from the history: a slot runs once after 260 further runs, after a history that was cut back, with a damaged or lost state and after a way back to 0.27; a random life of 400 events against a book that forgets nothing; real Docker started one container (jobs_e2e 'once'; two with 0.27.0)",
+   "ref": "docs/jobs.md"
+  },
+  {
+   "id": "R15-2",
+   "area": "Review of 0.27.0",
+   "priority": "P0",
+   "severity": "high",
+   "title": "Review of 0.27.0, J-02: a run whose pctl was killed was forgotten after 200 skipped slots, although its container still worked: the next slot started beside it.",
+   "status": "implemented",
+   "evidence": [
+    "pctl/jobstate.py",
+    "pctl/jobs.py",
+    "docs/jobs.md",
+    "tests/unit/test_jobs.py",
+    "tests/realistic/jobs_e2e.py",
+    "tools/model/jobs_model.py"
+   ],
+   "acceptance": "a run is open until its end is proven, however many records follow: after 1, 199, 200, 201 and 1,000 skipped slots none starts beside it, and once it has ended the next slot runs; one that no record knows is found by asking Docker for the job's containers (jobs_e2e 'remembered' and 'found'; two at work with 0.27.0)",
+   "ref": "docs/jobs.md"
+  },
+  {
+   "id": "R15-3",
+   "area": "Review of 0.27.0",
+   "priority": "P0",
+   "severity": "high",
+   "title": "Review of 0.27.0, J-03: Docker is asked twice before a run starts, and no answer to the second question counted as 'it does not run': another run started beside one that worked.",
+   "status": "implemented",
+   "evidence": [
+    "pctl/jobs.py",
+    "docs/jobs.md",
+    "tests/unit/test_jobs.py",
+    "tests/realistic/jobs_e2e.py",
+    "tools/model/jobs_model.py"
+   ],
+   "acceptance": "with the first, the second, both or every answer lost no run starts beside an open one, by the clock or by hand; the slot is tried again, goes on by itself when Docker answers, the doctor names the run after five minutes, and pctl jobs resolve closes one that Docker never speaks of (jobs_e2e 'unknown' and 'goes-on')",
+   "ref": "docs/jobs.md"
+  },
+  {
+   "id": "R15-4",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "Found beside J-01: a server that was restored from a backup, or a standby that took over, counted the slots since the copy as missed and ran the newest again (catch_up), though the lost server had run it.",
+   "status": "implemented",
+   "evidence": [
+    "pctl/jobs.py",
+    "pctl/hostrestore.py",
+    "pctl/standby.py",
+    "docs/jobs.md",
+    "tests/unit/test_jobs.py",
+    "tests/unit/test_host_restore.py",
+    "tests/unit/test_standby.py",
+    "tools/model/jobs_model.py"
+   ],
+   "acceptance": "after a restore, a takeover and on a disk that was put into another machine no slot up to the first minute there starts by itself: it is recorded as missed and unknown, told, and the next one runs; a server that was only off catches up as before; pctl jobs copied says it for a provider's snapshot",
+   "ref": "docs/jobs.md"
+  },
+  {
+   "id": "R15-5",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "Found beside J-01: a write that a full disk cut short passed for a whole record, and the next record was lost in the same line (the jobs' history, the release commands' mirror, Bridge's root record).",
+   "status": "implemented",
+   "evidence": [
+    "pctl/safefs.py",
+    "pctl/pctl.py",
+    "pctl/jobs.py",
+    "pctl/rootcall.py",
+    "tests/unit/test_jobs.py"
+   ],
+   "acceptance": "every append writes all of its record or is an error, and begins a line of its own after a torn one: a job whose start is cut short does not run, and every write and flush of a run failing in turn leads to one start at most",
+   "ref": "docs/jobs.md"
+  },
+  {
+   "id": "R15-6",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "Review of 0.27.0, T-01: the model of the scheduled jobs had no clock, no past and no answer that gets lost between two questions, so it reported no violation of code that ran a slot twice.",
+   "status": "implemented",
+   "evidence": [
+    "tools/model/jobs_model.py",
+    "tests/unit/test_jobs.py",
+    "docs/jobs.md"
+   ],
+   "acceptance": "the second search finds R15-1 to R15-4 in 0.27.0 in at most three steps and nothing in this release (3,000 states at depth 4), and a test plants each of the four again and wants it found",
+   "ref": "docs/jobs.md"
+  },
+  {
+   "id": "R15-7",
+   "area": "Review of 0.27.0",
+   "priority": "P0",
+   "severity": "critical",
+   "title": "A canary's record that is gone is no end of the canary",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_canary_record.py",
+    "tests/unit/test_canarystate.py",
+    "tests/realistic/canary_e2e.py",
+    "tools/model/canary_model.py",
+    "pctl/canarystate.py",
+    "docs/canary.md"
+   ],
+   "acceptance": "With the environment's file lost, a held canary keeps its share and its hold, its containers stay, and the file is written again; an ended canary does not come back from a copy or an old file",
+   "ref": "C-01"
+  },
+  {
+   "id": "R15-8",
+   "area": "Review of 0.27.0",
+   "priority": "P0",
+   "severity": "critical",
+   "title": "With both records of a canary unreadable nobody is sent to the release that may not read the data",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_canary_record.py",
+    "tests/unit/test_canarystate.py",
+    "tests/realistic/canary_e2e.py",
+    "pctl/canary.py",
+    "pctl/attention.py",
+    "docs/canary.md"
+   ],
+   "acceptance": "The served split does not change; the canary is held for a person; the doctor, the status and an urgent alert say so; promote and abort end it",
+   "ref": "C-02"
+  },
+  {
+   "id": "R15-9",
+   "area": "Review of 0.27.0",
+   "priority": "P0",
+   "severity": "critical",
+   "title": "A canary record with a field missing or wrong is no record, and stops no other app's routes",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_canary_record.py",
+    "tests/unit/test_canarystate.py",
+    "tests/realistic/canary_e2e.py",
+    "pctl/canarystate.py"
+   ],
+   "acceptance": "Each missing or mistyped field that a reader takes is refused at the one reader; a failure in one app's canary leaves every other app's routes and its own share as they were",
+   "ref": "C-03"
+  },
+  {
+   "id": "R15-10",
+   "area": "Review of 0.27.0",
+   "priority": "P0",
+   "severity": "critical",
+   "title": "Of two records of a canary the stricter one counts",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_canary_record.py",
+    "tests/unit/test_canarystate.py",
+    "tests/realistic/canary_e2e.py",
+    "tools/model/canary_model.py",
+    "pctl/canarystate.py"
+   ],
+   "acceptance": "A cut-off between the two writes in either order, or a copy from before the hold, never loses a hold that was announced; records of 0.20 to 0.27 are read",
+   "ref": "C-04"
+  },
+  {
+   "id": "R15-11",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "A promotion or a retreat of a canary that is cut off is finished, not judged again",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_canary_record.py",
+    "pctl/canary.py"
+   ],
+   "acceptance": "The power cut, or a full disk, at every single write of a start, step, hold, retreat and promotion: the next pass finishes what was decided, the release that serves everybody is never taken away as its own canary, and a retreat that was decided is never promoted",
+   "ref": "N-10"
+  },
+  {
+   "id": "R15-12",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "A canary has its share from the first new visitors on",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_canarystate.py",
+    "tests/realistic/canary_e2e.py",
+    "pctl/canarystate.py"
+   ],
+   "acceptance": "Of 20 new browsers at 10 %, right after the proxy took its configuration, two get the canary",
+   "ref": "N-07"
+  },
+  {
+   "id": "R15-13",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "Evidence without one of the measurements the gate has to make is refused by its name",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_release_evidence_strict.py",
+    "tools/release/evidence.py",
+    "release/gate-suites.json",
+    "poc/release-gate.sh"
+   ],
+   "acceptance": "Each of the sixteen measurements taken out alone is named, in the seal and in every check; the gate says at once which file a machine did not bring back",
+   "ref": "review E-01"
+  },
+  {
+   "id": "R15-14",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "A budget is judged again from what was measured",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_release_evidence_strict.py",
+    "tools/release/measured.py"
+   ],
+   "acceptance": "ok=false over good figures and ok=true over a figure beyond its limit both fail, for every kind of measurement; two calculations that do not know each other agree on 0.27.0's figures at once, 1.7 and 40 times their size",
+   "ref": "review E-02"
+  },
+  {
+   "id": "R15-15",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "Each machine of the evidence is the system, version and processor its name says",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_release_evidence_strict.py",
+    "tools/release/evidence.py",
+    "release/gate-suites.json"
+   ],
+   "acceptance": "A Debian guest with Ubuntu's data, another version, another processor and figures from another kernel are each named",
+   "ref": "review E-03"
+  },
+  {
+   "id": "R15-16",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "One realistic test on one machine has one result",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_release_evidence_strict.py",
+    "tests/realistic/run_gate.py"
+   ],
+   "acceptance": "A copy of a good result is refused; a second try is numbered, the first is kept beside it, and one that passed only the second time did not pass",
+   "ref": "review E-04"
+  },
+  {
+   "id": "R15-17",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "Every field of the evidence has its shape, and a wrong one is named with its address",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_release_evidence_strict.py",
+    "tools/release/evidence.py"
+   ],
+   "acceptance": "A record without its suite, a count that is a text, a bool or a fraction, a name twice in one table and a number that is none are problems; no value of any shape in any place ends in a traceback",
+   "ref": "review E-05, E-06"
+  },
+  {
+   "id": "R15-18",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "The bill of materials names the tree the tag names, whatever became of the files' modes",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_release_signing.py",
+    "tools/release/sbom.py",
+    "tools/release/attest.py",
+    "docs/release-keys.md"
+   ],
+   "acceptance": "The same bytes with and without executable bits, under two umasks, from a checkout and from an unpacked archive; a tree that lost its modes is refused; the published error is on record",
+   "ref": "review R-01"
+  },
+  {
+   "id": "R15-19",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "The public workflow compares the published files with the ones the tag makes",
+   "status": "implemented",
+   "evidence": [
+    ".github/workflows/release.yml",
+    "tools/release/assets.py",
+    "tests/unit/test_publish.py"
+   ],
+   "acceptance": "The workflow's own steps, run on a release: whole passes; missing, different and extra each fail with the file's name; also on demand for an older release",
+   "ref": "review R-02"
+  },
+  {
+   "id": "R15-20",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "Publishing again compares what is there and does not believe it",
+   "status": "implemented",
+   "evidence": [
+    "tools/release/publish.sh",
+    "tools/release/assets.py",
+    "tests/unit/test_publish.py"
+   ],
+   "acceptance": "Cut off after two of six files: the next run completes and publishes the draft; a stale, different or extra file, here or on GitHub, stops it by name and is not touched; an answer that cannot be read is not 'there is none'",
+   "ref": "review R-03"
+  },
+  {
+   "id": "R15-21",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "A second release key can be listed, retired, removed and rehearsed without the private one",
+   "status": "implemented",
+   "evidence": [
+    "tools/release/keys.py",
+    "tests/unit/test_publish.py",
+    "docs/release-keys.md"
+   ],
+   "acceptance": "Both lists change together, the last usable key is never taken away, a private key is refused and not shown, the rotation and the loss of a key go through with throwaway keys",
+   "ref": "review R-04"
+  },
+  {
+   "id": "R15-22",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The rules a repository with two maintainers can enforce are written down and can be checked",
+   "status": "implemented",
+   "evidence": [
+    "tools/release/rulesets.json",
+    "tools/release/rulesets.py",
+    "tests/unit/test_publish.py",
+    "docs/governance.md"
+   ],
+   "acceptance": "check --profile strict names each rule and parameter that is not in place; what publish.sh asks for is unchanged; nothing is applied",
+   "ref": "review R-05"
+  },
+  {
+   "id": "R15-23",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "A release's notes hold everything since the last one people could have, and lead nowhere that is not there",
+   "status": "implemented",
+   "evidence": [
+    "tools/release/notes.py",
+    "tools/release/publish.sh",
+    "tests/unit/test_publish.py"
+   ],
+   "acceptance": "0.27.0's notes have 0.26.0 too; a version below that is not in them and a document that does not exist are refused; paths are links at the tag",
+   "ref": "review U-01"
+  },
+  {
+   "id": "R15-24",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "A release tag carries the public address of its commit, not that of the machine it is made on",
+   "status": "implemented",
+   "evidence": [
+    "tools/release/publish.sh",
+    "tests/unit/test_publish.py"
+   ],
+   "acceptance": "Made with another identity configured, the tag names the commit's author; a local tag with another address is refused before it is pushed",
+   "ref": "found here, N-08"
+  },
+  {
+   "id": "R15-25",
+   "area": "Review of 0.27.0",
+   "priority": "P0",
+   "severity": "high",
+   "title": "A takeover goes on when its fence command exited 0 and nothing confirmed the fence",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_takeover_proof.py",
+    "docs/standby.md"
+   ],
+   "acceptance": "Exit 0 without a check: refused, nothing moved, exit 1, the provider not asked; with a check that confirms: goes on; with --force: goes on, who/when/why/risks in the record, the event and the doctor",
+   "ref": "review H-01"
+  },
+  {
+   "id": "R15-26",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "A takeover that stopped at its fence left a journal: nothing was kept warm any more, and the next try did not ask whether the primary is up",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_takeover_proof.py"
+   ],
+   "acceptance": "After a refused or cut-off fence the standby waits and follows; the next try is decided anew; one with the fence done is only finished",
+   "ref": "found while fixing H-01"
+  },
+  {
+   "id": "R15-27",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "The fence check was asked once, right after the request to the provider",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_takeover_proof.py"
+   ],
+   "acceptance": "A check that says yes after some seconds confirms; one that never does ends after three minutes with nothing moved",
+   "ref": "found while fixing H-01"
+  },
+  {
+   "id": "R15-28",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "One recovery point for every store: a takeover did not say how old each volume is, or that one comes up empty",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_takeover_proof.py",
+    "docs/standby.md"
+   ],
+   "acceptance": "Plan, answer and record name each database and volume with source, time of the last whole copy, and what was found in it",
+   "ref": "review H-03"
+  },
+  {
+   "id": "R15-29",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "After a takeover the backups of the lost server count as those of this one",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_takeover_proof.py"
+   ],
+   "acceptance": "Right after the promotion backup status, Bridge and doctor name whose backup it is and that none is this server own; ended by the first complete run",
+   "ref": "review H-04, H-05"
+  },
+  {
+   "id": "R15-30",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "low",
+   "title": "The time of the promote command was published as the time of a takeover",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_dr.py",
+    "docs/dr-test.md"
+   ],
+   "acceptance": "The harness reports refused, detected, decision, promotion, first read and first write separately, and the outage through the public name",
+   "ref": "review H-02"
+  },
+  {
+   "id": "R15-31",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "Notifications had one address: while it was down, its topic deleted or its service away, nobody was told anything, and one served by this server went down with what it was to report",
+   "status": "implemented",
+   "evidence": [
+    "pctl/notify.py",
+    "pctl/unsent.py",
+    "tests/unit/test_second_address.py",
+    "docs/notifications.md"
+   ],
+   "acceptance": "What the first address refuses or does not answer reaches the second in the same call and says so; both down: each gets every message once; the doctor names a silent one through the other, two on one machine, and addresses this server serves itself",
+   "ref": "O-04"
+  },
+  {
+   "id": "R15-32",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "A receiver that took a message and answered after five seconds got it again a minute later, and every minute while it stayed slow: seen twice on a live server, six times in five minutes in a rebuilt one",
+   "status": "implemented",
+   "evidence": [
+    "pctl/notify.py",
+    "pctl/unsent.py",
+    "tests/unit/test_second_address.py",
+    "docs/notifications.md"
+   ],
+   "acceptance": "No answer is not a refusal: one repetition after 1 min, 10 min, 1 h, 6 h and a day, marked as a possible repetition with the same Idempotency-Key, then given up; ten seconds to answer instead of five; a refused one is asked for as before",
+   "ref": "live, 2026-12-30"
+  },
+  {
+   "id": "R15-33",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "Notifications, and the database jobs' own, went out under Python's name, which Cloudflare's browser check refuses with 403",
+   "status": "implemented",
+   "evidence": [
+    "pctl/notify.py",
+    "host/db-jobs/paas-db-jobs",
+    "tests/unit/test_second_address.py"
+   ],
+   "acceptance": "Every format carries User-Agent paas-notify",
+   "ref": "N-05"
+  },
+  {
+   "id": "R15-34",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "An address that answered with a redirect took nothing and counted as delivered: the message became a GET without its text, and the page it led to answered 200",
+   "status": "implemented",
+   "evidence": [
+    "pctl/notify.py",
+    "tests/unit/test_second_address.py"
+   ],
+   "acceptance": "A redirect is no delivery: the message waits, and the reason names the status",
+   "ref": "found while fixing O-04"
+  },
+  {
+   "id": "R15-35",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "One app that writes much took the log lines of all others with it, still in 0.27.0, which only said so (R14-343). Docker writes for all containers as one sender, and the journal takes so many lines of a sender in half a minute. Rebuilt on a server with a real journald: beside a container that wrote 200,000 lines at once another kept 132 of its 400. Who looked for an error of a quiet app after an incident of its neighbour did not find it, and nothing could bring it back.",
+   "status": "implemented",
+   "evidence": [
+    "pctl/logshare.py",
+    "pctl/logrelay.py",
+    "pctl/loglost.py",
+    "pctl/releasespec.py",
+    "pctl/services.py",
+    "pctl/supabase.py",
+    "pctl/jobs.py",
+    "host/systemd/paas-logs.service",
+    "host/bootstrap.sh",
+    "docs/adr/0010-each-container-its-own-log-share.md",
+    "docs/runbooks/troubleshooting.md",
+    "tests/unit/test_logrelay.py",
+    "tests/unit/test_loglost.py",
+    "tests/realistic/log_share_e2e.py"
+   ],
+   "acceptance": "A quiet app keeps every line beside a flooding one, on a real engine and journald, also when the relay, journald or Docker start again; what is missing is counted exactly for the one that wrote it, stands in its own log, and the doctor names it; the doctor says when the relay does not run; no container waits for it.",
+   "ref": "O-01"
+  },
+  {
+   "id": "R15-36",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "The judge of the 72 hours counted runs with a hole of 60 hours, in a container, of two releases, of a unit that was killed and started again every hour",
+   "status": "implemented",
+   "evidence": [
+    "tools/soak/soak.py",
+    "poc/soak.sh",
+    "tests/unit/test_soak.py",
+    "docs/soak.md"
+   ],
+   "acceptance": "A line is on the disk before the next thing is done and names the one before it; the run goes on after a stop; the judge fails a hole, a restart, a container, a second release, a changed checkout, a failed or restarted unit, a memory kill, requests and deploys that were never made",
+   "ref": "docs/soak.md"
+  },
+  {
+   "id": "R15-37",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "On a server with Ubuntu's own Docker (docker.io, docker-compose-v2) the installation took that Docker away and ended half way; the check before it said it would be reused. An upgrade without PAAS_DOCKER_SOURCE=ubuntu did the same below running apps",
+   "status": "implemented",
+   "evidence": [
+    "host/os.sh",
+    "host/bootstrap.sh",
+    "tests/unit/test_install.py",
+    "docs/install.md"
+   ],
+   "acceptance": "The Docker that is there stays, whichever packages it came from; a PAAS_DOCKER_SOURCE that says otherwise is refused before anything changes; a fresh Ubuntu 24.04 with docker.io and docker-compose-v2 installs to the end with the same Docker",
+   "ref": "docs/install.md"
+  },
+  {
+   "id": "R15-38",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "The backups were called immutable when their own key may take the bucket's default retention away: what was there stayed protected, and the next month's repository could be left without any",
+   "status": "implemented",
+   "evidence": [
+    "pctl/s3lock.py",
+    "tests/unit/test_s3lock.py",
+    "tests/realistic/objectlock_e2e.py",
+    "release/evidence/review17/objectlock_e2e.txt"
+   ],
+   "acceptance": "The nightly check asks, without changing anything, whether the key may change the bucket's rule; a key that may is called unprotected, and one of which that is not known never immutable",
+   "ref": "docs/runbooks/backup-restore.md"
+  },
+  {
+   "id": "V-PROVIDER-LOCK",
+   "area": "Verification",
+   "priority": "P2",
+   "title": "What a provider other than MinIO refuses: retention, delete markers, the bucket's rule, and a backup that comes back",
+   "status": "open",
+   "evidence": [
+    "tools/provider/backup_lock.py",
+    "tests/unit/test_backup_lock_tool.py",
+    "tests/realistic/objectlock_e2e.py"
+   ],
+   "acceptance": "tools/provider/backup_lock.py run in a test bucket at each provider that the documentation names, its report kept",
+   "ref": "docs/runbooks/backup-restore.md",
+   "disposition": "the tool is ready and was tried on MinIO built from source (2026-12-30: everything refused with the documented key and with the owner's, the backup came back). Needs a test bucket and its keys at the owner's provider"
+  },
+  {
+   "id": "R15-39",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "After an upgrade from 0.25 or older the objects of the state repository had no entry of the console broker's user: broker-access apply passes over files with two names, and the first pass took them apart afterwards",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_desired.py",
+    "pctl/desired.py",
+    "pctl/brokeraccess.py",
+    "poc/upgrade-test-guest.sh"
+   ],
+   "acceptance": "After the first pass of the new release every file of the state repository can be read by the broker, on a server whose clone was made by a release up to 0.25",
+   "ref": "N-03"
+  },
+  {
+   "id": "R15-40",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "Which direct upgrades had been tried was not said anywhere, and an upgrade over several releases began without a word",
+   "status": "implemented",
+   "evidence": [
+    "release/upgrades.json",
+    "tools/release/upgrades.py",
+    "tests/unit/test_upgrades.py",
+    "tests/unit/test_upgrade.py",
+    "tests/unit/test_release_evidence_strict.py",
+    "host/upgrade.sh",
+    "docs/upgrade.md"
+   ],
+   "acceptance": "Each way named on docs/upgrade.md has evidence of this very tree, the seal refuses one that has not, and --upgrade says before it asks when nobody has gone the way",
+   "ref": "U-02"
+  },
+  {
+   "id": "R15-41",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The register is sealed before its gate ends: V-VMGATE-0.27 stayed open beside its evidence, and the assessment said of GitHub's settings what was no longer true",
+   "status": "implemented",
+   "evidence": [
+    "tools/register.py",
+    "tests/unit/test_register.py",
+    "docs/release-gate.md",
+    "docs/assessment.md",
+    "docs/governance.md"
+   ],
+   "acceptance": "register.py status names commit, digest, suites and what they settle, and settles nothing with evidence of another tree; register.py check refuses an older gate row that is open beside its evidence",
+   "ref": "U-03"
+  },
+  {
+   "id": "R15-42",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "What an upgrade asks of a server was prose in three changelogs and four guides, and nobody could say what of it was done",
+   "status": "implemented",
+   "evidence": [
+    "pctl/upgradepoints.py",
+    "pctl/upgradelist.py",
+    "tests/unit/test_upgrade_list.py",
+    "tests/unit/test_upgrade.py",
+    "poc/upgrade-test-guest.sh",
+    "docs/upgrade.md"
+   ],
+   "acceptance": "On an installed server the list names the affected app and turns to done once it is repaired; it is shown before the upgrade asks",
+   "ref": "U-04"
+  },
+  {
+   "id": "R15-43",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "Nine readers of the state repository's files did not wait for a checkout that was being written: a hold compared with half of the files, an app said not to exist",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_desired.py",
+    "pctl/desired.py",
+    "pctl/holds.py",
+    "pctl/envstate.py",
+    "pctl/appsettings.py",
+    "pctl/envclone.py"
+   ],
+   "acceptance": "Each reader waits for the end of a checkout, and a new one that does not is found by a test",
+   "ref": "N-09"
+  },
+  {
+   "id": "R15-44",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "[docker_guard] bind_roots was reported as a setting without effect",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_known_keys.py",
+    "pctl/knownkeys.py"
+   ],
+   "acceptance": "Every table of platform.toml that some module reads is known to knownkeys",
+   "ref": "N-04"
+  },
+  {
+   "id": "R15-45",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The unit suite passed as root only: 58 tests failed for an ordinary user without saying why, and six wrote the registry's fence into the firewall of the machine they ran on",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/asroot.py",
+    "release/expected-skips.json",
+    ".github/workflows/tests.yml",
+    "tools/testrun.py",
+    "tests/unit/test_mutants.py"
+   ],
+   "acceptance": "Both runs green, what needs root listed by name and run as root in CI",
+   "ref": "T-02 of the review of 0.27.0"
+  },
+  {
+   "id": "R15-46",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "Tests that read the platform's text stood for what it does: whether the uninstaller removes every command, whether a script begins alike for a German caller, whether the keys of the help go where it says",
+   "status": "implemented",
+   "evidence": [
+    "release/text-tests.json",
+    "tools/unittest_clean.py",
+    "tools/testrun.py",
+    "tests/unit/test_mutants.py",
+    "tests/browser/ui_regressions.js",
+    "tests/unit/test_uninstall.py",
+    "tests/unit/test_install.py"
+   ],
+   "acceptance": "Each such claim is run, or names the step of the gate that runs it; the list of text tests shrinks",
+   "ref": "T-03 of the review of 0.27.0"
+  },
+  {
+   "id": "R15-47",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "Nothing of the platform asked which processor it runs on: thirty places said amd64, so on an ARM64 server the installer refused, and whoever passed it by got images and programs for the other processor, a build VM that never started, and a standby of another kind that took over and started nothing",
+   "status": "implemented",
+   "evidence": [
+    "pctl/machine.py",
+    "host/os.sh",
+    "host/tools.sh",
+    "install.sh",
+    "tools/release/machines.py",
+    "poc/vm/image.sh",
+    "tests/unit/test_machine.py",
+    "release/evidence/review17/arm64-pins.txt",
+    "release/evidence/review17/arm64-emulated.txt"
+   ],
+   "acceptance": "Each pinned image and program has its digest for both processors and is asked for where it is published; what is for the other processor is refused at each of the five ways in; a standby with another processor is named and does not take over; an ARM64 server is refused unless --try-arm64, and a finished installation goes on; no support is claimed before the release gate ran on one",
+   "ref": "W-B-ARM64; independent audit of 0.27.0"
+  },
+  {
+   "id": "R15-48",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "low",
+   "title": "The provenance of a release was covered by the signed list of files only: handed on by itself it said nothing about who vouches for it, and no tool that reads in-toto envelopes could take it",
+   "status": "implemented",
+   "evidence": [
+    "tools/release/dsse.py",
+    "tools/release/attest.py",
+    "tools/release/verify.sh",
+    "tools/release/publish.sh",
+    "tests/unit/test_release_signing.py",
+    "tests/unit/test_publish.py",
+    "docs/release-keys.md"
+   ],
+   "acceptance": "The provenance is also in a DSSE envelope signed with the release key; verify.sh checks it, refuses a release from 0.28 on that comes without it, and takes older ones as they are; six kinds of tampering are refused; ssh-keygen alone, given the encoding of the specification, says the same",
+   "ref": "W-F-SUPPLY"
+  },
+  {
+   "id": "R15-49",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "An image from an allowed registry ran whoever had pushed it: nothing could ask for a signature, neither when it was copied in nor at a deploy",
+   "status": "implemented",
+   "evidence": [
+    "pctl/imagesign.py",
+    "pctl/manifest.py",
+    "pctl/composeimport.py",
+    "pctl/autodeploy.py",
+    "tests/unit/test_image_signatures.py",
+    "tests/vectors/cosign.json",
+    "docs/image-signatures.md"
+   ],
+   "acceptance": "With a rule, an unsigned image, one signed by another key, a signature of another image and a signed report about the image are refused before a byte is copied and again at each deploy and rollback, offline, by the key of that day; what the real cosign 3 and 2 write with ECDSA and Ed25519 keys is read; a registry that does not answer is not one without signatures; without the table nothing changes",
+   "ref": "W-F-SUPPLY"
+  },
+  {
+   "id": "R15-50",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "Nothing said that an image which runs here has a known critical fault: not of an app, a data service or the platform itself",
+   "status": "implemented",
+   "evidence": [
+    "pctl/imagescan.py",
+    "pctl/dockerguard.py",
+    "host/systemd/paas-image-gc.service",
+    "tests/unit/test_image_scan.py",
+    "tests/realistic/image_scan_e2e.py",
+    "release/evidence/review17/image_scan_e2e.jsonl",
+    "docs/image-scan.md"
+   ],
+   "acceptance": "An image of an app, a service or the platform with a critical fault that has a fix is named by the doctor within a day, with what fixes it; a scan that failed or stopped is said and not taken for a clean one; the scanner has no network, no rights and no secret, and only root's own scan may mount what it reads; one fault can be accepted with a reason and an end; an unchanged image is not looked at twice with one list",
+   "ref": "W-F-SUPPLY; independent audit of 0.27.0"
+  },
+  {
+   "id": "R15-51",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "low",
+   "title": "A canary had one objective for all its steps and nobody could be sent to it first, and what a promotion was decided on (the test, its limit, its p value, who decided) was not written down",
+   "status": "implemented",
+   "evidence": [
+    "pctl/canary.py",
+    "pctl/canarystate.py",
+    "pctl/intel.py",
+    "tests/unit/test_canary.py",
+    "tests/realistic/canary_e2e.py",
+    "release/evidence/review17/canary_e2e-progressive.jsonl",
+    "docs/canary.md"
+   ],
+   "acceptance": "a step has its own objective, length and amount; a header or a cookie names who gets the canary at every step, and at a first step of 0 % nobody else does; a canary that keeps one step's objective and breaks the next one's is taken back on the real proxy; each decision is in the history with the numbers of both releases, the test, its p value, when and by whom",
+   "ref": "D-PROGRESSIVE; independent audit of 0.27.0"
+  },
+  {
+   "id": "R15-52",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "-",
+   "title": "The number of copies of an app did not follow its load",
+   "status": "implemented",
+   "evidence": [
+    "pctl/scalerule.py",
+    "pctl/copycount.py",
+    "pctl/scaling.py",
+    "pctl/capacity.py",
+    "tests/unit/test_scaling.py",
+    "tests/realistic/autoscale_e2e.py",
+    "release/evidence/review17/autoscale_e2e.jsonl",
+    "release/evidence/review17/autoscale_e2e-before-R15-54.jsonl",
+    "release/evidence/review17/copies_under_load.txt"
+   ],
+   "acceptance": "copies come and go on measured load between a minimum and a maximum, with a cool-down, inside memory_budget and the free memory; a deploy, a canary and a cut-off pass keep the number right; a new copy has its share from when it answers",
+   "ref": "W-D-SCALE"
+  },
+  {
+   "id": "R15-53",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "-",
+   "title": "No API for programs with a promise, no keys for it, no Terraform provider",
+   "status": "implemented",
+   "evidence": [
+    "pctl/apiv1.py",
+    "pctl/apikeys.py",
+    "pctl/appfiles.py",
+    "docs/openapi.json",
+    "tests/unit/test_apiv1.py",
+    "tests/fixtures/api-v1.0.json",
+    "tests/realistic/api_e2e.py",
+    "release/evidence/review17/api_e2e.jsonl",
+    "integrations/terraform",
+    "tests/interop/terraform.py",
+    "release/evidence/review17/terraform_opentofu_1.13.14.jsonl"
+   ],
+   "acceptance": "one table answers and documents /api/v1; nothing of version 1.0 may leave it; keys are hashed, end, are limited to a role and to apps, and root checks the admin key itself; the provider plans, applies, sees drift, refuses to write over, destroys without data loss and imports, on an installed server",
+   "ref": "W-E-API-IAC"
+  },
+  {
+   "id": "R15-54",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "A second copy was written where the edge read the address of the first before the edge knew of two, and every new configuration of the edge ended the patience of whoever waited for an app: both gave 502",
+   "status": "implemented",
+   "evidence": [
+    "pctl/routing.py",
+    "tests/unit/test_edge_handover.py",
+    "tests/unit/test_replicas.py",
+    "release/evidence/review17/copies_under_load.txt",
+    "release/evidence/review17/autoscale_e2e.jsonl",
+    "release/evidence/review17/autoscale_e2e-before-R15-54.jsonl"
+   ],
+   "acceptance": "With a real proxy: every request between the new address files and their configuration is answered; whoever waits for an app that is starting while the front door gets one or two new configurations is answered by the app, once, with one line in the access log; who has waited five seconds gets 502 and no second wait; what reached the app is not sent again; on a server 259 requests during five changes of the number of copies, none failed",
+   "ref": "Load test of W-D-SCALE"
+  },
+  {
+   "id": "R15-55",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "An app can say what its visitors may expect, and nobody told the owner when it did not hold",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_objectives.py",
+    "pctl/burnrule.py",
+    "pctl/objectives.py",
+    "docs/objectives.md"
+   ],
+   "acceptance": "slo_error_rate and slo_p95_ms of an environment are judged each minute by the burn rate over three pairs of windows; a breach is said at its start, when it reaches full speed and once a day, never twice for one minute, and its end after fifteen good minutes; few visitors never give an alert by chance; without an objective nothing is read",
+   "ref": "W-G-OBSERVE"
+  },
+  {
+   "id": "R15-56",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "Only the last lines of an app could be read: what it wrote yesterday needed root and journalctl, which redacts nothing",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_logsearch.py",
+    "pctl/logsearch.py",
+    "docs/logs.md"
+   ],
+   "acceptance": "a text or a span of time is looked for back in time from the command line, Bridge, the API and the AI tools; everything read is redacted before it is compared, so neither the answer nor its time tells what a secret is; the answer says how far back it came, why it ended and what the journal dropped; bounded in time, lines and size, two at a time for Bridge",
+   "ref": "W-G-OBSERVE"
+  },
+  {
+   "id": "R15-57",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "The last lines of a log that begin inside a private key written line by line showed the rest of the key",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_logsearch.py",
+    "pctl/logsearch.py",
+    "pctl/readmodels.py"
+   ],
+   "acceptance": "the lines beside a BEGIN or END of a private key that look like its inside are hidden whether or not the other end is among the lines, for pctl logs, Bridge, the AI tools and the search",
+   "ref": "found while making W-G-OBSERVE"
+  },
+  {
+   "id": "R15-58",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "Requests at the end of the front door's log were in no count once it was turned over: the old file was compressed at once, and the reader goes on by the file it was reading. Signals, canary decisions and objectives missed up to a minute of requests at every 16 MB, and after a restart nothing of the turned-over files was read. Also: a private key whose end was cut off was shown in events and alerts",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_edge_handover.py",
+    "tests/unit/test_redaction.py"
+   ],
+   "acceptance": "with a real proxy that turns its log over between two looks, every request is counted once (fails before: 140 of 360); a key without its END line is hidden with every kind of line break, plain and inside JSON, in linear time",
+   "ref": "new/N-17"
+  },
+  {
+   "id": "R15-59",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "-",
+   "title": "OTLP export of requests, deploys and events, and one trace from the front door into the app",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_telemetry.py",
+    "docs/telemetry.md"
+   ],
+   "acceptance": "a real receiver over HTTP gets each request, deploy and event once in the form of opentelemetry-proto 1.10, also after it was away, asked for time, refused the key, took a part, or refused a batch that was too large; what is lost or refused is counted and named; no query, address, browser or known secret leaves; the same trace reaches the app through a real proxy, also over a reload; a server that does not use it does not load the code; the official collector 0.167 takes it (lab)",
+   "ref": "W-G-OBSERVE"
+  },
+  {
+   "id": "R15-60",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "capability",
+   "title": "An app reached the whole internet or nothing: a compromised one could fetch its tools and carry data anywhere, and `egress = \"none\"` was no answer for an app that calls a payment provider (W-H-EDGE, part 1)",
+   "status": "implemented",
+   "evidence": [
+    "pctl/egressrule.py",
+    "pctl/egressdns.py",
+    "pctl/egress.py",
+    "host/systemd/paas-names.service",
+    "tests/unit/test_egress.py",
+    "tests/realistic/egress_e2e.py",
+    "release/evidence/review17/egress_e2e.jsonl",
+    "docs/egress.md"
+   ],
+   "acceptance": "a list of places in paas.toml is enforced by the kernel before the first container starts; a destination that is not in it is refused on a real Docker, a name outside it is not asked for, and rules that cannot be loaded keep the release from starting",
+   "ref": "docs/egress.md"
+  },
+  {
+   "id": "R15-61",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "capability",
+   "title": "Only HTTP reached an app: MQTT, Git over SSH or a game could not be run here without opening a port past the platform, which then led to no release and was in no rule (W-H-EDGE, part 2)",
+   "status": "implemented",
+   "evidence": [
+    "pctl/portrule.py",
+    "pctl/portrelay.py",
+    "pctl/ports.py",
+    "host/systemd/paas-ports.service",
+    "tests/unit/test_ports.py",
+    "tests/realistic/ports_e2e.py",
+    "release/evidence/review17/ports_e2e.jsonl",
+    "docs/ports.md"
+   ],
+   "acceptance": "a port in paas.toml leads to the release that serves, for the addresses it names and for no other; a release that does not listen there does not go live, a port has one owner, and the owner of the server says which ports may be asked for; shown on a real Docker with a switch, a restart of the app and of Docker",
+   "ref": "docs/ports.md"
+  },
+  {
+   "id": "R15-62",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "capability",
+   "title": "Nothing let a person use their server from a laptop: signing in, a log as it is written, a rollback needed SSH and root",
+   "status": "implemented",
+   "evidence": [
+    "pctl/laptop.py",
+    "pctl/logfollow.py",
+    "console/pctl.py",
+    "tests/unit/test_laptop.py",
+    "tests/realistic/laptop_e2e.py",
+    "release/evidence/review17/laptop_e2e.jsonl",
+    "docs/laptop.md"
+   ],
+   "acceptance": "one file from the server itself signs a laptop in by a code that a person types in Bridge (RFC 8628); its key never does more than that person may at the moment it asks, never what an admin may, and ends at once; a log is followed with every line once, over a stopped panel and a restart, and root hides keys and secrets in it; shown on an installed server with 14 followers at a time",
+   "ref": "W-J-DX"
+  },
+  {
+   "id": "R15-63",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "A deploy that failed was told as active by the API and in Bridge when the deploy before it had ended in the same second",
+   "status": "implemented",
+   "evidence": [
+    "pctl/onboarding.py",
+    "tests/unit/test_onboarding.py"
+   ],
+   "acceptance": "of the deploys since a change only one that had its commit counts as its result: a deploy of the change before says nothing, one of a later commit does (fails before)",
+   "ref": "N-18"
+  },
+  {
+   "id": "R15-64",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "A private key that an app wrote between other lines was shown in its log: only lines right beside each other were taken for one key",
+   "status": "implemented",
+   "evidence": [
+    "pctl/logsearch.py",
+    "pctl/logfollow.py",
+    "tests/unit/test_logsearch.py",
+    "tests/unit/test_laptop.py",
+    "release/evidence/review17/laptop_e2e.jsonl"
+   ],
+   "acceptance": "the lines of a key are hidden in the last lines, in what is followed and in a search also when others stand between them, and when the first line shown is from within a key (fails before)",
+   "ref": "N-19"
+  },
+  {
+   "id": "R15-65",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "capability",
+   "title": "Organizations: people who see only the apps of their own, roles per app, a signed export of the audit record and usage for billing",
+   "status": "implemented",
+   "evidence": [
+    "docs/organizations.md",
+    "docs/usage.md",
+    "docs/audit.md",
+    "pctl/orgs.py",
+    "pctl/orgapi.py",
+    "pctl/usage.py",
+    "pctl/auditsign.py",
+    "tests/unit/test_orgs.py",
+    "tests/unit/test_usage.py",
+    "tests/unit/test_auditsign.py",
+    "tests/realistic/org_e2e.py",
+    "release/evidence/review17/org_e2e.jsonl"
+   ],
+   "acceptance": "people of one organization see, by every way into the server, nothing of another one's apps and names; an app role works there and nowhere else; the audit export is signed and an altered or shortened one is refused; hours of memory, processor, traffic and storage per app agree with what was measured beside them, over a full hour and a restart, and reach a receiver once (realistic test on an installed server)",
+   "ref": "N-20"
+  },
+  {
+   "id": "R15-66",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "capability",
+   "title": "An export holds all data of a server, also Supabase stacks, app images and SQLite as of one moment, and a new server can be made from it",
+   "status": "implemented",
+   "evidence": [
+    "docs/export.md",
+    "docs/runbooks/disaster-recovery.md",
+    "pctl/export.py",
+    "pctl/openrepo.py",
+    "pctl/standstill.py",
+    "tests/unit/test_export.py",
+    "tests/unit/test_openrepo.py",
+    "tests/unit/test_standstill.py",
+    "tests/realistic/export_e2e.py",
+    "poc/lost-server-guest.sh",
+    "release/evidence/review17/export_e2e.jsonl",
+    "release/evidence/review17/lost_server_export.json",
+    "release/evidence/review17/supabase_export_e2e.jsonl"
+   ],
+   "acceptance": "an export has every volume as of one moment (or says which not), databases as plain SQL, Supabase stacks, the images of this server's registry and what root needs to rebuild; its list is signed with the server's key; a fresh server built from the export and the recovery kit alone runs the same apps with the same data, and a Supabase stack comes back with the same tables, users, files and secrets (realistic tests)",
+   "ref": "L-SOVEREIGNTY"
+  },
+  {
+   "id": "R15-67",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "Directories nested about a thousand deep in one app ended every backup and every search for its SQLite files",
+   "status": "implemented",
+   "evidence": [
+    "pctl/deepwalk.py",
+    "pctl/livecopy.py",
+    "pctl/backuprun.py",
+    "tests/unit/test_deepwalk.py",
+    "tests/unit/test_live_files.py"
+   ],
+   "acceptance": "a tree of any depth is walked with the memory of its depth, in a backup, an export and the search for databases (fails before: RecursionError or a path that is too long, and the backup of every app ended with it)",
+   "ref": "N-22"
+  },
+  {
+   "id": "R15-68",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "capability",
+   "title": "Builds could only run on the server that serves the apps",
+   "status": "implemented",
+   "evidence": [
+    "docs/remote-builds.md",
+    "pctl/buildaway.py",
+    "pctl/buildserve.py",
+    "pctl/builder.py",
+    "tests/unit/test_remote_builds.py",
+    "tests/realistic/remote_build_e2e.py",
+    "release/evidence/review17/remote_build_e2e.jsonl"
+   ],
+   "acceptance": "between two servers: one command pairs them (pinned host key, forced command, one address); a build runs in isolation on the second one and its image is deployed by the first; variables and secrets of a build arrive and are not kept; a build that fails says why; one that is stopped or cut off stops on both sides; a machine that is lost or busy is waited for and said; one that is shut out builds nothing; going back needs one command",
+   "ref": "W-A-REMOTE-BUILD"
+  },
+  {
+   "id": "R15-69",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "A build in a container that was killed said \"TypeError: argument should be a str\" instead of its reason",
+   "status": "implemented",
+   "evidence": [
+    "pctl/builder.py",
+    "tests/unit/test_builder.py"
+   ],
+   "acceptance": "what a container build says at its end is read from its log however the file was opened, and the reason is the last line of the build, not of the tidying after it (fails before: TypeError; \"Total: 0B\")",
+   "ref": "N-23"
+  },
+  {
+   "id": "R15-70",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "Uninstalling left other servers' forced-command keys in the authorized_keys of root",
+   "status": "implemented",
+   "evidence": [
+    "host/uninstall.sh",
+    "tests/unit/test_uninstall.py"
+   ],
+   "acceptance": "after host/uninstall.sh the lines that the platform wrote for a standby and for builds are gone from the authorized_keys of root, and every other line is as it was (fails before: they stay)",
+   "ref": "N-24"
+  },
+  {
+   "id": "R15-71",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "capability",
+   "title": "Every server had a Bridge of its own: nobody saw or operated two of them in one place (capability)",
+   "status": "implemented",
+   "evidence": [
+    "docs/servers.md",
+    "pctl/servers.py",
+    "pctl/serverlink.py",
+    "tests/unit/test_servers.py",
+    "tests/realistic/servers_e2e.py",
+    "release/evidence/review17/servers_e2e.jsonl"
+   ],
+   "acceptance": "one Bridge shows and operates two or more servers (status, deploy, approve, roll back, restart) over a mutually authenticated link that starts one command there; each server decides by its own state, rules and lock and records who asked; one that does not answer is shown as that, with the time of what was known; a link lost during a change ends nothing there and claims nothing here; proven between two servers",
+   "ref": "W-C-FLEET"
+  },
+  {
+   "id": "R15-72",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "MariaDB (MySQL applications) as a service of the platform, with point-in-time recovery from its binary log",
+   "status": "implemented",
+   "evidence": [
+    "pctl/mariadb.py",
+    "pctl/binlog.py",
+    "pctl/moments.py",
+    "pctl/bindparts.py",
+    "tests/unit/test_mariadb.py",
+    "tests/unit/test_binlog.py",
+    "tests/unit/test_bindparts.py",
+    "tests/realistic/mariadb_e2e.py",
+    "release/evidence/review17/mariadb_e2e.jsonl",
+    "docs/services.md",
+    "docs/pitr.md"
+   ],
+   "acceptance": "pctl service create mariadb gives a database and a login per environment, apart from each other; dumps, drill, restore of the whole service, copy, resize, export, rehearsal and schema guard work as for PostgreSQL; with pitr on, any moment inside the kept days comes back identical on the real engine, a hole or a torn file is said and never skipped",
+   "ref": "W-I-DATA"
+  },
+  {
+   "id": "R15-73",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "An app that also seals the name of its database could never be rolled back: the name was taken out of the history of migrations",
+   "status": "implemented",
+   "evidence": [
+    "pctl/redaction.py",
+    "pctl/datastate.py",
+    "tests/unit/test_redaction.py",
+    "tests/unit/test_migration_admission.py"
+   ],
+   "acceptance": "the names of databases and roles are no secrets, whoever sealed them; a history written before agrees with root's copy",
+   "ref": "W-I-DATA"
+  },
+  {
+   "id": "R15-74",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "Point-in-time recovery reached back less than the days that were asked for",
+   "status": "implemented",
+   "evidence": [
+    "pctl/moments.py",
+    "tests/unit/test_pitr.py",
+    "docs/pitr.md"
+   ],
+   "acceptance": "a base backup goes only when the next one is itself older than the kept days: every moment of the last N days can be reached",
+   "ref": "W-I-DATA"
+  },
+  {
+   "id": "R15-75",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "A part of the log that was lost after the newest base backup was told nowhere, while everything written since could not be brought back",
+   "status": "implemented",
+   "evidence": [
+    "pctl/moments.py",
+    "pctl/pitr.py",
+    "pctl/binlog.py",
+    "tests/unit/test_pitr.py",
+    "tests/unit/test_binlog.py",
+    "release/evidence/review17/mariadb_e2e.jsonl"
+   ],
+   "acceptance": "the doctor says so (high) with the command that mends it, the nightly run takes a new base by itself, and a restore names the moment where the archive ends",
+   "ref": "W-I-DATA"
+  },
+  {
+   "id": "R15-76",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "Point-in-time recovery for a Valkey service, from its append-only file",
+   "status": "implemented",
+   "evidence": [
+    "pctl/aoflog.py",
+    "pctl/services.py",
+    "pctl/svcrestore.py",
+    "pctl/samples.py",
+    "tests/unit/test_aoflog.py",
+    "tests/realistic/valkey_pitr_e2e.py",
+    "release/evidence/review17/valkey_pitr_e2e.jsonl",
+    "docs/pitr.md"
+   ],
+   "acceptance": "with pitr on, any second inside the kept days comes back identical key by key on the real engine; at most about a minute is lost within the server; the engine cannot reach the archive; a torn, missing or changed part is refused or taken from the engine once more, never skipped; files of another engine never continue an archive",
+   "ref": "W-I-DATA"
+  },
+  {
+   "id": "R15-77",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "none",
+   "title": "S3 buckets as a managed service: a bucket and a key for each app environment, a public name for signed links, backups that a drill proves file by file",
+   "status": "implemented",
+   "evidence": [
+    "pctl/objectstore.py",
+    "pctl/s3sign.py",
+    "tests/unit/test_objectstore.py",
+    "tests/unit/test_s3sign.py",
+    "tests/realistic/s3_e2e.py",
+    "release/evidence/review17/s3_e2e.jsonl",
+    "docs/services.md"
+   ],
+   "acceptance": "On the real gateway and an installed server: an app with AWS's own names stores and reads files of any name and size; another app cannot list, read, write or claim its bucket; signed links open through the front door and nothing else does; a backup under load is proved with types, tags, checksums and the apps' own keys; a lost service comes back with every file; a kill takes no file that was confirmed; previews, rehearsals, exports, a boot with an empty /run, another memory size and the deletion work",
+   "ref": "W-I-DATA"
+  },
+  {
+   "id": "R15-78",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "A standby's copies of volumes and granted directories, and what a takeover put in place, lost the files' extended attributes and access lists; and whom an access list names stayed the old server's number after a takeover or a recovery",
+   "status": "implemented",
+   "evidence": [
+    "pctl/standby.py",
+    "pctl/succession.py",
+    "tests/unit/test_standby.py",
+    "tests/unit/test_host_restore.py"
+   ],
+   "acceptance": "A file's own words arrive on the standby and in the volume a takeover makes, as in a backup; the numbers in an access list move with the owners when the two servers map users differently",
+   "ref": "W-I-DATA"
+  },
+  {
+   "id": "R15-79",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The signer of S3 requests wrote a name that was encoded already a second time: a key with a space, a plus or a letter outside ASCII was refused",
+   "status": "implemented",
+   "evidence": [
+    "pctl/s3sign.py",
+    "tests/unit/test_s3sign.py"
+   ],
+   "acceptance": "The signature is that of AWS's own examples and of botocore for such keys; only the platform's own plain names were signed with it before, so nobody met it",
+   "ref": "W-I-DATA"
+  },
+  {
+   "id": "R15-80",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "pctl crypto guessed at the key exchange of the tunnel and of backups, and did not list direct HTTPS and SSH between servers",
+   "status": "implemented",
+   "evidence": [
+    "pctl/quicprobe.py",
+    "pctl/sshprobe.py",
+    "pctl/keyexchange.py",
+    "pctl/cryptoposture.py",
+    "tests/unit/test_quicprobe.py",
+    "tests/unit/test_keyexchange.py",
+    "tests/realistic/key_exchange_e2e.py",
+    "release/evidence/review17/key_exchange_e2e.jsonl"
+   ],
+   "acceptance": "each channel is asked on the wire (QUIC, TLS, SSH) with the offer of the program that uses it; an end that does not answer is \"not measured\"; an http:// repository is named as not encrypted; the answers match what the programs themselves report on an installed server",
+   "ref": "C-PQ"
+  },
+  {
+   "id": "R15-81",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "Moving to another server lost up to two minutes of database writes and everything that is not kept warm, and left it to the owner to stop the old one",
+   "status": "implemented",
+   "evidence": [
+    "pctl/handover.py",
+    "pctl/handnote.py",
+    "pctl/standby.py",
+    "pctl/fencing.py",
+    "tests/unit/test_handover.py",
+    "tests/realistic/handover_e2e.py",
+    "release/evidence/review17/handover_e2e.jsonl",
+    "release/evidence/review17/takeover_trials.json",
+    "docs/standby.md"
+   ],
+   "acceptance": "one command on the old server and one on the new: no acknowledged write is lost, of PostgreSQL, MariaDB, Valkey, S3 buckets or files; the old server serves again by itself when anything fails before its word, and never beside the new one after it; every order of the two commands, a cut link and a kill in the middle are tried",
+   "ref": "W-L-PORTABLE"
+  },
+  {
+   "id": "R15-82",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The takeover measurement took the old server's last answers through the public name for the new one's first",
+   "status": "implemented",
+   "evidence": [
+    "tools/dr/dr.py",
+    "tests/unit/test_dr.py",
+    "docs/dr-test.md"
+   ],
+   "acceptance": "an answer through the public name counts once the name has failed, or once the switch is made when it never fails; the prober goes on until then",
+   "ref": "X-STANDBY-PREP"
+  },
+  {
+   "id": "R15-83",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "After going back to a release before 0.26 the upgrade advises a command that release does not have",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_upgrade.py",
+    "host/upgrade.sh"
+   ],
+   "acceptance": "the way back that is named is one the installed release has",
+   "ref": "0.28 leftovers"
+  },
+  {
+   "id": "R15-84",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "IPv6 address without a default route: says that programs wait for timeouts (they do not), is mailed as serious every day and names no way out",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_netintel.py",
+    "tests/unit/test_notify.py",
+    "docs/network.md",
+    "pctl/netintel.py"
+   ],
+   "acceptance": "the text is what the kernel does (tried on Ubuntu 24.04), medium where nothing waits, the gateway that is known and the one command are named, and a finding that is only less serious is not told as gone",
+   "ref": "owner, 2026-12-30"
+  },
+  {
+   "id": "R15-85",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "What is read of an app without the lock (pctl explain, plan, Bridge) can come from two commits",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_desired.py",
+    "pctl/desired.py"
+   ],
+   "acceptance": "the files of an app that an answer is made from are those of one commit",
+   "ref": "0.28 leftovers"
+  },
+  {
+   "id": "R15-86",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "Going back a release says what the older one does not know, and gives nobody more than they had",
+   "status": "implemented",
+   "evidence": [
+    "pctl/wayback.py",
+    "pctl/upgradepoints.py",
+    "pctl/users.py",
+    "pctl/egress.py",
+    "pctl/exposure.py",
+    "host/upgrade.sh",
+    "tests/unit/test_way_back.py",
+    "tests/unit/test_orgs.py",
+    "tests/unit/test_egress.py",
+    "tests/unit/test_upgrade.py",
+    "docs/upgrade.md"
+   ],
+   "acceptance": "Before it goes back, the installer names what this server uses and the older release does not know, what that makes of it and what to do first; pctl upgrade-list --back-to X.Y.Z says the same. An open invitation to an organization does not work in a release without organizations, where it made an account that may deploy every app. The unit that loads the fences does not wait for a unit that waits for it. The platform's own name server is no exposed socket.",
+   "ref": "work on 0.28 (N-36 to N-39), found by going back to 0.27.0 with every new feature in use"
+  },
+  {
+   "id": "R15-87",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "A service whose files in memory are not there when Docker starts (a start of the server under a release that does not know it, or a failed write) stays down until the next start of the server: Docker makes an empty directory in their place, the container ends again and again, the watchdog passes over a container that is restarting, and `pctl service start` refuses the directory",
+   "status": "implemented",
+   "evidence": [
+    "pctl/safefs.py",
+    "pctl/svcrevive.py",
+    "pctl/objectstore.py",
+    "pctl/supabase.py",
+    "tests/unit/test_service_revive.py",
+    "tests/unit/test_objectstore.py",
+    "tests/unit/test_supabase.py",
+    "tests/realistic/s3_e2e.py"
+   ],
+   "acceptance": "Such an empty directory, and nothing else, goes before the files are written; the watchdog gives an S3 gateway or a part of a Supabase plane that is restarting without its files those files and starts it; one that has them is left to the doctor",
+   "ref": "found while going back from 0.28 to 0.27 and forward again (N-40)"
+  },
+  {
+   "id": "R15-88",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "What stays behind: a volume without a name for each path an image declares, one more with every run of a scheduled job, every release command and every new container of the MariaDB engine; and after an uninstall the registry's fence, which refuses port 5000 to everybody but root until the next start, and the name server's address",
+   "status": "implemented",
+   "evidence": [
+    "pctl/jobs.py",
+    "pctl/transitions.py",
+    "pctl/removal.py",
+    "pctl/mariadb.py",
+    "host/uninstall.sh",
+    "tests/unit/test_evidence_kept.py",
+    "tests/unit/test_engine.py",
+    "tests/unit/test_mariadb.py",
+    "tests/unit/test_uninstall.py"
+   ],
+   "acceptance": "A job and a release command take such volumes with them; the engine makes none; an app keeps its own until its data is to go; the uninstaller removes the fence once no registry answers, and the address",
+   "ref": "found while removing the platform with every feature on (N-41)"
+  },
+  {
+   "id": "R15-89",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The finding about an IPv6 address without a default route sends its reader to the provider's panel for the gateway, while the routing table has it: a route to one single address, as a gateway outside of the prefix is set up",
+   "status": "implemented",
+   "evidence": [
+    "pctl/netintel.py",
+    "tests/unit/test_netintel.py",
+    "docs/network.md"
+   ],
+   "acceptance": "The one address that has a route by itself is named as the likely gateway with the command that uses it, to be compared with the panel; two of them, or a known gateway, and nothing is guessed",
+   "ref": "what the live server had (N-42), follows R15-84"
+  },
+  {
+   "id": "R15-90",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "[policy.image_signatures] (new in 0.28): an image named directly from its registry with a tag beside the digest (postgres:17@sha256:..., the usual way to pin one), or by another name of Docker Hub, did not fit a rule for exactly its repository: without a \"*\" rule it ran, signed by nobody and also where the rule was \"refuse\"",
+   "status": "implemented",
+   "evidence": [
+    "pctl/imagetrust.py",
+    "tests/unit/test_image_signatures.py",
+    "docs/image-signatures.md"
+   ],
+   "acceptance": "A name is read for the rules as the import reads it (images.parse_ref): without its tag, and Docker Hub under one name; a rule that is written with another name of Docker Hub is refused",
+   "ref": "fresh review of the change set (N-43)"
+  },
+  {
+   "id": "R15-91",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "pctl standby hand-over (new in 0.28): when the power went between the lifting of the fence and the deletion of its record while a move was taken back, and the server was fenced later for another reason (its lease ran out), the next hand-over gave the old word again: the standby was told that it has everything, for a position of the log that this server had long passed",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_handover.py",
+    "pctl/handover.py"
+   ],
+   "acceptance": "A word is given again only from the fence that the hand-over itself made; a server that is fenced for another reason is refused, with that reason. Test and mutant MV56",
+   "ref": "pctl/handover.py"
+  },
+  {
+   "id": "R15-92",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "What is accepted while an image scan runs is kept",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_image_scan.py",
+    "tools/mutation/mutants.py"
+   ],
+   "acceptance": "An acceptance of a known fault that is given while a scan runs is still there when the scan has ended; both write the record under one lock, and the scan reads what is accepted again before it writes",
+   "ref": "pctl/imagescan.py"
+  },
+  {
+   "id": "R15-93",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "Two signed exports that begin at once do not get one number",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_auditsign.py",
+    "tools/mutation/mutants.py"
+   ],
+   "acceptance": "Each signed export of the events names the one before it and has a number of its own, also when two are asked for at the same moment; the second waits for the first",
+   "ref": "pctl/auditsign.py"
+  },
+  {
+   "id": "R15-94",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "A request to send usage again is kept while an hour is on its way",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_usage.py",
+    "tools/mutation/mutants.py"
+   ],
+   "acceptance": "pctl usage --resend, or a new address, given while a report is being delivered is not overwritten by the note that the report arrived",
+   "ref": "pctl/usage.py"
+  },
+  {
+   "id": "R15-95",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "What changes of a data service while its backup runs is kept",
+   "status": "implemented",
+   "evidence": [
+    "pctl/services.py",
+    "tests/unit/test_svcrecord.py",
+    "tools/mutation/mutants.py"
+   ],
+   "acceptance": "A backup, a deploy that seeds a database, a resize and the switch for point-in-time recovery may each write the record of a data service while another one is at work; none undoes what another changed, a service deleted meanwhile does not come back, and root's copy says the same as the record",
+   "ref": "pctl/svcrecord.py"
+  },
+  {
+   "id": "R15-96",
+   "area": "Review of 0.27.0",
+   "priority": "P0",
+   "severity": "critical",
+   "title": "What the platform asks of an app's PostgreSQL database runs with no more rights than reading it",
+   "status": "implemented",
+   "evidence": [
+    "pctl/pgrights.py",
+    "pctl/services.py",
+    "pctl/datastate.py",
+    "tests/unit/test_pgrights.py",
+    "tests/realistic/pg_rights_e2e.py",
+    "tools/mutation/mutants.py"
+   ],
+   "acceptance": "A deploy's look at migrations and schema, a backup's proof, a drill, health and row counts ask the rows of a database as a role made for that session, which may read that database, changes nothing, and is gone afterwards and in no backup. The superuser asks the catalogue only, with its search path pinned. An app that has put a function behind a view named like a ledger, md5, pg_stat_statements, a cast and an index expression gets nothing; on 0.27.0 it became the superuser.",
+   "ref": "pctl/pgrights.py"
+  },
+  {
+   "id": "R15-97",
+   "area": "Review of 0.27.0",
+   "priority": "P0",
+   "severity": "critical",
+   "title": "A scheduled SQL job runs as its app's role and as nobody else",
+   "status": "implemented",
+   "evidence": [
+    "host/db-jobs/paas-db-jobs",
+    "tests/unit/test_db_jobs.py",
+    "tests/realistic/pg_rights_e2e.py",
+    "tools/mutation/mutants.py",
+    "pctl/upgradelist.py",
+    "tests/unit/test_upgrade_list.py"
+   ],
+   "acceptance": "A job of cron.job signs in as the role it names: the owner of the job tables or one that role is a member of, never a superuser or another app's. The tables are read and written as their owner, those of a superuser without their triggers, and not at all if they have several owners. RESET ROLE in a job is nothing; on 0.27.0 it was the superuser, and a job could name another app's role. The program is copied to a server by hand: the upgrade list names one from before 0.28 there, and the doctor says it as high.",
+   "ref": "host/db-jobs/paas-db-jobs"
+  },
+  {
+   "id": "R15-98",
+   "area": "Review of 0.27.0",
+   "priority": "P0",
+   "severity": "critical",
+   "title": "A PostgreSQL database is loaded without running what is in it as the superuser",
+   "status": "implemented",
+   "evidence": [
+    "pctl/pgload.py",
+    "pctl/services.py",
+    "pctl/pitr.py",
+    "tests/unit/test_pgrights.py",
+    "tests/unit/test_previews.py",
+    "tests/unit/test_binding_owner.py",
+    "tests/realistic/pg_rights_e2e.py",
+    "tools/mutation/mutants.py"
+   ],
+   "acceptance": "A restore, a drill, a preview's copy, a copy back from a moment and an export's script: the superuser makes the database, its schemas and extensions and what a superuser owned; every row, key and index and the app's own things are made by a role for that load. A database with every kind of object comes out word for word as pg_dump writes it, with owners, rights and settings. A copy beside the live database has its name when it is whole.",
+   "ref": "pctl/pgload.py"
+  },
+  {
+   "id": "R15-99",
+   "area": "Review of 0.27.0",
+   "priority": "P0",
+   "severity": "critical",
+   "title": "The platform's work in an app's MariaDB database gives the app nothing of the engine",
+   "status": "implemented",
+   "evidence": [
+    "pctl/mariadb.py",
+    "pctl/binlog.py",
+    "pctl/logwords.py",
+    "tests/unit/test_mariadb.py",
+    "tests/unit/test_binlog.py",
+    "tests/unit/test_logwords.py",
+    "tests/realistic/mariadb_rights_e2e.py",
+    "tools/mutation/mutants.py"
+   ],
+   "acceptance": "Deploys, backups, drills, health, the renewal of system tables, copies, restores and the replay of the binary log: a function an app made SQL SECURITY INVOKER never runs as root or as the replaying server. A statement of the log that may call one is carried out by its login; what cannot be brought back is named and stops nothing.",
+   "ref": "pctl/mariadb.py"
+  },
+  {
+   "id": "R15-100",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "A database put back to a moment keeps what was set for it",
+   "status": "implemented",
+   "evidence": [
+    "pctl/pgload.py",
+    "pctl/pitr.py",
+    "tests/unit/test_pgrights.py",
+    "tests/realistic/pg_rights_e2e.py",
+    "tools/mutation/mutants.py"
+   ],
+   "acceptance": "After pctl service pitr NAME restore --database DB --replace the settings of the database and of roles in it, the rights of others to connect and its comment are what they were at that moment; a role that is gone since does not stop it. On 0.27.0 they were lost without a word.",
+   "ref": "pctl/pgload.py"
+  },
+  {
+   "id": "R15-101",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "Scheduled events of a MariaDB service are on after it was put back to a moment",
+   "status": "implemented",
+   "evidence": [
+    "pctl/binlog.py",
+    "tests/unit/test_binlog.py",
+    "tests/realistic/mariadb_rights_e2e.py"
+   ],
+   "acceptance": "Events made or changed after the base backup are enabled again after pctl service restore --to, as they were; the replaying engine marks them as another server's to run and they stayed so. No copy beside the live database has any.",
+   "ref": "pctl/binlog.py"
+  },
+  {
+   "id": "R15-102",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "A view of a MariaDB copy reads the copy",
+   "status": "implemented",
+   "evidence": [
+    "pctl/mariadb.py",
+    "tests/unit/test_mariadb.py",
+    "tests/realistic/mariadb_rights_e2e.py",
+    "tools/mutation/mutants.py"
+   ],
+   "acceptance": "A preview, a new environment or a database brought back beside the live one: a view that selects from a selection names the copy, not the database it was copied from. Before, the copy failed for a login that may not read the other database, or read the live rows.",
+   "ref": "pctl/mariadb.py"
+  },
+  {
+   "id": "R15-103",
+   "area": "Review of 0.27.0",
+   "priority": "P0",
+   "severity": "critical",
+   "title": "A MariaDB backup is put back without root ever meeting what an app wrote",
+   "status": "implemented",
+   "evidence": [
+    "pctl/mariadb.py",
+    "tests/unit/test_mariadb.py",
+    "tests/realistic/mariadb_rights_e2e.py",
+    "tools/mutation/mutants.py",
+    "docs/services.md"
+   ],
+   "acceptance": "A restore and a drill load each database as a login of that database alone; the views come last, when the tables of all databases are there, made by a login that may read every database and write in none. Definers stay as they were, a view of a person across two apps comes back, and a backup whose bytes are not the recorded ones is said to be so.",
+   "ref": "pctl/mariadb.py"
+  },
+  {
+   "id": "R15-104",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "One app cannot end the point-in-time restore of a MariaDB service for the others",
+   "status": "implemented",
+   "evidence": [
+    "pctl/binlog.py",
+    "tests/unit/test_binlog.py",
+    "tests/realistic/mariadb_rights_e2e.py",
+    "tools/mutation/mutants.py",
+    "docs/pitr.md"
+   ],
+   "acceptance": "A changed row of a table in memory, a row that a function wrote while a view was only looked at, and a statement that the replaying engine refuses (a MyISAM table of 1,100 columns made with a setting of the session) no longer stop the replay: each is named in the answer and everything after it is there. No room on the disk, or more than 500 refused statements, still end it with an error.",
+   "ref": "pctl/binlog.py"
+  },
+  {
+   "id": "R15-105",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "A visitor cannot keep a waiting request going round at the front door",
+   "status": "implemented",
+   "evidence": [
+    "pctl/routing.py",
+    "tests/unit/test_edge_handover.py",
+    "tools/mutation/mutants.py"
+   ],
+   "acceptance": "How often a request was handed on to the next configuration is read from the end of the header that counts it: whatever a visitor wrote in front of it, it ends after four.",
+   "ref": "pctl/routing.py"
+  },
+  {
+   "id": "R15-106",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "A far end that answers a byte at a time does not hold up the server that asks it",
+   "status": "implemented",
+   "evidence": [
+    "pctl/sshprobe.py",
+    "pctl/tlsprobe.py",
+    "tests/unit/test_keyexchange.py"
+   ],
+   "acceptance": "What the platform asks a Git host, a registry or a mail server about its key exchange ends within twice its time limit, however slowly the answer comes; it was counted anew with each byte.",
+   "ref": "pctl/sshprobe.py"
+  },
+  {
+   "id": "R15-107",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "Copies go again however long an app waits for less load",
+   "status": "implemented",
+   "evidence": [
+    "pctl/scalerule.py",
+    "tests/unit/test_scaling.py"
+   ],
+   "acceptance": "With scale_down_after of up to a day the copies that a wave brought go when no look of that time asked for them; only the last 400 looks were remembered, so an app that waits for more than 200 minutes kept them for ever.",
+   "ref": "pctl/scalerule.py"
+  },
+  {
+   "id": "R15-108",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "A restore to the second in which a part of the log is missing is refused",
+   "status": "implemented",
+   "evidence": [
+    "pctl/moments.py",
+    "tests/unit/test_pitr.py",
+    "tests/realistic/mariadb_e2e.py"
+   ],
+   "acceptance": "A moment after the last whole part of the log is reached only when nothing is missing behind it; a second was given for the rounding of times, and what a lost part held of that second was left out without a word, with success said.",
+   "ref": "pctl/moments.py"
+  },
+  {
+   "id": "R15-109",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "A request for a container that has just gone is no alarm of the Docker guard, and is answered",
+   "status": "implemented",
+   "evidence": [
+    "pctl/dockerguard.py",
+    "tests/unit/test_dockerguard.py",
+    "CHANGELOG.md"
+   ],
+   "acceptance": "The guard answers 404 with Docker's words for a container that is not there and 503 when Docker does not answer; neither is counted as a refusal, and the doctor leaves out what an older guard wrote down of them; what asks for more than the policy is still counted",
+   "ref": "pctl/dockerguard.py _missing, _unasked, _refuse"
+  },
+  {
+   "id": "R15-110",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "What the timers take while nothing happens is no more than in 0.27.0",
+   "status": "implemented",
+   "evidence": [
+    "pctl/cli.py",
+    "pctl/images.py",
+    "pctl/catalog.py",
+    "pctl/oidc.py",
+    "pctl/objectives.py",
+    "pctl/autodeploy.py",
+    "tests/unit/test_cli_help.py",
+    "tests/unit/test_entry_points.py",
+    "docs/footprint.md"
+   ],
+   "acceptance": "Each routine command takes no more CPU than in 0.27.0, measured in turns on one server; a run makes the one command that was typed, with the same help and the same answers to a mistake as the whole list; a pass that finds nothing loads none of the modules that only work needs",
+   "ref": "pctl/cli.py build_parser(only), pctl/images.py _opener, pctl/objectives.py"
+  },
+  {
+   "id": "R15-111",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "A checkpoint had grown to 22 MB: it held the bytecode of every release that is kept",
+   "status": "implemented",
+   "evidence": [
+    "host/checkpoint.sh",
+    "tests/unit/test_installed_release.py",
+    "CHANGELOG.md"
+   ],
+   "acceptance": "the archive of the control plane holds every module and no __pycache__; the manifest says what to do after a way back",
+   "ref": "host/checkpoint.sh"
+  },
+  {
+   "id": "R15-112",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "Each look of the panel at an environment asked for the copy of the canary record that only root may read",
+   "status": "implemented",
+   "evidence": [
+    "pctl/canary.py",
+    "tests/unit/test_canary.py",
+    "tests/realistic/broker_user_e2e.py"
+   ],
+   "acceptance": "with PAAS_SANDBOXED=1 the ledger is not opened, and what is said of a canary is the same",
+   "ref": "pctl/canary.py _look"
+  },
+  {
+   "id": "R15-113",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The last words of a container that lived a moment were lost on a busy server",
+   "status": "implemented",
+   "evidence": [
+    "pctl/logrelay.py",
+    "tests/unit/test_logrelay.py",
+    "tests/realistic/log_share_e2e.py",
+    "docs/adr/0010-each-container-its-own-log-share.md"
+   ],
+   "acceptance": "A container that is made while the log relay listens is read from its first line without a question to the journal; one that was there before goes on after the last line the journal has",
+   "ref": "R15-35"
+  },
+  {
+   "id": "R15-114",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "high",
+   "title": "No TCP port of an app answered on Debian 12",
+   "status": "implemented",
+   "evidence": [
+    "pctl/portrelay.py",
+    "tests/unit/test_ports.py",
+    "tests/realistic/ports_e2e.py",
+    "docs/ports.md",
+    "release/evidence/review17/ports_e2e-debian.jsonl"
+   ],
+   "acceptance": "A visitor who speaks before the relay has reached the app is held and then served, also with the asyncio of Python 3.11.2, which reads on after a pause in connection_made",
+   "ref": "R15-61"
+  },
+  {
+   "id": "R15-115",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "Each tab that was closed before its answer was there wrote twenty lines into the journal",
+   "status": "implemented",
+   "evidence": [
+    "pctl/arrivals.py",
+    "pctl/console.py",
+    "tests/unit/test_arrivals.py"
+   ],
+   "acceptance": "A client that leaves before the answer is written is no error of the front or the intake; what is a fault still leaves its traceback",
+   "ref": "R14-78"
+  },
+  {
+   "id": "R15-116",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "How long an app would have to stand still for an export was said too high: the waits of the look before it were counted",
+   "status": "implemented",
+   "evidence": [
+    "pctl/standstill.py",
+    "pctl/written.py",
+    "tests/unit/test_standstill.py"
+   ],
+   "acceptance": "What is said is what a pass over files that nobody writes takes; an app that rewrites hundreds of small files is exported within the seconds that are allowed",
+   "ref": "R15-66"
+  },
+  {
+   "id": "R15-117",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "After another program had port 5000 for a moment, the server's image registry ran without a network for good: every start went well and nothing listened (Docker 29.1, which Ubuntu brings; 29.10 keeps the network)",
+   "status": "implemented",
+   "evidence": [
+    "pctl/registrykeep.py",
+    "pctl/standalone.py",
+    "tests/unit/test_registrykeep.py",
+    "tests/unit/test_standalone.py",
+    "poc/install-test-guest.sh",
+    "release/evidence/review17/cut-off-moments.txt"
+   ],
+   "acceptance": "A registry container that Docker left without a network is made again on its volume, by the watchdog within two passes and by pctl setup --apply; its images stay",
+   "ref": "R14-217"
+  },
+  {
+   "id": "R15-118",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "pctl setup --apply started a second registry with an empty volume on a server whose own, poc-registry, had stopped",
+   "status": "implemented",
+   "evidence": [
+    "pctl/standalone.py",
+    "tests/unit/test_standalone.py"
+   ],
+   "acceptance": "Setup plans and starts the registry of the server under the name it has; no second one is made beside it",
+   "ref": "R11-56"
+  },
+  {
+   "id": "R15-119",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The server's image registry wrote each step of each question into the journal, about 40 MB a day on a server where nobody deploys",
+   "status": "implemented",
+   "evidence": [
+    "pctl/standalone.py",
+    "tests/unit/test_image_gc.py"
+   ],
+   "acceptance": "The registry that setup or the watchdog starts logs requests and answers only; one of an older release is made again on its volume by the daily collection; somebody's own is left as it is",
+   "ref": "R14-217"
+  },
+  {
+   "id": "R15-120",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The deliberate faults of this release had never been asked all at once: ten of 1,107 were noticed by no test (five for want of one, four asked the wrong modules, one had lost its place in the code), and the run itself ended at a directory a thousand levels deep that a test had left",
+   "status": "implemented",
+   "evidence": [
+    "tools/mutation/run.py",
+    "tools/mutation/mutants.py",
+    "tests/unit/test_mutants.py",
+    "tests/unit/test_ports.py",
+    "tests/unit/test_egress.py",
+    "tests/unit/test_logrelay.py"
+   ],
+   "acceptance": "Every deliberate fault of the release is noticed in one run, by the tests its area names, and what a stopped test leaves behind does not end that run",
+   "ref": "R15-116"
+  },
+  {
+   "id": "R15-121",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "The release gate's test VM got no IPv4 address on a host that has a way to the internet over IPv6, so that SSH never reached it and the gate ended before its first step: QEMU takes ipv6=on alone for IPv6 only",
+   "status": "implemented",
+   "evidence": [
+    "poc/vm/image.sh",
+    "poc/vm/create.sh",
+    "tests/unit/test_machine.py",
+    "release/evidence/review17/test-vm-network.txt"
+   ],
+   "acceptance": "The VM's network is the same on every host, names both families, and a guest started with that line answers on the forwarded port",
    "ref": "docs/release-gate.md"
+  },
+  {
+   "id": "R15-122",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "In a release's notes on GitHub, a path inside of a command became a link, so that the command could not be copied: 0.28.0's had it in the line that closes its critical hole",
+   "status": "implemented",
+   "evidence": [
+    "tools/release/notes.py",
+    "tests/unit/test_publish.py"
+   ],
+   "acceptance": "No inline code of a release's notes has a link in it, over more than one line too, and a path that stands alone is still one",
+   "ref": "docs/release-gate.md"
+  },
+  {
+   "id": "R15-123",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "A command that was killed while it asked Docker for a container could fail once more when it was given again: Docker goes on making that container, holds its name, and shows nobody who has it until it is there. A restore of a lost database, killed at the wrong moment, answered \"already in use\" to the same command",
+   "status": "implemented",
+   "evidence": [
+    "pctl/making.py",
+    "pctl/comeup.py",
+    "pctl/builder.py",
+    "pctl/imagescan.py",
+    "tests/unit/test_making.py",
+    "tests/unit/test_comeup.py",
+    "tests/unit/test_builder.py",
+    "tests/unit/test_image_scan.py",
+    "poc/crash-guest.py",
+    "release/evidence/review17/cut-off-moments.txt"
+   ],
+   "acceptance": "A name that is taken and shown to nobody is waited for; a container that was made for a killed command and never started goes, and the command is done; one that runs or ever ran stays and is named; somebody else's name ends in an error after half a minute. Every container that is made with a name goes this way, and a test reads the code for one that does not",
+   "ref": "R14-51"
+  },
+  {
+   "id": "R15-124",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "A canary's retreat or promotion that was cut off after its decision was ended by the watchdog's next minute, not by the next run; and one cut off after its record's last word had no end in the history and nobody was told",
+   "status": "implemented",
+   "evidence": [
+    "pctl/canary.py",
+    "pctl/canarystate.py",
+    "pctl/desired.py",
+    "tests/unit/test_lifecycle.py",
+    "tests/unit/test_canarystate.py",
+    "release/evidence/review17/cut-off-moments.txt"
+   ],
+   "acceptance": "Cut off before any of its effects, a retreat and a promotion are whole after one run of the reconcile: no record, no containers of the release that lost, one line in the history, one message with who ended it and why",
+   "ref": "R15-7"
+  },
+  {
+   "id": "R15-125",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The gate's test of an app that may go to some places only could be red although the limits were right, on a server whose name is not in its hosts file: the test's own places asked for that name before they listened, in a network where no name server answers, and came up after the first questions",
+   "status": "implemented",
+   "evidence": [
+    "tests/realistic/egress_e2e.py",
+    "release/evidence/review17/places-of-the-egress-test.txt"
+   ],
+   "acceptance": "Each of the test's places answers the server on both ports before an app is asked what it reaches, and the whole test passes on a server whose name is not in its hosts file",
+   "ref": "docs/egress.md"
+  },
+  {
+   "id": "R15-126",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The name server of the apps with a list of destinations left both sockets open when one of its ports was taken; in the unit suite that made a run red once in a while, when another program had the port",
+   "status": "implemented",
+   "evidence": [
+    "pctl/egressdns.py",
+    "tests/unit/test_egress.py"
+   ],
+   "acceptance": "A port that is taken ends the start with the system's own error and leaves no socket open",
+   "ref": "docs/egress.md"
+  },
+  {
+   "id": "R15-127",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "A backup of an object store told files that came while it ran from those of before by time.time(), which is up to a timer's tick ahead of the clock that files get their times from: a file written in the first milliseconds was not counted as new, and the test of it was red once in a while",
+   "status": "implemented",
+   "evidence": [
+    "pctl/written.py",
+    "pctl/objectstore.py",
+    "tests/unit/test_objectstore.py",
+    "tests/unit/test_backuprun.py"
+   ],
+   "acceptance": "With the file times of an older kernel, forty backups in a row count a file written at once after the start as new and one written just before it as there",
+   "ref": "docs/runbooks/backup-restore.md"
+  },
+  {
+   "id": "R15-128",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "Two tests were red by chance on a kernel that gives files their times by ticks (4 ms on Debian 12): one of the export took every wait away, also the one for the end of a tick, so that two writes in one tick looked the same; one of the standby's copies gave a torn copy the time of now, which could be the source's own",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_export.py",
+    "tests/unit/test_live_files.py",
+    "release/evidence/review17/file-times-of-older-kernels.txt"
+   ],
+   "acceptance": "The whole unit suite passes on an installed Ubuntu 24.04 and Debian 12 whose file times go by ticks of 10 and of 4 ms",
+   "ref": "docs/release-gate.md"
+  },
+  {
+   "id": "R15-129",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "GitHub's code scanning (CodeQL) had 18 open alerts on the candidate of 0.28.0, 13 of them on 0.27.0 too, each read with the code behind it. In three places root set a mode or an owner by name where a link would have been followed: the tunnel connector's and the front door's program as `docker cp` brings it out of its image, and what the intake's group may read. The name server's record of refused names was open to every account that reaches it",
+   "status": "implemented",
+   "evidence": [
+    "pctl/hostboot.py",
+    "pctl/intake.py",
+    "pctl/manifest.py",
+    "pctl/hostrestore.py",
+    "pctl/egressdns.py",
+    "pctl/weblogin.py",
+    "tools/mutation/run.py",
+    "tools/bench/first_deploy.py",
+    "tests/unit/test_root_chmods.py",
+    "tests/unit/test_intake.py",
+    "tests/unit/test_egress.py",
+    "tests/unit/test_mutants.py",
+    "release/evidence/review17/code-scanning.txt"
+   ],
+   "acceptance": "The new tests fail on 0.27.0's code and pass here; the same CodeQL with the same settings names 3 of the 18 still, and each of these three is meant: release/evidence/review17/code-scanning.txt says why",
+   "ref": "docs/threat-model.md"
+  },
+  {
+   "id": "R15-130",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "Importing a Supabase project, root wrote each Storage object into the volume by name while the Storage component ran, which owns that volume. Root looked for links first; a component taken over could put one in the place of root's new file afterwards, and the file of the host that it pointed at got the mode 0644, the container's account as its owner and two extended attributes",
+   "status": "implemented",
+   "evidence": [
+    "pctl/supabase.py",
+    "tests/unit/test_supabase.py"
+   ],
+   "acceptance": "With a link put in the place of the file while the object arrives, or of a directory on its way, nothing outside the volume changes; the test fails on 0.27.0's code",
+   "ref": "docs/threat-model.md"
+  },
+  {
+   "id": "R15-131",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "With `metrics_textfile_dir` set, root wrote the metrics each minute under a name that is always the same in a directory that the collector's account often owns: a link that waited there had root overwrite the file it pointed at, and open it to all",
+   "status": "implemented",
+   "evidence": [
+    "pctl/openmetrics.py",
+    "tests/unit/test_openmetrics.py"
+   ],
+   "acceptance": "A link at the name of the file or of its temporary one is replaced and not followed; the test fails on 0.27.0's code",
+   "ref": "docs/threat-model.md"
+  },
+  {
+   "id": "R15-132",
+   "area": "Review of 0.27.0",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "With `http_proxy` set in root's environment, as behind a company's proxy, `pctl service import` asked the Storage of a project on this server, and that of the new plane, through that proxy: no file came over, which the report said, and the proxy could read the service key of both. The vault read a rest-server on loopback the same way, password included. R14-279 had repaired the platform's other requests to this server and missed these two. The same in 0.27.0. It concerns servers where root's environment had `http_proxy` and such an import ran, or the vault was used with a rest-server on loopback: there the keys are to be changed, as CHANGELOG.md says. Nothing shows that it happened",
+   "status": "implemented",
+   "evidence": [
+    "pctl/supabase.py",
+    "pctl/vault.py",
+    "tests/unit/test_supabase.py",
+    "tests/unit/test_vault.py"
+   ],
+   "acceptance": "`localhost` and every IP address that is not a public one are asked directly whatever the environment says; a hosted project and every other name as it says, `no_proxy` included; both tests fail on 0.27.0's code; the realistic test of the Supabase plane imports a project with its files while a proxy is set",
+   "acceptance_changed": "2027-01-01: it said \"what is asked on this server, and a private address\", and the code asks by the address: `localhost` and every IP address that is not a public one. A name that points at such an address goes as the environment says. The criterion names what is done, and asks no less than before",
+   "ref": "docs/threat-model.md"
+  },
+  {
+   "id": "R15-133",
+   "area": "Review of 0.27.0",
+   "priority": "P2",
+   "severity": "low",
+   "title": "Found by round 3 of 0.28's gate. The gate holds the server's timers while its realistic tests run, as a pass of the watchdog or the reconciler disturbs what they measure. The test that runs the installer over planted links left every timer running, so the 36 tests after it ran beside them, in every round since 0.26. One of them took away a record and asked the metrics unit to write it anew: the timer's own run had begun a second before, and `systemctl start` joins a run that goes. Nothing was wrong with the platform",
+   "status": "implemented",
+   "evidence": [
+    "tests/realistic/hostile_install_e2e.py",
+    "tests/realistic/compose_import_e2e.py",
+    "tests/realistic/key_exchange_e2e.py",
+    "tests/realistic/valkey_pitr_e2e.py",
+    "poc/install-test-guest.sh",
+    "tests/unit/test_realistic_gate.py"
+   ],
+   "acceptance": "The installer's test leaves the timers as it found them; the gate looks before each test, says so and holds them again; a test that asks a timer's job to run waits for the run that goes and begins its own; four unit tests fail on the code of before; the whole list of tests on the host passes with the timers held",
+   "ref": "docs/release-gate.md"
+  },
+  {
+   "id": "R15-134",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P1",
+   "severity": "high",
+   "title": "A hold of a canary that could be written in one of its two places only was forgotten when that one was lost or older. `hold()` wrote both records and went on when one write failed (a full disk, a directory that is read-only for a moment); the next look took the other one, which still said \"go on\", and the canary that had been stopped went from 10 to 50 percent and then to everybody. The model of the records had no write that fails (A2, C-04 and T-01 of the review)",
+   "status": "implemented",
+   "evidence": [
+    "pctl/canary.py",
+    "pctl/canarystate.py",
+    "tests/unit/test_canary_record.py",
+    "tests/unit/test_canarystate.py",
+    "tests/unit/test_canary_model.py",
+    "tools/model/canary_model.py",
+    "docs/canary.md",
+    "docs/runbooks/troubleshooting.md"
+   ],
+   "acceptance": "Each record has a note beside it that both places had it; before a write that restrains the notes are taken away, and a file that could not be written is removed. One record alone with its note goes on as it says, without it the canary is held and the doctor says why. The model breaks writes at any point: 3,104 sequences without a violation, and a violation on the code of before; the tests of each order fail on it too. A record of 0.27 is read as before, and 0.27 reads these",
+   "ref": "docs/canary.md"
+  },
+  {
+   "id": "R15-135",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "The trial of a takeover said less than was lost. Writes that the old server acknowledged between the start of the promotion and the standby's first write were in no number that is judged; writes acknowledged through the public name were counted and never judged; a standby or a public name that never gave a good answer left `rto` at the time of its first write, and the trial passed; a target whose figure nobody measured was met (A3, A4 of the review)",
+   "status": "implemented",
+   "evidence": [
+    "tools/dr/dr.py",
+    "tests/unit/test_dr.py",
+    "docs/dr-test.md",
+    "docs/standby.md",
+    "release/evidence/review17/takeover_trials-judged-again.json"
+   ],
+   "acceptance": "Each acknowledged write is counted once, by what it carried, in the era it was sent in; `public_lost` is held to the targets; what was asked and never answered fails and has no `rto`; a target without a figure is a failure. Eight tests fail on the code of before. The six trials of December were judged again from their events: the partition lost 121 writes before the new server's first, not 104, and nothing else in the table of losses changed",
+   "ref": "docs/dr-test.md"
+  },
+  {
+   "id": "R15-136",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "The evidence of how long a deploy takes could be one run written down five times: the check counted the lines and not the runs, and did not reckon the slowest one and the median of their ends again. The lines of the Docker guard, of the restores and of the start of the commands could be there twice in the same way (A6 of the review)",
+   "status": "implemented",
+   "evidence": [
+    "tools/release/measured.py",
+    "release/gate-suites.json",
+    "tests/unit/test_release_evidence_strict.py"
+   ],
+   "acceptance": "Each run has a version of its own, as many as the gate asks for, and times that follow one another; slowest and median are reckoned from them; a line that is there twice is refused and named. The evidence of 0.25 to 0.27 passes as before",
+   "ref": "docs/release-gate.md"
+  },
+  {
+   "id": "R15-137",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "The evidence of an upgrade from an older release was taken by parts of its words: a step could carry the names of all steps, `Ubuntu 16.04` or no system at all counted as Ubuntu 24.04, another processor as this one, and the count of steps was not compared with the steps (A7 of the review)",
+   "status": "implemented",
+   "evidence": [
+    "tools/release/upgrades.py",
+    "release/upgrades.json",
+    "poc/upgrade-test-guest.sh",
+    "tests/unit/test_upgrades.py"
+   ],
+   "acceptance": "Each step says by an id what it was, once; the count is that of the steps; release/upgrades.json names the system and the processor, and a result of another is refused. The review's five forgeries are refused, its honest record passes",
+   "ref": "docs/upgrade.md"
+  },
+  {
+   "id": "R15-138",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The release gate found out at its very end, after seven hours, that the upgrades from older releases had been tried with another tree than the one it had just tested (A1 of the review)",
+   "status": "implemented",
+   "evidence": [
+    "poc/release-gate.sh",
+    "docs/release-gate.md",
+    "tests/unit/test_upgrades.py"
+   ],
+   "acceptance": "The gate asks `tools/release/upgrades.py check` before it makes a machine, and stops with the name of each stale way; `--ways-later` is for a round that is only to find faults",
+   "ref": "docs/release-gate.md"
+  },
+  {
+   "id": "R15-139",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "medium",
+   "title": "Copies of an app went although nobody had looked: two quiet looks with up to ten minutes between them in which nothing could be measured counted as ten quiet minutes. With `scale_requests` set, one of the two measures alone could take copies away while the other could not be read (A5 of the review)",
+   "status": "implemented",
+   "evidence": [
+    "pctl/scalerule.py",
+    "pctl/scaling.py",
+    "tests/unit/test_scaling.py",
+    "docs/replicas.md"
+   ],
+   "acceptance": "A pause longer than a fifth of `scale_down_after` (90 seconds at least, five minutes at most) begins the time anew; with a measure missing copies may come and none go; more copies, limits and the change by hand are as before; a random test of 400 rows of looks finds no copy that went over a gap",
+   "ref": "docs/replicas.md"
+  },
+  {
+   "id": "R15-140",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "low",
+   "title": "A relay of the logs that started again took every line with the time of the newest one in the journal for read: of two lines in one nanosecond the second was lost. A line of more than 48 KB that was cut off between two of its records lost its rest, and a line that could not be handed over counted as handed over (A8 of the review)",
+   "status": "implemented",
+   "evidence": [
+    "pctl/logrelay.py",
+    "tests/unit/test_logrelay.py",
+    "docs/adr/0010-each-container-its-own-log-share.md",
+    "docs/interfaces.md"
+   ],
+   "acceptance": "The journal says how many lines of that moment it has (`PAAS_SEQ`); a line is dealt with once it was handed over. Killed at any record of 150 random rows of lines, the relay loses none and repeats none; with a clock that goes back it repeats some and loses none",
+   "ref": "docs/adr/0010-each-container-its-own-log-share.md"
+  },
+  {
+   "id": "R15-141",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "low",
+   "title": "Found in the lab with R15-133 in place. Three realistic tests wait for what a timer of the server does by itself, and the gate holds them all: with the timers really held nobody counted usage, no copy came under load, and after a restore the app had no way to its object store until somebody looked. All three had passed because the timers ran by mistake. Nothing was wrong with the platform",
+   "status": "implemented",
+   "evidence": [
+    "tests/realistic/run_gate.py",
+    "tests/realistic/manifest.json",
+    "tests/realistic/s3_e2e.py",
+    "tests/unit/test_realistic_gate.py",
+    "docs/release-gate.md"
+   ],
+   "acceptance": "A test names its timer in the manifest; it runs as long as the test does and is held again after its last run; the test of S3 asks for the look itself. The whole list of tests on the host passes in the lab with every timer held, but for those that need the internet",
+   "ref": "docs/release-gate.md"
+  },
+  {
+   "id": "R15-142",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The test that looks for patterns of quadratic time called two harmless ones quadratic, in one run of hundreds: what holds a machine up for some milliseconds is counted as the processor time of whoever runs, and every try of the long text fell into such a moment while the short one had been timed before it. Nothing was wrong with the patterns",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_patterns.py"
+   ],
+   "acceptance": "A pattern is called quadratic when it is on each of five looks with pauses between them. With a clock that holds the machine up at any moment of a run, for 1 to 30 ms, what is linear stays it and what is quadratic is found",
+   "ref": "tests/unit/test_patterns.py"
+  },
+  {
+   "id": "R15-143",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "low",
+   "title": "A unit test was red on GitHub by eight thousandths of a second: the second half of a long run had to be over within a second of real time, and the machine was busy. Others were near it. They judged how fast the machine was that day, not what the platform does",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_soak.py",
+    "tests/unit/test_build_archive_cost.py",
+    "tests/unit/test_record_parse_cost.py",
+    "tests/unit/test_composeimport.py",
+    "tests/unit/test_autodeploy.py",
+    "tests/unit/test_keyexchange.py",
+    "tests/unit/test_laptop.py",
+    "tests/unit/test_dr.py",
+    "tests/unit/test_standby_liveness.py",
+    "tests/unit/test_takeover_proof.py"
+   ],
+   "acceptance": "The long run has a clock of its own in its test; what a reader costs is the processor time of its own process; where real time has to tell, the limit lies between what is right and what the fault took. Both whole suites pass side by side with fourteen modules at a time each on four processors, and every module passes when its processor is taken away for up to 70 ms in each 100",
+   "ref": "tests/unit/test_soak.py",
+   "acceptance_changed": "2027-01-01, the same day: made stricter. Two more such tests were found after the row was written, so every module has to pass on a processor that is taken away again and again"
+  },
+  {
+   "id": "R15-144",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P1",
+   "severity": "medium",
+   "title": "A base backup of PostgreSQL failed when a checkpoint fell between the moment PostgreSQL names the segment it starts in and the moment pg_basebackup makes the replication slot that holds it: \"requested WAL segment ... has already been removed\". Red once in round 6 of the release gate; 15 of 47 beside checkpoints without a pause",
+   "status": "implemented",
+   "evidence": [
+    "pctl/pitr.py",
+    "tests/unit/test_pitr.py",
+    "tests/realistic/pitr_base_busy_e2e.py",
+    "release/evidence/review17/pitr_base_busy-before.jsonl",
+    "release/evidence/review17/pitr_base_busy-repaired.jsonl",
+    "docs/pitr.md"
+   ],
+   "acceptance": "The slot is there before anything of the backup begins and is gone afterwards, also when the backup fails or is cut off; what a killed command left goes with the next one. With two checkpoints at exactly that moment the base backup of 0.27.0 fails each time and this one never; no slot is left",
+   "ref": "docs/pitr.md"
+  },
+  {
+   "id": "R15-145",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P1",
+   "severity": "high",
+   "title": "A restore of a PostgreSQL database to a moment could lack the last rows written before it and say that nothing more had been committed, while the archive was behind: its newest file's time was taken for the end of what it holds, and that time said when the file had been copied",
+   "status": "implemented",
+   "evidence": [
+    "pctl/pitr.py",
+    "tests/unit/test_pitr.py",
+    "tests/realistic/pitr_base_busy_e2e.py",
+    "release/evidence/review17/pitr_base_busy-before.jsonl",
+    "release/evidence/review17/pitr_base_busy-repaired.jsonl",
+    "release/evidence/review17/pitr_base_busy-engine-of-0.27.jsonl",
+    "docs/pitr.md"
+   ],
+   "acceptance": "A segment in the archive has its own time. A restore waits for the last segment the running engine has written, also of an engine that 0.27 started; when it does not come in half a minute and nothing later than the moment asked for was met, the restore stops, says how far the archive reaches, and copies nothing. Once the archive is there all rows are",
+   "ref": "docs/pitr.md"
+  },
+  {
+   "id": "R15-146",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "low",
+   "title": "A unit test was red in the release gate's machine because it ran out of its ten minutes: it searched all 3,104 sequences of events to find the one that shows a fault planted in a copy of the code. Nothing was wrong with the canary",
+   "status": "implemented",
+   "evidence": [
+    "tools/model/canary_model.py",
+    "tests/unit/test_canary_model.py"
+   ],
+   "acceptance": "The search can be told which events to take; the test takes the three that matter (46 sequences), finds the planted fault and none in the real code. The search over all events stays as it was, for whoever changes that code",
+   "ref": "tests/unit/test_canary_model.py"
+  },
+  {
+   "id": "R15-147",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The test that unpacks an exported volume with tar was red in about one run of a hundred: a header of the archive keeps a file's time as a floating-point number, up to 0.4 microseconds beside it, and the test compared both times rounded to ten microseconds, where the two can fall on neighbouring steps. Nothing was wrong with the export",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_openrepo.py"
+   ],
+   "acceptance": "Two times are the same when they are less than a microsecond apart. The test has one file with a time that the former comparison got wrong every time",
+   "ref": "tests/unit/test_openrepo.py"
+  },
+  {
+   "id": "R15-148",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The test of visitors who wait for an app while the front door gets a new configuration was red on a very busy machine, in one run of seven: it asked that each of them is always handed on, and the documented rule is that one which the closing proxy had already taken can be told so: a page is asked for once more then, and what sends something is not, for nobody knows whether the app had it. Its own client sent a broken body in pieces besides, and waited half a minute for an answer then. Nothing was wrong with the front door",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/test_edge_handover.py",
+    "pctl/routing.py"
+   ],
+   "acceptance": "The test asks what the rule says: a visitor is handed on, or is told with a 502 that has the release's name, has one line in the log and never reached the app; and within five tries all three are handed on, each with its whole body. With twelve at once on four processors, none of two hundred runs is red",
+   "ref": "tests/unit/test_edge_handover.py"
+  },
+  {
+   "id": "R15-149",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The health check of the two example apps, which the acceptance and upgrade tests deploy too, took 2.4 to 3.4 seconds of the 3 it may take with the quarter of a processor these apps have: an image of Python has no compiled library, and each check read and compiled a large part of it. On a slower day the app was called ill and was restarted, once in the middle of an upgrade that was being tried, where two visitors got 502",
+   "status": "implemented",
+   "evidence": [
+    "examples/state/apps/hello/compose.yaml",
+    "examples/state/apps/other/compose.yaml",
+    "tests/unit/test_example_apps.py"
+   ],
+   "acceptance": "The check asks the app over a plain connection and loads nothing it does not need: in the same image with a quarter of a processor 0.2 seconds where the former one took 0.5 to 1.0. It is well on a 200 only, and not when nobody listens",
+   "ref": "tests/unit/test_example_apps.py"
+  },
+  {
+   "id": "R15-150",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "low",
+   "title": "The upgrade test asked for what the front door does not promise: that no connection at all ends without an answer while its configuration is replaced. That is a known and described limit of Go's HTTP server, one request in twenty reloads at 200 a second, and the test, which reloads it under load six times in a release gate, was red by it in one way of sixteen: 1 request of 4,039. cloudflared sends such a request again by itself",
+   "status": "implemented",
+   "evidence": [
+    "poc/upgrade-load.py",
+    "poc/upgrade-test-guest.sh",
+    "tests/unit/test_upgrade_load.py",
+    "docs/architecture.md"
+   ],
+   "acceptance": "The visitors of the upgrade test send such a request once more, and its second answer counts. Each one is written down and has to be within a second of a reload in the proxy's own log; at any other moment, twice in a row, or with an answer that is not whole or not 200 the step is red as before, and the step says how many there were",
+   "ref": "docs/architecture.md"
+  },
+  {
+   "id": "R15-151",
+   "area": "Review of 0.28.0 before its release",
+   "priority": "P2",
+   "severity": "low",
+   "title": "Eleven unit tests asked the system for a free port, let go of it, and gave its number to a program they then started. In between another test, or any connection out of the machine, could be given the same one: the proxy of one test did not start and GitHub's run of the candidate was red by it. Beside two programs that take ports without pause 3 of 24 tests of that class were red, each with another message",
+   "status": "implemented",
+   "evidence": [
+    "tests/unit/loopport.py",
+    "tests/unit/test_loopport.py",
+    "tests/unit/test_ingress.py",
+    "tests/unit/test_quicprobe.py",
+    "tests/unit/test_gitrepo.py"
+   ],
+   "acceptance": "The port stays taken by a socket that never listens until the test ends: nobody else is given it and the program gets it. Beside the same two programs that take ports without pause none of 178 tests (32 of that class, and two other classes that start a server) is red. A test that lets its port go is refused, and a proxy that does not start says why",
+   "ref": "tests/unit/loopport.py"
   }
  ]
 }

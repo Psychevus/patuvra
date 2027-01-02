@@ -1,6 +1,6 @@
 # ADR-0008: Observability without a metrics stack
 
-Status: accepted - 2026-12-01
+Status: accepted - 2026-12-01. How lines reach the journal changed with [ADR-0010](0010-each-container-its-own-log-share.md)
 
 journald (bounded to 1 GiB / 30 days) is the only log store; Docker's journald driver tags
 every line with app/env/release. Metrics come from cgroup v2 files and /proc into SQLite

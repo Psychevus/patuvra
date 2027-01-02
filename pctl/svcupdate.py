@@ -54,16 +54,22 @@ def plan(S, p, ctx, name: str) -> dict:
 def _databases(S, p, ctx, svc: dict) -> list[str]:
     if svc["kind"] == "valkey":
         return []
+    if svc["kind"] == "s3":
+        return sorted(S.objectstore.owners(p, svc))
     return sorted(S.databases_of(p, svc)[0])
 
 
 def _version(S, p, ctx, svc: dict) -> str:
     if svc["kind"] == "valkey":
         return str(S.valkey_numbers(p, ctx, svc).get("version") or "")
+    if svc["kind"] == "mariadb":
+        return S.mariadb.version(p, svc)
+    if svc["kind"] == "s3":
+        return S.objectstore.version(p, svc)
     return S._exec(p, svc, "SHOW server_version;").strip().split(" ")[0]
 
 
-def _swap(S, p, ctx, svc: dict) -> float:
+def swap(S, p, ctx, svc: dict) -> float:
     """The container of `svc`'s record in place of the one there is; seconds nobody was served."""
     t0 = time.time()
     p.run(["docker", "stop", "-t", str(STOP_S), svc["container"]], check=False, timeout=STOP_S + 60)
@@ -103,7 +109,7 @@ def update(S, p, ctx, name: str, who: str = "cli") -> dict:
                updated={"ts": p.iso(), "before": was, "proof": proof, "databases": held, "by": who})
     ctx.event("service.updating", service=name, version=cat["version"], was=was["version"], by=who)
     try:
-        away = _swap(S, p, ctx, svc)
+        away = swap(S, p, ctx, svc)
         got, has = _version(S, p, ctx, svc), _databases(S, p, ctx, svc)
         said = got.split(".")
         if not got or str(cat["version"]).split(".")[:len(said)] != said:
@@ -116,7 +122,7 @@ def update(S, p, ctx, name: str, who: str = "cli") -> dict:
         back.pop("updated", None)
         back["update_failed"] = {"ts": p.iso(), "version": cat["version"], "error": why}
         try:
-            _swap(S, p, ctx, back)
+            swap(S, p, ctx, back)
         except Exception as e2:
             ctx.event("service.update_failed", service=name, version=cat["version"], error=why, back=False, by=who)
             raise S.ServiceError(f"{name}: {cat['version']} did not come up ({why}), and neither did {was['version']} "

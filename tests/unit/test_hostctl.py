@@ -134,7 +134,7 @@ class Wire(unittest.TestCase):
             return real_run(argv, **kw)
 
         with mock.patch.object(h.subprocess, "run", side_effect=fake_run):
-            threading.Thread(target=h.serve, kwargs={"path": path, "idle": 0}, daemon=True).start()
+            threading.Thread(target=h.serve, kwargs={"path": path, "idle": 0, "allowed": frozenset({os.geteuid()})}, daemon=True).start()
             import socket
             for _ in range(100):             # listening, not only bound (the path exists between bind and listen)
                 try:
@@ -150,6 +150,18 @@ class Wire(unittest.TestCase):
             self.assertEqual(r.returncode, 126)
             self.assertIn("not one of the platform's", r.stderr)
             self.assertEqual(len(ran), 1)
+
+    def test_nobody_else_is_answered(self):
+        """The socket's own directory keeps others out; the peer's account is asked all the same."""
+        import socket
+        self.assertIn(0, h.peers())
+        for allowed, answered in (({os.geteuid()}, True), ({os.geteuid() + 1}, False)):
+            a, b = socket.socketpair()
+            ran = []
+            with a, mock.patch.object(h.subprocess, "run", side_effect=lambda argv, **kw: (ran.append(argv), subprocess.CompletedProcess(argv, 0, "active\n", ""))[1]):
+                h._send(a, {"argv": ["systemctl", "is-active", "paas-tunnel.service"]})
+                h.handle(b, log=lambda *x: None, allowed=frozenset(allowed))
+            self.assertEqual(bool(ran), answered, allowed)
 
 
 if __name__ == "__main__":

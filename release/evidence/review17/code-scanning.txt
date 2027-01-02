@@ -1,0 +1,29 @@
+R15-129 to R15-131: what GitHub's code scanning said, alert by alert. 2027-01-01.
+
+CodeQL 2.27.7, python-security-extended, the settings of .github/codeql/codeql-config.yml. 18 alerts were open: 13 on main (0.27.0) and on the candidate of 0.28.0, five more on
+the candidate alone. The same program was run here on the same tree and named the same 35 places, 17 of which the owner had closed on 2026-12-19 after 0.25.0's scan (SEC-CODESCAN-025).
+Nobody from outside can use any of the 18 by itself. They are P: repaired, S: said clearly enough now that the scanner sees it too, M: meant.
+
+  #131     clear-text-logging    pctl/publicname.py, the web sign-in's setup          S  what is printed is why a password is refused, never the password; the scanner went by two names
+  #132     clear-text-logging    pctl/publicname.py, the same                         M  the second factor's key, shown once to the administrator at their own terminal, to put into an app
+  #133-136 permissive file       pctl/hostboot.py, tunnel_binary and ingress_binary   P  other accounts run these programs, so they stay 0755. But owner and mode were set by name, and `docker cp` brings a
+                                                                                         link out as a link: one in an image would have opened a file of the host. Set on the opened file now
+  #137     permissive file       pctl/hostrestore.py, the restore's directory         P  0711 is meant (the panel sees that a restore is unfinished, and no names). Set on the opened directory now
+  #138     permissive file       pctl/intake.py, what the intake may read             P  0640 for its group is meant; the mode went through a link. Set on the opened file now
+  #139-140 permissive file       pctl/manifest.py, where an untrusted file is parsed  P  the parser is nobody, so it has to read there. The copy is closed until it is whole now, and the directory is opened first
+  #141-143 permissive file       tools/mutation/run.py                                P  only root's run needs open directories (its tests use other accounts); an ordinary user's stay closed now
+  #144     bind to all           pctl/portrelay.py                                    M  this program is how an app's own port is reached from outside (`[env.<env>.ports.<name>]`); who may connect is its rule
+  #145     weak hash             pctl/mariadb.py, native()                            M  the form in which MariaDB keeps a password that every client speaks. The passwords are 32 random characters or more, and
+                                                                                         sending the hash keeps the password out of the engine's logs
+  #146     insecure protocol     tools/bench/first_deploy.py                          S  Python asks for TLS 1.2 by itself since 3.10; it is written there now
+  #147     permissive file       pctl/egressdns.py, the names an app was refused      P  0600 now: root reads it and nobody else has to
+  #148     permissive file       pctl/openrepo.py, a fifo or device in a volume       S  it gets the mode it had; the line says now that only the mode's bits are taken
+
+Two more of the same kind were found beside them, in places whose alerts had been closed:
+  pctl/supabase.py, write_object   root wrote the objects of an import by name into a volume that the running Storage component owns. A link put in the place of root's new file got the mode, the
+                                   owner and two attributes, on whatever file of the host it pointed at (R15-130)
+  pctl/openmetrics.py, write       a name that is always the same, in a directory that the collector's account often owns (R15-131)
+
+Each of these has a test that fails on the code of before: test_root_chmods, test_intake, test_egress, test_supabase, test_openmetrics, test_first_deploy, test_mutants.
+
+After the repairs the same program names 16 places: #132, #144 and #145, and 13 of those closed before (#131, #133 to #143 and #146 to #148 are gone, and four of the closed ones).

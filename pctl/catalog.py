@@ -1,7 +1,7 @@
 """Ready-made apps (templates/catalog/apps.toml): fetch a reviewed image into this server's registry, then launch it
 through the same wizard as a repository (Bridge > Launch, or `pctl catalog launch`).
 
-Supply chain: an entry pins the digest of one linux/amd64 image manifest. `fetch` downloads exactly that manifest
+Supply chain: an entry pins the digest of one image manifest for each processor (`digest` for linux/amd64, `digest_arm64`). `fetch` downloads exactly that manifest
 (its sha256 must equal the pin), the config and every layer (each checked against its digest while it streams to
 disk), and puts the same bytes into the loopback registry as catalog/<id>. The app then runs from
 127.0.0.1:5000/catalog/<id>@<digest>, so nothing upstream (a moved tag, a replaced image, an outage) can change
@@ -13,6 +13,7 @@ filesystem, no capabilities, its own named volumes, a healthcheck, and `private 
 from __future__ import annotations
 
 import contextlib
+import functools
 import hashlib
 import json
 import os
@@ -26,6 +27,7 @@ import urllib.request
 from pathlib import Path
 from words import SIZE_RE, size_text
 import clock
+import machine
 import safefs
 
 def catalog_file() -> Path:
@@ -39,6 +41,7 @@ def catalog_file() -> Path:
 CATALOG = catalog_file()
 REGISTRY = "127.0.0.1:5000"
 UPSTREAMS = {"ghcr.io": "https://ghcr.io"}
+NOT_HERE = "{} has no reviewed image for this server's processor ({})"
 ID_RE = re.compile(r"^[a-z][a-z0-9-]{1,30}\Z")
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{64}\Z")
 IMAGE_RE = re.compile(r"^(ghcr\.io)/([a-z0-9][a-z0-9._/-]{1,120})\Z")
@@ -65,8 +68,10 @@ def check_entry(eid: str, e: dict) -> dict:
         bad.append("image (ghcr.io/owner/name)")
     if not TAG_RE.match(str(e.get("tag", ""))):
         bad.append("tag")
-    if not DIGEST_RE.match(str(e.get("digest", ""))):
-        bad.append("digest (sha256 of the linux/amd64 manifest)")
+    digests = {"amd64": e.get("digest"), "arm64": e.get("digest_arm64")}
+    for arch, d in digests.items():
+        if not DIGEST_RE.match(str(d or "")) and not (d is None and arch != "amd64"):
+            bad.append(f"digest (sha256 of the linux/{arch} manifest)")
     uid, _, gid = str(e.get("user", "")).partition(":")
     if not (uid.isdigit() and gid.isdigit() and int(uid) >= 1000 and int(gid) >= 1000):
         bad.append("user (numeric uid:gid, 1000 or higher)")
@@ -96,7 +101,7 @@ def check_entry(eid: str, e: dict) -> dict:
             bad.append(k)
     if bad:
         raise CatalogError(f"catalog entry {eid!r}: invalid {', '.join(bad)}")
-    return {**e, "id": eid, "env": env, "volumes": vols, "tmpfs": list(e.get("tmpfs") or []),
+    return {**e, "id": eid, "digest": digests.get(machine.ARCH) or "", "env": env, "volumes": vols, "tmpfs": list(e.get("tmpfs") or []),
             "long_lived": bool(e.get("long_lived")), "start_period": str(e.get("start_period") or "60s")}
 
 
@@ -163,6 +168,8 @@ def status(ctx, registry=None, path: Path | None = None) -> dict:
         rec = record(ctx, eid)
         is_here = here(ctx, e, registry)
         state = "ready" if is_here else rec.get("state") if rec.get("state") in ("fetching", "failed") else "not fetched"
+        if not e["digest"]:
+            state, rec = "failed", {"error": NOT_HERE.format(e["title"], machine.platform())}
         if state == "fetching" and not clock.within(rec.get("t", 0), 3600):
             state = "failed"                                  # a fetch that died without saying so
         out.append({"id": eid, "title": e["title"], "about": e["about"], "license": e["license"], "homepage": e["homepage"],
@@ -195,7 +202,15 @@ class _Redirect(urllib.request.HTTPRedirectHandler):
         return new
 
 
-_urlopen = urllib.request.build_opener(_Redirect()).open
+@functools.cache
+def _opener():
+    """Made when it is first asked for something: it reads every certificate authority of the system, 28 ms of CPU each time, and most of
+    what loads this module fetches nothing."""
+    return urllib.request.build_opener(_Redirect())
+
+
+def _urlopen(*a, **k):
+    return _opener().open(*a, **k)
 
 
 def _token(e: dict, opener=_urlopen) -> str:
@@ -221,6 +236,8 @@ def fetch(ctx, eid: str, registry=None, opener=None, path: Path | None = None) -
     host, repo = IMAGE_RE.match(e["image"]).groups()
     base = f"{UPSTREAMS[host]}/v2/{repo}"
     target = f"catalog/{eid}"
+    if not e["digest"]:
+        raise CatalogError(NOT_HERE.format(e["title"], machine.platform()))
     rec = {"state": "fetching", "t": time.time(), "digest": e["digest"], "progress": "manifest"}
     _save(ctx, eid, rec)
     try:
@@ -232,7 +249,7 @@ def fetch(ctx, eid: str, registry=None, opener=None, path: Path | None = None) -
         try:
             m, blobs = intake.parse_manifest(raw.decode())
         except intake.Refused as ex:
-            raise CatalogError(f"not a single linux/amd64 image: {ex}") from ex
+            raise CatalogError(f"not a single {machine.platform()} image: {ex}") from ex
         total = sum(b["size"] for b in blobs)
         done = 0
         with intake.registry_lock(root=True):           # what has() found stays until the manifest (image-gc)
@@ -252,10 +269,10 @@ def fetch(ctx, eid: str, registry=None, opener=None, path: Path | None = None) -
                                 out.write(chunk)
                         if n != b["size"] or "sha256:" + h.hexdigest() != b["digest"]:
                             raise CatalogError(f"blob {b['digest'][:19]} does not match its digest: refusing")
-                        if i == 0:                                # the config: this host runs linux/amd64 only
+                        if i == 0:                                # the config: this host runs images for its own processor only
                             c = safefs.load_json(f)
-                            if (c.get("os"), c.get("architecture")) != ("linux", "amd64"):
-                                raise CatalogError(f"image is {c.get('os')}/{c.get('architecture')}, not linux/amd64")
+                            if not machine.is_ours(c):
+                                raise CatalogError(f"image is {machine.named(c)}, not {machine.platform()}")
                         reg.push_blob(target, b["digest"], f)
                         f.unlink()
                     done += b["size"]

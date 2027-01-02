@@ -45,7 +45,7 @@ def iter_access_logs(lines):
         rel = said.get("X-Paas-Release") or said.get("X-Paas-Unreached") or [""]        # the second: the proxy's own 502 (routing._unreached)
         yield {"host": (rec.get("request") or {}).get("host", ""), "release": rel[0],
                "status": int(rec.get("status", 0)), "ms": float(rec.get("duration", 0)) * 1000,
-               "ts": rec.get("ts", 0)}
+               "ts": rec.get("ts", 0), "bytes": int(rec.get("size") or 0)}
 
 
 def parse_access_logs(lines) -> list[dict]:
@@ -92,10 +92,14 @@ def fold_requests(store: dict, reqs: list[dict]) -> dict:
         v[1] += 1 if (r["status"] >= 500 or r["status"] == 0) else 0
         v[2] += r["ms"]
         v[3 + min(nb - 1, bisect.bisect_left(LAT_EDGES, r["ms"]))] += 1
+        if r.get("bytes"):                                  # beside them, so that who reads the rows reads what they always were (usage.py)
+            sent = store.setdefault("b", {}).setdefault(str(int(r["ts"] // 60)), {})
+            sent[r["host"]] = sent.get(r["host"], 0) + r["bytes"]
     if mins:
         newest = max(int(k) for k in mins)
         for k in [k for k in mins if int(k) < newest - SIG_KEEP_MIN]:
             del mins[k]
+            store.get("b", {}).pop(k, None)
     return store
 
 
@@ -284,10 +288,12 @@ def binomial_tail(k: int, n: int, p: float) -> float:
 ERROR_CONFIDENCE = 0.01
 
 
-def regression_verdict(new: dict, old: dict, min_requests: int = 50) -> dict:
-    """Compare two release summaries. A regression can be shown on any amount of traffic; 'ok' needs enough of it."""
+def regression_verdict(new: dict, old: dict, min_requests: int = 50, test: dict | None = None) -> dict:
+    """Compare two release summaries. A regression can be shown on any amount of traffic; 'ok' needs enough of it. `test` is filled with what was
+    asked of which numbers, for the record of a canary."""
     n_new, n_old = int(new.get("requests", 0) or 0), int(old.get("requests", 0) or 0)
-    findings = []
+    findings, test = [], {} if test is None else test
+    test["requests"] = {"new": n_new, "old": n_old, "least": min_requests}
     if n_new:
         def errors(d, n):
             return round(float(d["error_rate"]) * n) if "error_rate" in d else int(d.get("errors_5xx") or 0)
@@ -295,15 +301,18 @@ def regression_verdict(new: dict, old: dict, min_requests: int = 50) -> dict:
         base = (k_old + 1) / (n_old + 2)              # the previous release's rate, never taken as exactly zero
         allowed = max(2 * base, base + 0.005)
         pv = binomial_tail(k, n_new, min(allowed, 0.999))
+        test["errors"] = {"new": k, "old": k_old, "allowed_rate": round(allowed, 6), "p": float(f"{pv:.3g}"), "fails_below": ERROR_CONFIDENCE}
         if k / n_new > allowed and pv < ERROR_CONFIDENCE:
             findings.append(f"5xx rate {k / n_new:.1%} ({k} of {n_new}) vs {k_old / n_old if n_old else 0:.1%}: "
                             f"p = {pv:.2g} that the previous release's rate explains it")
     if not findings and (n_new < min_requests or n_old < min_requests):
         return {"verdict": "insufficient-data",
                 "reason": f"need >= {min_requests} requests per release (have {n_new} vs {n_old})"}
-    if n_new >= min_requests and n_old >= min_requests and \
-            new.get("p95_ms", 0) > max(old.get("p95_ms", 0) * 1.5, old.get("p95_ms", 0) + 50):
-        findings.append(f"p95 {new['p95_ms']} ms vs {old['p95_ms']} ms")
+    if n_new >= min_requests and n_old >= min_requests:
+        most = max(old.get("p95_ms", 0) * 1.5, old.get("p95_ms", 0) + 50)
+        test["p95_ms"] = {"new": new.get("p95_ms", 0), "old": old.get("p95_ms", 0), "at_most": most}
+        if new.get("p95_ms", 0) > most:
+            findings.append(f"p95 {new['p95_ms']} ms vs {old['p95_ms']} ms")
     if findings:
         return {"verdict": "regression", "reason": "; ".join(findings)}
     return {"verdict": "ok", "reason": "error rate and p95 within thresholds"}
@@ -320,19 +329,21 @@ SLO_TAIL = 0.05
 SLO_CONFIDENCE = 0.001
 
 
-def slo_verdict(new: dict, slo: dict, min_requests: int = 50) -> dict:
+def slo_verdict(new: dict, slo: dict, min_requests: int = 50, test: dict | None = None) -> dict:
     n = int(new.get("requests", 0) or 0)
-    findings = []
+    findings, test = [], {} if test is None else test
     rate = slo.get("error_rate")
     if rate is not None and n:
         k = int(new.get("errors_5xx") if new.get("errors_5xx") is not None else round(float(new.get("error_rate", 0)) * n))
         pv = binomial_tail(k, n, float(rate))
+        test["objective_errors"] = {"new": k, "of": n, "allowed_rate": rate, "p": float(f"{pv:.3g}"), "fails_below": SLO_CONFIDENCE}
         if k / n > rate and pv < SLO_CONFIDENCE:
             findings.append(f"5xx rate {k / n:.1%} ({k} of {n}) above the objective {rate:.2%}: p = {pv:.2g}")
     ms = slo.get("p95_ms")
     if ms is not None and n and new.get("hist"):
         slow = slow_count(new["hist"], ms)
         pv = binomial_tail(slow, n, SLO_TAIL)
+        test["objective_p95_ms"] = {"slower": slow, "of": n, "than_ms": ms, "allowed_rate": SLO_TAIL, "p": float(f"{pv:.3g}"), "fails_below": SLO_CONFIDENCE}
         if slow / n > SLO_TAIL and pv < SLO_CONFIDENCE:
             findings.append(f"{slow} of {n} requests ({slow / n:.1%}) slower than the objective's p95 of {ms} ms: "
                             f"p = {pv:.2g}")
@@ -601,7 +612,8 @@ def _last_backup(backup: dict | None, backup_age_h: float | None) -> list[dict]:
                             "skips itself until one is set", *safe["why"]],
                            actions=[act(R2_TARGET, "changes-state", "owner")]))
     elif backup_age_h is None:
-        out.append(finding("medium", "No successful backup recorded", ["no run stored everything yet", *safe["why"]],
+        out.append(finding("high", safe["title"], safe["why"], actions=[act("sudo pctl backup run", "changes-state")]) if (backup or {}).get("inherited") else
+                   finding("medium", "No successful backup recorded", ["no run stored everything yet", *safe["why"]],
                            actions=[act("pctl backup run", "changes-state")]))
     elif backup_age_h > 30:
         out.append(finding("high", f"Last backup is {backup_age_h:.0f} h old", ["backup timer may be failing or disabled"],
@@ -1012,6 +1024,12 @@ def _of_a_service(e: dict) -> dict | None:
     return None
 
 
+def _of_an_objective(e: dict, subj: str) -> dict:
+    if e["event"] == "objective.breached":
+        return _story(e, "outside", "bad", subj, f"{subj} does not keep its objective", f"{e.get('why')}.")
+    return _story(e, "outside", "ok", subj, f"{subj} keeps its objective again", f"It took {plural(int(e.get('minutes') or 0), 'minute')}.")
+
+
 def stories(events: list[dict], limit: int = 12) -> list[dict]:
     """Newest first. Repeats of the same story within 15 minutes are folded into one (count)."""
     out: list[dict] = []
@@ -1137,6 +1155,8 @@ def stories(events: list[dict], limit: int = 12) -> list[dict]:
             s = _story(e, "boot", "bad" if bad else "info", "platform", "Recovery run (pctl boot)",
                        f"{e.get('serving', 0)} of {e.get('apps', 0)} apps serving {e.get('seconds_after_command', '?')} s "
                        "after the command started." + (f" Not serving: {', '.join(bad)}." if bad else ""))
+        elif ev in ("objective.breached", "objective.met"):
+            s = _of_an_objective(e, subj)
         elif ev == "external.down":
             s = _story(e, "outside", "bad", str(e.get("host", "?")), f"{e.get('host', 'A site')} stopped working for visitors",
                        "; ".join(e.get("problems") or []) + " (seen from outside; the watch re-checks every 10 minutes).")

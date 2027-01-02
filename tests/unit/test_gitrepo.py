@@ -16,9 +16,11 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 import autodeploy as ad  # noqa: E402
 import brokeraccess as ba  # noqa: E402
 import gitrepo as gr  # noqa: E402
+import loopport  # noqa: E402
 import safefs  # noqa: E402
 
 PAAS = {"name": "shop", "route_service": "web", "port": 3000, "health_path": "/", "env": {"production": {}, "preview": {}}}
@@ -236,13 +238,8 @@ class Autodeploy(unittest.TestCase):
                 ad.branch_head(ctx, c)
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
-@unittest.skipUnless(SSHD and os.geteuid() == 0, "needs OpenSSH's sshd and root (a throwaway sshd on loopback)")
+@asroot.needed("a throwaway sshd on loopback")
+@unittest.skipUnless(SSHD, "needs OpenSSH's sshd")
 class EndToEnd(unittest.TestCase):
     """A private repository on a Git server of its own: unknown host, wrong fingerprint refused, the compared one
     trusted, the key added, then read, fetched and built from; a changed host key stops it."""
@@ -251,7 +248,7 @@ class EndToEnd(unittest.TestCase):
         self.tmp = tempfile.TemporaryDirectory(dir="/var/tmp")     # a repository path has six parts at most
         t = self.t = Path(self.tmp.name)
         os.chmod(t, 0o755)
-        self.port = _free_port()
+        self.port = loopport.kept(self.addCleanup)
         for f in ("a", "b"):
             subprocess.run(["ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", str(t / f"host_{f}")], check=True)
         (t / "authorized_keys").write_text("")
@@ -337,7 +334,7 @@ class EndToEnd(unittest.TestCase):
         self.assertEqual((k.stat().st_uid, k.stat().st_mode & 0o777), (BRIDGE, 0o400))
 
 
-@unittest.skipUnless(os.geteuid() == 0, "needs root (it becomes another user)")
+@asroot.needed("it becomes another user")
 class WhoseKey(unittest.TestCase):
     def setUp(self):
         t = tempfile.TemporaryDirectory(dir="/var/tmp")          # where another user may go

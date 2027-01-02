@@ -5,6 +5,7 @@ uses, and it travels like a launch from Bridge: on a standalone server (the stat
 signing key here, `onboarding_local_commit`) Bridge commits and signs it and reconcile deploys it; everywhere else
 Bridge hands over the file and its diff, for a commit the owner signs. Secrets are not edited here."""
 import contextlib
+import desired
 import difflib
 import hashlib
 import json
@@ -220,7 +221,8 @@ def write_mode(pctl, ctx) -> str:
 def _file(pctl, ctx, app: str) -> tuple[Path, str]:
     pctl.load_paas(ctx.repo, app)                      # name, symlinks, plaintext env files: as a deploy checks them
     f = ctx.repo / "apps" / app / "paas.toml"
-    return f, safefs.read_text(f)
+    with desired.reading(pctl, ctx.repo):
+        return f, safefs.read_text(f)
 
 
 def _sha(text: str) -> str:
@@ -243,16 +245,8 @@ def _spec(pctl, ctx, app: str, env: str, paas_text: str) -> dict:
     """The release this paas.toml would make, from a scratch copy of the app's directory (the real validator)."""
     with tempfile.TemporaryDirectory(prefix="paas-settings-") as tmp:
         repo = Path(tmp)
-        src, dst = ctx.repo / "apps" / app, repo / "apps" / app
-        dst.mkdir(parents=True)
-        for f in src.iterdir():
-            if f.is_symlink():
-                continue
-            if f.is_file():
-                shutil.copyfile(f, dst / f.name)
-            elif f.is_dir() and f.name == "previews":
-                shutil.copytree(f, dst / f.name, symlinks=True)
-        (dst / "paas.toml").write_text(paas_text)
+        desired.copied(pctl, ctx, app, repo)
+        (repo / "apps" / app / "paas.toml").write_text(paas_text)
         return pctl.build_spec(ctx, app, env, repo=repo)
 
 
@@ -353,7 +347,7 @@ def write_out(files: dict, out: Path) -> str:
 
 def commit_and_reconcile(pctl, ctx, files: dict, base: tuple[str, str | None] | list, message: str, what: str,
                          unit_prefix: str) -> tuple[str, str]:
-    """Standalone servers: write `files` (path in the state repository -> text or bytes) in a fresh clone, commit them
+    """Standalone servers: write `files` (path in the state repository -> text or bytes; None: it goes) in a fresh clone, commit them
     signed with this host's key, push, and start reconcile. `base` = (path, sha256 it must still have; None:
     the file must not exist yet), or a list of them. Returns (commit, reconcile unit)."""
     go = pctl.gitops_status(ctx)
@@ -376,6 +370,9 @@ def commit_and_reconcile(pctl, ctx, files: dict, base: tuple[str, str | None] | 
             dst = wd / rel
             if not str(dst.resolve()).startswith(str(wd.resolve()) + "/") or dst.is_symlink():
                 raise SettingsError(f"refusing to write {rel}")
+            if content is None:                                  # a file or a whole directory that goes
+                pctl.git(ctx, "-C", str(wd), "rm", "-r", "-q", "--", rel)
+                continue
             dst.parent.mkdir(parents=True, exist_ok=True)
             if isinstance(content, bytes):
                 dst.write_bytes(content)

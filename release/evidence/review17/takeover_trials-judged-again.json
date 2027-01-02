@@ -1,0 +1,227 @@
+{
+ "what": "the events of the six trials in takeover_trials.json, judged again on 1 January 2027 by tools/dr/dr.py with R15-135: nothing was run anew, and that file is as it was",
+ "is_not": "X-STANDBY-2HOST: one kernel, one disk, one clock",
+ "trials": [
+  {
+   "trial": "crash1",
+   "before": {
+    "rpo_writes": 150,
+    "rpo_seconds": 75.435
+   },
+   "now": {
+    "rpo_writes": 150,
+    "rpo_seconds": 75.435,
+    "lost_writes": 150,
+    "split_brain": 0,
+    "split_brain_lost": 0,
+    "old_after_promote": 0,
+    "old_after_promoted": 0,
+    "holes": 0,
+    "standby_lost": 0,
+    "rto": 145.683,
+    "rto_write": 7.474,
+    "rto_serve": 145.683,
+    "rto_public": 144.994,
+    "readiness": {
+     "detect": "failed",
+     "public": "ok",
+     "public_writes": "not asked",
+     "standby": "ok"
+    }
+   },
+   "verdict": {
+    "fails": [],
+    "measured": true,
+    "notes": [
+     "the message that the primary is silent never came"
+    ],
+    "ok": true
+   }
+  },
+  {
+   "trial": "part1",
+   "before": {
+    "rpo_writes": 104,
+    "rpo_seconds": 52.868
+   },
+   "now": {
+    "rpo_writes": 121,
+    "rpo_seconds": 61.387,
+    "lost_writes": 501,
+    "split_brain": 381,
+    "split_brain_lost": 381,
+    "old_after_promote": 397,
+    "old_after_promoted": 355,
+    "holes": 0,
+    "standby_lost": 0,
+    "rto": 25.216,
+    "rto_write": 8.27,
+    "rto_serve": 25.216,
+    "rto_public": 26.542,
+    "readiness": {
+     "detect": "failed",
+     "public": "ok",
+     "public_writes": "not asked",
+     "standby": "ok"
+    }
+   },
+   "verdict": {
+    "fails": [],
+    "measured": true,
+    "notes": [
+     "the message that the primary is silent never came",
+     "not exclusive: the old primary took 381 writes after the standby took one (no fence), and 381 of them are not on the standby"
+    ],
+    "ok": true
+   }
+  },
+  {
+   "trial": "pause1",
+   "before": {
+    "rpo_writes": 31,
+    "rpo_seconds": 18.26
+   },
+   "now": {
+    "rpo_writes": 31,
+    "rpo_seconds": 18.26,
+    "lost_writes": 86,
+    "split_brain": 55,
+    "split_brain_lost": 55,
+    "old_after_promote": 55,
+    "old_after_promoted": 55,
+    "holes": 0,
+    "standby_lost": 0,
+    "rto": 22.219,
+    "rto_write": 7.295,
+    "rto_serve": 22.219,
+    "rto_public": 21.806,
+    "readiness": {
+     "detect": "failed",
+     "public": "ok",
+     "public_writes": "not asked",
+     "standby": "ok"
+    }
+   },
+   "verdict": {
+    "fails": [],
+    "measured": true,
+    "notes": [
+     "the message that the primary is silent never came",
+     "not exclusive: the old primary took 55 writes after the standby took one (no fence), and 55 of them are not on the standby"
+    ],
+    "ok": true
+   }
+  },
+  {
+   "trial": "lease1",
+   "before": {
+    "rpo_writes": 701,
+    "rpo_seconds": 351.48
+   },
+   "now": {
+    "rpo_writes": 701,
+    "rpo_seconds": 351.48,
+    "lost_writes": 701,
+    "split_brain": 0,
+    "split_brain_lost": 0,
+    "old_after_promote": 0,
+    "old_after_promoted": 0,
+    "holes": 0,
+    "standby_lost": 0,
+    "rto": 520.477,
+    "rto_write": 506.742,
+    "rto_serve": 520.477,
+    "rto_public": 523.384,
+    "readiness": {
+     "detect": "ok",
+     "public": "ok",
+     "public_writes": "not asked",
+     "standby": "ok"
+    }
+   },
+   "verdict": {
+    "fails": [
+     "rpo_seconds 351.48 over the target 150"
+    ],
+    "measured": true,
+    "notes": [],
+    "ok": false
+   }
+  },
+  {
+   "trial": "planned1",
+   "before": {
+    "rpo_writes": 0,
+    "rpo_seconds": 0.0
+   },
+   "now": {
+    "rpo_writes": 0,
+    "rpo_seconds": 0.0,
+    "lost_writes": 0,
+    "split_brain": 0,
+    "split_brain_lost": 0,
+    "old_after_promote": 7,
+    "old_after_promoted": 0,
+    "holes": 0,
+    "standby_lost": 0,
+    "rto": 33.228,
+    "rto_write": 19.159,
+    "rto_serve": 33.228,
+    "gap_seconds": 15.766,
+    "readiness": {
+     "detect": "failed",
+     "public": "failed",
+     "public_writes": "not asked",
+     "standby": "ok"
+    }
+   },
+   "verdict": {
+    "fails": [
+     "the public name never gave a good answer (6 tries)"
+    ],
+    "measured": true,
+    "notes": [
+     "the message that the primary is silent never came"
+    ],
+    "ok": false
+   }
+  },
+  {
+   "trial": "planned2",
+   "before": {
+    "rpo_writes": 0,
+    "rpo_seconds": 0.0
+   },
+   "now": {
+    "rpo_writes": 0,
+    "rpo_seconds": 0.0,
+    "lost_writes": 0,
+    "split_brain": 0,
+    "split_brain_lost": 0,
+    "old_after_promote": 7,
+    "old_after_promoted": 0,
+    "holes": 0,
+    "standby_lost": 0,
+    "rto": 31.164,
+    "rto_write": 17.673,
+    "rto_serve": 31.164,
+    "rto_public": 34.227,
+    "gap_seconds": 14.217,
+    "readiness": {
+     "detect": "failed",
+     "public": "ok",
+     "public_writes": "not asked",
+     "standby": "ok"
+    }
+   },
+   "verdict": {
+    "fails": [],
+    "measured": true,
+    "notes": [
+     "the message that the primary is silent never came"
+    ],
+    "ok": true
+   }
+  }
+ ]
+}

@@ -13,10 +13,13 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 sys.path.insert(0, str(ROOT / "tests" / "unit"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import asroot  # noqa: E402
 
 import cmd_apps  # noqa: E402
 import diagnose  # noqa: E402
 import envstate  # noqa: E402
+import logfollow  # noqa: E402
 import fetching  # noqa: E402
 from lifecycle import APP, ENV, V1, V2, V3, Sim  # noqa: E402
 
@@ -181,6 +184,7 @@ class State(Sim):
         self.assertEqual((got["state"], got["failure"]), ("serving", None))
 
 
+@asroot.asks
 class Logs(State):
     def logs(self, *a) -> tuple[int, str, str]:
         out, err = io.StringIO(), io.StringIO()
@@ -212,10 +216,10 @@ class Logs(State):
             s = whole(*a, **k)
             return {**s, "meta": {**s["meta"], "route_service": "shopfront"}}
 
-        def run(cmd, **k):
-            asked.append(cmd[-1])
-            return subprocess.CompletedProcess(cmd, 0, "a line\n", "")
-        with mock.patch.multiple(self.pctl, stored_spec=spec, run=run, load_redactions=mock.Mock()):
+        def read(argv, *a, **k):
+            asked.append(argv[-1])
+            return [(["a line"], "s=1")]
+        with mock.patch.multiple(self.pctl, stored_spec=spec, load_redactions=mock.Mock()), mock.patch.object(logfollow, "_read", read):
             api = console.Api(self.pctl, None)
             api.ctx = lambda: self.ctx
             for lines in (self.logs()[1].splitlines(), api.logs({"app": APP, "env": ENV})["lines"],

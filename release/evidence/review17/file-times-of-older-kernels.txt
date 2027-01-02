@@ -1,0 +1,23 @@
+R15-127, R15-128: what reads the times of files, on a kernel before 6.13. 2027-01-01.
+
+Such a kernel gives a file the time of its timer's last tick: 1 ms on Ubuntu 24.04, 4 ms on Debian 12, 10 ms at the most. Two writes in one tick have the same
+time, and a write just after time.time() has an earlier one. The machine these trials ran on has kernel 6.18, where neither happens, so the tests that
+stood on it were only ever red in the release gate's VMs, by chance:
+  gate round 2 of 0.28.0, Ubuntu and Debian  test_objectstore  KeyError 'new'                                            the product's count was wrong (R15-127)
+  gate round 2 of 0.28.0, Debian             test_export       "not of one moment" not said                              the test's fault (R15-128)
+
+A stand-in for such a kernel: a library in /etc/ld.so.preload that cuts the times of files changed within the last minute, as stat() and its kind give
+them, and the clock CLOCK_REALTIME_COARSE, to a tick. With it, two writes in a row look the same in 292 of 300 (4 ms) and 297 of 300 (10 ms), without it in none.
+test_export on the code of before: red in 3 of 4 runs with it, with the gate's own words; since its repair green.
+
+The whole unit suite with it, on fresh installed servers (--env guest, 6,123 tests):
+  Debian 12, 4 ms      one more red: test_live_files, test_a_copy_older_than_the_files_does_not_take_their_place. The test itself had given the torn copy the time of
+                       now, and the source's came in the same tick; a copy has the time that rsync gave it. Since then 12 of 12 green, with 4 and with 10 ms
+  Ubuntu 24.04, 10 ms  the same one, and test_openrepo, test_what_a_volume_holds_comes_back_as_it_was: the stand-in's doing. It cuts a time that is a tick's exactly and
+                       that a number of seconds holds a hair below to the tick before; a kernel never cuts a time it was given
+Not tried so: two tests that need a directory on a disk and are left out on a server in a container; they ran with it on this machine, green.
+
+What stays true of such a kernel, and of rsync in general: a file that is written twice in one tick, before and after rsync read it, has the same time and size as its copy,
+and rsync takes it for unchanged until it is written again. A SQLite database goes whole to the standby in that round (pctl/livecopy.py waits for the end of the
+tick), but in the next round, when nothing wrote it, that copy is taken for done with. So for a database whose last two writes fell into the 1 to 4 ms in which
+rsync read it, the standby has a torn copy until the app writes it again. Never seen; not repaired in 0.28.0.

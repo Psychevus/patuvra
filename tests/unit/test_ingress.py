@@ -22,6 +22,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
+import loopport  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
@@ -420,7 +422,7 @@ class TestApply(Ctx):
         self.assertEqual(r["applied"], ["conf", "config", "service"])
         self.assertIn(f"systemctl restart {ingress.UNIT}", self.ran)
 
-    @unittest.skipUnless(os.geteuid() == 0, "the web sign-in settings are root's: only root reads Bridge's name from them")
+    @asroot.needed("the web sign-in settings are root's")
     def test_bridge_is_published_only_with_web_sign_in_ready(self):
         import weblogin
         state, dropin = Path(self.tmp.name) / "weblogin.json", Path(self.tmp.name) / "unit.d" / "console.conf"
@@ -548,12 +550,6 @@ class _UnixEcho(http.server.BaseHTTPRequestHandler):
         pass
 
 
-def _free_port() -> int:
-    with socket.socket() as s:
-        s.bind(("127.0.0.1", 0))
-        return s.getsockname()[1]
-
-
 @unittest.skipUnless(CADDY, "needs the proxy binary: PAAS_TEST_CADDY=/path/to/caddy")
 class TestRealProxies(Ctx):
     """visitor -> ingress (TLS, real render()) -> front door (the routes render_caddy produces) -> an app."""
@@ -567,7 +563,7 @@ class TestRealProxies(Ctx):
         up = f"127.0.0.1:{self.app.server_address[1]}"
         edge = pctl.render_caddy(self.ctx, {"a/production": {**ROUTE, "upstream": up},
                                             "w/production": {**ROUTE, "hosts": ["*.wild.example.com"], "upstream": up}})
-        self.http, self.https = _free_port(), _free_port()
+        self.http, self.https = loopport.kept(self.addCleanup), loopport.kept(self.addCleanup)
         # the front door as on a server: the proxy's unix socket, with the rendered server settings, behind a
         # byte relay on a loopback port (systemd-socket-proxyd there, _relay here)
         self.sock = f"{d}/http.sock"
@@ -593,15 +589,15 @@ class TestRealProxies(Ctx):
         self.procs = []
         for name, cfg in (("inner", inner), ("outer", outer)):
             Path(d, f"{name}.json").write_text(json.dumps(cfg))
-            self.procs.append(subprocess.Popen([CADDY, "run", "--config", f"{d}/{name}.json"], env=env,
-                                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL))
+            with open(f"{d}/{name}.log", "wb") as log:
+                self.procs.append(subprocess.Popen([CADDY, "run", "--config", f"{d}/{name}.json"], env=env, stdout=log, stderr=log))
+        end = time.monotonic() + 60
         for ready in (lambda: os.path.exists(self.sock), lambda: self._open(self.http), lambda: self._open(self.https)):
-            for _ in range(100):
-                if ready():
-                    break
+            while not ready():
+                if time.monotonic() > end or any(p.poll() is not None for p in self.procs):
+                    said = {n: Path(d, f"{n}.log").read_text(errors="replace")[-600:] for n in ("inner", "outer")}
+                    self.fail(f"a proxy did not start: {said}")
                 time.sleep(0.05)
-            else:
-                self.fail("a proxy did not start")
 
     @staticmethod
     def _open(port: int) -> bool:

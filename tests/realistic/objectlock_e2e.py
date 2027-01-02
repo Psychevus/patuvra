@@ -5,14 +5,16 @@ with Object Lock: MinIO, started here on loopback, and the real restic.
     sudo python3 tests/realistic/objectlock_e2e.py --minio /path/to/minio [--rclone /path/to/rclone] [--keep]
 
 pctl's own backup writes into a bucket. Then an attacker with everything backup.env holds overwrites every object, deletes
-every object, tries to delete every version (also with the bypass of governance mode) and to shorten every retention. MinIO runs with one account, so the key here is the account owner's: more than the
-backups' key should be. Each case is a line of JSON; exit 1 on any failure.
+every object, tries to delete every version (also with the bypass of governance mode) and to shorten every retention: with the backups' own key, which has
+exactly the rights that backup-restore.md names, and then with the account owner's. Each case is a line of JSON; exit 1 on any failure.
 
   proven            the check after a backup says that the delete was refused, for how long, and that nobody can lift it
   attack            every object of the repository is overwritten and deleted: restic finds nothing (the attack is real)
   versions_stay     not one version of before the attack could be deleted, and no retention shortened
   came_back         the repository as of the moment before the attack, fetched over S3 (and with --rclone by the runbook's own
                     command); restic checks every byte of it, and the restored file is the one that was backed up
+  the_owners_check  what an owner runs against their own provider (tools/provider/backup_lock.py) says yes to this bucket, and
+                    names what is wrong with one in governance mode, one without a rule, and a key that may change the rule
   weaker_buckets    control: a bucket without versions, one without a default retention, one that keeps too short, and a
                     month begun before the retention was set are each called unprotected, and the first lost everything
 MinIO publishes no binaries for every machine; it builds from its source with Go: go build github.com/minio/minio."""
@@ -72,6 +74,18 @@ class Minio:
         self.p.wait(20)
         self.log.close()
 
+    def limited(self, bucket: str) -> dict:
+        """A key with the rights that backup-restore.md gives the backups' own, for an hour."""
+        allow = lambda what, where: {"Effect": "Allow", "Action": [f"s3:{x}" for x in what], "Resource": [f"arn:aws:s3:::{where}"]}   # noqa: E731
+        policy = {"Version": "2012-10-17", "Statement": [allow(["ListBucket"], bucket), allow(["GetObject", "PutObject", "DeleteObject", "GetObjectRetention"], f"{bucket}/*")]}
+        body = urllib.parse.urlencode({"Action": "AssumeRole", "Version": "2011-06-15", "DurationSeconds": "3600", "Policy": json.dumps(policy)}).encode()
+        head = ig.sigv4("POST", f"{self.url}/", self.at(bucket).cfg, body, region="us-east-1", service="sts") | {"Content-Type": "application/x-www-form-urlencoded"}
+        code, _, raw = ig.http("POST", f"{self.url}/", head, body)
+        if code != 200:
+            raise RuntimeError(f"no limited key: {code} {raw[:200]!r}")
+        got = lambda n: re.search(f"<{n}>([^<]*)<", raw.decode())[1]                                 # noqa: E731
+        return {"AWS_ACCESS_KEY_ID": got("AccessKeyId"), "AWS_SECRET_ACCESS_KEY": got("SecretAccessKey"), "AWS_SESSION_TOKEN": got("SessionToken")}
+
     def at(self, bucket: str) -> s3lock.Bucket:
         return s3lock.Bucket(KEY, {"base": self.url, "bucket": bucket})
 
@@ -109,18 +123,18 @@ def versions(b, prefix: str) -> list[dict]:
         more = f"&key-marker={urllib.parse.quote(k, safe='')}&version-id-marker={urllib.parse.quote(v, safe='')}"
 
 
-def world(base: Path, url: str, bucket: str) -> plant.World:
+def world(base: Path, url: str, bucket: str, key: dict = KEY) -> plant.World:
     """backup_plant_e2e's small server, its backup.env sending monthly repositories to the bucket."""
     w = plant.World(base)
     (w.etc / "backup.env").write_text(f"RESTIC_REPOSITORY_BASE=s3:{url}/{bucket}\nRESTIC_EPOCH=monthly\n"
                                       f"RESTIC_PASSWORD_FILE={w.etc / 'keys' / 'restic.pass'}\nRESTIC_CACHE_DIR={base / 'cache'}\n"
-                                      + "".join(f"{k}={v}\n" for k, v in KEY.items()))
+                                      + "".join(f"{k}={v}\n" for k, v in key.items()))
     w.env = pctl.backup_env(w.ctx)
     return w
 
 
-def attack(b, prefix: str, before: list[dict]) -> dict:
-    """What someone does who holds backup.env and wants the backups gone."""
+def attack(b, reader, prefix: str, before: list[dict]) -> dict:
+    """What someone does who holds backup.env and wants the backups gone (reader: a key that may list what is left)."""
     keys = sorted({v["key"] for v in before})
     wrote = sum(b.ask("PUT", k, body=b"gone\n")[0] == 200 for k in keys)
     hid = sum(b.ask("DELETE", k)[0] in (200, 204) for k in keys)
@@ -133,7 +147,7 @@ def attack(b, prefix: str, before: list[dict]) -> dict:
             shortened += b.ask("PUT", v["key"], f"retention=&{q}", body, extra=s3lock.BYPASS)[0] == 200
         for extra in ({}, s3lock.BYPASS):
             destroyed += b.ask("DELETE", v["key"], q, extra=extra)[0] in (200, 204)
-    left = {v["id"] for v in versions(b, prefix)}
+    left = {v["id"] for v in versions(reader, prefix)}
     return {"objects": len(keys), "overwritten": wrote, "deleted": hid, "versions_before": len(before), "shortened": shortened,
             "answered_deleted": destroyed, "versions_lost": sum(v["id"] not in left for v in before)}
 
@@ -175,7 +189,8 @@ def same_file(env: dict, repo: Path, w: plant.World, to: Path) -> dict:
 
 def protected(m: Minio, base: Path, rclone: str | None) -> None:
     b = m.bucket("backups", mode="COMPLIANCE", days=45)
-    w = world(base / "w", m.url, "backups")
+    low = m.limited("backups")
+    w = world(base / "w", m.url, "backups", low)
     res = {}
     for _ in range(2):
         with all_of(w.patches()[1:]):
@@ -188,12 +203,14 @@ def protected(m: Minio, base: Path, rclone: str | None) -> None:
     time.sleep(1.2)
     moment = dt.datetime.now(dt.timezone.utc)
     time.sleep(1.2)
-    did = attack(b, f"{epoch}/", before)
+    did = attack(s3lock.Bucket(low, {"base": m.url, "bucket": "backups"}), b, f"{epoch}/", before)
+    owner = attack(b, b, f"{epoch}/", before)
     gone = restic(w.env, w.env["RESTIC_REPOSITORY"], "snapshots", "--no-lock")
     check("attack", did["overwritten"] == did["deleted"] == did["objects"] > 5 and gone.returncode != 0, **did,
           restic=gone.stderr.strip()[-120:])
-    check("versions_stay", did["versions_lost"] == did["shortened"] == did["answered_deleted"] == 0,
-          **{k: did[k] for k in ("versions_before", "versions_lost", "shortened", "answered_deleted")})
+    figures = ("versions_before", "versions_lost", "shortened", "answered_deleted")
+    check("versions_stay", all(x["versions_lost"] == x["shortened"] == x["answered_deleted"] == 0 for x in (did, owner)),
+          backups_key={k: did[k] for k in figures}, owners_key={k: owner[k] for k in figures})
     n = fetch(b, f"{epoch}/", moment, base / "back")
     back = same_file(w.env, base / "back", w, base / "restored")
     check("came_back", back == {"every_byte": 0, "restore": 0, "same": True}, objects=n, **back)
@@ -205,6 +222,25 @@ def protected(m: Minio, base: Path, rclone: str | None) -> None:
                             str(base / "rback")], env=env, capture_output=True, text=True, timeout=300)
         back = same_file(w.env, base / "rback", w, base / "rrestored") if r.returncode == 0 else {}
         check("came_back_rclone", back == {"every_byte": 0, "restore": 0, "same": True}, rc=r.returncode, said=r.stderr.strip()[-200:], **back)
+
+
+def owners_check(m: Minio, base: Path) -> None:
+    """tools/provider/backup_lock.py on this server: what it says has to be so."""
+    said = {}
+    for name, how, low in (("test-good", {"mode": "COMPLIANCE", "days": 45}, True), ("test-owner", {"mode": "COMPLIANCE", "days": 45}, False),
+                           ("test-governed", {"mode": "GOVERNANCE", "days": 45}, False), ("test-norule", {}, True), ("test-plain", {"locked": False}, True)):
+        m.bucket(name, **how)
+        for f, key in (("env", m.limited(name) if low else KEY), ("reader", KEY)):
+            (base / f"{name}.{f}").write_text(f"RESTIC_REPOSITORY_BASE=s3:{m.url}/{name}\n" + "".join(f"{k}={v}\n" for k, v in key.items()))
+            (base / f"{name}.{f}").chmod(0o600)
+        r = subprocess.run([sys.executable, str(HERE.parents[1] / "tools/provider/backup_lock.py"), "--env", str(base / f"{name}.env"), "--reader", str(base / f"{name}.reader"),
+                            "--admin", str(base / f"{name}.reader"), "--out", str(base / f"{name}.json")], capture_output=True, text=True, timeout=300)
+        rep = json.loads((base / f"{name}.json").read_text())
+        said[name] = {"exit": r.returncode, "not_as_needed": [s["step"] for s in rep["steps"] if s["ok"] is False], **({"could_not": rep["could_not"]} if "could_not" in rep else {})}
+    good, owner, governed, norule, plain = (said[f"test-{n}"] for n in ("good", "owner", "governed", "norule", "plain"))
+    check("the_owners_check", good == {"exit": 0, "not_as_needed": []} and owner == {"exit": 1, "not_as_needed": ["take the bucket's own rule away"]}
+          and "the same with the bypass of governance mode" in governed["not_as_needed"] and "delete every version" not in governed["not_as_needed"]
+          and norule["exit"] == 1 and norule["not_as_needed"][0].startswith("the bucket's rule keeps") and "every version is still there" in norule["not_as_needed"] and "delete every object" in plain["not_as_needed"], said=said)
 
 
 def weaker(m: Minio, base: Path) -> None:
@@ -244,7 +280,7 @@ def main() -> int:
         print(json.dumps({"restic": subprocess.run(["restic", "version"], capture_output=True, text=True).stdout.strip(),
                           "minio": subprocess.run([a.minio, "--version"], capture_output=True, text=True).stdout.splitlines()[0],
                           "tree": pctl.VERSION}), flush=True)
-        for name, fn in (("protected", lambda: protected(m, base, a.rclone)), ("weaker_buckets", lambda: weaker(m, base))):
+        for name, fn in (("protected", lambda: protected(m, base, a.rclone)), ("the_owners_check", lambda: owners_check(m, base)), ("weaker_buckets", lambda: weaker(m, base))):
             try:
                 fn()
             except Exception as e:  # noqa: BLE001 - a case that could not be made is a failure with its reason

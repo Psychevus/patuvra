@@ -6,6 +6,7 @@ that accepts no connections (what a point-in-time replace keeps) ended the backu
 Valkey dataset was first written into the engine's own memory limit (DR-04). A temporary file that went away during the
 run failed the files, and then no database was dumped (DR-11). `[backup] volumes` counted only for a volume that did
 not exist yet (DR-13). Half a dump was stored under the tags of a whole one when pg_dump failed (DR-06)."""
+import contextlib
 import importlib.util
 import io
 import json
@@ -23,12 +24,14 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import backuplevels  # noqa: E402
 import backuprun  # noqa: E402
 import export  # noqa: E402
 import openmetrics  # noqa: E402
 import services  # noqa: E402
+import livecopy  # noqa: E402
 import sqlitecopy  # noqa: E402
 import written  # noqa: E402
 from svcrec import full  # noqa: E402
@@ -242,7 +245,7 @@ class Run(Server):
     def test_a_file_that_is_made_anew_at_every_write_is_no_failure(self):
         """SQLite removes `x.db-journal` with every transaction and makes it again: gone when restic opened it, there when we looked, and a whole backup was
         called half (round 9 of the gate, once in four rounds). So is every `data.json.tmp` that is renamed over `data.json` (R14-367)."""
-        self.patch(sqlitecopy, "copy_all", lambda p, dirs, stage: {"copies": [{"path": str(self.t / "a.db"), "copy": "", "bytes": 1}], "failed": []})
+        self.patch(livecopy, "copy_all", lambda p, dirs, stage: {"copies": [{"path": str(self.t / "a.db"), "copy": "", "bytes": 1}], "failed": []})
         summary = json.dumps({"message_type": "summary", "snapshot_id": SNAP})
         for n in ("a.db-journal", "a.db-wal", "b.db-journal", "stays", "data.json.tmp"):
             (self.t / n).write_text("x")
@@ -273,7 +276,7 @@ class Run(Server):
         """Its files were in every backup, and a SQLite file among them as it was read while the app wrote it."""
         media, seen = self.t / "media", []
         self.patch(pctl, "host_dir_paths", lambda ctx: [str(media)])
-        self.patch(sqlitecopy, "copy_all", lambda p, dirs, stage: (seen.append((dirs, stage)), {"copies": [], "failed": []})[1])
+        self.patch(livecopy, "copy_all", lambda p, dirs, stage: (seen.append((dirs, stage)), {"copies": [], "failed": []})[1])
         self.backup()
         self.assertEqual(seen, [(["/var/lib/docker/volumes/paas.shop.production.data/_data", str(media)], backuprun.sqlite_stage(self.ctx))])
 
@@ -284,7 +287,7 @@ class Run(Server):
         for n in ("still.db", "busy.db", "busy.db-wal"):
             (media / n).write_bytes(b"x" * 600)
         self.patch(pctl, "host_dir_paths", lambda ctx: [str(media)])
-        self.patch(sqlitecopy, "copy_all", lambda p, dirs, stage: {"copies": [], "failed": [
+        self.patch(livecopy, "copy_all", lambda p, dirs, stage: {"copies": [], "failed": [
             {"path": str(media / n), "error": "no room"} for n in ("still.db", "busy.db")]})
         self.assertTrue(self.backup())
         stored = self.restic_backup
@@ -461,7 +464,7 @@ class Run(Server):
         self.vols["paas-svc-main-data"] = "true"
         self.assertEqual(list(self.backup()["services"]), ["cache"])
 
-    @unittest.skipUnless(os.geteuid() == 0, "runs pctl as root")
+    @asroot.needed("runs pctl itself, which answers 77 to a caller without a role")
     def test_the_nightly_command_checks_the_repository_and_ends_with_the_error(self):
         def cli():
             out = io.StringIO()
@@ -549,14 +552,18 @@ class Databases(Server):
 
     def test_an_export_takes_the_same_databases_and_the_same_stream(self):
         self.databases["shop_before_20261211t2015z"] = False
-        streams = []
-        self.patch(export, "_stream", lambda argv, dest, **k: (streams.append(argv), dest.write_bytes(b"x")))
-        self.patch(export, "_volume_tar", lambda *a: [])
+        self.patch(export, "_files", lambda *a: ([], {}, []))
         self.patch(export, "estimate", lambda *a: 0)
+        self.patch(services, "_databases_sql", lambda p, svc, dbs: " ".join(dbs))
+        key = Path(self.ctx.p["age_identity"])
+        key.parent.mkdir(parents=True)
+        for f in (key, key.with_suffix(".recipient")):
+            f.write_text("age1x")
         out = export.export(pctl, self.ctx, str(self.t / "out"))
         self.assertIn("shop_before_20261211t2015z", " ".join(out["skipped"]))
-        self.assertEqual([a[-1] for a in streams if "pg_dump" in a], ["shop", "blog"])
-        self.assertIn(services.rdb_stream("paas-svc-cache"), streams)
+        self.assertEqual([x for x in self.did if x.startswith("dump")], ["dump cache", "dump shop", "dump blog"])
+        self.assertEqual(self.valkey, services.rdb_stream("paas-svc-cache"))
+        self.assertEqual(services.backup_manifests(self.ctx, "main"), [], "the next drill would look for it in the backups")
 
 
 class Volumes(Server):
@@ -645,6 +652,14 @@ class Moving(unittest.TestCase):
         real, tick = written.sign, 10_000_000
         self.through_a_map(lambda st: (*real(st)[:2], st.st_mtime_ns // tick, st.st_ctime_ns // tick))
 
+    def test_a_moment_that_files_are_on_one_side_of(self):
+        clock = lambda: time.clock_gettime_ns(written.OF_FILES)            # what an older kernel gives a file as its time  # noqa: E731
+        for _ in range(20):
+            before, at, after = clock(), written.from_now(), clock()
+            self.assertTrue(before < at <= after, (before, at, after))
+        with mock.patch.object(written.time, "clock_gettime_ns", side_effect=[9_000, 9_000, 5_000]), mock.patch.object(written.time, "sleep") as slept:
+            self.assertEqual((written.from_now(), slept.call_count), (5_000, 1), "the clock was set back meanwhile: it waits for no time that is far away")
+
     def test_only_a_file_written_just_now_is_waited_for(self):
         with tempfile.TemporaryDirectory() as t, mock.patch.object(written.time, "sleep") as slept:
             f = Path(t) / "f"
@@ -706,15 +721,12 @@ class Proof(unittest.TestCase):
     transaction ended before pg_dump had taken the snapshot over, and the database was not dumped at all."""
 
     def back(self, pipe):
-        class Session:
-            def __init__(self, *a): pass
-            def send(self, sql): pass
-            def close(self): pass
-            def one(self, sql):
-                if "pg_export_snapshot" in sql:
-                    return "00000004-00000008-1"
+        class Reader:
+            def at_once(self, settings): return "00000004-00000008-1"
+
+            def q(self, sql, **kw):
                 raise services.ServiceError("ERROR:  invalid byte sequence")
-        with mock.patch.object(services, "_PgSession", Session), mock.patch.object(services, "_pipe", pipe), \
+        with mock.patch.object(services.pgrights, "reading", lambda *a: contextlib.nullcontext(Reader())), mock.patch.object(services, "_pipe", pipe), \
                 mock.patch.object(services, "table_counts", lambda *a: {"public.t": 3}):
             return services._backup_pg_db(pctl, None, {"container": "c"}, "main", "shop", {})
 

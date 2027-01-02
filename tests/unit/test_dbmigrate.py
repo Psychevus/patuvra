@@ -135,10 +135,10 @@ class WhatAProjectHas(unittest.TestCase):
             self.assertFalse(d.ADDRESS.search(name), name)
 
     def test_what_this_server_can_run_itself(self):
-        postgres, valkey = "postgres", "valkey"
+        postgres, mariadb, valkey = "postgres", "mariadb", "valkey"
         for name, packages, want in (("DATABASE_URL", "", postgres), ("POSTGRES_URL", "pg\nmysql2", postgres), ("SHOP_PG_URL", "express", postgres), ("REDIS_URL", "mysql2", valkey),
-                                     ("VALKEY_URI", "", valkey), ("MYSQL_URL", "", None), ("MONGODB_URI", "", None), ("API_URL", "pg", None),
-                                     *(("DATABASE_URL", x, None) for x in ("express\nmysql2", "PyMySQL==1.1", "mysqlclient>=2", "github.com/go-sql-driver/mysql v1.9.3", "mariadb", "mysql")),
+                                     ("VALKEY_URI", "", valkey), ("MYSQL_URL", "", mariadb), ("MARIADB_URL", "pg", mariadb), ("JAWSDB_URL", "", mariadb), ("CLEARDB_DATABASE_URL", "", mariadb), ("MONGODB_URI", "", None), ("API_URL", "pg", None),
+                                     *(("DATABASE_URL", x, mariadb) for x in ("express\nmysql2", "PyMySQL==1.1", "mysqlclient>=2", "github.com/go-sql-driver/mysql v1.9.3", "mariadb", "mysql")),
                                      *(("DATABASE_URL", x, postgres) for x in ("mysql2\npg", "pymysql\npsycopg2-binary==2.9", "mysql2\ngithub.com/jackc/pgx/v5 v5.7", "mysql\npostgresql", "mysql-schema-ts",
                                                                               "mysql2\n@neondatabase/serverless", "mysql\nasyncpg"))):
             with self.subTest(name=name, packages=packages):

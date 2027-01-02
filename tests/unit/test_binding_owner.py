@@ -48,6 +48,9 @@ class Catalogue:
         m = re.search(r'CREATE DATABASE "([^"]+)" OWNER "([^"]+)"', sql)
         if m:
             self.dbs[m.group(1)] = m.group(2)
+        m = re.search(r'CREATE DATABASE "([^"]+)" TEMPLATE template0; ALTER DATABASE "\1" OWNER TO "([^"]+)"', sql)
+        if m:
+            self.dbs[m.group(1)] = m.group(2)
         m = re.search(r'ALTER DATABASE "([^"]+)" RENAME TO "([^"]+)"', sql)
         if m:
             self.dbs[m.group(2)] = self.dbs.pop(m.group(1))
@@ -191,10 +194,10 @@ class RestoreGoesToTheOwner(Base):
     """A point-in-time copy back is given to the database's role: the one PostgreSQL says owns it, not the one the
     service record names (a record a binding of another app rewrote on 0.23, or the broker wrote)."""
 
-    def copy_back(self, recorded):
+    def copy_back(self, recorded, archive=lambda *a, **k: ("d", 1)):
         import pitr
         rec = full({"name": "pg", "kind": "postgres", "databases": {"shop_production": {"role": recorded}}})
-        with mock.patch.object(S, "_pipe", lambda *a, **k: ("d", 1, None), create=True):
+        with mock.patch.object(pitr.pgload, "archive", archive), mock.patch.object(pitr.pgload, "settings", lambda *a: ""):
             try:
                 pitr._copy_back(S, P_, self.ctx, rec, {"container": "x"}, "shop_production", False, "20261211T2015Z")
             except pitr.PitrError as e:
@@ -206,6 +209,21 @@ class RestoreGoesToTheOwner(Base):
     def test_control_a_copy_goes_to_the_owner(self):
         self.assertIsNone(self.copy_back("shop_production"))
         self.assertTrue(any('OWNER TO "shop_production"' in q for q in self.cat.sql))
+
+    def test_a_copy_has_its_name_when_it_is_whole(self):
+        """R15-98: until then nobody takes it for a database: no backup of the service holds it, and the next copy begins with taking it away."""
+        half = seeding.filling("shop_production at a moment")
+
+        def killed(*a, **k):
+            self.assertIn(half, self.cat.dbs)
+            self.assertFalse([d for d in self.cat.dbs if "_at_" in d])
+            raise KeyboardInterrupt
+        with self.assertRaises(KeyboardInterrupt):
+            self.copy_back("shop_production", killed)
+        self.assertIsNone(self.copy_back("shop_production"))
+        self.assertEqual([d for d in self.cat.dbs if "_at_" in d or d.startswith("seeding_")], ["shop_production_at_20261211t2015"])
+        with mock.patch.object(S, "_exec", side_effect=["1 shop_production\n1 " + half + "\n0 old\n", "0"]):
+            self.assertEqual(S.databases_of(P_, {"kind": "postgres"}), (["shop_production"], ["old"]))
 
     def test_VULN_a_copy_is_not_given_to_a_role_the_record_names_instead(self):
         err = self.copy_back("blog_production")

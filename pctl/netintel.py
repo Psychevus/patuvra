@@ -175,6 +175,35 @@ def gateway_state(fam: str, dev: str, gw: str, ipj=None, run=None) -> dict:
     return out
 
 
+LINKS = "/run/systemd/netif/links"           # systemd-networkd's word on which file an interface was set up from
+
+
+def planned_route(fam: str, dev: str) -> dict | None:
+    """The default route that this interface's own configuration asks for, asked when the kernel has none: {"file", "via"}, `via`
+    None when it asks for none. None: nobody to ask (another program sets the interface up), so nothing is said of it."""
+    link = dict(re.findall(r'^(NETWORK_FILE(?:_DROPINS)?)="?([^"\n]*)"?$', _read(f"{LINKS}/{_read(f'/sys/class/net/{dev}/ifindex').strip()}"), re.M))
+    first = link.get("NETWORK_FILE")
+    text = "\n".join(_read(f) for f in [first, *(link.get("NETWORK_FILE_DROPINS") or "").split(":")] if f)
+    if not first or not text.strip():
+        return None
+    ways = []
+    for section in re.split(r"^(?=\[)", text, flags=re.M):
+        s = dict(ln.partition("=")[::2] for ln in section.splitlines() if "=" in ln)
+        gw = s.get("Gateway", "").strip()
+        if section.startswith(("[Route]", "[Network]")) and (":" in gw) == (fam == "6") and _valid(gw) \
+                and (section.startswith("[Network]") or s.get("Destination", "").strip() in ("", "::/0", "0.0.0.0/0")):
+            ways.append(gw)
+    return {"file": first, "via": next(iter(ways), None)}
+
+
+def lone_neighbour(routes: list, dev: str, own: set[str]) -> str | None:
+    """The one other machine that this interface has a route to by itself. That is how a gateway outside of the address's own prefix is made reachable, so
+    where the route through it is missing it is very likely the gateway: what the owner's server had left of its IPv6 configuration (R15-89)."""
+    seen = {a for r in routes if r.get("dev") == dev and not r.get("gateway") and r.get("protocol") != "kernel"
+            and (a := str(r.get("dst", "")).removesuffix("/128").removesuffix("/32")) not in own and is_usable(a)}
+    return seen.pop() if len(seen) == 1 else None
+
+
 def snapshot() -> dict:
     """Read-only facts about the host network, per family. Cheap (< 100 ms)."""
     links = {l["ifname"]: l for l in _ipj("link", "show")}
@@ -210,6 +239,9 @@ def snapshot() -> dict:
                                            and r.get("dst", "").count("/") and not r["dst"].startswith(("fe80", "169.254"))})
         info["mtu"] = links.get(dev, {}).get("mtu") if dev else None
         info["up"] = bool(uplink_addrs and default)
+        if uplink_addrs and not default:
+            info["planned"] = planned_route(fam, uplink_addrs[0]["dev"])
+            info["near"] = lone_neighbour(routes, uplink_addrs[0]["dev"], {g["addr"] for g in usable})
         fams[fam] = info
     up = {f for f, i in fams.items() if i["up"]}
     ufw = ufwrules.read(_run(ufwrules.ASK).stdout)
@@ -227,6 +259,13 @@ def snapshot() -> dict:
 
 def _stack_name(up: set[str]) -> str:
     return {frozenset({"4", "6"}): "dual-stack", frozenset({"4"}): "IPv4-only", frozenset({"6"}): "IPv6-only"}.get(frozenset(up), "offline")
+
+
+def _valid(addr: str) -> bool:
+    try:
+        return bool(ipaddress.ip_address(addr))
+    except ValueError:
+        return False
 
 
 def _in_prefix(addr: str, cidr: str) -> bool:
@@ -359,6 +398,38 @@ def _https(fam: str, timeout: float = 4.0) -> dict:
 
 # --------------------------------------------------------------------------- findings (doctor)
 
+def _no_route(fam: str, i: dict, other: bool, visitors: bool) -> dict:
+    """An address and no way out of its family. Measured on Ubuntu 24.04 (kernel 6.8): connect() is refused at once (ENETUNREACH, 2 ms)
+    and getaddrinfo() puts the other family first, so nothing waits. Until R15-84 this said that programs wait for timeouts, which is what
+    a gateway that is silent does to them, and was mailed every day. Without IPv4 it is another matter: GitHub and GHCR have nothing else."""
+    a, plan, was = i["addresses"][0], i.get("planned"), i.get("was") or {}
+    harmless = fam == "6" and other and not visitors
+    said = [f"{a['addr']} is configured and the kernel has no default route for IPv{fam}: this server reaches nothing over IPv{fam}, and who calls it there gets no answer"]
+    if fam == "6" and other:
+        said.append("programs are told so at once and use IPv4: nothing of the platform waits for it" if harmless
+                    else "a site whose AAAA record names this server keeps visitors with IPv6 waiting")
+    if plan:
+        said.append(f"{plan['file']} asks for {'one by ' + plan['via'] if plan['via'] else 'none'}")
+    old = was.get("via") if _valid(str(was.get("via"))) else None
+    if old:
+        said.append(f"until {was.get('until')} it was by {old}")
+    form = "docs/network.md has the form, and how to apply it with a way back"
+    gw, near = (plan or {}).get("via") or old, i.get("near") if _valid(str(i.get("near"))) else None
+    if near and not gw:
+        said.append(f"{a['dev']} has a route to one other address by itself, {near}: a gateway outside of this address's own prefix is set up like that")
+    if near and not gw:
+        gw, todo = near, f"compare {near} with the IPv{fam} gateway in the provider's panel. The command changes this family only and lasts until the next start: write it into the interface's configuration too ({form})"
+    elif not gw:
+        todo = f"take the IPv{fam} gateway from the provider's panel and write it into the interface's configuration ({form})"
+    elif plan and plan["via"]:
+        todo = "it changes this family only, and the configuration has it: it is there after the next start too"
+    else:
+        todo = f"it changes this family only and lasts until the next start: write it into the interface's configuration too ({form})"
+    return {"severity": "medium" if harmless else "high", "kind": "no_default_route", "title": f"IPv{fam} address without a default route",
+            "detail": "; ".join(said), "next": todo + ("; or remove the address, when nothing needs IPv6" if fam == "6" else ""),
+            **({"command": f"sudo ip -{fam} route replace default via {gw} dev {a['dev']} onlink"} if gw else {})}
+
+
 def findings(snap: dict, pr: dict | None = None, allowed_ports: set[int] | None = None,
              managed: set[tuple[str, int]] | None = None) -> list[dict]:
     """Observation, why it matters, next step. Empty on a healthy IPv4-only or dual-stack host."""
@@ -387,9 +458,7 @@ def findings(snap: dict, pr: dict | None = None, allowed_ports: set[int] | None 
                         "next": "bind it to loopback or a private address, or allow it explicitly in platform.toml"})
     for fam, i in fams.items():
         if i["addresses"] and not i["default_route"]:
-            out.append({"severity": "high", "kind": "no_default_route", "title": f"IPv{fam} address without a default route",
-                        "detail": f"{i['addresses'][0]['addr']} is configured but nothing routes it out: programs that prefer IPv{fam} wait for timeouts",
-                        "next": "add the provider's gateway (with a link-scope host route if it is outside the prefix) or remove the address"})
+            out.append(_no_route(fam, i, any(o["up"] for f, o in fams.items() if f != fam), ("tcp", 443) in (managed or set())))
         gw = i.get("gateway") or {}
         if i["up"] and gw.get("state") in ("FAILED", "INCOMPLETE"):
             out.append({"severity": "high", "kind": "gateway_unreachable", "title": f"IPv{fam} gateway does not answer neighbour discovery",

@@ -116,10 +116,10 @@ def _in_place_of(pctl, ctx, routes: dict, nets: dict) -> dict[str, str]:
 
     A copy that does not answer: stopped, hanging (Docker calls it unhealthy), only just started, or about to be stopped (leaving). It has
     no share of the requests while another copy is well. It went on getting its share, for good when the watchdog had given it up (R14-248)."""
-    out, going = {}, None
+    out, going = {}, leaving(pctl, ctx)
     for key, r in routes.items():
         want = [u.rsplit(":", 1)[0] for u in pctl.upstreams(r.get("upstream", "")) if not pctl.IPV4_DIAL_RE.match(u)]
-        if not want or len(want) == 1 and want[0] in nets:
+        if not want or len(want) == 1 and want[0] in nets and want[0] not in going:
             continue
         app, env = key.split("/", 1)
         here: dict[str, dict] = {}
@@ -134,9 +134,8 @@ def _in_place_of(pctl, ctx, routes: dict, nets: dict) -> dict[str, str]:
         for n in want:
             if n not in here and spare:
                 out[n] = spare.pop(0)
-        if len(want) > 1:
-            going = leaving(pctl, ctx) if going is None else going
-            well = {n: 0 for n, c in here.items() if n not in going and answers(c) and _address(pctl, nets[n], app, env)}
+        if len(want) > 1 or want[0] in going:
+            well = {n: 0 for n, c in here.items() if n not in going and dockerask.answers(c) and _address(pctl, nets[n], app, env)}
             for n in want:
                 if out.get(n, n) in well:
                     well[out.get(n, n)] += 1
@@ -147,11 +146,6 @@ def _in_place_of(pctl, ctx, routes: dict, nets: dict) -> dict[str, str]:
     return out
 
 
-def answers(c: dict) -> bool:
-    st = c["State"]
-    return bool(st["Running"]) and not st.get("Restarting") and not st.get("Paused") and (st.get("Health") or {}).get("Status", "none") in ("healthy", "none")
-
-
 def _address(pctl, networks: dict, app: str, env: str) -> str:
     return next((ip for n in pctl.app_net_names(app, env) if (ip := (networks.get(n) or {}).get("IPAddress"))), "")
 
@@ -160,11 +154,11 @@ LEAVING = "leaving.json"             # in /run: containers that a rolling restar
 LEAVING_S = 900
 
 
-def leave(pctl, ctx, name: str | None) -> None:
-    """The copy `name` gets no more requests, from the next look at the addresses on; None: that is over."""
+def leave(pctl, ctx, *names: str | None) -> None:
+    """These copies get no more requests, from the next look at the addresses on; None: that is over."""
     f = ctx.run / LEAVING
-    if name:
-        pctl.write_atomic(f, json.dumps({name: pctl.now()}))
+    if any(names):
+        pctl.write_atomic(f, json.dumps({n: pctl.now() for n in names}))
     else:
         f.unlink(missing_ok=True)
 
@@ -186,8 +180,12 @@ def refresh_live(pctl, ctx) -> list[str]:
     current address (or, if that container has none, its name) of the release that is already live.
 
     The fence between the apps that use one data service goes by addresses as well (svcfence.py), and is looked at first."""
+    import egress
+    import ports
     import svcfence
     svcfence.keep(pctl, ctx)
+    egress.keep(pctl, ctx)
+    ports.keep(pctl, ctx)
     if not pctl.live_routing(ctx):
         return []
     d, changed, live = ctx.state / "caddy" / "live", [], {}
@@ -216,6 +214,12 @@ def refresh_live(pctl, ctx) -> list[str]:
     if changed:
         ctx.event("routes.refreshed", changes=changed)
     return changed
+
+
+def _own(labels: dict) -> list[str]:
+    """A job's container goes with the volumes that Docker made for it alone (a path its image declares): every run makes new ones, and nobody reaches the
+    old. Those of an app's own container stay: what it wrote there may be missed."""
+    return ["-v"] if "paas.job" in labels else []
 
 
 def teardown(pctl, ctx, app: str, env: str, rid: str, project: str | None = None) -> None:
@@ -253,7 +257,7 @@ def teardown(pctl, ctx, app: str, env: str, rid: str, project: str | None = None
             kept.append(str(c.get("Name") or cid).lstrip("/"))
             evidence_kept(pctl, ctx, kept[-1], app, env, rid, labels.get("paas.job"))
             continue
-        pctl.run(["docker", "rm", "-f", cid], check=False)
+        pctl.run(["docker", "rm", "-f", *_own(labels), cid], check=False)
         evidence_kept(pctl, ctx, str(c.get("Name") or cid).lstrip("/"), gone=True)
     if kept:
         ctx.event("teardown.evidence_kept", app=app, env=env, release=rid, containers=kept[:10])
@@ -291,6 +295,8 @@ def evidence_kept(pctl, ctx, name: str, app: str = "", env: str = "", rid: str =
 def stop_release(pctl, ctx, app: str, env: str, rid: str) -> None:
     spec = pctl.stored_spec(ctx, app, env, rid) or {}
     pctl.teardown(ctx, app, env, rid, spec.get("project"))
+    import egress
+    egress.keep(pctl, ctx)                                   # where only that one was allowed to go nobody goes any more
 
 
 def tmpfs_lost(ctx, c: dict) -> bool:
@@ -327,8 +333,10 @@ def recover(pctl, ctx) -> list[str]:
                 actions.append(f"{app}/{env}: finished committed deploy of {rid[:12]}")
             elif phase == "switching" and spec and pctl.release_healthy(app, env, rid, n) and verify_switch(pctl, ctx, spec, j.get("private")):
                 import hostclaims
+                import ports
                 hosts, key = spec["env_config"].get("hosts"), f"{app}/{env}"
                 hostclaims.goes_live(pctl, ctx, spec, "recovered", prev, *hostclaims.settled(pctl, ctx, key, hosts)[:2], j.get("private"))
+                ports.keep(pctl, ctx)
                 pctl.record(ctx, spec, "active", reason="recovered after interruption")
                 if prev and prev != rid:
                     pctl.stop_release(ctx, app, env, prev)
@@ -501,7 +509,7 @@ def gc(pctl, ctx) -> list[str]:
                 if not _jobs.note_retiring(pctl, ctx, app_, env_, c):
                     evidence_kept(pctl, ctx, name_, app_, env_, str(lab.get("paas.release") or ""), lab.get("paas.job"))
                     continue                  # kept: its runner reads its exit code; next GC tries again
-        pctl.run(["docker", "rm", "-f", c["Id"]], check=False)
+        pctl.run(["docker", "rm", "-f", *_own(lab), c["Id"]], check=False)
         evidence_kept(pctl, ctx, c["Name"].lstrip("/"), gone=True)
         removed.append(c["Name"].lstrip("/"))
     import making

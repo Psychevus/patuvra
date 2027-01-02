@@ -5,6 +5,7 @@ import datetime as dt
 import json
 
 import clock
+import scaling
 from fleet import Fleet
 
 
@@ -105,6 +106,9 @@ def watchdog(p, ctx) -> dict:
             down.pop(f"{app}/{env}", None)
             # its database has another address, its plane another certificate, or its parts take another app's for their own
             if (late.notes or f"{app}/{env}" in late.mixed) and (said := late.look(app, env, spec, cs)):
+                actions.append(said)
+                continue
+            if said := scaling.look(p, ctx, app, env, spec, cs, state.setdefault("_scale", {})):
                 actions.append(said)
                 continue
             for c in cs:

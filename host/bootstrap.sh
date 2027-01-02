@@ -6,7 +6,7 @@
 #
 # Env:
 #   PAAS_MODE=poc|production        selects host/files/platform.<mode>.toml on first install
-#   PAAS_DOCKER_SOURCE=docker|ubuntu  docker = download.docker.com (default; see ADR-0002); ubuntu = Ubuntu's own
+#   PAAS_DOCKER_SOURCE=docker|ubuntu  docker = download.docker.com (default; see ADR-0002); ubuntu = Ubuntu's own. Docker that is there stays
 #                                    packages (Ubuntu only: Debian 12 has no Compose v2 package)
 #   PAAS_ENABLE_TIMERS=0|1           enable reconcile/watchdog/metrics/backup/audit timers
 #   PAAS_ENABLE_CONSOLE=0|1          enable the socket-activated Bridge console on 127.0.0.1:7070
@@ -22,7 +22,6 @@ PRODUCT_ID=$(python3 -I -c 'import sys; sys.path.insert(0, sys.argv[1]); import 
 [[ $PRODUCT_ID =~ ^[a-z][a-z0-9-]{1,30}$ ]] || { echo "bad product id: $PRODUCT_ID" >&2; exit 1; }
 LIB=/usr/local/lib/$PRODUCT_ID; SHARE=/usr/local/share/$PRODUCT_ID; AGENT_USER=$PRODUCT_ID-agent
 MODE="${PAAS_MODE:-poc}"
-DOCKER_SOURCE="${PAAS_DOCKER_SOURCE:-docker}"
 ENABLE_TIMERS="${PAAS_ENABLE_TIMERS:-0}"
 MANAGE_UFW="${PAAS_MANAGE_UFW:-0}"
 DOCKER_GPG_FPR="9DC858229FC7DD38854AE2D88D81803C0EBFCD88"
@@ -71,6 +70,7 @@ finally:
 . "$REPO_DIR/host/releases.sh"
 . "$REPO_DIR/host/tools.sh"
 os_supported || { os_wanted >&2; exit 1; }
+DOCKER_SOURCE=$(os_docker_source "${PAAS_DOCKER_SOURCE:-}") || { echo "$DOCKER_SOURCE" >&2; exit 1; }
 [[ $DOCKER_SOURCE == docker || $ID == ubuntu ]] || { echo "PAAS_DOCKER_SOURCE=$DOCKER_SOURCE needs Ubuntu; $(os_label) uses Docker's repository" >&2; exit 1; }
 [[ $MODE == poc || $MODE == production ]] || { echo "PAAS_MODE must be poc|production" >&2; exit 1; }
 # containers and volumes of the owner's own would be out of sight with the platform's settings of Docker (pctl/dockerconf.py): said before anything changes
@@ -138,12 +138,11 @@ if [[ $DOCKER_SOURCE == docker ]]; then
     install -m 0644 "$tmpkey" /etc/apt/keyrings/docker.asc; rm -f "$tmpkey"; bump "docker apt key"
   fi
   if [[ -z $named ]]; then src=$(mktemp); docker_source >"$src"; install_file "$src" "$own" && apt_get update -qq || true; rm -f "$src"; fi
-  install_file "$REPO_DIR/host/files/52paas-unattended-upgrades" /etc/apt/apt.conf.d/52paas-unattended-upgrades || true
-  apt_install docker-ce docker-ce-cli containerd.io docker-compose-plugin
-else
-  apt_install docker.io docker-compose-v2
 fi
-[[ $MODE == poc ]] && apt_install docker-buildx-plugin 2>/dev/null || true
+install_file "$REPO_DIR/host/files/52paas-unattended-upgrades" /etc/apt/apt.conf.d/52paas-unattended-upgrades || true      # it names both houses' packages
+# shellcheck disable=SC2046  # one word for each package
+apt_install $(os_docker_packages "$DOCKER_SOURCE")
+[[ $MODE != poc ]] || docker buildx version >/dev/null 2>&1 || apt_install "$([[ $DOCKER_SOURCE == docker ]] && echo docker-buildx-plugin || echo docker-buildx)" 2>/dev/null || true
 
 # the pinned restic and age (host/tools.sh), each installed only where this host runs another version
 fetch_tools || exit 1
@@ -274,6 +273,12 @@ id paas-broker >/dev/null 2>&1 || { useradd --system --no-create-home --home-dir
 id paas-intake >/dev/null 2>&1 || { useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin paas-intake
   bump "user paas-intake (image intake: no groups, no privileges)"; }
 install -d -o root -g paas-intake -m 2750 /var/lib/paas-intake-feed
+# the name server of the apps that may go to some places only (docs/egress.md); it runs only where there is one
+id paas-names >/dev/null 2>&1 || { useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin paas-names
+  bump "user paas-names (names for apps with an egress list: no groups, power over the network only)"; }
+# hands TCP connections on to the apps that have a port of this server (docs/ports.md); it runs only where there is one
+id paas-ports >/dev/null 2>&1 || { useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin paas-ports
+  bump "user paas-ports (TCP ports of apps: no groups, power over ports below 1024 only)"; }
 # builds on this server (build = "server"): the build VM runs as this user, never as root (pctl/builder.py)
 id paas-build >/dev/null 2>&1 || { useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin \
   --groups kvm paas-build 2>/dev/null || useradd --system --no-create-home --home-dir /nonexistent --shell /usr/sbin/nologin paas-build
@@ -349,7 +354,9 @@ for u in paas-docker-guard.socket paas-hostctl.socket; do
   fi
   systemctl is-enabled -q "$u" 2>/dev/null && systemctl is-active -q "$u" || { systemctl enable -q --now "$u"; bump "enable $u"; }
 done
-systemctl is-enabled -q paas-routes.service 2>/dev/null || { systemctl enable -q --now paas-routes.service; bump "enable paas-routes"; }
+for u in paas-routes.service paas-logs.service; do
+  systemctl is-enabled -q "$u" 2>/dev/null || { systemctl enable -q --now "$u"; bump "enable ${u%.service}"; }
+done
 # push-to-deploy: the intake is socket-activated (reached only through the tunnel), autodeploy runs each minute and
 # as soon as an upload lands; with no [autodeploy] table anywhere both stay idle
 # jobs the owner paused (`pctl automation pause JOB --reason ...`) stay paused, autodeploy included (an upgrade runs this)
@@ -372,7 +379,7 @@ done
 # (the console front, the broker and the intake are socket-activated, so the next request starts the new code)
 # (the broker: after its access is set, below)
 if ((units_changed || code_changed)); then
-  systemctl try-restart paas-routes.service paas-console.service paas-intake.service 2>/dev/null || true
+  systemctl try-restart paas-routes.service paas-logs.service paas-names.service paas-ports.service paas-console.service paas-intake.service 2>/dev/null || true
 fi
 if [[ ${PAAS_ENABLE_CONSOLE:-0} == 1 ]] || systemctl is-enabled -q paas-console.socket 2>/dev/null; then   # loopback-only, socket-activated
   systemctl is-enabled -q paas-console-broker.socket 2>/dev/null \
@@ -407,8 +414,12 @@ if [[ $MANAGE_UFW == 1 ]]; then
   fi
   # containers must not reach host services (sshd, etc.) via the bridge gateway.
   # Only affects INPUT; container egress to the internet (FORWARD) is unchanged.
-  if [[ ${PAAS_BLOCK_CONTAINER_TO_HOST:-1} == 1 && $(ufw status) != *172.30.0.0/16* ]]; then
+  if [[ ${PAAS_BLOCK_CONTAINER_TO_HOST:-1} == 1 && ! $(ufw status) =~ DENY[^$'\n']*172\.30\.0\.0/16 ]]; then
     ufw insert 1 deny from 172.30.0.0/16 to any comment 'containers -> host' >/dev/null; bump "ufw: deny containers -> host"
+  fi
+  # but for the questions of apps that may go to some places only (docs/egress.md): nothing listens there while no app is one. Above the line before
+  if [[ ${PAAS_BLOCK_CONTAINER_TO_HOST:-1} == 1 && $(ufw status) != *"169.254.53.53 15353 "* ]]; then
+    ufw insert 1 allow in from 172.30.0.0/16 to 169.254.53.53 port 15353 comment 'containers -> paas-names' >/dev/null; bump "ufw: containers may ask paas-names"
   fi
 fi
 

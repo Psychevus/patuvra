@@ -15,6 +15,7 @@ import tomllib
 
 import appsecrets
 import appsettings
+import bindparts
 import envclone
 from product import PRODUCT
 import safefs
@@ -94,7 +95,7 @@ def _elsewhere(p, now: dict, app: str, env: str) -> dict:
     bound, _ = services.parse_bindings(raw, app, env, False)
     out = {k: f"the variable {k} in paas.toml" for k in now["envc"].get("variables") or {}}
     for name, b in bound.items():
-        out |= {k: f"the binding {name} (service {b['service']})" for k in [name, *(b.get("outputs") or {}).values()]}
+        out |= {k: f"the binding {name} (service {b['service']})" for k in (b["outputs"].values() if bindparts.asked(raw[name]) else [name, *(b.get("outputs") or {}).values()])}
     return out
 
 

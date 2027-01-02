@@ -12,11 +12,13 @@ import re._parser as parser
 import time
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 CALLS = {"compile", "search", "match", "fullmatch", "sub", "subn", "split", "findall", "finditer"}
 ANYWHERE = CALLS - {"compile", "match", "fullmatch"}
 FEW, MANY = 1500, 6000                            # characters: what is linear takes four times as long for the second, what is quadratic sixteen times
+LOOKS, APART = 5, 0.02                            # looks before a pattern is called quadratic; the pause before each is so many seconds longer than the last
 UNITS, AFTER_ITS_WORD = (" ", "\n", "f", "0", "/a", "."), (" ", "f", " -f")
 LETTERS = "a0A -_./:=\n\t\"'<>[](){}@,;#%&+*!?$^|~\\`\x01"
 KINDS = {op.CATEGORY_DIGIT: r"\d", op.CATEGORY_NOT_DIGIT: r"\D", op.CATEGORY_SPACE: r"\s", op.CATEGORY_NOT_SPACE: r"\S", op.CATEGORY_WORD: r"\w",
@@ -120,15 +122,43 @@ def beginnings(pattern: re.Pattern) -> set[str]:
     return out - {""}
 
 
+def grows(pattern: re.Pattern, how: str, few: str, many: str) -> bool:
+    """It takes more than nine times as long for the second text as for the first, on each of several looks with a pause between them. What holds a machine up
+    is counted as processor time of whoever runs: one such moment made two harmless patterns quadratic while all the tries of the long text fell into it."""
+    for n in range(LOOKS):
+        time.sleep(n * APART)
+        before, long = seconds(pattern, how, few, 3), seconds(pattern, how, many, 3)
+        if long <= 9 * min(before, seconds(pattern, how, few, 3)):
+            return False
+    return True
+
+
 def quadratic(pattern: re.Pattern, how: str) -> str:
     """The beginning of a text for which it is, or ""."""
     words = [w for w in re.split(r"[^A-Za-z]+", re.sub(r"\\.", " ", pattern.pattern)) if len(w) > 1][:2]
     for lead, units in (("", (*UNITS, *words, *(f"{w} " for w in words), *sorted(beginnings(pattern)))), *((w, AFTER_ITS_WORD) for w in words)):
         for unit in units:
             few, many = (lead + unit * (n // len(unit)) + "\0" for n in (FEW, MANY))
-            if (took := seconds(pattern, how, few, 1)) > noticed() and seconds(pattern, how, many, 3) > 9 * min(took, seconds(pattern, how, few, 3)):
+            if seconds(pattern, how, few, 1) > noticed() and grows(pattern, how, few, many):
                 return repr(lead + unit * 3)
     return ""
+
+
+class HeldUp:
+    """A pattern and the clock it is measured with: a try takes what its text costs, and three times that while the machine is held up."""
+    pattern, flags = r"[0-9]+x", 0
+
+    def __init__(self, cost, begins: float, lasts: float) -> None:
+        self.cost, self.begins, self.ends, self.now = cost, begins, begins + lasts, 0.0
+
+    def match(self, said: str) -> None:
+        self.now += self.cost(len(said)) * (3 if self.begins <= self.now < self.ends else 1)
+
+    def process_time(self) -> float:
+        return self.now
+
+    def sleep(self, seconds: float) -> None:
+        self.now += seconds
 
 
 class Patterns(unittest.TestCase):
@@ -152,6 +182,16 @@ class Patterns(unittest.TestCase):
                            (r"(?i)(postgres(?:ql)?://[^:\s]+:)[^@\s]+@", True), (r"AGE-[A-Z0-9-]+-1[0-9A-Z]+", True), (r"AGE-[A-Z0-9-]{1,64}-1[0-9A-Z]+", False),
                            (r"<%.*?%>", True), (r"(?:cat|dog) [^c]*c;", True), (r"(['\"])x\1 .*;", True), (r"(?m)^x[^;]*;", True), (r"(?>ab)\S+ \d", True)):
             self.assertEqual(bool(quadratic(re.compile(said), "search")), slow, said)
+
+    def test_a_machine_that_is_held_up_is_no_pattern(self):
+        """`[a-z0-9-]+(...)` and one of ufw's lines were called quadratic in one run of hundreds: whenever it is held up, and for how long, what is linear stays it."""
+        with mock.patch(f"{__name__}.noticed", lambda: 1e-5):
+            for lasts in (0.001, 0.003, 0.01, 0.03):
+                for begins in range(0, 9000, 25):                  # microseconds
+                    for cost, slow in ((lambda n: n * 2e-8, False), (lambda n: n * n * 1e-10, True)):
+                        m = HeldUp(cost, begins / 1e6, lasts)
+                        with mock.patch(f"{__name__}.time", m):
+                            self.assertEqual(bool(quadratic(m, "match")), slow, (lasts, begins))
 
 
 if __name__ == "__main__":

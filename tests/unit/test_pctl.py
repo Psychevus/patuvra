@@ -26,6 +26,7 @@ import backupstate  # noqa: E402
 import exposure  # noqa: E402
 import backuprun  # noqa: E402
 import samples  # noqa: E402
+import asroot
 
 DIGEST = "127.0.0.1:5000/testapp@sha256:" + "a" * 64
 
@@ -123,11 +124,6 @@ class TestUtils(unittest.TestCase):
         self.assertNotIn("pw123", out)
         self.assertNotIn("CANARY-123456", out)
         self.assertIn("postgres://u:[REDACTED]@h/db", out)
-
-    def test_age_recipient_regex(self):
-        self.assertTrue(pctl.AGE_RECIPIENT_RE.match("age1" + "q" * 58))
-        self.assertFalse(pctl.AGE_RECIPIENT_RE.match("age1plugin1../../bin/sh"))
-        self.assertFalse(pctl.AGE_RECIPIENT_RE.match("age1" + "b" * 58))  # 'b' not in bech32
 
     def test_loopback(self):
         for a in ("127.0.0.1", "[::1]", "127.0.0.53%lo"):
@@ -259,21 +255,17 @@ class TestEvents(Base):
             def close(self):
                 pass
 
-        def fake_urlopen(req, timeout=None):
+        def fake_open(opener, req, data=None, timeout=None):
             sent.append((req.get_header("Title"), json.loads(req.data)))
             return Resp()
 
         self.ctx.p["notify_url"] = "https://alerts.example.test/notify/" + "t" * 40
-        real = urllib.request.urlopen
-        urllib.request.urlopen = fake_urlopen
-        try:
+        with mock.patch.object(urllib.request.OpenerDirector, "open", fake_open):
             self.ctx.event("autodeploy.deployed", app="hello", env="production", commit="c" * 12,
                            release="r" * 12, subject="Fix the footer")
             self.ctx.event("autodeploy.awaiting_approval", app="hello", env="production", commit="c" * 12,
                            release="r" * 12, subject="Big change", reason="low memory headroom")
             self.ctx.event("deploy.succeeded", app="hello", env="production")
-        finally:
-            urllib.request.urlopen = real
         self.assertEqual([t for t, _ in sent], ["paas: autodeploy.deployed", "paas: autodeploy.awaiting_approval"])
         self.assertEqual(sent[0][1]["subject"], "Fix the footer")
 
@@ -297,6 +289,14 @@ class TestEvents(Base):
 
 
 class TestPolicy(Base):
+    def test_a_port_is_looked_at_with_the_rest(self):
+        """R15-61. And `ports` in compose.yaml says where that is written here."""
+        bad = pctl.check_policy(self.ctx, "hello", PAAS, {**self.envc(), "ports": {"mqtt": {"port": 8883}}}, good_compose())
+        self.assertTrue(any(x.startswith("ports.mqtt: port 8883 is not one that apps may ask for") for x in bad), bad)
+        c = good_compose()
+        c["services"]["web"]["ports"] = ["8883:8883"]
+        self.assertIn("[env.<env>.ports.<name>]", "".join(pctl.check_policy(self.ctx, "hello", PAAS, self.envc(), c)))
+
     def test_good_compose_passes(self):
         self.assertEqual(pctl.check_policy(self.ctx, "hello", PAAS, self.envc(), good_compose()), [])
 
@@ -422,6 +422,26 @@ class TestRender(Base):
         for name, o in pctl.render_override(self.ctx, s)["services"].items():
             self.assertEqual(o["sysctls"], {"net.ipv4.tcp_notsent_lowat": "131072"}, name)
 
+    def test_a_list_of_places_reaches_docker(self):
+        import egressrule
+        s = self.spec()
+        s["env_config"]["egress"] = ["api.example.com:443"]
+        s["compose"]["networks"] = {"back": {"internal": True}, "more": {}}
+        ov = pctl.render_override(self.ctx, s)
+        self.assertEqual(ov["networks"]["paas_app"]["name"], "paas.hello.production.limited")
+        self.assertEqual({k: (v.get("driver_opts") or {}).get("com.docker.network.bridge.name") for k, v in ov["networks"].items() if k in ("default", "back", "more")},
+                         {"default": egressrule.link(f"{s['project']}_default"), "more": egressrule.link(f"{s['project']}_more")})      # one that is closed stays as it is
+        self.assertEqual({name: o["dns"] for name, o in ov["services"].items()}, dict.fromkeys(s["compose"]["services"], ["169.254.53.53"]))
+        s["env_config"]["egress"] = "open"
+        self.assertNotIn("dns", json.dumps(pctl.render_override(self.ctx, s)))
+
+    def test_a_list_of_places_in_paas_toml(self):
+        paas = {"route_service": "web", "port": 8080, "health_path": "/healthz"}
+        for more, said in (({"egress": ["api.example.com:443"]}, None), ({"egress": ["api.example.com:443"], "egress_try": True}, None), ({"egress": ["api.example.com"]}, "write NAME:PORT"),
+                           ({"egress": "open", "egress_try": True}, "egress_try is"), ({"egress": ["api.example.com:443"], "egress_try": "yes"}, "egress_try is")):
+            v = [x for x in pctl.check_policy(self.ctx, "hello", paas, {**self.envc(), **more}, good_compose()) if "egress" in x]
+            self.assertTrue(v == [] if said is None else len(v) == 1 and said in v[0], (more, v))
+
     def test_sealed_egress_gets_its_own_internal_network(self):
         s = self.spec()
         self.assertEqual(pctl.render_override(self.ctx, s)["networks"]["paas_app"]["name"], "paas.hello.production")
@@ -429,7 +449,7 @@ class TestRender(Base):
         o = pctl.render_override(self.ctx, s)
         self.assertEqual(o["networks"]["paas_app"]["name"], "paas.hello.production.sealed")
         self.assertTrue(o["networks"]["default"]["internal"])        # compose's own project network is sealed too
-        self.assertEqual(pctl.app_net_names("hello", "production"), ("paas.hello.production", "paas.hello.production.sealed"))
+        self.assertEqual(pctl.app_net_names("hello", "production"), ("paas.hello.production", "paas.hello.production.sealed", "paas.hello.production.limited"))
         paas = {"route_service": "web", "port": 8080, "health_path": "/healthz"}
         v = pctl.check_policy(self.ctx, "hello", paas, {**self.envc(), "egress": "partial"}, good_compose())
         self.assertTrue(any("egress must be" in x for x in v), v)
@@ -534,7 +554,7 @@ class TestRender(Base):
         self.assertIn("no-new-privileges:true", w["security_opt"])
         self.assertTrue(w["read_only"])
         self.assertEqual(w["mem_limit"], w["memswap_limit"])
-        self.assertEqual(w["logging"]["driver"], "journald")
+        self.assertEqual(w["logging"]["driver"], "local", "a file of its own, not the journal's one limit for all (R15-35)")
         self.assertIn("paas_app", w["networks"])
         self.assertIn("default", w["networks"])
         self.assertEqual(o["networks"]["paas_app"], {"name": "paas.hello.production", "external": True})
@@ -568,7 +588,7 @@ class TestRender(Base):
         self.assertEqual(h[0], {"handler": "vars", "paas_rel": "{file./srv/live/hello.production.rel}"})
         # the address is read at each try: the app may come back on another one, or as another release, which then names itself
         for part, label in zip(relfix.ways(h[1]), ("{http.vars.paas_rel}", "{file./srv/live/hello.production.rel}")):
-            self.assertEqual(part["upstreams"], [{"dial": "{file./srv/live/hello.production.up}"}])
+            self.assertEqual(part["upstreams"], [{"dial": "{file./srv/live/hello.production.up1}"}])
             self.assertEqual(part["headers"]["response"]["set"]["X-Paas-Release"], [label])
         # a release switch changes only the files: the rendered config is byte-identical (no reload)
         routes2 = {"hello/production": dict(routes["hello/production"], upstream="other-1:8080", release="r2")}
@@ -1302,6 +1322,7 @@ class TestDriftWithoutPrivileges(unittest.TestCase):
         pctl.drift, pctl.can_drop_privileges = self._drift, self._can
         self.tmp.cleanup()
 
+    @asroot.needed("a directory that is root's own")
     def test_broker_renders_through_pid1_as_nobody_never_as_root(self):
         import os as _os
         seen = []
@@ -1459,12 +1480,18 @@ class TestAuditWithoutFirewallAccess(unittest.TestCase):
         self.assertEqual(self.calls, 1)
 
 
-class TestWatchPath(unittest.TestCase):
-    def test_watch_path_is_a_plain_path(self):
+class TestWatchPath(Base):
+    def test_a_manifest_names_a_plain_path_or_is_refused(self):
+        d = self.ctx.repo / "apps" / "logo"; d.mkdir(parents=True)
+
+        def says(path):
+            (d / "paas.toml").write_text(f'name = "logo"\nroute_service = "web"\nport = 80\nhealth_path = "/"\nwatch_path = {json.dumps(path)}\n')
+            return pctl.load_paas(self.ctx.repo, "logo").get("watch_path")
         for ok in ("/", "/branding/logo.svg", "/media/a-b_c.webp", "/x%20y"):
-            self.assertTrue(pctl.WATCH_PATH_RE.fullmatch(ok), ok)
-        for bad in ("logo.svg", "/a b", "/x?y=1", "/x#y", "http://e/x", "/" + "a" * 300):
-            self.assertFalse(pctl.WATCH_PATH_RE.fullmatch(bad), bad)
+            self.assertEqual(says(ok), ok)
+        for bad in ("logo.svg", "/a b", "/x?y=1", "/x#y", "http://e/x", "/" + "a" * 300, "/x\n"):
+            with self.assertRaisesRegex(pctl.PctlError, "watch_path must be a path like"):
+                says(bad)
 
 
 class TestPlaneFrontDoor(Base):

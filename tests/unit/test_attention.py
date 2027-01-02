@@ -23,7 +23,7 @@ import relfix  # noqa: E402
 import pctl  # noqa: E402
 
 APP, ENV = "shop", "production"
-RID = "c" * 64
+RID, NEXT = "c" * 64, "d" * 64
 
 
 class Base(unittest.TestCase):
@@ -56,10 +56,9 @@ class Base(unittest.TestCase):
 
 class HeldCanary(Base):
     def test_a_held_canary_is_named_with_its_way_out(self):
-        (self.edir / "canary.json").write_text(json.dumps({
-            "release": RID, "weight": 10, "upstream": "x", "held": {
-                "at": "2026-12-18T20:00:00Z", "by": "judge", "why": "the schema changed", "state": "changed",
-                "changes": ["column orders.total added"]}}))
+        (self.edir / "canary.json").write_text(json.dumps(relfix.canary_record(NEXT, RID, held={
+            "at": "2026-12-18T20:00:00Z", "by": "judge", "why": "the schema changed", "state": "changed",
+            "changes": ["column orders.total added"]})))
         f = self.titled("is held")
         self.assertEqual(len(f), 1, self.doctor())
         self.assertEqual(f[0]["severity"], "high")
@@ -68,7 +67,7 @@ class HeldCanary(Base):
         self.assertIn("column orders.total added", f[0]["observations"])
 
     def test_a_running_canary_that_is_not_held_is_not_a_finding(self):
-        (self.edir / "canary.json").write_text(json.dumps({"release": RID, "weight": 10, "upstream": "x"}))
+        (self.edir / "canary.json").write_text(json.dumps(relfix.canary_record(NEXT, RID)))
         self.assertEqual(self.titled("is held"), [])
 
 
@@ -125,8 +124,7 @@ class Migrations(Base):
 class OneCheckFailing(Base):
     def test_a_failing_check_is_logged_and_the_others_still_speak(self):
         import attention
-        (self.edir / "canary.json").write_text(json.dumps({"release": RID, "held": {"at": "t", "by": "j", "why": "w"},
-                                                           "weight": 5, "upstream": "x"}))
+        (self.edir / "canary.json").write_text(json.dumps(relfix.canary_record(NEXT, RID, held={"at": "t", "by": "j", "why": "w"}, weight=5)))
         logged = []
 
         def migration_findings(p, ctx):
@@ -207,8 +205,7 @@ class EveryCommandNamedExists(Base):
     def test_each_action_is_a_pctl_command(self):
         """Up to this release the kept-evidence finding told the operator to run `pctl gc`, a command that does not
         exist (GC runs inside `pctl reconcile`)."""
-        (self.edir / "canary.json").write_text(json.dumps({"release": RID, "held": {"at": "t", "by": "j", "why": "w"},
-                                                           "weight": 5, "upstream": "x"}))
+        (self.edir / "canary.json").write_text(json.dumps(relfix.canary_record(NEXT, RID, held={"at": "t", "by": "j", "why": "w"}, weight=5)))
         (self.edir / "release-steps.jsonl").write_text(json.dumps({"release": RID, "phase": "started",
                                                                    "ts": "2026-12-18T00:00:00Z"}) + "\n")
         (self.edir / "history.jsonl").write_text(json.dumps({"result": "failed", "stage": "recovery", "release": RID})

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import socket
+import sys
 import threading
 from http.server import ThreadingHTTPServer
 
@@ -49,7 +50,8 @@ class Arrivals:
 
 
 class Server(ThreadingHTTPServer):
-    """No thread left (the unit's TasksMax): said to the client in one line, not to the journal in twenty."""
+    """No thread left (the unit's TasksMax): said to the client in one line, not to the journal in twenty. Nor is a client that left before its answer
+    was there: a tab that is closed is no fault."""
     daemon_threads = True
     plain = True                                      # False: the bytes on this socket are TLS
 
@@ -64,3 +66,7 @@ class Server(ThreadingHTTPServer):
                 if self.plain:
                     request.sendall(BUSY)
             self.shutdown_request(request)
+
+    def handle_error(self, request, client_address):
+        if not isinstance(sys.exception(), ConnectionError):
+            super().handle_error(request, client_address)

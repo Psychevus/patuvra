@@ -20,6 +20,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 sys.modules.setdefault("pctl", pctl)
@@ -320,9 +321,9 @@ class PlanFromModel(unittest.TestCase):
     def test_a_health_check_of_any_length_is_read_at_once(self):
         """One pattern for the whole of it took a minute for these, and a search keeps every other thread of Bridge's broker waiting (R14-294)."""
         for said in ("curl -" + "f" * 60_000 + "!", "curl " * 12_000 + "!", "curl " + "-f! " * 15_000, "curl" + " " * 60_000 + "!", "wge" + "t" * 60_000):
-            began = time.monotonic()
+            began = time.process_time()
             self.assertFalse(ci.takes_no_error(said), said[:20])
-            self.assertLess(time.monotonic() - began, 3, said[:20])
+            self.assertLess(time.process_time() - began, 3, said[:20])
 
     def test_where_the_web_says_that_it_is_there(self):
         """R14-288: the platform asked everybody for "/", and what answers that with an error, as an S3 server and many an API do, never went live."""
@@ -785,7 +786,7 @@ class SecretsEnv(unittest.TestCase):
                 "env_config": {**pctl.env_config(self.ctx, paas, "production"), "_env": "production"},
                 "meta": {"route_service": "ghost", "port": 2368, "health_path": "/"}, "_secrets_ct": b"x", "violations": []}, paas
 
-    @unittest.skipUnless(os.geteuid() == 0, "secrets are written by root into a root-owned directory, as on a server")
+    @asroot.needed("secrets are written into a directory that is root's")
     def test_values_reach_only_the_services_that_get_secrets_under_their_names(self):
         s, paas = self.spec({"database__connection__password": "DB_PASSWORD", "MYSQL_ROOT_PASSWORD": "DB_PASSWORD"})
         pctl.materialize_secrets(self.ctx, s)
@@ -800,7 +801,7 @@ class SecretsEnv(unittest.TestCase):
         # two uids may receive secrets when they come as environment variables
         self.assertEqual([v for v in pctl.check_policy(self.ctx, "blog", paas, s["env_config"], s["compose"]) if "uid" in v], [])
 
-    @unittest.skipUnless(os.geteuid() == 0, "secrets are written by root into a root-owned directory, as on a server")
+    @asroot.needed("secrets are written into a directory that is root's")
     def test_a_value_with_a_quote_or_a_backslash_at_its_end_goes_in_as_it_stands(self):
         """Up to 0.26 the first was refused, and the second made a file that Compose could not read: every deploy failed."""
         for value in ("it's", "ends in \\", "\"both\" 'kinds' \\"):
@@ -816,7 +817,7 @@ class SecretsEnv(unittest.TestCase):
         with self.assertRaisesRegex(pctl.PctlError, "it has a line break"):
             appsecrets.binding_env_text(pctl, {"X": "two\nlines"})
 
-    @unittest.skipUnless(os.geteuid() == 0, "secrets are written by root into a root-owned directory, as on a server")
+    @asroot.needed("secrets are written into a directory that is root's")
     def test_what_one_service_alone_gets(self):
         """Two services that mean two values by one name (PASSWORD): `ghost.PASSWORD` and `db.PASSWORD`. What has no service's name goes to both."""
         s, paas = self.spec({"ghost.PASSWORD": "DB_PASSWORD", "db.PASSWORD": "OTHER", "BOTH": "OTHER"})

@@ -9,6 +9,7 @@ they sign, how anyone checks a release, and how the keys change over time.
 |---|---|---|
 | The release tag `vX.Y.Z` | `git tag -s` with an SSH key (`gpg.format=ssh`) | `install.sh --upgrade` and `get.sh`, against the keys the server already trusts |
 | The release files | `ssh-keygen -Y sign -n patuvra-release` over `SHA256SUMS` | `tools/release/verify.sh` |
+| The provenance by itself (from 0.28) | a DSSE envelope, signed with the same key and namespace | `tools/release/verify.sh`, or `tools/release/dsse.py check` with the envelope and the keys alone |
 
 The release files are made from the tag by `tools/release/attest.py`, without the network and byte for byte the
 same on any machine:
@@ -19,7 +20,14 @@ same on any machine:
 - `patuvra-X.Y.Z.evidence.json`: the release gate's evidence for this tree ([release-gate.md](release-gate.md));
 - `patuvra-X.Y.Z.provenance.json`: an in-toto statement (SLSA provenance v1) naming the three files above, the
   tag, the commit and the digest of the source tree;
-- `SHA256SUMS` and its signature `SHA256SUMS.sig`.
+- `SHA256SUMS` and its signature `SHA256SUMS.sig`;
+- `patuvra-X.Y.Z.intoto.jsonl` (from 0.28): the provenance once more, in a [DSSE](https://github.com/secure-systems-lab/dsse) envelope with a
+  signature of its own. Whoever is handed only this file can tell who vouches for what is in it. `SHA256SUMS` cannot list it, since a signature
+  is not the same twice; the provenance names it instead (`byproducts`), and so `verify.sh` notices when it is missing. `sig` is an SSH
+  signature (SSHSIG) in base64, not a bare Ed25519 one: a tool that wants the bare one has to take it out first.
+
+What this does not say: the release is made on the maintainer's machine and not by a hosted builder, so no SLSA build level is claimed, and there is
+no Sigstore signature.
 
 ## Checking a release
 
@@ -50,6 +58,21 @@ trust, or `/etc/paas/release_signers` on an installed server.
   signing key strands every installation.
 - The private keys are never on a server, in a repository or in CI.
 
+### The second key
+
+The key itself is made by the person who holds it, on a machine that is offline or on a hardware key; no tool of this
+repository makes it, and only its public half (`.pub`) ever comes near a checkout:
+
+```bash
+tools/release/keys.py show                         # what is listed today, and that it is one key
+tools/release/keys.py rehearse                     # the rotation and the loss of a key, with throwaway keys, on this machine
+ssh-keygen -t ed25519 -f /media/offline/patuvra_standby       # with a passphrase; or -t ed25519-sk for a hardware key
+tools/release/keys.py add /media/offline/patuvra_standby.pub  # into release-signers and get.sh, the same line in both
+```
+
+Then the next release is made as always, signed with the key in use. Servers that take it know both keys from then on. Try
+the second one once a year (`ssh-keygen -Y sign` on any file): a key nobody can open any more is no second key.
+
 ## Rotation
 
 A server learns new keys only from a release signed by a key it already trusts: after a successful upgrade,
@@ -63,6 +86,9 @@ new installs). A rotation therefore takes two releases:
 
 Rotate the signing key every two years, when the person holding it changes, or when it is lost. A server that skips
 release N cannot verify N+1: it upgrades to N first (the upgrade notes say so).
+
+`tools/release/keys.py retire FINGERPRINT YYYYMMDD` and `remove FINGERPRINT` change both files; neither takes the last key
+that can sign a release.
 
 `valid-before` limits mistakes, not a thief: whoever holds a key also chooses the date in what they sign. A key
 that may be stolen is removed, not dated.
@@ -94,5 +120,24 @@ tools/release/publish.sh --publish     # the same checks, then the signed tag, t
 
 It refuses when the checkout is not the public main, when the gate did not prove this very tree, when something is open
 before publication, when GitHub does not enforce the rulesets ([governance.md](governance.md)) or when the tag names
-another commit. The key's passphrase is asked for by git and `ssh-keygen` and goes nowhere else. After a failure, run it
-again: what is done already is checked and not done twice.
+another commit. The key's passphrase is asked for by git and `ssh-keygen` and goes nowhere else.
+
+After a failure, run it again. What is done already is compared and not believed: the release files are made again from the
+tag and held against those in the output directory and those of the release on GitHub. A file that is missing is put there; one
+that is different, or that belongs to no release, stops it by name, and nothing that is there is replaced. At the end the
+release is read back from GitHub and verified like a download. The tag carries the name and address of the commit it names,
+which are public already, not those of the machine it is made on.
+
+The notes come from `CHANGELOG.md`: everything since the last release people could have (`tools/release/notes.py`), with links
+to the files at the tag. Notes that send the reader to a section or a document that is not there are refused.
+
+## Known errors in published files
+
+A release's files are never changed after it is out, so what was wrong in one is written here.
+
+- **0.27.0, `patuvra-0.27.0.sbom.cdx.json`:** the bill of materials names `282255a91722…` as the digest of the source tree, and it
+  is `51634832b499…`, as the provenance and the evidence beside it say. It was made on Windows, where unpacked files have no
+  executable bit, and the digest covers that bit. The components, their digests, `SHA256SUMS` and the signature are right. The
+  serial number, which is made from the tree's digest, is that of the wrong one. From 0.28 the one digest is worked out from
+  the tag and given to every file that names it. Made again on Linux, that file and the two that list it (provenance and
+  `SHA256SUMS`) differ from the published ones for this reason alone.

@@ -26,13 +26,14 @@ MAX_APPS = 200
 SCOPED_GET = {"/api/app": "app", "/api/diff": "app", "/api/logs": "app", "/api/signals": "app", "/api/jobs": "app",
               "/api/canary": "app", "/api/build-log": "app", "/api/app/settings": "app", "/api/metrics": "scope",
               "/api/onboarding/progress": "app"}
-SCOPED_FREE_GET = {"/api/session", "/api/account", "/api/overview", "/api/traffic"}   # filtered or about the person only
+SCOPED_FREE_GET = {"/api/session", "/api/account", "/api/overview", "/api/traffic", "/api/orgs", "/api/usage", "/api/laptops", "/api/laptop/request"}   # filtered or about the person only
 SCOPED_POST = {"/api/rollback": ("app", "deploy"), "/api/approve": ("app", "deploy"),
                "/api/preview-link": ("app", "deploy"), "/api/jobs/run": ("app", "deploy"),
                "/api/canary": ("app", "deploy"), "/api/autodeploy/retry": ("app", "deploy"),
                "/api/app/settings/propose": ("app", "deploy"), "/api/app/settings/apply": ("app", "deploy")}
 SCOPED_FREE_POST_PREFIX = ("/api/account/",)                                  # one's own passkeys and password
-SCOPED_FREE_POST = {"/api/sessions/revoke"}                                   # one's own sessions
+SCOPED_FREE_POST = {"/api/sessions/revoke", "/api/laptop/decide", "/api/laptop/end",       # one's own sessions and laptops
+                    "/api/org/invite", "/api/org/person", "/api/org/leave", "/api/org/withdraw"}      # a manager's own organization (orgapi.py)
 
 
 class ScopeError(Exception):
@@ -123,7 +124,7 @@ def filter_overview(meta: dict, ov: dict) -> dict:
     lim = meta["apps"]
     plat = ov.get("platform") or {}
     return {"apps": [a for a in ov.get("apps") or [] if a.get("name") in lim], "ts": ov.get("ts"),
-            "limited": sorted(lim), "host": {}, "proxy": ov.get("proxy"), "events": [
+            "limited": sorted(a for a in lim if a), "host": {}, "proxy": ov.get("proxy"), "events": [
                 e for e in ov.get("events") or [] if e.get("app") in lim],
             "findings": [], "capacity": {}, "stories": [], "automation": None, "switching": None,
             "platform": {"version": plat.get("version"), "product": plat.get("product"), "instance": plat.get("instance")}}

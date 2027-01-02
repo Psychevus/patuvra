@@ -19,6 +19,7 @@ import cli  # noqa: E402
 import cmd_apps  # noqa: E402
 import desired  # noqa: E402
 import dockerask  # noqa: E402
+import asroot  # noqa: E402
 import pctl  # noqa: E402
 
 RID = "0123456789abcdef" * 4
@@ -34,6 +35,7 @@ def own_server(case):
     return mock.patch.object(pctl, "Ctx", return_value=pctl.Ctx(conf))
 
 
+@asroot.asks
 class Events(unittest.TestCase):
     def test_events_that_differ_read_differently(self):
         base = {"ts": "2026-12-22T10:00:00Z", "app": "shop", "env": "production", "release": RID, "run": "a" * 32}
@@ -96,6 +98,7 @@ class Events(unittest.TestCase):
             self.assertEqual(cli.words_first(ap, as_typed), as_typed)
 
 
+@asroot.asks
 class Slips(unittest.TestCase):
     """A slip of the hand is answered as one, not as if the thing were there."""
     def setUp(self):
@@ -194,7 +197,7 @@ class Slips(unittest.TestCase):
         self.assertEqual({k: json.loads(script)[k] for k in ("level", "hint")}, {"level": "error", "hint": "look there"})
 
     def test_a_missing_word_is_answered_with_the_form(self):
-        for a, want in (("create", "postgres|valkey|supabase NAME"), ("pitr", "NAME [status|on|off|base|restore"), ("start", "service start NAME"),
+        for a, want in (("create", "postgres|mariadb|valkey|s3|supabase NAME"), ("pitr", "NAME [status|on|off|base|restore"), ("start", "service start NAME"),
                         ("migrate", "NAME --dir DIR"), ("catch-up", "--source-url-file FILE")):
             self.assertIn(want, self.run_cli("service", a)[1])
 
@@ -207,6 +210,7 @@ class Slips(unittest.TestCase):
         self.assertEqual((rc, "no session 'nothing': nothing was ended" in said), (1, True), said)
 
 
+@asroot.asks
 class DiskFull(unittest.TestCase):
     def run_with(self, error):
         err = io.StringIO()

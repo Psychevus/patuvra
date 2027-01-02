@@ -12,6 +12,7 @@ import json
 import os
 import re
 import shutil
+import subprocess
 import time
 from collections.abc import Iterator
 from pathlib import Path
@@ -167,6 +168,38 @@ def started(p, container: str) -> bool:
         p.run(["docker", "rm", container])
         return False
     return True
+
+
+TAKEN = re.compile(r'The container name \\?"/?([a-zA-Z0-9][a-zA-Z0-9_.-]*)\\?" is already in use by container \\?"([0-9a-f]{12,64})')
+STILL = 30                  # seconds that Docker may still be at work on a container that nobody waits for any more
+
+
+def gives_way(run, name: str, said: str, end: float) -> bool:
+    """Docker `said` that this name is taken: is it worth asking once more? A `docker run` that is killed leaves Docker at work on its container, and for
+    that moment the name is taken and nobody is shown by whom: whoever looked first saw nothing there, and the same command, given again, failed
+    (R15-123). It comes, made and never started: then it goes. One that runs or ever did is somebody's, and stays. `run(cmd, check=False)` asks Docker."""
+    m = TAKEN.search(said or "")
+    if not m or m[1] != name or time.monotonic() >= end:
+        return False
+    its = run(["docker", "inspect", "-f", "{{.State.Status}}", m[2]], check=False)
+    if its.returncode:
+        time.sleep(0.2)
+        return True
+    return its.stdout.strip() == "created" and run(["docker", "rm", "-v", m[2]], check=False).returncode == 0
+
+
+def named(p, cmd: list[str], **kw) -> subprocess.CompletedProcess:
+    """`p.run` of a `docker run` or `docker create` with a --name: every one goes this way (test_making.py)."""
+    name, end = next((b for a, b in zip(cmd, cmd[1:]) if a == "--name"), ""), time.monotonic() + STILL
+    while True:
+        try:
+            r = p.run(cmd, **kw)
+        except p.PctlError as e:
+            if not gives_way(p.run, name, str(e), end):
+                raise
+        else:
+            if not r.returncode or not gives_way(p.run, name, r.stderr, end):
+                return r
 
 
 def sweep(p, ctx) -> list[str]:

@@ -26,6 +26,24 @@ the same, always; on a changed one, a person only when NEW declared expand and n
   C2  an event that does not remove the canary leaves it serving: no route back to OLD alone, no teardown of NEW
   C3  a newer release that is not admitted (awaiting, blocked) changes nothing of the canary, held or not
 
+A second search (--records N) is about what is written down of a canary (canarystate.py; C-01 to C-04 of the review of 0.27.0): the
+two files and what the front door was told. Every sequence of up to N of
+
+  good, bad    the watchdog's pass, at the end of a step with good evidence, or on a regression
+  promote, person-ok   a person ends it
+  lose1 lose2, tear1 tear2, old1 old2   the environment's file, or root's copy, is gone, is torn, or is what it was before the
+               last decision; tear-door: what the front door was told is torn
+  full1 full2  the watchdog's pass on a regression, with no room for the environment's file, or for root's copy, and none to tell
+               the front door (A2 of the review of 0.28.0). At most two of these and of the line above in one sequence.
+
+on a database that is the same, or that the canary changed. The oracle keeps only what was announced (the share, held or not, ended or not):
+
+  C4  a canary that nobody ended is served at the share it had, after any fault and after the pass that follows
+  C5  one that was held is held until a person ends it
+  C6  one that ended does not come back, and its files are gone after the next pass
+
+--only EV,EV,... takes sequences of those events alone.
+
 Exit 1 on a violation; the first sequence reaching each is printed.
 """
 from __future__ import annotations
@@ -41,6 +59,8 @@ ap = argparse.ArgumentParser()
 ap.add_argument("--tree", default=str(Path(__file__).resolve().parents[2]))
 ap.add_argument("--depth", type=int, default=3)
 ap.add_argument("--drop", action="store_true", help="the 'migrate' event drops a column instead of adding one")
+ap.add_argument("--records", type=int, default=0, metavar="N", help="search the records instead, to this depth")
+ap.add_argument("--only", default="", metavar="EV,EV", help="with --records: sequences of these events alone, for a search that has to be quick")
 ap.add_argument("--json", action="store_true")
 ARGS = ap.parse_args()
 TREE = Path(ARGS.tree)
@@ -49,6 +69,12 @@ sys.path.insert(1, str(TREE / "pctl"))
 import test_canary as tc  # noqa: E402
 
 pctl, canary = tc.pctl, tc.canary
+FAULTS = ("lose1", "lose2", "tear1", "tear2", "old1", "old2", "tear-door")
+ACTS = ("good", "bad", "promote", "person-ok")
+FULL = ("full1", "full2")
+ONLY = tuple(filter(None, ARGS.only.split(",")))
+if unknown := set(ONLY) - {*ACTS, *FULL, *FAULTS}:
+    ap.error(f"--only: no such event: {', '.join(sorted(unknown))}")
 EVENTS = ("watchdog", "person", "person-ok", "awaiting", "blocked", "admitted", "migrate")
 NEWER = "c" * 64
 
@@ -133,7 +159,125 @@ class World:
                 pass
 
 
+class Records(World):
+    """The files are real ones, and what the front door was told is written down as routing.apply_routes does."""
+    def __init__(self, changed: bool):
+        super().__init__("unknown", changed)
+        p, self.told = self.p, self.ctx.state / "routes.json"
+        self.first, self.copy = canary.path(self.ctx, "shop", "prod"), canary._copy(self.ctx, "shop", "prod")
+        self.was = {self.first: self.first.read_text(), self.copy: self.copy.read_text()}
+        self.ctx.history = lambda app, env, strict=False: [json.loads(x) for x in (self.ctx.env_dir(app, env) / "history.jsonl").read_text().splitlines()]
+        self.full, write = None, p.write_atomic
+        p.write_atomic = lambda f, *a, **kw: self.room(f) or write(f, *a, **kw)
+        p.apply_routes = lambda ctx, routes: (self.life.calls.append(("routes", json.dumps(routes))), self.room(self.full), self.told.write_text(json.dumps(routes)))
+        self.evidence = [mock.patch.object(canary, "evidence", lambda *a: {"verdict": self.verdict, "reason": "model"}),
+                         mock.patch("hostclaims.goes_live", self.goes_live), mock.patch("hostclaims.settled", lambda *a: ([], [], None))]
+        for m in self.evidence:
+            m.start()
+        p.apply_routes(self.ctx, p.routes_from_state(self.ctx))
+
+    def goes_live(self, p, ctx, spec, *a):
+        (ctx.env_dir("shop", "prod") / "active.json").write_text(json.dumps({"release": spec["release"], "project": spec["project"]}))
+
+    def close(self):
+        for m in self.evidence:
+            m.stop()
+        super().close()
+
+    def room(self, f) -> None:
+        if self.full and Path(f) == self.full:
+            raise OSError(28, "No space left on device")
+
+    def share(self) -> int:
+        """What a route change made now gives the canary."""
+        return (self.p.routes_from_state(self.ctx)["shop/prod"].get("canary") or {}).get("weight", 0)
+
+    def held(self) -> bool:
+        return bool((canary.load(self.p, self.ctx, "shop", "prod") or {}).get("held"))
+
+    def fault(self, ev):
+        f = {"1": self.first, "2": self.copy, "r": self.told}[ev[-1]]
+        if ev.startswith("lose"):
+            f.unlink(missing_ok=True)
+        elif ev.startswith("tear"):
+            f.write_text('{"rel')
+        else:
+            f.write_text(self.was[f])
+
+    def act(self, ev):
+        for f in self.was:
+            if f.exists():
+                self.was[f] = f.read_text()
+        if ev in ("good", "bad", *FULL):
+            self.verdict = "ok" if ev == "good" else "regression"
+            self.life.t += 301 if ev == "good" else 30
+            self.full = {"full1": self.first, "full2": self.copy}.get(ev)
+            canary.tick(self.p, self.ctx)
+            self.full = None
+        elif ev == "promote":
+            canary.promote(self.p, self.ctx, "shop", "prod", canary.load(self.p, self.ctx, "shop", "prod"), by="ada")
+        else:
+            canary.abort(self.p, self.ctx, "shop", "prod", "model", by="ada", schema_changed_ok=True)
+
+
+def records() -> int:
+    violations: dict[str, dict] = {}
+    runs = 0
+    for changed in (False, True):
+        for n in range(1, ARGS.records + 1):
+            for seq in itertools.product(ONLY or ACTS + FULL + FAULTS, repeat=n):
+                if sum(e in FAULTS + FULL for e in seq) > 2 or seq[-1] in FAULTS and n < ARGS.records:
+                    continue
+                runs += 1
+                w, share, held, over = Records(changed), 10, False, False
+                try:
+                    for i, ev in enumerate(seq):
+                        case = {"database_changed": changed, "events": list(seq[:i + 1]), "was": [share, held, over]}
+                        try:
+                            if ev in FAULTS:
+                                w.fault(ev)
+                            elif over and ev not in ("good", "bad", *FULL):
+                                continue
+                            else:
+                                w.act(ev)
+                        except Exception as e:  # noqa: BLE001 - a record that stops the platform is what is searched for
+                            violations.setdefault("C4", {**case, "raised": f"{type(e).__name__}: {e}"})
+                            break
+                        if ev in ("promote", "person-ok"):
+                            share, held, over = 0, False, True
+                        elif not over and not held and not w.held():
+                            if ev == "good":                    # a step; the last one promotes
+                                share = {10: 50, 50: 0}[share]
+                                over = share == 0
+                            elif ev == "bad" or ev in FULL and not w.share():       # a retreat that could not be written down comes with the next pass
+                                share, over = 0, True
+                        if not over and w.held():               # announced now, or before
+                            held = True
+                        try:
+                            now = w.share()
+                        except Exception as e:  # noqa: BLE001 - no route of any app can be rendered
+                            violations.setdefault("C4", {**case, "raised": f"{type(e).__name__}: {e}"})
+                            break
+                        if over and now or over and ev in ("good", "bad") and (w.first.exists() or w.copy.exists()):
+                            violations.setdefault("C6", {**case, "share": now})
+                        elif not over and now != share:
+                            violations.setdefault("C4", {**case, "share": now})
+                        elif held and not w.held():
+                            violations.setdefault("C5", case)
+                        else:
+                            continue
+                        break
+                finally:
+                    w.close()
+    out = {"model": "canary-records", "runs": runs, "depth": ARGS.records, "violations": violations}
+    print(json.dumps(out, indent=1, sort_keys=True) if ARGS.json else f"canary records: {runs} sequences up to depth {ARGS.records}; " +
+          ("; ".join(f"VIOLATION {k}: {json.dumps(v)}" for k, v in sorted(violations.items())) or "no violation of C4..C6"))
+    return 1 if violations else 0
+
+
 def main() -> int:
+    if ARGS.records:
+        return records()
     violations: dict[str, dict] = {}
     runs = 0
     for kind, changed in itertools.product(("unknown", "expand", "destructive"), (False, True)):

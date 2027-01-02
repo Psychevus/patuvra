@@ -15,6 +15,8 @@ import urllib.error
 import urllib.parse
 import urllib.request
 
+import otlp
+
 LIVE_MOUNT = "/srv/live"          # live route files inside the proxy container (read-only bind mount)
 # The visitor's address, as apps written for Vercel or Netlify expect it in X-Forwarded-For (both platforms overwrite
 # that header). Through the tunnel the header arrives as "<whatever the visitor sent>, <visitor>": Cloudflare appends,
@@ -29,6 +31,15 @@ CLIENT_IP_ROUTE = {
         "X-Real-Ip": ["{http.request.header.Cf-Connecting-Ip}"],
     }}}],
 }
+# With `pctl telemetry` on: a request without a trace gets one (W3C Trace Context, from the random id that the proxy has for it), so that the spans of
+# the app itself become parts of what the front door sends (otlp.py reads it from the access log). A visitor's own trace is left as it is. Written
+# with what every Caddy has: its own tracing would send by itself, from inside the container
+TRACE_ROUTES = [
+    {"match": [{"not": [{"header_regexp": {"Traceparent": {"pattern": "^00-[0-9a-f]{32}-[0-9a-f]{16}-[0-9a-f]{2}$"}}}]}],
+     "handle": [{"handler": "headers", "request": {"set": {"Traceparent": ["{http.request.uuid}"]}, "replace": {"Traceparent": [
+         {"search_regexp": "^(.{8})-(.{4})-(.{4})-(.{4})-(.{12})$", "replace": "00-$1$2$3$4$5-$4$5-01"}]}}}]},
+    {"handle": [{"handler": "log_append", "key": "trace", "value": "{http.request.header.Traceparent}"}]},
+]
 # Shared-cache directives meant for a CDN, sent with no browser lifetime: Next.js answers ISR pages and their RSC
 # payloads (?_rsc=) with "s-maxage=N, stale-while-revalidate=M". Browsers ignore s-maxage but honour
 # stale-while-revalidate, so after a deploy Chrome served RSC payloads of the previous build from its own cache for
@@ -161,7 +172,7 @@ def render_caddy(pctl, ctx, routes: dict, live: bool = False) -> dict:
         "handle": [{"handler": "static_response", "status_code": 200, "body": "ok"}],
         "terminal": True,
     }
-    http_routes = [health, CLIENT_IP_ROUTE]
+    http_routes = [health, CLIENT_IP_ROUTE, *(TRACE_ROUTES if otlp.traced(ctx.p) else [])]
     www = ctx.state / "www"
     ops_host = f"ops.{ctx.p['domain']}"
     if (www / "index.html").exists():
@@ -215,8 +226,8 @@ def render_caddy(pctl, ctx, routes: dict, live: bool = False) -> dict:
             f = f"{LIVE_MOUNT}/{live_name(pctl, key)}"
             now = "{file." + f + ".rel}"
             pre, rel = [{"handler": "vars", "paas_rel": now}], "{http.vars.paas_rel}"
-            # replicas: one file per copy, so a switch still never reloads the edge
-            dials = ["{file." + f + f".up{i}" + "}" for i in range(1, n_up + 1)] if n_up > 1 else ["{file." + f + ".up}"]
+            # one file per copy: a switch never reloads the edge, and a new number of copies does not take the old configuration's address away
+            dials = ["{file." + f + f".up{i}" + "}" for i in range(1, n_up + 1)]
         else:
             pre, dials, now = [{"handler": "vars", "paas_rel": r["release"]}], pctl.upstreams(r["upstream"]), r["release"]
             rel = now
@@ -259,7 +270,10 @@ def render_caddy(pctl, ctx, routes: dict, live: bool = False) -> dict:
                        # 0640: the group bits are the mask of the ACL that lets Bridge's own user read it (its
                        # directory's default ACL, pctl broker-access); Caddy's default 0600 would mask it to nothing
                        "writer": {"output": "file", "filename": "/var/log/edge/access.log", "mode": "0640",
-                                  "roll_size_mb": 16, "roll_keep": 4, "roll_local_time": False}},
+                                  # not compressed: what counts the requests (intel.fold_files), or sends them (telemetry.py), goes on in the
+                                  # file it was reading, and one that was packed meanwhile is another file. ("roll_compression" says the same,
+                                  # and a proxy from before an upgrade does not know it)
+                                  "roll_size_mb": 16, "roll_keep": 4, "roll_gzip": False, "roll_local_time": False}},
         }},
         "apps": {"http": {"servers": {
             "edge": {
@@ -282,6 +296,26 @@ def render_caddy(pctl, ctx, routes: dict, live: bool = False) -> dict:
 UNREACHED = "X-Paas-Unreached"           # of an answer that is the proxy's own: the release it could not reach
 
 
+# A part that waits ends the moment its configuration is replaced: the proxy then tells everybody in it that nobody answered. Up to 0.27 each
+# new app, name or copy did that to the visitors of whichever app was just starting (R15-54). Such a request asks at the front door again, where
+# the new configuration answers, and waits there. AGAIN counts the times, so that nothing goes round for ever. The one before is just closing then:
+# a connection that it still took it ends without an answer (docs/architecture.md), under load three in a thousand of those who waited. A page is asked
+# for once more; what may change something is not, for that end does not tell whether an app had it. Such an end is a 502 like any other: with
+# the release's name, and in the log.
+AGAIN, WAITED = "X-Paas-Again", r"^([5-9]\d\d\d|\d\d\d\d\d+)(\.|$)"      # WAITED: milliseconds, not less than PATIENCE
+
+
+def handed_over(told: list[dict]) -> dict:
+    return {"match": [{"vars_regexp": {"{http.error.message}": {"pattern": NOBODY}},
+                       "not": [{"vars_regexp": {"{http.reverse_proxy.duration_ms}": {"pattern": WAITED}}}, {"header": {AGAIN: ["*1111"]}}]}],
+            "handle": [{"handler": "vars", "log_skip": True},                         # the second passage has the line in the access log
+                       {"handler": "subroute", "errors": {"routes": [{"handle": [{"handler": "vars", "log_skip": False}]}, *told]}, "routes": [{"handle": [
+                           {"handler": "reverse_proxy", "transport": FRESH, "upstreams": [{"dial": f"unix/{EDGE_SOCKET_IN}"}],
+                            "load_balancing": {"retries": 1, "retry_match": [{"method": ["GET", "HEAD"]}]},      # no pause: one would end with the configuration
+                            "headers": {"request": {"set": {AGAIN: ["{http.request.header." + AGAIN + "}1"]}}}, "stream_close_delay": "5m"}]}]}],
+            "terminal": True}
+
+
 def _unreached(routes: dict) -> list[dict]:
     """What the proxy says itself when it does not get through to a release (a 502, after five seconds of trying) names that release. It had
     no label up to 0.26, and the platform's numbers go by the label: while every visitor got 502, `pctl signals`, Bridge, the
@@ -289,8 +323,9 @@ def _unreached(routes: dict) -> list[dict]:
     def say(label: str) -> list[dict]:
         return [{"handler": "static_response", "status_code": "{http.error.status_code}", "headers": {UNREACHED: [label]}}]
     split = sorted(h for r in routes.values() if r.get("canary") and not r.get("gate") for h in r.get("hosts") or [])
-    return [*([{"match": [{"host": split}], "handle": say("{paas_served}"), "terminal": True}] if split else []),
+    told = [*([{"match": [{"host": split}], "handle": say("{paas_served}"), "terminal": True}] if split else []),
             {"match": [{"vars_regexp": {"{http.vars.paas_rel}": {"pattern": "."}}}], "handle": say("{http.vars.paas_rel}"), "terminal": True}]
+    return [handed_over(told), *told]
 
 
 def live_routing(pctl, ctx) -> bool:
@@ -322,11 +357,11 @@ def _write_live(pctl, ctx, routes: dict) -> list[str]:
 
 
 def live_values(pctl, route: dict) -> list[tuple[str, str]]:
-    """The live files of a route, in the order they are written: the release label first, then the upstreams (all
-    of them in .up; with replicas also one per copy, .up1 .. .upN, which the edge dials)."""
+    """The live files of a route, in the order they are written: the release label first, then one for each copy, .up1 .. .upN, which the edge
+    dials, then all of them in .up, for whoever asks what is served. The edge read .up itself where there was one copy, up to 0.27: from
+    the moment a second was written there until the configuration for two was loaded, nobody reached the app (R15-54)."""
     ups = pctl.upstreams(route["upstream"])
-    return [("rel", route["release"]), *([(f"up{i}", u) for i, u in enumerate(ups, 1)] if len(ups) > 1 else []),
-            ("up", route["upstream"])]
+    return [("rel", route["release"]), *((f"up{i}", u) for i, u in enumerate(ups, 1)), ("up", route["upstream"])]
 
 
 def apply_routes(pctl, ctx, routes: dict) -> None:
@@ -382,22 +417,29 @@ def routes_table(pctl, ctx) -> dict:
 
 
 def plane_routes(ctx) -> list[dict]:
-    """Public names of Supabase-kind data planes (pctl service create/configure --public-host): host, the gateway's
-    fixed address on the plane's public network, and the path sets allowed through. Hosts outside the allowed
-    domains, or on the platform's own reserved names, are never served."""
+    """Public names of Supabase-kind data planes and of stores of buckets (pctl service create/configure --public-host): host, the
+    gateway's fixed address on the service's public network, and the path sets allowed through. Of a store that is all of S3's: it answers
+    nobody without a signature, but for a bucket whose own policy says so. Hosts outside the allowed domains, or on the platform's own
+    reserved names, are never served."""
     base = ctx.state / "services"
     files = sorted(f for f in base.glob("*/service.json") if not f.parent.name.startswith(".")) if base.is_dir() else []
     if not files:
         return []
+    import objectstore
     import supabase as _sb
     import services as _svcmod
     out, domains = [], _svcmod.allowed_domains(ctx)
     for f in files:
         svc = __import__("svcrecord").peek(ctx, f.parent.name)
-        host, ip = _sb.public_host(svc), _sb.public_gw_ip(svc)
-        if svc.get("kind") != "supabase" or not host or not ip or "gw" not in (svc.get("components") or []):
+        host, store = _sb.public_host(svc), svc.get("kind") == "s3"
+        ip = objectstore.public_ip(svc) if store else _sb.public_gw_ip(svc)
+        if not host or not ip or not store and (svc.get("kind") != "supabase" or "gw" not in (svc.get("components") or [])):
             continue
         if not any(host.endswith("." + d) for d in domains) or host == f"ops.{ctx.p['domain']}".lower():
+            continue
+        if store:
+            out.append({"service": svc["name"], "host": host, "network": objectstore.public_network(svc), "upstream": f"{ip}:{objectstore.PORT}", "bound": [],
+                        "allow": ["/"], "read": [], "deny": [objectstore.HEALTH], "stopped": bool(svc.get("stopped"))})
             continue
         sets = [_sb.PUBLIC_PATHS[x] for x in (svc["public"].get("paths") or _sb.PUBLIC_PATHS_DEFAULT) if x in _sb.PUBLIC_PATHS]
         allow = sorted({a for x in sets for a in x["allow"]})

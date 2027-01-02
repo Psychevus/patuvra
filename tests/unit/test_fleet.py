@@ -123,7 +123,7 @@ class Routes(unittest.TestCase):
 
     def test_every_live_route_is_asked_for_at_once(self):
         with tempfile.TemporaryDirectory() as t:
-            ctx = mock.Mock(state=Path(t), run=Path(t))
+            ctx = mock.Mock(state=Path(t), run=Path(t), p={"ledger_dir": t})
             live = ctx.state / "caddy" / "live"
             live.mkdir(parents=True)
             for i in range(5):
@@ -147,7 +147,7 @@ class Routes(unittest.TestCase):
     def test_the_fence_between_the_apps_of_a_data_service_is_kept_with_them(self):
         """Also on a server whose routes are not live: it goes by the addresses that come and go."""
         import svcfence
-        ctx = mock.Mock()
+        ctx = mock.Mock(p={"ledger_dir": "/nonexistent"}, run=Path("/nonexistent/paas"), state=Path("/nonexistent/state"))
         with mock.patch.object(pctl, "live_routing", return_value=False), mock.patch.object(svcfence, "keep") as kept:
             self.assertEqual(pctl.refresh_live(ctx), [])
         self.assertEqual([(c.args[1], c.kwargs) for c in kept.call_args_list], [(ctx, {})])

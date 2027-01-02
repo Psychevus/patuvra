@@ -22,6 +22,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 import hostboot  # noqa: E402
 import pctl  # noqa: E402
 import safefs  # noqa: E402
@@ -118,7 +119,7 @@ class Planted(unittest.TestCase):
                          or supabase.IMPORT_LOGIN_DIR == Path("/run/paas"),
                          f"{supabase.IMPORT_LOGIN_DIR} is in the run tree the broker writes")
 
-    @unittest.skipUnless(os.geteuid() == 0, "chown needs root")
+    @asroot.needed("changes owners")
     def test_the_proxy_directories_at_each_boot(self):
         for name in ("www", "caddy/live", "caddy-admin"):
             at = (self.run_dir if name == "caddy-admin" else self.state) / name
@@ -144,6 +145,54 @@ class Planted(unittest.TestCase):
                 mock.patch.object(pctl, "publish_planes", return_value=None), \
                 mock.patch.object(pctl.time, "sleep", return_value=None):
             yield lambda: pctl.edge_up(self.ctx)
+
+
+class OutOfAnImage(unittest.TestCase):
+    """The tunnel connector and the front door run a program that `docker cp` took out of a pinned image. It brings a link out as a link, and root gave
+    0755 and root's name to whatever that pointed at on the host (R15-129)."""
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="paas-image-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.addCleanup(os.umask, os.umask(0o077))          # as pctl runs: a mode that mkdir is given is cut by it
+        self.victim = self.tmp / "host.key"                # stands for a key of the host's
+        self.victim.write_text("closed\n")
+        os.chmod(self.victim, 0o600)
+        self.home = self.tmp / "lib" / "paas"
+        self.link = True
+        (self.tmp / "compose.yaml").write_text(f"services:\n  caddy:\n    image: docker.io/library/caddy:2@sha256:{'a' * 64}\n")
+        self.ctx = SimpleNamespace(p={"edge_compose": str(self.tmp / "compose.yaml")}, event=lambda *a, **k: None)
+        self.p = SimpleNamespace(run=self.run_cmd, read_json=lambda f, d: d, write_atomic=lambda f, s, mode=0o600: f.write_text(s), iso=lambda: "now", PctlError=pctl.PctlError)
+
+    def run_cmd(self, cmd, **k):
+        if cmd[:2] == ["docker", "cp"]:
+            if self.link:
+                os.symlink(self.victim, cmd[3])
+            else:
+                Path(cmd[3]).write_text("program")
+        return SimpleNamespace(returncode=0, stdout="1.0\n")
+
+    def take(self, which: str) -> Path:
+        import ingress
+        at = self.home / which
+        with mock.patch.object(hostboot, "TUNNEL_BIN", at), mock.patch.object(ingress, "BIN", at):
+            (hostboot.tunnel_binary if which == "cloudflared" else hostboot.ingress_binary)(self.p, self.ctx)
+        return at
+
+    def test_a_link_in_the_image_changes_nothing_of_the_host(self):
+        for which in ("cloudflared", "caddy"):
+            with self.subTest(which), self.assertRaises(safefs.LinkRefused):
+                self.take(which)
+            self.assertEqual(stat.S_IMODE(self.victim.stat().st_mode), 0o600)
+            self.assertFalse((self.home / which).exists())
+            shutil.rmtree(self.home)
+
+    @asroot.needed("changes owners")
+    def test_the_program_is_there_for_the_account_that_runs_it(self):
+        self.link = False
+        for which in ("cloudflared", "caddy"):
+            at = self.take(which)
+            self.assertEqual([stat.S_IMODE(x.stat().st_mode) for x in (at.parent, at)], [0o755, 0o755], which)
+            self.assertEqual((at.stat().st_uid, at.read_text()), (0, "program"))
 
 
 class TheTool(unittest.TestCase):
@@ -178,7 +227,7 @@ class TheTool(unittest.TestCase):
         safefs.ensure_dir(self.tree / "x" / "y", 0o700)
         self.assertEqual(self.mode(self.tree / "x" / "y"), 0o700)
 
-    @unittest.skipUnless(os.geteuid() == 0, "chown needs root")
+    @asroot.needed("changes owners")
     def test_someone_elses_directory_is_refused_where_root_expects_its_own(self):
         d = self.tree / "secrets"
         d.mkdir()

@@ -5,6 +5,7 @@ import contextlib
 import io
 import json
 import os
+import re
 import resource
 import shutil
 import socket
@@ -23,6 +24,7 @@ sys.path.insert(0, str(ROOT / "pctl"))
 
 import desired  # noqa: E402
 import gittrust  # noqa: E402
+import asroot  # noqa: E402
 import pctl  # noqa: E402
 import standalone  # noqa: E402
 
@@ -175,7 +177,8 @@ class NotSetUpYet(Repo):
 
     def test_a_pass_says_so_and_asks_nobody(self):
         desired.look(pctl, self.ctx)
-        got = desired.reconcile(pctl, self.ctx)
+        with mock.patch.object(pctl, "containers", lambda *a, **k: []):          # not the Docker of whoever runs the tests
+            got = desired.reconcile(pctl, self.ctx)
         self.assertEqual(got["skipped"], "no state repository yet (platform.repo_url is not set)")
         self.assertEqual((self.asked, got["failed"]), ([], []))
         self.assertEqual(json.loads((self.ctx.state / "last_reconcile.json").read_text())["skipped"], got["skipped"])
@@ -189,6 +192,7 @@ class NotSetUpYet(Repo):
         self.assertEqual(self.asked, [])
 
 
+@asroot.asks
 class ByHand(Repo):
     """`pctl deploy` a moment after a push deployed the release before it and said it had done what Git asks for."""
     MORE = MANIFEST.replace("8080", "9090")
@@ -328,6 +332,7 @@ class ByHand(Repo):
         self.assertEqual(heads, [new, new])
 
 
+@asroot.asks
 class Elsewhere(Repo):
     """The state repository is on a Git server of its own (R14-70)."""
 
@@ -423,6 +428,36 @@ class CutOff(Repo):
         self.assertFalse((self.ctx.repo / "apps/zz").exists())
         self.assertEqual(desired.sync_repo(pctl, self.ctx), new)          # there is room again
 
+    def test_a_commit_that_arrives_while_an_app_is_read_is_not_mixed_with_the_one_before(self):
+        """`pctl explain` read paas.toml of one commit and, a second later, compose.yaml of the next: a release that nobody asked for."""
+        def commit(n: int) -> None:
+            self.push(self.first, {"apps/shop/paas.toml": MANIFEST + f"# {n}\n", "apps/shop/compose.yaml": f"services: {{web: {{image: v{n}}}}}\n"})
+            desired.sync_repo(pctl, self.ctx)
+        commit(1)
+        app, arrive, read = self.ctx.repo / "apps/shop", [2], []
+
+        def made() -> list:
+            read.append([(app / "paas.toml").read_text().split()[-1]])
+            if arrive:
+                commit(arrive.pop(0))
+            read[-1].append((app / "compose.yaml").read_text().split("image: v")[1][0])
+            return read[-1]
+        self.assertEqual(desired.of_one_commit(pctl, self.ctx.repo, "shop", made), ["2", "2"])
+        self.assertEqual(read, [["1", "2"], ["2", "2"]])
+        read.clear()
+        arrive[:] = [3, 4, 5, 6]                          # commits without a pause: an answer all the same, after three tries
+        self.assertEqual(desired.of_one_commit(pctl, self.ctx.repo, "shop", made), ["4", "5"])
+        read.clear()
+        arrive[:] = [7]
+
+        def refused(path):
+            made()
+            raise pctl.PctlError("unknown service")
+        with mock.patch.object(pctl, "load_paas", lambda *a: {}), mock.patch.object(pctl, "env_config", lambda *a: {}), \
+                mock.patch.object(pctl, "normalize_compose", refused), self.assertRaisesRegex(pctl.PctlError, "unknown service"):
+            pctl.build_spec(self.ctx, "shop", "production")
+        self.assertEqual(read, [["5", "7"], ["7", "7"]])          # a refusal of files that never stood together is not one
+
     def test_when_even_that_fails_nothing_is_read_until_it_is_whole(self):
         self.push(self.first, {"apps/aa/data": "a" * BIG})
         desired.sync_repo(pctl, self.ctx)
@@ -508,6 +543,73 @@ class CutOff(Repo):
         self.assertTrue(self.empty(bare))
         self.assertIsNone(desired.damaged(pctl, self.ctx, self.ctx.repo))
         self.assertEqual(desired.own_files(self.ctx.repo), 0)
+
+    @asroot.needed("gives another account an entry")
+    def test_the_state_repository_of_an_older_server_stays_readable_for_the_panel(self):
+        """Seen live after 0.25.0 to 0.27.0: the upgrade gives the entries before the first pass takes the shared files apart, and passes over every file
+        with two names. The clone's new files had them from their directory; those of the state repository had none (R15-39)."""
+        import brokeraccess
+        bare = self.t / "state.git"
+        subprocess.run(["git", "clone", "-q", "--bare", "--no-hardlinks", str(self.first), str(bare)], check=True, env=self.env)
+        shutil.rmtree(self.ctx.repo)
+        subprocess.run(["git", "clone", "-q", str(bare), str(self.ctx.repo)], check=True, env=self.env)
+        self.conf(repo_url=str(bare))
+        g = 64123
+        objects = lambda: [f for r in (bare, self.ctx.repo / ".git") for f in (r / "objects").rglob("*") if f.is_file()]          # noqa: E731
+        for d in (bare, self.ctx.repo):
+            for f in d.rglob("*"):
+                f.chmod(f.stat().st_mode & 0o700)
+        with mock.patch.object(brokeraccess, "gid", lambda: g), mock.patch.object(brokeraccess, "STANDALONE_REPO", bare), mock.patch.object(brokeraccess, "etc_plan", lambda *a: ()):
+            brokeraccess.apply(self.ctx)
+            if brokeraccess.group_perm(bare / "HEAD", g) is None:
+                self.skipTest("a file system without access lists")
+            self.assertTrue([f for f in objects() if brokeraccess.group_perm(f, g) is None], "each has two names")
+            desired.sync_repo(pctl, self.ctx)
+            self.assertEqual([str(f) for f in objects() if not (brokeraccess.group_perm(f, g) or 0) & 4], [])
+
+    def test_who_reads_during_a_checkout_waits_for_its_end(self):
+        """Git takes a file away and writes the new one: in between an app was not there, its hold was for other files, and a setting was tried on half of it."""
+        import appsettings
+        import autodeploy
+        import envstate
+        import holds
+        import starter
+        d = self.ctx.repo / "apps" / "shop"
+        whole = {f: f.read_bytes() for f in d.iterdir() if f.is_file()}
+        self.assertTrue(whole)
+        scratch = iter(range(99))
+        for name, ask in (("inputs", lambda: holds.inputs(pctl, self.ctx, "shop", "production")), ("there", lambda: desired.there(pctl, self.ctx, "shop")),
+                          ("copied", lambda: (desired.copied(pctl, self.ctx, "shop", t := self.t / f"scratch{next(scratch)}"), sorted(x.read_bytes() for x in (t / "apps/shop").iterdir()))[1]),
+                          ("settings", lambda: appsettings._file(pctl, self.ctx, "shop")[1]), ("known", lambda: starter.known(pctl, self.ctx, "shop") or "yes"),
+                          ("begins again", lambda: autodeploy._begins_again(pctl, self.ctx, "shop", {}))):
+            with self.subTest(name):
+                want, got = ask(), []
+                with desired.hold(self.ctx.repo, desired.fcntl.LOCK_EX, 5):
+                    for f in whole:
+                        f.unlink()
+                    t = threading.Thread(target=lambda ask=ask, got=got: got.append(ask()))
+                    t.start()
+                    time.sleep(.1)
+                    self.assertEqual(got, [], "it did not wait")
+                    for f, body in whole.items():
+                        f.write_bytes(body)
+                t.join(10)
+                self.assertEqual(got, [want])
+        self.assertTrue(envstate)
+
+    def test_every_reader_of_an_apps_files_waits(self):
+        """One that is written next is found here: what names a path below the state repository's apps/ reads it inside desired.reading, or says why not."""
+        import ast
+        reviewed = {("composeimport.py", "default_name"): "a name that is free: at worst it takes the next one", ("composeimport.py", "apply"): "the same, asked again by the commit",
+                    ("desired.py", "unread"): "is there a repository at all", ("desired.py", "there"): "says what is there when a checkout stays half done"}
+        found = {}
+        for f in sorted((ROOT / "pctl").glob("*.py")):
+            src = f.read_text()
+            for fn in (n for n in ast.walk(ast.parse(src)) if isinstance(n, ast.FunctionDef)):
+                body = ast.get_source_segment(src, fn)
+                if 'ctx.repo / "apps"' in body and not re.search(r"\b(?:desired\.)?reading\(", body):
+                    found[(f.name, fn.name)] = 1
+        self.assertEqual(sorted(set(found) - set(reviewed)), [])
 
     def test_a_server_that_lost_power_during_a_checkout(self):
         """The mark is written before git touches a file; whatever git left behind, the next pass writes it again."""

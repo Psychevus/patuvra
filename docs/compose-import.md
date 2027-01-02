@@ -39,7 +39,7 @@ from a repository, and shows every change before it makes one.
    variables that have one default in the file (they are two names for one password); the file's own default is never
    used for a secret. What nobody can make up, a key of a provider or an address, stays empty and is named.
 4. **Import** (Bridge, or `--yes` on the command line). In the background (`paas-import-<name>-*` unit):
-   - every image is resolved for linux/amd64, downloaded with each layer checked against its digest and size,
+   - every image is resolved for this server's processor, downloaded with each layer checked against its digest and size,
      and copied into this server's registry as `127.0.0.1:5000/import/<name>/<service>@sha256:…`. Only public
      registries over HTTPS are used; a registry token never follows a redirect to another host;
    - the user is decided from the image itself: its numeric user, its named user looked up in its own
@@ -102,6 +102,9 @@ command instead: `sudo pctl import compose FILE --name NAME --out DIR` copies th
   ```
 - **It writes into its own program folder**, which belongs to root in the image ("Permission denied", "EACCES"). A volume at
   that folder belongs to the app's user: `volumes: ["app_cache:/app/cache"]`.
+- **What it wrote is gone after the next deploy.** The image declares a volume (`VOLUME` in its Dockerfile) at a path where your file has none. Docker then makes a
+  nameless one for each container. The import gives such a path a volume with a name; in an app you write yourself, name one there too (or a `tmpfs`, if the
+  files may go). The nameless volume of a release that ended stays on the disk (`docker volume ls -f dangling=true`), and `--purge-volumes` does not know it any more.
 - **It installs packages when it starts** (`command: sh -c "apk add … && …"`): only root can. Build them into an image of
   your own. A service that does nothing else than run something by the clock is a [job](jobs.md) of the app here.
 - **It listens on another port** than the one the review shows. `pctl explain` says on which. Some images do so when they do not

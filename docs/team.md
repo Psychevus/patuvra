@@ -47,8 +47,9 @@ continues with single sign-on, or sets a password and scans a QR code into their
 
 - **Reset sign-in** clears every passkey, password, code and single sign-on link of the account, ends its
   sessions and gives a new link. The account keeps its role and its history.
-- **Turning off or removing** an account ends its sessions at once. Changing a role takes effect on the
-  next request, because the role is read again for every request.
+- **Turning off or removing** an account ends its sessions at once. A lower role takes effect on the next
+  request, because the role is read again for every request. A higher one takes effect with the next sign-in,
+  because a session never becomes more than it was when it began; Bridge says so when somebody tries before that.
 - **Guards:** you cannot lower, turn off or remove your own account, the last admin cannot be lowered or
   removed, and nobody can remove their last way to sign in.
 
@@ -72,6 +73,8 @@ on its short list of app pages and app actions is refused for a limited account,
 until it is placed on that list on purpose. Changing the limit ends the account's sessions; if the account
 file cannot be read, the session is refused rather than let through unlimited.
 
+For several people who work on the same apps, make an [organization](organizations.md): it has the apps, each person a role in it, and a manager who looks after its people without being an admin of the server.
+
 Each person manages their own sign-in under **Access > Your account**: add or remove passkeys, change
 the password, and sign out their other sessions. Removing a passkey or changing the password ends every other
 session of the account.
@@ -83,8 +86,8 @@ Bridge asks for you: a dialog names what you are about to do, and your passkey s
 gives its next code (the code you signed in with is used up; wait for the next one). It asks each time, for:
 
 - adding a passkey, inviting someone, resetting someone's sign-in, setting up single sign-on;
-- giving an account a higher role or more apps, or turning it on again;
-- making an MCP connection key and letting an MCP client in;
+- giving an account a higher role or more apps, or turning it on again; inviting to an [organization](organizations.md), and giving somebody in it or the organization itself more;
+- making an MCP connection key, letting an MCP client in, and letting a [laptop](laptop.md) in;
 - connecting or disconnecting a service (GitHub, Cloudflare and the others) and changing the platform's settings.
 
 The passkey signs that one request with those fields: a page that shows one thing and sends another gets nowhere, and

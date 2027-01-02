@@ -1,6 +1,7 @@
 """Standalone setup (pctl/standalone.py): the plan from facts, the configuration edit, and the apply against a real
 git repository in a temp directory. Docker is faked; the signed first commit needs ssh-keygen."""
 import importlib.util
+import json
 import os
 import shutil
 import subprocess
@@ -8,6 +9,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from unittest import mock
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -83,6 +85,7 @@ class Host:
                              .replace('allowed_signers = "/etc/paas/allowed_signers"', f'allowed_signers = "{self.d}/allowed_signers"'))
         self.repo, self.key = self.d / "git" / "state.git", self.d / "keys" / "state-signing"
         self.containers: dict[str, bool] = {}
+        self.cut_off: set[str] = set()                      # those whose network Docker forgot
         self.docker_calls: list[list[str]] = []
         real = pctl.run
 
@@ -92,16 +95,29 @@ class Host:
             self.docker_calls.append(cmd)
             if cmd[1] == "inspect":
                 name = cmd[-1]
-                return subprocess.CompletedProcess(cmd, 0 if name in self.containers else 1,
-                                                   "true\n" if self.containers.get(name) else "false\n", "")
+                if name not in self.containers:
+                    return subprocess.CompletedProcess(cmd, 1, "[]\n", f"Error: No such container: {name}")
+                nets = {} if name in self.cut_off else {"bridge": {}}
+                if "-f" in cmd:
+                    said = "" if "NetworkSettings" in cmd[cmd.index("-f") + 1] and not nets else str(self.containers[name]).lower()
+                    return subprocess.CompletedProcess(cmd, 0, said + "\n", "")
+                return subprocess.CompletedProcess(cmd, 0, json.dumps([{
+                    "Name": "/" + name, "State": {"Running": self.containers[name]}, "NetworkSettings": {"Networks": nets},
+                    "Config": {"Labels": {"paas.platform": "true"} if name in sa.REGISTRY_NAMES else {}, "Env": [*sa.REGISTRY_ENV, sa.REGISTRY_LOG]},
+                    "Mounts": [{"Type": "volume", "Name": name, "Destination": "/var/lib/registry"}]}]), "")
             if cmd[1] == "ps":
                 return subprocess.CompletedProcess(cmd, 0, "".join(f"{n}\n" for n, up in self.containers.items() if up and n != sa.REGISTRY_NAME), "")
             if cmd[1] == "run":
                 self.containers[cmd[cmd.index("--name") + 1]] = True
+                self.cut_off.discard(cmd[cmd.index("--name") + 1])
             if cmd[1] == "start":
                 self.containers[cmd[-1]] = True
+            if cmd[1:3] == ["rm", "-f"]:
+                self.containers.pop(cmd[-1])
             return subprocess.CompletedProcess(cmd, 0, "", "")
         pctl.run = run; test.addCleanup(setattr, pctl, "run", real)
+        import regfence                                     # nor is the firewall this server's: up to 0.27 these tests wrote the registry's fence into it
+        fence = mock.patch.object(regfence, "apply", lambda *a, **k: None); fence.start(); test.addCleanup(fence.stop)
         search = signers.KEY_SEARCH
         signers.KEY_SEARCH = (str(self.d / "keys"),); test.addCleanup(setattr, signers, "KEY_SEARCH", search)
         facts = pctl.signer_key_facts                       # a root shell's view: scan the key directories
@@ -137,9 +153,10 @@ class TestPlan(unittest.TestCase):
         self.assertFalse(any(c[1] in ("run", "start") for c in h.docker_calls))
 
     def test_an_existing_registry_under_another_name_is_reused(self):
-        h = Host(self); h.containers["poc-registry"] = True
-        reg = next(s for s in h.plan()["steps"] if s["id"] == "registry")
-        self.assertTrue(reg["done"]); self.assertIn("poc-registry", reg["detail"])
+        for name in ("poc-registry", "company-registry"):
+            h = Host(self); h.containers[name] = True
+            reg = next(s for s in h.plan()["steps"] if s["id"] == "registry")
+            self.assertTrue(reg["done"]); self.assertIn(name, reg["detail"])
 
     def test_the_plan_changes_nothing(self):
         h = Host(self); before = h.conf.read_text()
@@ -158,9 +175,7 @@ class RegistryNamedLikeItsVolume(unittest.TestCase):
     (measured with tests/realistic/standby_e2e.py: "promotion stopped at registry ... No such container")."""
 
     def test_a_volume_of_that_name_is_not_taken_for_the_container(self):
-        import json
         import types
-        from unittest import mock
         calls = []
 
         def run(cmd, check=True, **kw):
@@ -187,7 +202,6 @@ class RegistryPortIsTaken(unittest.TestCase):
     """Port 5000 is a favourite of others too. `pctl setup` ended with 800 characters of Docker's download, the reason last (R14-318)."""
     def says(self, there: bool, words: str) -> str:
         import types
-        from unittest import mock
 
         def run(cmd, check=True, **kw):
             if cmd[:2] == ["docker", "inspect"]:
@@ -230,6 +244,24 @@ class TestApply(unittest.TestCase):
         self.assertEqual(show.stdout.strip(), AGE_RECIPIENT)
         run = next(c for c in h.docker_calls if c[1] == "run")
         self.assertIn("127.0.0.1:5000:5000", run); self.assertIn("@sha256:", run[-1])      # loopback only, pinned
+
+    def test_the_first_servers_registry_is_started_and_none_beside_it(self):
+        """The doctor says "makes it again on its volume; the images stay" of `pctl setup --apply`. On a server of the first days, whose registry has the
+        name poc-registry, it started a second one with an empty volume beside the one that had stopped (R15-118)."""
+        h = Host(self); h.containers["poc-registry"] = False
+        reg = next(s for s in h.plan()["steps"] if s["id"] == "registry")
+        self.assertEqual((reg["done"], "paas-registry" in reg["detail"]), (False, False), reg)
+        self.assertIn("registry", h.apply()["applied"])
+        self.assertEqual(h.containers, {"poc-registry": True})
+
+    def test_a_registry_without_a_network_is_made_again_on_its_volume(self):
+        """It runs, so setup called it in place (R15-117)."""
+        h = Host(self); h.containers["paas-registry"] = True; h.cut_off.add("paas-registry")
+        self.assertFalse(next(s for s in h.plan()["steps"] if s["id"] == "registry")["done"])
+        r = h.apply()
+        self.assertEqual(("registry" in r["applied"], r["todo"], h.cut_off), (True, 0, set()))
+        self.assertIn("paas-registry:/var/lib/registry", next(c for c in h.docker_calls if c[1] == "run"))
+        self.assertIn(["docker", "rm", "-f", "paas-registry"], h.docker_calls)
 
     def test_second_apply_is_a_no_op(self):
         h = Host(self); h.apply()

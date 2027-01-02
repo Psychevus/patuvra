@@ -18,7 +18,7 @@ Security model:
   repository, ref (refs/heads/<branch>), ref type, event (push, workflow_dispatch, workflow_run), the workflow file
   (from that branch of that repository) and a GitHub-hosted runner. The repository id is pinned on first use
   (trust on first use), so a deleted and re-created repository of the same name is refused
-* the image must be linux/amd64 and labelled with the commit of the token (org.opencontainers.image.revision),
+* the image must be for this server's processor and labelled with the commit of the token (org.opencontainers.image.revision),
   the repository (org.opencontainers.image.source) and its git tree (paas.tree); autodeploy checks the tree
   again with its own read-only clone, and checks the stored token again, before it deploys anything
 * the token is checked before the body is read; parts are at most 95 MB (Cloudflare's free plan accepts 100 MB),
@@ -62,6 +62,7 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlsplit
 
 import arrivals
+import machine
 import signatures
 
 ISSUER = "https://token.actions.githubusercontent.com"
@@ -358,7 +359,7 @@ def parse_manifest(text: str) -> tuple[dict, list[dict]]:
         raise Refused(400, "manifest must be schema version 2")
     mt = m.get("mediaType") or MANIFEST_TYPES[0]
     if mt not in MANIFEST_TYPES:
-        raise Refused(400, f"expected one image manifest for linux/amd64, got {mt}")
+        raise Refused(400, f"expected one image manifest for {machine.platform()}, got {mt}")
     cfg, layers = m.get("config"), m.get("layers")
     if not isinstance(cfg, dict) or not isinstance(layers, list) or not layers or len(layers) > BLOBS_MAX:
         raise Refused(400, "manifest needs a config and 1 to 256 layers")
@@ -381,13 +382,13 @@ def parse_manifest(text: str) -> tuple[dict, list[dict]]:
 
 
 def check_config(raw: bytes, claims: dict) -> str:
-    """The image config must be linux/amd64 and name the token's commit and repository. Returns its tree label."""
+    """The image config must be for this server's processor and name the token's commit and repository. Returns its tree label."""
     try:
         c = json.loads(raw)
     except ValueError as e:
         raise Refused(400, "image config is not JSON") from e
-    if c.get("os") != "linux" or c.get("architecture") != "amd64":
-        raise Refused(400, f"image is {c.get('os')}/{c.get('architecture')}; this host runs linux/amd64")
+    if not machine.is_ours(c):
+        raise Refused(400, f"image is {machine.named(c)}; this host runs {machine.platform()}")
     labels = (c.get("config") or {}).get("Labels") or {}
     if labels.get(REVISION_LABEL) != claims["sha"]:
         raise Refused(400, f"image label {REVISION_LABEL} must be {claims['sha']} (the commit this job runs for)")
@@ -435,12 +436,16 @@ def _share(p: Path, group: int) -> None:
     """The feed's group may read it. Said outright, not left to a setgid directory: paas-autodeploy.service runs with
     umask 077 and may not set that bit (RestrictSUIDSGID), so the directories it was the first to make were closed to the
     intake, which told every CI job "queued" and gave the build no variables."""
-    st = p.lstat()
-    if st.st_gid != group:
-        os.chown(p, -1, group, follow_symlinks=False)
-    want = 0o750 if stat.S_ISDIR(st.st_mode) else 0o640
-    if stat.S_IMODE(st.st_mode) & 0o777 != want:
-        os.chmod(p, want)
+    fd = os.open(p, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC)      # no link: what is looked at is what is changed
+    try:
+        st = os.fstat(fd)
+        if st.st_gid != group:
+            os.fchown(fd, -1, group)
+        want = 0o750 if stat.S_ISDIR(st.st_mode) else 0o640
+        if stat.S_IMODE(st.st_mode) & 0o777 != want:
+            os.fchmod(fd, want)
+    finally:
+        os.close(fd)
 
 
 def _read(path: Path, default):

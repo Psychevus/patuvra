@@ -54,12 +54,31 @@ class Names(unittest.TestCase):
         for key in keys[:6]:
             self.assertNotIn(key[-12:], redaction.redact("key" + key), key)          # stuck to a word as well
 
+    def test_the_name_of_a_database_is_no_secret_whoever_sealed_it(self):
+        """DB_NAME among the sealed values of an app (a program that asks for host, name and password): it was taken out of the platform's own records."""
+        with mock.patch.object(redaction, "KNOWN", {"shop_production", "s3cret-word"}), mock.patch.object(redaction, "NAMES", set()):
+            said = json.dumps({"database": "shop_production", "password": "s3cret-word"})
+            self.assertIn('"database": "[REDACTED]"', redaction.redact(said))
+            redaction.names("shop_production", None, "", 7)
+            self.assertEqual(redaction.redact(said), json.dumps({"database": "shop_production", "password": "[REDACTED]"}))
+            self.assertEqual(redaction.NAMES, {"shop_production"})
+
     def test_one_kind_of_key_inside_another(self):
         """A token has `sk-` in it by chance, one in 300 of them. What was taken out of it first left the rest of it, and so with a private key."""
         token = "eyJ" + b64(27) + ".eyJ" + b64(30) + SK + letters(30) + ".sig" + b64(30)
         self.assertEqual(redaction.redact(f"token {token}, then"), "token [REDACTED], then")
         begin, end = ("-----" + x + " EC PRIVATE" + " KEY-----" for x in ("BEGIN", "END"))
         self.assertEqual(redaction.redact(f"{SK}{'0' * 20}{begin}\n{letters(60)}\n{end} then"), "[REDACTED][REDACTED] then")
+
+    def test_a_private_key_whose_end_was_cut_off(self):
+        """What an event or an alert holds is the first part of what a program said."""
+        begin, lines = "-----BEGIN " + "PRIVATE KEY-----", [letters(64), letters(64), letters(20)]
+        for sep in ("\n", "\r\n", "\\n", "\\\\n", "\n    "):
+            with self.subTest(sep=sep):
+                self.assertEqual(redaction.redact("it said " + begin + sep + sep.join(lines)), "it said [REDACTED]")
+                self.assertEqual(redaction.redact(begin + sep + lines[0]), "[REDACTED]")
+        self.assertEqual(json.loads(redaction.redact(json.dumps({"a": begin + "\n" + "\n".join(lines), "b": "kept"}))), {"a": "[REDACTED]", "b": "kept"})
+        self.assertEqual(redaction.redact(f"{begin}\n{lines[0]}\nerror: no such file"), "[REDACTED]\nerror: no such file")
 
     def test_what_only_begins_like_one_is_left_alone(self):
         for text in ("eyJhbGciOiJIUzI1NiJ9", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0", "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOiIxIn0.short", "eyJabc.eyJabcdefghij.eyJabcdefghij.no",
@@ -70,7 +89,7 @@ class Names(unittest.TestCase):
 
     def test_what_an_app_prints_cannot_make_it_slow(self):
         for text in (SK * 60000, "x" + SK * 60000 + "_", "xs" + "k-" + "ab-" * 60000 + "_", SK + "abcdefabcdef-" * 15000 + "_",
-                     ("x" + SK + "abcdefabcdef-" * 11) * 1500, "eyJ" * 300000, "eyJabcdefghij." * 60000, ("-----BEGIN PRIVATE" + " KEY-----") * 30000,
+                     ("x" + SK + "abcdefabcdef-" * 11) * 1500, "eyJ" * 300000, "eyJabcdefghij." * 60000, ("-----BEGIN PRIVATE" + " KEY-----") * 30000, ("-----BEGIN PRIVATE" + " KEY-----\n" + "a" * 39) * 20000, "-----BEGIN PRIVATE" + " KEY-----" + "\\" * 400000,
                      "postgres://" * 80000, "postgres://a:b" * 60000, "postgres://a:b@" * 60000, "AGE-PLUGIN-" * 80000, "AGE-PLUGIN-A-1" * 60000):
             t = time.process_time()
             redaction.redact(text)

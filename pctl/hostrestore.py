@@ -24,6 +24,7 @@ import os
 import re
 import shutil
 import time
+import tomllib
 from pathlib import Path
 
 import clock
@@ -80,7 +81,7 @@ def let_service(ctx, name: str) -> bool:
         return False
     ctx.restoring = True
     if j.get("repository"):
-        ctx.repository = j["repository"]
+        ctx.repository, ctx.dumps_here = j["repository"], (j.get("point") or {}).get("dumps_here")
     return True
 
 
@@ -135,8 +136,8 @@ def find(p, ctx, want: str | None) -> tuple[dict, dict]:
                 return old, env
             if last and later(old, last):
                 return {**old, "last_point": {k: (whole or last)[k] for k in ("id", "ts")}}, env
-        if whole:
-            return whole, env
+        if whole or partial and env["RESTIC_REPOSITORY"].startswith(resticcmd.EXPORT):          # an export has one, and the plan says what it lacks
+            return whole or partial, env
     if want:
         raise p.PctlError(f"no recovery point {want!r} in the backups: pctl recovery list --stored")
     if partial:
@@ -221,7 +222,7 @@ def plan(p, ctx, pt: dict, env: dict) -> dict:
             "missing": [f"{m.get('part')}: {m.get('error')}" for m in pt.get("missing") or []] + gone + [*(BEFORE if old else ())]
             + ([f"the last recovery point is of {last['ts']}, before this server went back to such a version, and older than these files. It holds the "
                 f"images of its time: pctl recovery restore {last['id']}"] if (last := pt.get("last_point")) else []),
-            "written_after": "what was written after this time is not in the backups",
+            "written_after": f"what was written after this time is not in the {'export' if 'dumps_here' in pt else 'backups'}",
             "repository": p.redact(str(env.get("RESTIC_REPOSITORY")))}
 
 
@@ -276,8 +277,30 @@ def begin(p, ctx, kit: Path | None, point: str | None, repository: str | None):
         recoverykit.unpack(p, kit, d)
         kit = d
     _env(p, ctx, kit, repository)
+    if str(repository or "").startswith(resticcmd.EXPORT):
+        _whole_export(p, ctx, Path(str(repository).removeprefix(resticcmd.EXPORT)), kit)
     pt, env = find(p, ctx, point)
     return ctx, pt, env, None if not kit else {"kit": str(kit)}
+
+
+def _whole_export(p, ctx, top: Path, kit: Path | None) -> None:
+    """Anybody who had an export in hand could change it, and it says what root puts where: nothing of one is used before all of it is what the old
+    server wrote."""
+    import export
+    try:
+        export.check(top, _identity(ctx, kit))
+    except export.ExportError as e:
+        raise p.PctlError(f"nothing of {top} is restored: {e}") from e
+
+
+def _identity(ctx, kit: Path | None) -> Path:
+    """The file of the key that opens the lost server's secrets; its name is a setting."""
+    here = Path(ctx.p["age_identity"])
+    if not kit:
+        return here
+    with contextlib.suppress(OSError, ValueError, KeyError, TypeError):
+        here = Path(tomllib.loads(safefs.read_text(kit / "etc/platform.toml"))["platform"]["age_identity"])
+    return kit / "keys" / here.name
 
 
 def _env(p, ctx, kit: Path | None, repository: str | None) -> dict:
@@ -286,6 +309,7 @@ def _env(p, ctx, kit: Path | None, repository: str | None) -> dict:
     if kit:
         ctx.p["backup_env"] = str(kit / "etc" / "backup.env")
         ctx.restic_password = str(kit / "keys" / "restic.pass")
+        ctx.export_identity = str(_identity(ctx, kit))
     if repository:
         ctx.repository = repository
     return p.backup_env(ctx)
@@ -294,10 +318,9 @@ def _env(p, ctx, kit: Path | None, repository: str | None) -> dict:
 def restore(p, ctx, kit: Path | None = None, point: str | None = None, repository: str | None = None, who: str = "cli",
             accept_differences: bool = False, start: bool = True) -> dict:
     ctx, pt, env, j = begin(p, ctx, kit, point, repository)
-    ctx.restoring = True
-    work = work_dir(ctx)
-    work.mkdir(mode=0o711, parents=True, exist_ok=True)
-    os.chmod(work, 0o711)                             # Bridge's broker sees `unfinished`, and nothing else in here
+    ctx.restoring, ctx.dumps_here = True, pt.get("dumps_here")
+    work, export = work_dir(ctx), "dumps_here" in pt
+    safefs.ensure_dir(work, 0o711)                    # Bridge's broker sees `unfinished`, and nothing else in here
     resumed = bool(j and j.get("started"))
     if not resumed:
         j = {**(j or {}), "status": "running", "started": p.iso(), "by": who, "point": pt, "repository": repository,
@@ -337,7 +360,7 @@ def restore(p, ctx, kit: Path | None = None, point: str | None = None, repositor
     step("keys", lambda: _keys(p, ctx, own), "the kit's keys are installed")
     conf = p.Ctx(ctx.conf_path)                       # the kit's platform.toml from here on: its directories are the old server's
     conf.restoring, conf.event = True, ctx.event
-    for k in ("repository", "restic_password"):
+    for k in ("repository", "restic_password", "dumps_here"):
         if hasattr(ctx, k):
             setattr(conf, k, getattr(ctx, k))
     if j.get("kit"):
@@ -351,7 +374,8 @@ def restore(p, ctx, kit: Path | None = None, point: str | None = None, repositor
     paths = [x for x in real[0]["paths"]]
     lite = {x["path"]: x["copy"] for x in pt["files"].get("sqlite") or []}
     torn = j.setdefault("torn", {})                   # what a try before this one found counts too
-    step("state", lambda: (_tree(p, ctx, env, snap, paths, own, pt, lite, torn), _unpaired(ctx, j)),
+    import jobs
+    step("state", lambda: (_tree(p, ctx, env, snap, paths, own, pt, lite, torn), _unpaired(ctx, j), jobs.from_a_copy(p, ctx)),
          "configuration, platform state and ledger are back")
     ctx.restic_password = None                        # its own place again
     ctx.p["backup_env"] = str(p.Ctx(ctx.conf_path).p["backup_env"])
@@ -364,14 +388,15 @@ def restore(p, ctx, kit: Path | None = None, point: str | None = None, repositor
     import sqlitecopy
     import backuprun
     sqlitecopy.discard(backuprun.sqlite_stage(ctx))
-    step("points", lambda: recovery.adopt(p, ctx, env), lambda n: f"{n} recovery point(s) the ledger did not name yet")
+    if not export:                                    # its one point is of no use to the backups: what it names is not in them
+        step("points", lambda: recovery.adopt(p, ctx, env), lambda n: f"{n} recovery point(s) the ledger did not name yet")
     if (pt.get("images") or {}).get("snapshot"):
         step("images", lambda: _images(p, ctx, env, pt["images"], pt), lambda n: f"{n} image(s) built on the old server")
     _registry(p, step, pt)
     failed = j["services_failed"] = _services(p, ctx, pt, j, save, step, accept_differences, who)
     save()
     if not failed:
-        step("record", lambda: recovery.taken_from(p, ctx, pt, bool(j.get("kit"))))
+        step("record", lambda: recovery.taken_from(p, ctx, None if export else pt, bool(j.get("kit"))))
     with contextlib.suppress(p.PctlError), p.locked(ctx):      # its copy here is in no backup, and says what makes an image. If not, the next pass says why
         p.sync_repo(ctx)
     pulled = succession.pull(p, ctx)

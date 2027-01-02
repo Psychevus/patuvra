@@ -23,7 +23,7 @@ from test_making import Engine  # noqa: E402
 class Kept(Engine):
     """Docker, whose state outlives the process that asks it; `last`: the step after which this process is gone."""
     PctlError, parse_size, fmt_bytes, now = P.PctlError, staticmethod(P.parse_size), staticmethod(P.fmt_bytes), staticmethod(P.now)
-    read_json = staticmethod(P.read_json)
+    read_json, flocked = staticmethod(P.read_json), staticmethod(P.flocked)
     in_broker = staticmethod(lambda: False)                  # a normal host, not the broker and not a waiting standby
 
     def __init__(self, file: Path, last: int | None = None):

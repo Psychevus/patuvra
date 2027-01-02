@@ -1,5 +1,7 @@
 # Coming from another platform
 
+(From one Patuvra server to another: docs/standby.md, "A planned move", which loses nothing, or docs/export.md.)
+
 Bridge > Launch (and `pctl convert PATH`) reads the deploy file your app already has and carries its settings
 over, so a move is "connect the repository, set the secrets, launch".
 
@@ -23,7 +25,7 @@ What each setting becomes here:
   the same image with their own command, listed in `[autodeploy] also` so every build updates them too.
 - **Cron** becomes `[jobs.NAME]`, read in UTC as on the source platform.
 - **Instance counts** become `replicas` on the web service (docs/replicas.md), on this one server.
-- **Databases** become a binding to a PostgreSQL or Valkey service on this server (`[bindings.DATABASE_URL]`,
+- **Databases** become a binding to a PostgreSQL, MariaDB or Valkey service on this server (`[bindings.DATABASE_URL]`,
   delivered as the same variable). Launch lists the services there are and takes the one you choose; if there is none yet, it says which
   one to create first.
 - **Volumes and disks** become named volumes, backed up nightly; the app deploys one copy at a time. They start

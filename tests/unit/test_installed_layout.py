@@ -27,6 +27,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 sys.modules.setdefault("pctl", pctl)
@@ -67,8 +68,9 @@ class Installed(unittest.TestCase):
     """A state tree, a run tree and root's git home as bootstrap leaves them, `pctl broker-access apply` done."""
 
     def setUp(self):
-        if os.geteuid() != 0 or not shutil.which("setpriv") or broker_gid() is None:
-            self.skipTest(f"needs root, setpriv and the group {ba.USER}")
+        asroot.need(self, "it becomes another user")
+        if not shutil.which("setpriv") or broker_gid() is None:
+            self.skipTest(f"needs setpriv and the group {ba.USER}")
         self.g = broker_gid()
         self.old_umask = os.umask(0o077)                  # pctl's own (cli.py)
         self.addCleanup(os.umask, self.old_umask)
@@ -231,8 +233,9 @@ class AcceptanceShell(unittest.TestCase):
         nothing where the broker was refused (gate 0.23.0 r1). In a subshell it prints "no"."""
         text = (ROOT / "tests" / "acceptance" / "run.sh").read_text()
         self.assertNotRegex(text, r"sh -c ': >")
-        if not shutil.which("dash") or os.geteuid() != 0:
-            self.skipTest("needs dash and root")
+        asroot.need(self, "it becomes another user")
+        if not shutil.which("dash"):
+            self.skipTest("needs dash")
         d = Path(tempfile.mkdtemp())
         self.addCleanup(shutil.rmtree, d, True)
         os.chmod(d, 0o700)

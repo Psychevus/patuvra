@@ -23,9 +23,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
-import datetime as dt
 import hashlib
-import hmac
 import json
 import os
 import re
@@ -39,6 +37,7 @@ import urllib.request
 from pathlib import Path
 
 from product import PRODUCT   # noqa: E402
+import s3sign  # noqa: E402
 import safefs  # noqa: E402 - pctl's own module
 UA = "paas-integrations"
 P = PRODUCT["name"]
@@ -186,10 +185,12 @@ PROVIDERS: dict[str, dict] = {
         "credential": "An address that receives messages: a private ntfy topic, or a Slack, Mattermost or Discord webhook",
         "base": "",
         "fields": [{"key": "url", "label": "Address (https://...)", "secret": True},
-                   {"key": "format", "label": "Format: ntfy, slack, discord or json (empty: follows the address)", "optional": True}],
-        "caps": {"send": "Send a message to that address (a test message is sent when you save or check)"},
+                   {"key": "format", "label": "Format: ntfy, slack, discord or json (empty: follows the address)", "optional": True},
+                   {"key": "second_url", "label": "Second address (https://...), for what the first one does not take", "secret": True, "optional": True},
+                   {"key": "second_format", "label": "Format of the second address", "optional": True}],
+        "caps": {"send": "Send a message to that address (a test message is sent to each address when you save or check)"},
         "never": ["read anything from the address", "send your apps' secret values (every message is redacted)"],
-        "check": "sends one test message to it",
+        "check": "sends one test message to each address",
         "setup": "token",
         "steps": ["Phone notifications: install the ntfy app, subscribe to a long random topic name (it works like a "
                   "password), and enter https://ntfy.sh/<that topic> here. A self-hosted ntfy works the same way.",
@@ -605,27 +606,7 @@ def probe_cloudflare(cfg: dict) -> dict:
 
 
 # ----------------------------------------------------------------------- R2 (SigV4)
-def sigv4(method: str, url: str, cfg: dict, body: bytes = b"", now: dt.datetime | None = None,
-          region: str = "auto", service: str = "s3", extra: dict | None = None) -> dict:
-    """AWS Signature V4 headers for one S3 request (R2 uses region 'auto'). `extra`: more x-amz-* headers, signed too."""
-    now = now or dt.datetime.now(dt.timezone.utc)
-    u = urllib.parse.urlsplit(url)
-    amz, day = now.strftime("%Y%m%dT%H%M%SZ"), now.strftime("%Y%m%d")
-    payload = hashlib.sha256(body).hexdigest()
-    q = "&".join(f"{urllib.parse.quote(k, safe='-_.~')}={urllib.parse.quote(v, safe='-_.~')}"
-                 for k, v in sorted(urllib.parse.parse_qsl(u.query, keep_blank_values=True)))
-    headers = {"host": u.netloc, "x-amz-content-sha256": payload, "x-amz-date": amz, **(extra or {})}
-    signed = ";".join(sorted(headers))
-    canon = "\n".join([method, urllib.parse.quote(u.path or "/", safe="/-_.~"), q,
-                       "".join(f"{k}:{headers[k]}\n" for k in sorted(headers)), signed, payload])
-    scope = f"{day}/{region}/{service}/aws4_request"
-    sts = "\n".join(["AWS4-HMAC-SHA256", amz, scope, hashlib.sha256(canon.encode()).hexdigest()])
-    k = ("AWS4" + cfg["secret_access_key"]).encode()
-    for part in (day, region, service, "aws4_request"):
-        k = hmac.new(k, part.encode(), hashlib.sha256).digest()
-    sig = hmac.new(k, sts.encode(), hashlib.sha256).hexdigest()
-    return {"Authorization": f"AWS4-HMAC-SHA256 Credential={cfg['access_key_id']}/{scope}, SignedHeaders={signed}, Signature={sig}",
-            "x-amz-content-sha256": payload, "x-amz-date": amz, **(extra or {})}
+sigv4 = s3sign.headers
 
 
 def s3(method: str, cfg: dict, key: str = "", query: str = "", body: bytes = b"") -> tuple[int, bytes]:
@@ -775,23 +756,27 @@ def probe_telegram(cfg: dict) -> dict:
 
 
 def probe_notify(cfg: dict) -> dict:
-    """The address must be acceptable (https, or http to this machine) and answer a test message with 2xx."""
+    """Each address must be acceptable (https, or http to this machine) and answer a test message with 2xx."""
     import notify
-    try:
-        url = notify.check_url(cfg.get("url") or "")
-        fmt = notify.format_for(url, (cfg.get("format") or "").strip().lower() or None)
-    except notify.NotifyError as e:
-        raise ProbeError(400, str(e)) from e
-    rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": "notify.test", "by": "Bridge"}
-    try:
-        with urllib.request.urlopen(notify.request(url, fmt, rec, None), timeout=10) as r:   # noqa: S310 - checked above
-            code = int(getattr(r, "status", 200) or 200)
-    except urllib.error.HTTPError as e:
-        raise ProbeError(e.code, f"the address answered HTTP {e.code}") from e
-    except (urllib.error.URLError, OSError) as e:
-        raise ProbeError(0, f"the address cannot be reached: {getattr(e, 'reason', e)}") from e
-    return {"identity": f"{notify.shown(url)} ({fmt})",
-            "caps": {"send": {"state": "granted", "detail": f"test message accepted (HTTP {code})"}},
+    said = []
+    for which, url, fmt in (("", cfg.get("url") or "", cfg.get("format")), ("the second address: ", cfg.get("second_url"), cfg.get("second_format"))):
+        if which and not url:
+            continue
+        try:
+            url = notify.check_url(url)
+            fmt = notify.format_for(url, (fmt or "").strip().lower() or None)
+        except notify.NotifyError as e:
+            raise ProbeError(400, f"{which}{e}") from e
+        rec = {"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), "event": "notify.test", "by": "Bridge"}
+        try:
+            code = notify.send({"notify_url": url, "notify_format": fmt}, rec, None, timeout=10)
+        except urllib.error.HTTPError as e:
+            raise ProbeError(e.code, f"{which}the address answered HTTP {e.code}") from e
+        except (urllib.error.URLError, OSError) as e:
+            raise ProbeError(0, f"{which}the address cannot be reached: {getattr(e, 'reason', e)}") from e
+        said.append((f"{notify.shown(url)} ({fmt})", code))
+    return {"identity": ", then ".join(who for who, _ in said),
+            "caps": {"send": {"state": "granted", "detail": f"test message accepted (HTTP {' and '.join(str(code) for _, code in said)})"}},
             "actions": [], "notes": []}
 
 

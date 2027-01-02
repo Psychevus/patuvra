@@ -10,7 +10,8 @@ second time). `host/preflight.sh` before it is read-only.
 
 What it adds to the server: Docker's apt repository and Docker, restic and age (pinned by SHA-256), the `paas-*` users,
 units and timers, a drop-in for `docker.service`, a limit for the journal, and one firewall rule that keeps containers from
-the host's own services (with `PAAS_MANAGE_UFW=0` you add it: `ufw insert 1 deny from 172.30.0.0/16`).
+the host's own services (with `PAAS_MANAGE_UFW=0` you add it: `ufw insert 1 deny from 172.30.0.0/16`, and above it, for apps with an [egress list](../egress.md),
+`ufw insert 1 allow in from 172.30.0.0/16 to 169.254.53.53 port 15353`).
 
 ```bash
 sudo host/preflight.sh

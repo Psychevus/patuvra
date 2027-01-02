@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
-from lifecycle import APP, ENV, V1, V2, V3, V4, Sim, full_disk  # noqa: E402
+from lifecycle import APP, ENV, V1, V2, V3, V4, Sim, dm, full_disk  # noqa: E402
 
 import holds  # noqa: E402
 
@@ -237,6 +237,93 @@ class CanaryEnvironment(Sim):
         self.assertEqual(self.rollback(), "deployed")
         self.assertSettled(V1)
         self.assertIsNone(self.canary.load(self.pctl, self.ctx, APP, ENV))
+
+
+class CutOffCanary(Sim):
+    """R15-124: a retreat that was killed between its decision and its end left the canary's record there, and its history without an end, until the
+    watchdog's next minute: the next run had taken the containers and said nothing (found by a check on GitHub, killed 0.08 s into it)."""
+
+    def sweep(self, end, serves: str) -> None:
+        for rid in (V1, V2):
+            self.release(rid, strategy="canary", canary_steps=[50])
+        self.pctl.probe_canary = lambda *a: (200, V2)
+        with mock.patch.object(self.canary, "_keeps_copy", lambda: True):                 # as root does, whoever runs the tests
+            self.reconcile(V1)
+            self.reconcile(V2)
+            record, copy = self.canary.path(self.ctx, APP, ENV), self.canary._copy(self.ctx, APP, ENV)
+            self.assertTrue(record.exists() and copy.exists())
+            base, cut, undecided = self.w.save(), 0, 0
+            for k in range(1, 60):
+                self.w.restore(base)
+                self.forget()
+                self.w.effects, self.w.crash_at = 0, k
+                try:
+                    end(self.canary.load(self.pctl, self.ctx, APP, ENV))
+                    break
+                except dm.Crash as c:
+                    effect = str(c)
+                finally:
+                    self.w.crash_at = None
+                cut += 1
+                self.reconcile()
+                with self.subTest(cut_off_before=f"{k} {effect}"):
+                    if still := self.canary.load(self.pctl, self.ctx, APP, ENV):           # nothing had been decided: it runs as before
+                        undecided += 1
+                        self.assertEqual((self.active(), self.left_over(V1)), (V1, [V2]))
+                        end(still)
+                    self.assertEqual([f.name for f in (record, copy) if f.exists()], [])
+                    self.assertServes(serves)
+                    self.assertEqual(self.left_over(serves), [])
+                    self.assertEqual(self.history("failed" if serves == V1 else "active")[-1:], [V2])
+            self.assertGreater(cut, 3)
+            self.assertLess(undecided, cut, "nothing was cut off after its decision")
+
+    def test_FIX_the_next_run_ends_a_retreat_that_was_cut_off(self):
+        self.sweep(lambda st: self.canary.abort(self.pctl, self.ctx, APP, ENV, "stopped", by="ada"), V1)
+
+    def test_the_next_run_ends_a_promotion_that_was_cut_off(self):
+        self.sweep(lambda st: self.canary.promote(self.pctl, self.ctx, APP, ENV, st, by="ada"), V2)
+
+    def cut(self, **how) -> None:
+        """A canary of V2 whose retreat is cut off after its last record, before the front door is told."""
+        for rid in (V1, V2):
+            self.release(rid, strategy="canary", canary_steps=[50])
+        self.pctl.probe_canary = lambda *a: (200, V2)
+        self.deploy(V1)
+        self.deploy(V2)
+        with mock.patch.object(self.pctl, "apply_routes", side_effect=dm.Crash("the door")), self.assertRaises(dm.Crash):
+            self.canary.abort(self.pctl, self.ctx, APP, ENV, "a newer release", by="ada", **how)
+
+    def told(self, **how) -> int:
+        self.cut(**how)
+        self.events.clear()
+        self.canary.settle(self.pctl, self.ctx)
+        self.assertServes(V1)
+        self.assertEqual(self.left_over(V1), [])
+        last = [r for r in self.ctx.history(APP, ENV) if r["result"] == "failed"][-1]
+        self.assertEqual([last[k] for k in ("release", "stage", "error", "weight")], [V2, "canary", "a newer release", 50])
+        self.canary.settle(self.pctl, self.ctx)
+        self.assertEqual([(e["by"], e["reason"]) for e in self.said("deploy.canary_aborted")], [("ada", "a newer release")])       # once
+        return len(self.said("deploy.failed"))
+
+    def test_who_ended_it_and_what_for_is_told_as_if_nothing_had_happened(self):
+        with mock.patch.object(self.canary, "_keeps_copy", lambda: True):
+            self.assertEqual(self.told(), 1)
+
+    def test_so_it_is_when_there_is_one_record_alone(self):
+        with mock.patch.object(self.canary, "_keeps_copy", lambda: False):
+            self.assertEqual(self.told(), 1)
+
+    def test_one_that_makes_room_for_a_newer_release_did_not_fail(self):
+        self.assertEqual(self.told(mark_failed=False, superseded=True), 0)
+
+    def test_a_release_that_serves_by_now_is_not_taken_away_with_it(self):
+        self.cut(mark_failed=False)
+        active = self.edir / "active.json"
+        active.write_text(json.dumps({**json.loads(active.read_text()), "release": V2}))
+        self.canary.settle(self.pctl, self.ctx)
+        self.assertIn(V2, self.left_over(V1))
+        self.assertFalse(self.canary.path(self.ctx, APP, ENV).exists())
 
 
 class Admission(Sim):

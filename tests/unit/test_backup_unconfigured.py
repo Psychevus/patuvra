@@ -19,6 +19,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
@@ -29,7 +30,7 @@ UNIT = ROOT / "host" / "systemd" / "paas-backup.service"
 
 # the role comes from SUDO_UID when root runs through sudo (GitHub's runner does: sudo python3 -m unittest); these
 # tests run pctl.main as root itself, the way the installed host and the release gate run them
-@unittest.skipUnless(os.geteuid() == 0, "runs pctl as root (as a caller without a role it answers 77)")
+@asroot.needed("runs pctl itself, which answers 77 to a caller without a role")
 class Unconfigured(unittest.TestCase):
     def setUp(self):
         env = mock.patch.dict(os.environ, {k: v for k, v in os.environ.items() if not k.startswith("SUDO_")}, clear=True)

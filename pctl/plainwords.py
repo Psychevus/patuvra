@@ -117,6 +117,9 @@ def backups(d: dict) -> str:
     rows = [["to", f"{t.get('provider')} at {t.get('endpoint')} ({t.get('where')})"],
             ["last run", f"{run.get('ts') or 'never'}  {run.get('status') or ''}" + (f", without {gone}" if gone else "")],
             ["last complete", str((d.get("last_complete") or {}).get("ts") or "never")]]
+    if was := d.get("inherited"):
+        r = was.get("run") or {}
+        rows.append([f"by {was.get('from')}", f"{r.get('ts') or 'never'}  {r.get('status') or ''}".rstrip() + ", before this server took over from it"])
     for key, what in (("last_verify", "checked"), ("last_restore_test", "restored as a test"), ("last_drill", "whole server restored")):
         r = d.get(key) or {}
         rows.append([what, f"{r['ts']}  {'ok' if r.get('ok') else 'FAILED'}" if r.get("ts") else "never"])

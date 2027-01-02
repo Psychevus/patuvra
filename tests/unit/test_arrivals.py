@@ -2,8 +2,12 @@
 
 The servers here are the real ones on a unix socket, as systemd hands it to them; only what is behind them is a stand-in."""
 import contextlib
+import io
 import json
+import shutil
 import socket
+import ssl
+import subprocess
 import sys
 import tempfile
 import threading
@@ -104,6 +108,49 @@ class Front(Slow):
         self.assertTrue(head.startswith("HTTP/1.0 503"), head)
         self.assertEqual((json.loads(body), f"Content-Length: {len(body)}" in head), ({"error": "busy; try again now"}, True))
         crashed.assert_not_called()
+
+    def test_who_leaves_before_the_answer_is_no_traceback(self):
+        """A tab that is closed: twenty lines in the journal for each request it had open."""
+        def left(kind):
+            said, gone = io.StringIO(), threading.Event()
+            with mock.patch.object(console.BaseHTTPRequestHandler, "send_response", side_effect=kind), contextlib.redirect_stderr(said), \
+                    mock.patch.object(arrivals.Server, "shutdown_request", lambda srv, r, real=arrivals.Server.shutdown_request: (real(srv, r), gone.set())):
+                self.post(2, b"{}")
+                self.assertTrue(gone.wait(5))
+            return said.getvalue()
+        self.assertEqual((left(BrokenPipeError()), left(ConnectionResetError())), ("", ""))
+        self.assertIn("Traceback", left(KeyError("a fault")), "what is one still is")
+
+    @unittest.skipUnless(shutil.which("openssl"), "openssl required")
+    def test_nor_over_tls_where_the_same_has_another_name(self):
+        with tempfile.TemporaryDirectory() as d:
+            subprocess.run(["openssl", "req", "-x509", "-newkey", "ec", "-pkeyopt", "ec_paramgen_curve:prime256v1", "-nodes", "-subj", "/CN=x",
+                            "-keyout", d + "/tls.key", "-out", d + "/tls.crt"], check=True, capture_output=True)
+            tls = console.tls_context(d)
+        said, gone, left = io.StringIO(), threading.Semaphore(0), threading.Event()       # shut twice: what came out of the wrapping, and what went in
+
+        class Long(console.BaseHTTPRequestHandler):
+            def do_GET(self):
+                left.wait(5)
+                try:
+                    for _ in range(200):
+                        self.wfile.write(b"x" * 65536)
+                except BrokenPipeError:                      # Python 3.13; 3.11 and 3.12 say the other by themselves
+                    raise ssl.SSLEOFError(8, "EOF occurred in violation of protocol") from None
+        srv = console._wrap(self.listen(), Long, tls)
+        ctx = ssl.create_default_context()
+        ctx.check_hostname, ctx.verify_mode = False, ssl.CERT_NONE
+        with contextlib.redirect_stderr(said), mock.patch.object(
+                arrivals.Server, "shutdown_request", lambda srv, r, real=arrivals.Server.shutdown_request: (real(srv, r), gone.release())):
+            self.run_server(srv)
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as plain:
+                plain.connect(self.at)
+                c = ctx.wrap_socket(plain)
+                c.sendall(b"GET / HTTP/1.0\r\n\r\n")
+                c.close()
+            left.set()
+            self.assertTrue(gone.acquire(timeout=5) and gone.acquire(timeout=5))
+        self.assertEqual(said.getvalue(), "")
 
 
 class Intake(Slow):

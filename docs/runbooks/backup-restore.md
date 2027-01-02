@@ -322,7 +322,26 @@ aws s3api put-bucket-lifecycle-configuration --bucket BUCKET --lifecycle-configu
   `s3:PutObjectRetention` or `s3:DeleteObjectVersion`.
 
 `sudo pctl backup verify-lock` writes this month's `lockprobe`, tries to delete that version with the backups' own key, also
-with the bypass of governance mode, and reads how long it is kept. Root does the same after each backup.
+with the bypass of governance mode, reads how long it is kept, and asks whether that key may change the bucket's own rule (what it
+sends is no configuration, and changes nothing). Root does the same after each backup.
+
+**Up to 0.27** nobody asked the last one: with a key that may, what is there is kept, but whoever holds it can leave the next month's
+repository without any retention, and the level shown was "immutable" (R15-38). Such a key is called unprotected now. Take the right from it.
+
+#### What your provider really refuses
+Every provider says "S3 with Object Lock" of its own server. This project knows MinIO, where a complete backup came back after everything
+that the backups' key and the account owner's could do to it, and recorded answers of R2. No other provider was tried (V-PROVIDER-LOCK). Try yours once,
+from any computer with `restic`, in **a bucket made for the test**, with the rule and the kind of key that the real one has:
+
+```
+tools/provider/backup_lock.py --env test.env --reader reader.env --admin admin.env --out provider-report.json
+```
+
+`test.env` is a copy of `backup.env` that names the test bucket; the reader's key may list versions (the backups' own should not); the
+administrator's shows whether compliance mode holds against that key too. It writes a small restic repository, tries to destroy it in every way it knows,
+fetches it as it was before and has restic read every byte. Each line says what was asked and what was answered; the report
+holds no key. It refuses a bucket in which anything else lies. What it wrote stays until its retention ends (less than 100 KB).
+It cannot show what the provider does when it closes the account, nor what an administrator can do in the provider's own console.
 
 ### When somebody deleted or overwrote the backups
 A delete on such a bucket only hides an object, and a write only covers it: what was there before is kept. Read the month

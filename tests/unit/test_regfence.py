@@ -114,9 +114,21 @@ class Host(unittest.TestCase):
 
 class Wiring(unittest.TestCase):
     def test_boot_fences_before_anything_starts(self):
-        src = (ROOT / "pctl" / "hostboot.py").read_text()
-        body = src[src.index("def boot(p, ctx) -> dict:"):]
-        self.assertLess(body.index("fence_registry(ctx)"), body.index("edge_up(ctx"))
+        """The registry answers root only: at a start of the server its fence stands before the proxy, and before any app, comes up."""
+        import hostboot
+        did = []
+
+        class Stop(BaseException):
+            pass
+
+        def proxy(*a):
+            did.append("proxy")
+            raise Stop
+        p = mock.Mock(fence_registry=lambda ctx: did.append("fence"), edge_up=proxy, fenced_now=lambda ctx, renew: None, PctlError=RuntimeError)
+        with mock.patch.multiple(hostboot, desired=mock.Mock(), svcfence=mock.Mock(keep=lambda *a, **k: did.append("apps' fence")), egress=mock.Mock(keep=lambda *a, **k: did.append("where apps may go")), overload=mock.Mock()), self.assertRaises(Stop):
+            hostboot.boot(p, mock.Mock())
+        self.assertEqual(did, ["fence", "apps' fence", "where apps may go", "proxy"])
+        self.assertEqual([c for c in p.mock_calls if "start" in str(c)], [])
 
     def test_setup_fences_before_the_registry_starts(self):
         import standalone
@@ -135,17 +147,19 @@ class Wiring(unittest.TestCase):
                 standalone._start_registry(p)
         self.assertEqual(did, [], "no registry without its fence")
 
-    def test_the_command_loads_the_other_fence_as_well_and_does_not_wait_for_a_docker_that_waits_for_it(self):
+    def test_the_command_loads_the_other_fences_as_well_and_does_not_wait_for_a_docker_that_waits_for_it(self):
         import cmd_platform
+        import egress
         import svcfence
         for state, docker in (("active", True), ("inactive", False), ("activating", False)):
             said, asked = [], []
             with mock.patch.object(regfence, "apply", return_value={"uids": [0], "bridge": "docker0"}), \
                     mock.patch.object(cmd_platform, "pctl", mock.Mock(run=lambda cmd, check=True: done(state + "\n") if cmd[-1] == "docker.service" else self.fail(cmd))), \
-                    mock.patch.object(svcfence, "keep", lambda p, ctx, docker, again: asked.append((docker, again)) or docker):
+                    mock.patch.object(svcfence, "keep", lambda p, ctx, docker, again: asked.append((docker, again)) or docker), \
+                    mock.patch.object(egress, "keep", lambda p, ctx, docker, again: asked.append(("egress", docker, again)) or docker):
                 rc = cmd_platform.cmd_registry_fence(mock.Mock(), mock.Mock(action="apply"), lambda res, text: said.append(text), "admin", "cli")
-            self.assertEqual((rc, asked), (0, [(docker, True)]))
-            self.assertRegex(said[0], "the one between the apps of a data service: " + ("loaded$" if docker else r"NOT loaded \(pctl audit\)$"))
+            self.assertEqual((rc, asked), (0, [(docker, True), ("egress", docker, True)]))
+            self.assertRegex(said[0], "the one between the apps of a data service: " + ("loaded$" if docker else r"NOT loaded \(pctl audit\); the places that some apps may go to: NOT loaded \(pctl audit\)$"))
 
     def test_roles(self):
         args = mock.Mock(cmd="registry-fence", action="status")

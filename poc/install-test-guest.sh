@@ -464,7 +464,9 @@ build_vm_setup() {      # what `pctl build setup` does on a server with KVM: a v
   [[ -e /dev/kvm ]] || { echo "no /dev/kvm in this VM: the host gives it no nested virtualization"; return 1; }
   . /etc/os-release
   local keyring=ubuntu-cloudimage-keyring; [[ $ID == debian ]] && keyring=ubuntu-keyring
-  apt-get install -y -qq --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils gpgv "$keyring" >/dev/null
+  local vm=qemu-system-x86; [[ $(dpkg --print-architecture) == arm64 ]] && vm="qemu-system-arm qemu-efi-aarch64"
+  # shellcheck disable=SC2086  # two packages on ARM64
+  apt-get install -y -qq --no-install-recommends $vm qemu-utils cloud-image-utils gpgv "$keyring" >/dev/null
   conf_set build_vm_memory_mb 1536; conf_set build_vm_cpus 2; conf_set build_memory_reserve_mb 256
   conf_set build_cache_gb 8; conf_set build_cache_keep_gb 4
   pctl build setup 2>&1 | tail -n 30
@@ -665,6 +667,12 @@ registry_kept() {    # this server's own (pctl setup): up to 0.26 nothing brough
   docker stop -t 5 $c >/dev/null; pctl watchdog | seen -q "$c: it did not run"; back
   docker rm -f $c >/dev/null; pctl watchdog | seen -q "$c: its container was gone"; back
   docker pause $c >/dev/null; pctl watchdog >/dev/null; pctl watchdog | seen -q "$c: it runs and does not answer"; back
+  # another program has the port while it starts: Docker 29.1 forgets its network then, and each start after that one goes well with nothing listening (R15-117). 29.10 keeps it
+  docker stop -t 5 $c >/dev/null; python3 -I -c 'import socket, time; s = socket.create_server(("127.0.0.1", 5000)); time.sleep(60)' & local other=$!
+  wait_for 10 bash -c "exec 3<>/dev/tcp/${REG/://}"; if docker start $c 2>/dev/null; then echo "it started beside another program on $REG"; return 1; fi
+  kill $other; wait $other || true; docker start $c >/dev/null
+  [[ $(docker inspect -f '{{len .NetworkSettings.Networks}}' $c) != 0 ]] || pctl watchdog | seen -q "$c: Docker had forgotten its network"; back
+  docker network disconnect bridge $c; pctl watchdog | seen -q "$c: Docker had forgotten its network"; back          # and one without a network on any Docker
   regfence=$(pctl audit 2>&1 || true); [[ $regfence != *registry_open* ]] || { echo "$regfence"; return 1; }
 }
 
@@ -808,18 +816,25 @@ guard_check_clean() {   # nothing the platform itself runs is refused by the gua
 # release of theirs (gc: release gate 0.23.0 r1, jobs_e2e and replicas_e2e). The host's timers are paused for these
 # steps, as the acceptance run pauses them, and started again after them.
 realistic_needs() { cd "$P"; python3 -I tests/realistic/run_gate.py --needs host; }
+timers_held() {      # the timers named are stopped; a run already going finishes first ("activating": is-active says no of it)
+  (( $# == 0 )) || systemctl stop "$@"
+  for _ in $(seq 120); do
+    [[ $(systemctl show -p ActiveState --value paas-reconcile.service paas-watchdog.service paas-metrics.service paas-backup.service \
+      paas-audit.service paas-jobs.service paas-image-gc.service paas-proof.service) == *activating* ]] || break
+    sleep 1
+  done
+}
 realistic_pause() {
   local t; t=$(systemctl list-units 'paas-*.timer' --state=active --plain --no-legend | awk '{print $1}' | xargs)
   echo "$t" > "$OUT/realistic-paused-timers"
-  [[ -z $t ]] || systemctl stop $t
-  for _ in $(seq 120); do      # a run already going finishes first ("activating": is-active says no of it)
-    systemctl show -p ActiveState --value paas-reconcile.service paas-watchdog.service paas-metrics.service paas-backup.service \
-      paas-audit.service paas-jobs.service paas-image-gc.service paas-proof.service | grep -q activating || break
-    sleep 1
-  done
+  timers_held $t
   echo "timers paused: ${t:-none}"
 }
-realistic_one() { cd "$P"; python3 -I tests/realistic/run_gate.py --one "$1" --out "$OUT" </dev/null; }
+realistic_one() {
+  local t; t=$(systemctl list-units 'paas-*.timer' --state=active --plain --no-legend | awk '{print $1}' | xargs)
+  [[ -z $t ]] || { echo "NOTE: the test before left timers running, they are held again: $t"; timers_held $t; }
+  cd "$P"; python3 -I tests/realistic/run_gate.py --one "$1" --out "$OUT" </dev/null
+}
 realistic_resume() {
   local t; t=$(cat "$OUT/realistic-paused-timers" 2>/dev/null || true)
   [[ -z $t ]] || systemctl start $t

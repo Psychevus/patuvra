@@ -19,6 +19,7 @@ import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from unittest import mock
 from urllib.parse import parse_qs, urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -30,7 +31,7 @@ spec.loader.exec_module(dr)
 class Pair:
     """Primary and standby in one server: /p/* and /s/*; /fail, /promote, /resume as the hooks' targets."""
 
-    def __init__(self, ship_every: float = 0.4, crash: bool = True, flush: bool = False):
+    def __init__(self, ship_every: float = 0.4, crash: bool = True, flush: bool = False, serves_on: float = 0):
         self.lock = threading.Lock()
         self.primary: list[str] = []        # what the primary committed (and answered)
         self.shipped: list[str] = []        # the copy the standby has
@@ -40,7 +41,9 @@ class Pair:
         self.down = False                   # the primary does not answer
         self.cut = False                    # nothing reaches the standby any more
         self.promoted = False
-        self.crash, self.flush = crash, flush
+        self.switched = False               # the public name leads to the standby
+        self.failed_at = None
+        self.crash, self.flush, self.serves_on = crash, flush, serves_on      # serves_on: so long after the failure's start
         self.ship_every = ship_every
         pair = self
 
@@ -63,6 +66,15 @@ class Pair:
                 u = urlsplit(self.path)
                 q = {k: v[0] for k, v in parse_qs(u.query).items()}
                 with pair.lock:
+                    if pair.serves_on and pair.failed_at is not None and time.monotonic() - pair.failed_at > pair.serves_on:
+                        pair.down = True
+                    if u.path == "/told":                         # somebody has the message that the primary is silent
+                        late = pair.failed_at is not None and time.monotonic() - pair.failed_at > 0.3
+                        return self.answer(200 if late else 404)
+                    if u.path.startswith("/v/"):                  # the public name: whatever server it leads to
+                        u = u._replace(path=("/s/" if pair.switched else "/p/") + u.path[3:])
+                        if u.path == "/p/serve" and not pair.down:
+                            return self.answer(200)
                     if u.path.startswith("/p/") and pair.down:
                         self.close_connection = True          # a crashed server: no answer at all
                         return
@@ -84,8 +96,12 @@ class Pair:
                         return self.answer(200, {"ok": True})
                     if u.path == "/s/read":
                         return self.answer(200, {"tokens": pair.shipped + pair.standby})
+                    if u.path == "/switch":
+                        pair.switched = True
+                        return self.answer(200)
                     if u.path == "/fail":
-                        pair.down = pair.crash
+                        pair.failed_at = time.monotonic()
+                        pair.down = pair.crash and not pair.serves_on
                         if pair.flush:
                             pair.shipped = list(pair.primary)
                             pair.shipped_counter = list(range(1, pair.counter_p + 1))
@@ -101,6 +117,7 @@ class Pair:
                 return self.answer(404)
 
         self.shipped_counter: list[int] = []
+        self.ships = [time.monotonic()]     # when: a busy machine ships later than it was told
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), H)
         self.port = self.httpd.server_address[1]
         self.stop = threading.Event()
@@ -111,6 +128,7 @@ class Pair:
         while not self.stop.wait(self.ship_every):
             with self.lock:
                 if not self.cut:
+                    self.ships.append(time.monotonic())
                     self.shipped = list(self.primary)
                     self.shipped_counter = list(range(1, self.counter_p + 1))
 
@@ -164,7 +182,8 @@ class Trial(unittest.TestCase):
         self.assertEqual(t["old_after_promote"], 0)
         self.assertGreater(t["rto_write"], 0.2)                 # at least promote_after
         self.assertLessEqual(t["rto_serve"], t["rto_write"] + 1.5)
-        self.assertLess(t["rpo_seconds"], 0.4 + 0.3, "at most a shipping interval and a write")
+        longest = max(b - a for a, b in zip(pair.ships, [*pair.ships[1:], pair.failed_at], strict=True))
+        self.assertLess(t["rpo_seconds"], longest + 0.5, "at most the time between two ships, and a write")
         self.assertTrue(t["verdict"]["ok"], t["verdict"])
         self.assertEqual(t["rc"], 0)
 
@@ -206,6 +225,62 @@ class Trial(unittest.TestCase):
         self.assertEqual(t["rpo_writes"], truth, t)
         self.assertTrue(t["verdict"]["ok"], t["verdict"])
 
+    def test_FIX_the_outage_a_visitor_sees_is_measured_and_not_the_command(self):
+        """H-02: "64.6 s" was the time of `pctl standby promote`. The silence before it, the message, the decision and the way
+        of the traffic were in no number."""
+        pair = Pair()
+        c = pair.config(promote_after=0.7)
+        cfg = pair.config(promote_after=0.7, detect={"http": {"url": pair.url("/told")}, "timeout": 1},
+                          public={"serve": {"http": {"url": pair.url("/v/serve")}, "timeout": 1},
+                                  "write": {"http": {"url": pair.url("/v/write?token={token}"), "method": "POST"}, "timeout": 1}},
+                          hooks=c["hooks"] | {"switch": pair.hook("/switch")})
+        t = self.trial(pair, cfg)
+        self.assertEqual(t["errors"], [])
+        at = t["timeline"]
+        order = ["refused", "detected", "promote_started", "promoted", "public_read"]     # it may answer while the switch's command still ends
+        self.assertEqual([at[k] for k in order], sorted(at[k] for k in order), at)
+        self.assertGreaterEqual(at["detected"], 0.25)
+        self.assertGreaterEqual(at["public_write"], at["promoted"], "the visitor's writes count, not those made to the standby directly")
+        self.assertLess(at["first_write"], at["public_write"])
+        self.assertGreater(t["outage_writes"], t["promote_seconds"])
+        self.assertAlmostEqual(t["outage_writes"], at["public_write"] - at["refused"], places=2)
+        self.assertEqual(t["detection_seconds"], at["detected"])
+        self.assertGreaterEqual(t["public_lost"], 0)
+
+    def visit(self, pair):
+        """A trial whose public name leads to the old server until the switch."""
+        c = pair.config(serve_every=0.05)
+        return self.trial(pair, pair.config(serve_every=0.05, promote_after=0.8, public={"serve": {"http": {"url": pair.url("/v/serve")}, "timeout": 1}},
+                                            hooks=c["hooks"] | {"switch": pair.hook("/switch")}))
+
+    def test_FIX_the_old_servers_last_answers_are_not_the_new_ones_first(self):
+        """In a planned move, or when a failure takes a moment, the public name still answers after the failure's start: that
+        was taken for the end of the outage, and the prober went home before the new server answered (rto_public 0.08 s)."""
+        pair = Pair(serves_on=0.4)
+        with mock.patch.object(dr.Prober.__init__, "__defaults__", (1.0, 0.3, "serve", None)):
+            t = self.visit(pair)
+        at = t["timeline"]
+        self.assertGreater(at["refused"], 0.3)
+        self.assertGreaterEqual(at["public_read"], at["promoted"])
+        self.assertEqual(t["rto_public"], at["public_read"])
+        self.assertGreater(t["outage_reads"], 0.3)
+
+    def test_a_name_that_never_failed_is_the_new_servers_from_the_switch_on(self):
+        pair = Pair(serves_on=60)
+        began = time.monotonic()
+        t = self.visit(pair)
+        self.assertLess(time.monotonic() - began, 9, "nobody waits for an outage that does not come")
+        self.assertGreaterEqual(t["rto_public"], t["timeline"]["switched"])
+        self.assertEqual((t["timeline"]["refused"], t["outage_reads"]), (None, None))
+
+    def test_what_was_not_measured_is_null(self):
+        pair = Pair()
+        t = self.trial(pair, pair.config())
+        for k in ("refused", "detected", "switched", "public_read", "public_write"):
+            self.assertIsNone(t["timeline"][k], k)
+        self.assertEqual((t["outage_reads"], t["outage_writes"], t["detection_seconds"]), (None, None, None))
+        self.assertIsNotNone(t["timeline"]["first_write"])
+
     def test_events_hold_both_clocks_and_the_hooks_output(self):
         pair = Pair()
         self.trial(pair, pair.config(), name="ev")
@@ -244,6 +319,9 @@ def base(fence="provider", targets=None):
     return [ev("start", 0.0, mode="token", fence=fence, scenario="crash", name="x", targets=targets or {})]
 
 
+SERVES = [ev("serve", 19.0, who="standby", ok=True, code=200, lat=0.01)]       # what the standby's `serve` probe was answered
+
+
 class Arithmetic(unittest.TestCase):
     """measure() on made-up trials whose answers are worked out by hand."""
 
@@ -254,7 +332,7 @@ class Arithmetic(unittest.TestCase):
         evs += [w("standby", 1, standby_first), w("standby", 2, standby_first + 1)]
         evs += list(extra)
         evs.append(ev("read", 30.0, ok=True, tokens=sorted(present | {"s-1", "s-2"})))
-        evs.append(ev("serve", 19.0, who="standby", ok=True, code=200, lat=0.01))
+        evs += SERVES
         r = dr.measure(sorted(evs, key=lambda e: e["m"]))
         return r, dr.verdict(r, targets or {})
 
@@ -281,6 +359,22 @@ class Arithmetic(unittest.TestCase):
         r, v = self.trial([(k, float(k)) for k in range(1, 10)], {f"p-{k}" for k in range(1, 10)})
         self.assertEqual((r["rpo_writes"], r["rpo_seconds"]), (0, 0.0))
         self.assertTrue(v["ok"])
+
+    def test_in_a_planned_move_every_acknowledged_write_has_to_arrive(self):
+        """The old server serves on after both commands began (12.0 here): what it still acknowledged is not outside the count."""
+        writes = [(k, float(k)) for k in range(1, 16)]
+        planned = [ev("start", 0.0, mode="token", fence="handover", scenario="planned", name="x", targets={})]
+        with mock.patch.object(sys.modules[__name__], "base", lambda *a: list(planned)):
+            r, v = self.trial(writes, {f"p-{k}" for k in range(1, 16)}, targets={"rpo_writes": 0, "gap_seconds": 6})
+            self.assertEqual((r["rpo_writes"], r["split_brain"], r["gap_seconds"], v["ok"]), (0, 0, 5.0, True))
+            r, v = self.trial(writes, {f"p-{k}" for k in range(1, 14)}, targets={"rpo_writes": 0})
+            self.assertEqual((r["rpo_writes"], v["ok"]), (2, False))
+            r, v = self.trial([*writes, (21, 21.5)], {f"p-{k}" for k in range(1, 22)}, targets={"rpo_writes": 0})
+            self.assertEqual((r["split_brain"], v["ok"]), (1, False), "both took writes: a hand-over that lets that happen has failed")
+            r, v = self.trial([*writes, (21, 21.5)], {f"p-{k}" for k in range(1, 16)}, targets={"rpo_writes": 0})
+            self.assertEqual((r["rpo_writes"], r["split_brain_lost"]), (1, 1), "in a planned move that one is lost like any other")
+            r, v = self.trial(writes, {f"p-{k}" for k in range(1, 16)}, targets={"gap_seconds": 4})
+            self.assertEqual(v["fails"], ["gap_seconds 5.0 over the target 4"])
 
     def test_everything_lost_counts_from_the_start(self):
         r, _ = self.trial([(k, float(k)) for k in range(1, 10)], set())
@@ -314,6 +408,135 @@ class Arithmetic(unittest.TestCase):
                           fence="none")
         self.assertTrue(v["ok"])
         self.assertTrue(v["notes"])
+
+    def both(self, writes_p, present, **kw):
+        """measure() and verdict(), and the same through the command an operator types: what it prints and how it exits."""
+        seen, real = [], dr.measure
+        with mock.patch.object(dr, "measure", lambda evs, *a: seen.append(evs) or real(evs, *a)):
+            r, v = self.trial(writes_p, present, **kw)
+        with tempfile.TemporaryDirectory() as d:
+            (Path(d) / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in seen[0]))
+            p = subprocess.run([sys.executable, "-I", str(ROOT / "tools/dr/dr.py"), "judge", d], capture_output=True, text=True, timeout=30)
+        said = json.loads(p.stdout)
+        self.assertEqual((p.returncode, said["ok"], said["trials"][0]["verdict"]), (0 if v["ok"] else 1, v["ok"], v))
+        self.assertEqual(said["summary"]["passed"], int(v["ok"]))
+        return r, v, said["summary"]
+
+    NINE = [(k, float(k)) for k in range(1, 10)]
+    HAS = {f"p-{k}" for k in range(1, 10)}
+
+    def test_FIX_a_write_acknowledged_while_the_promotion_ran_is_lost_like_any_other(self):
+        """A3 of the review of 0.28.0: failure at 10, promotion 12 to 18, the standby's first write at 20. What the old server acknowledged in
+        between was in no number, and a trial that may lose nothing passed."""
+        for at, lost, split, late in ((11.0, 1, 0, 0), (12.0, 1, 0, 0), (14.0, 1, 0, 0), (18.0, 1, 0, 0), (18.5, 1, 0, 1), (20.0, 1, 0, 1), (20.005, 1, 1, 1),
+                                      (20.5, 0, 1, 1), (22.0, 0, 1, 1)):
+            for fence in ("provider", "lease", "none"):
+                with self.subTest(at=at, fence=fence):
+                    r, v, _ = self.both([*self.NINE, (10, at)], self.HAS, fence=fence, targets={"rpo_writes": 0})
+                    self.assertEqual((r["rpo_writes"], r["split_brain"], r["old_after_promoted"], r["lost_writes"]), (lost, split, late, 1))
+                    self.assertFalse(v["ok"], "a write is gone, and none may be")
+                    self.assertEqual(any("split brain" in x for x in v["fails"]), bool(split) and fence != "none")
+                    self.assertEqual(any("fence did not hold" in x for x in v["fails"]), bool(late) and fence != "none")
+        r, v, _ = self.both([*self.NINE, (10, 14.0)], self.HAS | {"p-10"}, targets={"rpo_writes": 0})
+        self.assertEqual((r["rpo_writes"], r["old_after_promote"], v["ok"], v["fails"]), (0, 1, True, []), "it arrived: nothing is lost, and the fence was still closing")
+        r, v, _ = self.both([*self.NINE, (10, 14.0), (11, 15.0)], self.HAS, targets={"rpo_seconds": 5})
+        self.assertEqual((r["rpo_seconds"], v["fails"]), (6.0, ["rpo_seconds 6.0 over the target 5"]))
+
+    def test_a_write_is_counted_once_however_often_it_is_written_down(self):
+        again = [w("primary", 9, 9.5), w("primary", 10, 14.5, sent=13.9)]
+        r, _, _ = self.both([*self.NINE, (10, 14.0)], self.HAS - {"p-9"}, extra=again)
+        self.assertEqual((r["rpo_writes"], r["primary_acked"], r["rpo_seconds"]), (2, 10, 6.0))
+        r, _, _ = self.both(self.NINE, self.HAS, extra=[w("primary", 10, 21.0, sent=13.0)])
+        self.assertEqual((r["rpo_writes"], r["split_brain"], r["lost_writes"]), (1, 1, 1), "sent in the one era, answered in the other: one write")
+
+    def visitors(self, *at, missing=()):
+        return [ev("write", m, who="public", k=k, ok=True, sent=m - 0.01, lat=0.01, token=f"v-{k}") for k, m in enumerate(at, 1)], \
+            {f"v-{k}" for k in range(1, len(at) + 1) if k not in missing}
+
+    def test_FIX_a_visitors_lost_write_is_held_to_the_same_target(self):
+        """public_lost 1 stood beside "may lose nothing", and the trial passed."""
+        sent, there = self.visitors(5.0, 9.0, 14.0, 24.0, missing=(3,))
+        for targets, fails in (({"rpo_writes": 0}, ["public_lost 1 over the target 0 (rpo_writes): a visitor had the answer that it was written"]),
+                               ({"rpo_seconds": 4}, ["public_lost_seconds 5.0 over the target 4 (rpo_seconds): a visitor had the answer that it was written"]),
+                               ({"rpo_writes": 0, "public_lost": 1}, []), ({"public_lost": 0}, ["public_lost 1 over the target 0"]), ({"rpo_writes": 1}, []), ({}, [])):
+            with self.subTest(targets=targets):
+                r, v, s = self.both(self.NINE, self.HAS | there, extra=sent, targets=targets)
+                self.assertEqual((r["public_lost"], v["fails"], s["worst"]["public_lost"]), (1, fails, 1))
+                self.assertEqual(any("through the public name" in n for n in v["notes"]), not targets)
+        sent, there = self.visitors(5.0, 9.0, 14.0, 24.0)
+        r, v, _ = self.both(self.NINE, self.HAS | there, extra=sent, targets={"rpo_writes": 0, "public_lost": 0})
+        self.assertEqual((r["public_lost"], v["ok"]), (0, True))
+        r, v, _ = self.both(self.NINE, self.HAS, targets={"public_lost": 0})
+        self.assertEqual(v["fails"], ["public_lost was not measured, and its target is 0"])
+
+    def serve(self, *answers, who="standby"):
+        return [ev("serve", m, who=who, ok=code == 200, code=code, lat=0.01) for m, code in answers]
+
+    def test_FIX_a_standby_that_never_answers_is_not_back(self):
+        """A4 of the review of 0.28.0: three times 503, and the time of the first write stood for it: 10 s of 15, passed."""
+        limit = {"rto_seconds": 15}
+        for name, answers, rto, state, fails in (
+                ("in time", self.serve((19.0, 200)), 10.0, "ok", 0), ("late, in time", self.serve((19.0, 503), (25.0, 200)), 15.0, "ok", 0),
+                ("too late", self.serve((19.0, 503), (26.0, 200)), 16.0, "ok", 1), ("never", self.serve((19.0, 503), (23.0, 503), (26.0, "timeout")), None, "failed", 2)):
+            with self.subTest(name), mock.patch.object(sys.modules[__name__], "SERVES", answers):
+                r, v, s = self.both(self.NINE, self.HAS, targets=limit)
+                self.assertEqual((r["rto"], r["readiness"]["standby"], len(v["fails"]), v["ok"]), (rto, state, fails, not fails), v)
+                self.assertEqual((s["worst"]["rto"], s["median"]["rto"], s["never_served_trials"]), (rto, rto, int(rto is None)))
+        with mock.patch.object(sys.modules[__name__], "SERVES", self.serve((19.0, 503), (23.0, 503))):
+            r, v, _ = self.both(self.NINE, self.HAS)
+            self.assertEqual(v["fails"], ["the standby never gave a good answer (2 tries)"], "no target has to ask for it")
+
+    def test_FIX_what_was_asked_for_and_left_nothing_is_an_error(self):
+        with mock.patch.object(sys.modules[__name__], "SERVES", []):
+            r, v, _ = self.both(self.NINE, self.HAS, targets={"rto_seconds": 15})
+            self.assertEqual((r["rto"], r["readiness"]["standby"], v["ok"]), (10.0, "not asked", True))
+            self.assertTrue(any("nobody asked" in n for n in v["notes"]))
+            asked = {"standby": {"serve": {"cmd": ["true"]}}, "public": {"serve": {"cmd": ["true"]}, "write": {"cmd": ["true"]}}, "detect": {"cmd": ["true"]}}
+            evs = base(targets={"rto_seconds": 15}) + [w("primary", 1, 1.0), ev("fail_start", 10.0), ev("promote_start", 12.0), ev("promote_end", 18.0, ok=True),
+                                                       w("standby", 1, 20.0), ev("read", 30.0, ok=True, tokens=["p-1", "s-1"])]
+            for where in ("the configuration beside it", "the events"):
+                with self.subTest(where), tempfile.TemporaryDirectory() as d:
+                    if where == "the events":
+                        evs[0]["asked"] = dr.asked_for(asked)
+                    else:
+                        (Path(d) / "config.json").write_text(json.dumps(asked))
+                    (Path(d) / "events.jsonl").write_text("".join(json.dumps(e) + "\n" for e in evs))
+                    doc, rc = dr.judge([Path(d)])
+                    self.assertEqual((rc, doc["summary"]["measured"], len(doc["trials"][0]["errors"])), (1, 0, 4), doc["trials"][0]["errors"])
+
+    def test_the_public_name_has_to_answer_again_too(self):
+        shut = self.serve((11.0, 503), (19.5, 503), (24.0, 503), who="public")
+        r, v, _ = self.both(self.NINE, self.HAS, extra=shut)
+        self.assertEqual((r["readiness"]["public"], r["rto"], v["fails"]), ("failed", 10.0, ["the public name never gave a good answer (3 tries)"]))
+        r, v, _ = self.both(self.NINE, self.HAS, extra=[*shut, *self.serve((25.0, 200), who="public")])
+        self.assertEqual((r["rto_public"], v["ok"]), (15.0, True))
+        no = [ev("write", m, who="public", k=k, ok=False, sent=m - 0.01, lat=0.01, token=f"v-{k}", code=503) for k, m in ((1, 11.0), (2, 22.0))]
+        r, v, s = self.both(self.NINE, self.HAS, extra=no)
+        self.assertEqual((r["readiness"]["public_writes"], v["fails"], s["never_served_trials"]), ("failed", ["no write was taken through the public name again"], 1))
+        r, v, _ = self.both(self.NINE, self.HAS, extra=[ev("detect", 19.0, who="detect", ok=False, code=1, lat=0)])
+        self.assertEqual((r["readiness"]["detect"], v["ok"], v["notes"]), ("failed", True, ["the message that the primary is silent never came"]))
+
+    def test_FIX_a_target_says_something_or_the_trial_fails(self):
+        r, v, _ = self.both(self.NINE, self.HAS, targets={"gap_seconds": 5})
+        self.assertEqual(v["fails"], ["gap_seconds was not measured, and its target is 5"], "a crash has no gap of a planned move")
+        for bad in (float("nan"), float("inf"), -1, True, "5", None):
+            with self.subTest(bad=bad):
+                self.assertEqual(len(dr.verdict(r, {"rpo_writes": bad})["fails"]), 1)
+                with self.assertRaisesRegex(dr.ConfigError, "rpo_writes"):
+                    dr.load_config({**dr.EXAMPLE, "targets": {"rpo_writes": bad}})
+        self.assertEqual(dr.load_config({**dr.EXAMPLE, "targets": {k: 0 for k in dr.TARGETS}})["targets"]["public_lost"], 0)
+
+    def test_FIX_a_counter_loses_what_was_acknowledged_during_the_promotion_too(self):
+        def c(who, k, m, value, **kw):
+            return w(who, k, m, value=value, **kw)
+        evs = [{**base(targets={"rpo_writes": 0})[0], "mode": "counter"}] + [c("primary", k, float(k), k) for k in range(1, 10)] + \
+            [c("primary", 10, 14.0, 10), ev("fail_start", 10.0), ev("promote_start", 12.0), ev("promote_end", 18.0, ok=True), c("standby", 1, 20.0, 10), c("standby", 2, 21.0, 11)]
+        r = dr.measure(sorted(evs, key=lambda e: e["m"]))
+        self.assertEqual((r["rpo_writes"], r["rpo_seconds"], r["split_brain"]), (1, 5.0, 0))
+        evs[-2]["value"] = 11                                # a visitor's write reached the new server before ours did: it is not one of the old ones that survived
+        evs.append(c("public", 1, 19.0, 10))
+        r = dr.measure(sorted(evs, key=lambda e: e["m"]))
+        self.assertEqual(r["rpo_writes"], 1)
 
     def test_unacknowledged_writes_that_landed_are_counted_apart(self):
         extra = [w("primary", 10, 10.2, ok=False, code="timeout")]

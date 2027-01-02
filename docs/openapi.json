@@ -1,0 +1,2286 @@
+{
+ "openapi": "3.1.0",
+ "info": {
+  "title": "Patuvra API",
+  "version": "1.0",
+  "description": "Within version 1 fields are added and nothing is taken away. docs/api-v1.md has the rules and examples."
+ },
+ "servers": [
+  {
+   "url": "/api/v1"
+  }
+ ],
+ "security": [
+  {
+   "key": []
+  }
+ ],
+ "paths": {
+  "/server": {
+   "get": {
+    "operationId": "server",
+    "summary": "Which server this is",
+    "description": "Which server this is. Its version, and how a change reaches its state repository: `local-commit`: this API can make it; else `pull-request` or `manual`. Role: read.",
+    "x-role": "read",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "api": {
+           "type": "string"
+          },
+          "product": {
+           "type": "string"
+          },
+          "version": {
+           "type": "string"
+          },
+          "instance": {
+           "type": "string"
+          },
+          "domain": {
+           "type": "string"
+          },
+          "mode": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "api",
+          "product",
+          "version",
+          "mode"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": []
+   }
+  },
+  "/environments": {
+   "get": {
+    "operationId": "environments",
+    "summary": "Every environment that serves",
+    "description": "Every environment that serves. With its release, its public names and its health. Role: read.",
+    "x-role": "read",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "environments": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "app": {
+              "type": "string"
+             },
+             "env": {
+              "type": "string"
+             },
+             "release": {
+              "type": "string"
+             },
+             "since": {
+              "type": [
+               "string",
+               "null"
+              ]
+             },
+             "health": {
+              "type": "string",
+              "enum": [
+               "healthy",
+               "starting",
+               "unhealthy",
+               "down",
+               "unknown"
+              ]
+             },
+             "hosts": {
+              "type": "array",
+              "items": {
+               "type": "string"
+              }
+             },
+             "containers": {
+              "type": "integer"
+             }
+            },
+            "required": [
+             "app",
+             "env",
+             "release",
+             "health",
+             "hosts"
+            ]
+           }
+          }
+         },
+         "required": [
+          "environments"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": []
+   }
+  },
+  "/app": {
+   "get": {
+    "operationId": "app",
+    "summary": "An app's two files as Git has them",
+    "description": "An app's two files as Git has them. `base` is what a change is made against. Role: read.",
+    "x-role": "read",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "app": {
+           "type": "string"
+          },
+          "exists": {
+           "type": "boolean"
+          },
+          "files": {
+           "type": "object",
+           "additionalProperties": {
+            "type": "string"
+           }
+          },
+          "base": {
+           "type": "string"
+          },
+          "mode": {
+           "type": "string"
+          },
+          "environments": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          }
+         },
+         "required": [
+          "app",
+          "exists",
+          "files",
+          "base",
+          "mode",
+          "environments"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "app",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "the app's name"
+     }
+    ]
+   }
+  },
+  "/app/review": {
+   "post": {
+    "operationId": "app_review",
+    "summary": "What these files would change",
+    "description": "What these files would change. The difference, the validator's word for each environment, the risks. Changes nothing. Role: admin.",
+    "x-role": "admin",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "app": {
+           "type": "string"
+          },
+          "new": {
+           "type": "boolean"
+          },
+          "base": {
+           "type": "string"
+          },
+          "changed": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "nothing": {
+           "type": "boolean"
+          },
+          "diff": {
+           "type": "string"
+          },
+          "environments": {
+           "type": "object",
+           "additionalProperties": {
+            "type": "object",
+            "properties": {
+             "release": {
+              "type": "string"
+             },
+             "live": {
+              "type": [
+               "string",
+               "null"
+              ]
+             },
+             "redeploys": {
+              "type": "boolean"
+             },
+             "hosts": {
+              "type": "array",
+              "items": {
+               "type": "string"
+              }
+             },
+             "enabled": {
+              "type": "boolean"
+             },
+             "memory": {
+              "type": "integer"
+             }
+            },
+            "required": [
+             "release",
+             "redeploys",
+             "hosts"
+            ]
+           }
+          },
+          "leaves": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "validation": {
+           "type": "object",
+           "properties": {
+            "ok": {
+             "type": "boolean"
+            },
+            "errors": {
+             "type": "array",
+             "items": {
+              "type": "string"
+             }
+            }
+           },
+           "required": [
+            "ok",
+            "errors"
+           ]
+          },
+          "risks": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "level": {
+              "type": "string"
+             },
+             "text": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "level",
+             "text"
+            ]
+           }
+          },
+          "mode": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "app",
+          "new",
+          "base",
+          "changed",
+          "nothing",
+          "diff",
+          "environments",
+          "leaves",
+          "validation",
+          "risks",
+          "mode"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "app": {
+          "type": "string"
+         },
+         "files": {
+          "type": "object",
+          "properties": {
+           "compose.yaml": {
+            "type": "string"
+           },
+           "paas.toml": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "compose.yaml",
+           "paas.toml"
+          ],
+          "additionalProperties": false
+         }
+        },
+        "required": [
+         "app",
+         "files"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   }
+  },
+  "/app/apply": {
+   "post": {
+    "operationId": "app_apply",
+    "summary": "Commits the files, signed, and starts the deploy",
+    "description": "Commits the files, signed, and starts the deploy. `base` is the review's: refused when Git has something else since. `end` names environments that the files have no more and whose containers go; their data stays. The answer's `base` is that of the new files: `/app` gives it as soon as this server has read the commit. Role: admin.",
+    "x-role": "admin",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "app": {
+           "type": "string"
+          },
+          "base": {
+           "type": "string"
+          },
+          "commit": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "unit": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "since": {
+           "type": "string"
+          },
+          "environments": {
+           "type": "object"
+          },
+          "ended": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "env": {
+              "type": "string"
+             },
+             "volumes_kept": {
+              "type": "array",
+              "items": {
+               "type": "string"
+              }
+             }
+            },
+            "required": [
+             "env",
+             "volumes_kept"
+            ]
+           }
+          }
+         },
+         "required": [
+          "app",
+          "commit",
+          "unit",
+          "since",
+          "ended",
+          "base"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "app": {
+          "type": "string"
+         },
+         "files": {
+          "type": "object",
+          "properties": {
+           "compose.yaml": {
+            "type": "string"
+           },
+           "paas.toml": {
+            "type": "string"
+           }
+          },
+          "required": [
+           "compose.yaml",
+           "paas.toml"
+          ],
+          "additionalProperties": false
+         },
+         "base": {
+          "type": "string"
+         },
+         "end": {
+          "type": "array",
+          "items": {
+           "type": "string"
+          }
+         }
+        },
+        "required": [
+         "app",
+         "files",
+         "base"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   }
+  },
+  "/app/remove": {
+   "post": {
+    "operationId": "app_remove",
+    "summary": "Takes the app out of Git and ends its environments",
+    "description": "Takes the app out of Git and ends its environments. Volumes, databases and backups stay. `confirm` is the app's name. Role: admin.",
+    "x-role": "admin",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "app": {
+           "type": "string"
+          },
+          "commit": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "unit": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "ended": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "env": {
+              "type": "string"
+             },
+             "volumes_kept": {
+              "type": "array",
+              "items": {
+               "type": "string"
+              }
+             }
+            },
+            "required": [
+             "env",
+             "volumes_kept"
+            ]
+           }
+          },
+          "nothing": {
+           "type": "boolean"
+          }
+         },
+         "required": [
+          "app",
+          "ended"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "app": {
+          "type": "string"
+         },
+         "confirm": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "app",
+         "confirm"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   }
+  },
+  "/progress": {
+   "get": {
+    "operationId": "progress",
+    "summary": "How far the deploy of that commit is",
+    "description": "How far the deploy of that commit is. Ask again until `done`. Role: read.",
+    "x-role": "read",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "done": {
+           "type": "boolean"
+          },
+          "result": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "release": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "stages": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "id": {
+              "type": "string"
+             },
+             "label": {
+              "type": "string"
+             },
+             "state": {
+              "type": "string",
+              "enum": [
+               "waiting",
+               "active",
+               "done",
+               "failed"
+              ]
+             },
+             "detail": {
+              "type": [
+               "string",
+               "null"
+              ]
+             }
+            },
+            "required": [
+             "id",
+             "label",
+             "state"
+            ]
+           }
+          },
+          "approval": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "why": {
+           "type": [
+            "object",
+            "null"
+           ],
+           "properties": {
+            "title": {
+             "type": "string"
+            },
+            "explanation": {
+             "type": "string"
+            },
+            "actions": {
+             "type": "array",
+             "items": {
+              "type": "string"
+             }
+            }
+           }
+          }
+         },
+         "required": [
+          "done",
+          "stages"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "app",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "the app's name"
+     },
+     {
+      "name": "env",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "the environment, for example production"
+     },
+     {
+      "name": "commit",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "from the answer of apply"
+     },
+     {
+      "name": "unit",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "from the answer of apply"
+     },
+     {
+      "name": "since",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "from the answer of apply"
+     }
+    ]
+   }
+  },
+  "/releases": {
+   "get": {
+    "operationId": "releases",
+    "summary": "What was deployed there",
+    "description": "What was deployed there. The last 60 entries, oldest first. Role: read.",
+    "x-role": "read",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "active": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "history": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "ts": {
+              "type": "string"
+             },
+             "release": {
+              "type": "string"
+             },
+             "result": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "ts",
+             "release",
+             "result"
+            ]
+           }
+          }
+         },
+         "required": [
+          "active",
+          "history"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "app",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "the app's name"
+     },
+     {
+      "name": "env",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "the environment, for example production"
+     }
+    ]
+   }
+  },
+  "/rollback": {
+   "post": {
+    "operationId": "rollback",
+    "summary": "Back to the release before",
+    "description": "Back to the release before. Or to `to`; `confirm` is APP/ENV. Role: deploy.",
+    "x-role": "deploy",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "result": {}
+         },
+         "required": [
+          "result"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "app": {
+          "type": "string"
+         },
+         "env": {
+          "type": "string"
+         },
+         "confirm": {
+          "type": "string"
+         },
+         "to": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "app",
+         "env",
+         "confirm"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   }
+  },
+  "/approve": {
+   "post": {
+    "operationId": "approve",
+    "summary": "Lets a release go on that the risk gate holds",
+    "description": "Lets a release go on that the risk gate holds. Role: deploy.",
+    "x-role": "deploy",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "approved": {}
+         },
+         "required": [
+          "approved"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "app": {
+          "type": "string"
+         },
+         "env": {
+          "type": "string"
+         },
+         "release": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "app",
+         "env",
+         "release"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   }
+  },
+  "/logs": {
+   "get": {
+    "operationId": "logs",
+    "summary": "The last lines of a part's log",
+    "description": "The last lines of a part's log. Known secrets are taken out. With `search`, `since` or `until` the answer also says how far back it was looked: `complete` is false when there may be older lines, `why` says why, and the same request with `until` set to `back_to` goes on from there. Role: read.",
+    "x-role": "read",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "lines": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "looked_at": {
+           "type": "integer"
+          },
+          "back_to": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "complete": {
+           "type": "boolean"
+          },
+          "why": {
+           "type": [
+            "string",
+            "null"
+           ],
+           "enum": [
+            "found",
+            "size",
+            "time",
+            "lines",
+            null
+           ]
+          },
+          "lost": {
+           "type": "integer"
+          }
+         },
+         "required": [
+          "lines"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "app",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "the app's name"
+     },
+     {
+      "name": "env",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "the environment, for example production"
+     },
+     {
+      "name": "service",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "one part of the app; without it the one that visitors reach"
+     },
+     {
+      "name": "n",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 2000,
+       "default": 200
+      },
+      "description": "how many lines; a search gives at most 1000"
+     },
+     {
+      "name": "search",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "only lines that have this text, large or small letters alike; looked for back in time"
+     },
+     {
+      "name": "since",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "not older than this: `30m`, `2h`, `7d`, or a time as RFC 3339 has it"
+     },
+     {
+      "name": "until",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "not newer than this, written the same way"
+     }
+    ]
+   }
+  },
+  "/logs/follow": {
+   "get": {
+    "operationId": "logs_follow",
+    "summary": "New lines of a part's log",
+    "description": "New lines of a part's log. The answer comes as soon as there are some, or without any after `wait`; ask again with its `after`, and none is missed. `busy`: too many wait already, so ask again in two seconds. `lost`: lines of all containers together that the journal dropped in that time. Role: read.",
+    "x-role": "read",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "service": {
+           "type": "string"
+          },
+          "lines": {
+           "type": "array",
+           "items": {
+            "type": "string"
+           }
+          },
+          "after": {
+           "type": "string"
+          },
+          "busy": {
+           "type": "boolean"
+          },
+          "lost": {
+           "type": "integer"
+          }
+         },
+         "required": [
+          "service",
+          "lines",
+          "after",
+          "busy"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "app",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "the app's name"
+     },
+     {
+      "name": "env",
+      "in": "query",
+      "required": true,
+      "schema": {
+       "type": "string"
+      },
+      "description": "the environment, for example production"
+     },
+     {
+      "name": "service",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "one part of the app; without it the one that visitors reach"
+     },
+     {
+      "name": "after",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "from the answer before; without it the last `n` lines come at once"
+     },
+     {
+      "name": "n",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 2000,
+       "default": 50
+      },
+      "description": "how many lines to begin with"
+     },
+     {
+      "name": "wait",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 0,
+       "maximum": 25,
+       "default": 20
+      },
+      "description": "seconds to wait for a line"
+     }
+    ]
+   }
+  },
+  "/usage": {
+   "get": {
+    "operationId": "usage",
+    "summary": "What each app used, from the hours that are over",
+    "description": "What each app used, from the hours that are over. `minutes` is how much of the time somebody looked: a program that bills reads it before the rest. `storage_gib_hours` is null where nothing was measured. docs/usage.md says how each figure comes about. A key that is limited to some apps sees those. Role: read.",
+    "x-role": "read",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "on": {
+           "type": "boolean"
+          },
+          "counted_to": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "rows": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "period": {
+              "type": "string"
+             },
+             "org": {
+              "type": [
+               "string",
+               "null"
+              ]
+             },
+             "customer": {
+              "type": [
+               "string",
+               "null"
+              ]
+             },
+             "app": {
+              "type": "string"
+             },
+             "env": {
+              "type": "string"
+             },
+             "minutes": {
+              "type": "integer"
+             },
+             "cpu_seconds": {
+              "type": "number"
+             },
+             "memory_gib_hours": {
+              "type": "number"
+             },
+             "storage_gib_hours": {
+              "type": [
+               "number",
+               "null"
+              ]
+             },
+             "requests": {
+              "type": "integer"
+             },
+             "response_bytes": {
+              "type": "integer"
+             }
+            },
+            "required": [
+             "period",
+             "app",
+             "env",
+             "minutes"
+            ]
+           }
+          },
+          "from": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "to": {
+           "type": [
+            "string",
+            "null"
+           ]
+          }
+         },
+         "required": [
+          "on",
+          "rows"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "month",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "`2026-12`; without it and without `since` this month"
+     },
+     {
+      "name": "since",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "a day or an hour in UTC, instead of a month"
+     },
+     {
+      "name": "until",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "up to there, not with it"
+     },
+     {
+      "name": "by",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string",
+       "enum": [
+        "hour",
+        "day",
+        "month"
+       ]
+      },
+      "description": "how it is summed; by month if not said"
+     },
+     {
+      "name": "org",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "string"
+      },
+      "description": "only this organization's apps"
+     }
+    ]
+   }
+  },
+  "/me": {
+   "get": {
+    "operationId": "me",
+    "summary": "What this key may do",
+    "description": "What this key may do. And until when. `limited`: it sees the apps in `apps` and nothing else, no app when that is empty. Role: read.",
+    "x-role": "read",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "role": {
+           "type": "string"
+          },
+          "limited": {
+           "type": "boolean"
+          },
+          "apps": {
+           "type": "object",
+           "additionalProperties": {
+            "type": "string"
+           }
+          },
+          "name": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "by": {
+           "type": [
+            "string",
+            "null"
+           ]
+          },
+          "expires": {
+           "type": "integer"
+          }
+         },
+         "required": [
+          "role",
+          "limited",
+          "expires"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": []
+   }
+  },
+  "/login": {
+   "post": {
+    "operationId": "login",
+    "summary": "A laptop asks to be let in",
+    "description": "A laptop asks to be let in. A person signed in to Bridge types `user_code` at `verification_uri`; meanwhile the laptop asks `/login/token` every `interval` seconds. As in RFC 8628. Asked without a key.",
+    "x-role": "none",
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "device_code": {
+           "type": "string"
+          },
+          "user_code": {
+           "type": "string"
+          },
+          "verification_uri": {
+           "type": "string"
+          },
+          "expires_in": {
+           "type": "integer"
+          },
+          "interval": {
+           "type": "integer"
+          }
+         },
+         "required": [
+          "device_code",
+          "user_code",
+          "verification_uri",
+          "expires_in",
+          "interval"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "name": {
+          "type": "string"
+         },
+         "role": {
+          "type": "string",
+          "enum": [
+           "read",
+           "deploy"
+          ]
+         }
+        },
+        "required": [
+         "name",
+         "role"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   }
+  },
+  "/login/token": {
+   "post": {
+    "operationId": "login_token",
+    "summary": "The laptop's key, once somebody has let it in",
+    "description": "The laptop's key, once somebody has let it in. Until then 400 with `error`: `authorization_pending`, `slow_down`, `access_denied` or `expired_token`. The key is a bearer key of this API that may no more than the person who let it in. Asked without a key.",
+    "x-role": "none",
+    "security": [],
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "access_token": {
+           "type": "string"
+          },
+          "token_type": {
+           "type": "string"
+          },
+          "expires_in": {
+           "type": "integer"
+          },
+          "role": {
+           "type": "string"
+          },
+          "id": {
+           "type": "string"
+          },
+          "name": {
+           "type": "string"
+          },
+          "by": {
+           "type": "string"
+          }
+         },
+         "required": [
+          "access_token",
+          "token_type",
+          "expires_in",
+          "role"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {
+         "device_code": {
+          "type": "string"
+         }
+        },
+        "required": [
+         "device_code"
+        ],
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   }
+  },
+  "/logout": {
+   "post": {
+    "operationId": "logout",
+    "summary": "Ends the key that asks",
+    "description": "Ends the key that asks. Only one that a laptop was let in with. Role: read.",
+    "x-role": "read",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "ended": {
+           "type": "boolean"
+          }
+         },
+         "required": [
+          "ended"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "409": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "requestBody": {
+     "required": true,
+     "content": {
+      "application/json": {
+       "schema": {
+        "type": "object",
+        "properties": {},
+        "additionalProperties": false
+       }
+      }
+     }
+    }
+   }
+  },
+  "/events": {
+   "get": {
+    "operationId": "events",
+    "summary": "The event journal",
+    "description": "The event journal. Newest first. Role: read.",
+    "x-role": "read",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "events": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "ts": {
+              "type": "string"
+             },
+             "event": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "ts",
+             "event"
+            ]
+           }
+          }
+         },
+         "required": [
+          "events"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": [
+     {
+      "name": "limit",
+      "in": "query",
+      "required": false,
+      "schema": {
+       "type": "integer",
+       "minimum": 1,
+       "maximum": 1000,
+       "default": 100
+      },
+      "description": "how many"
+     }
+    ]
+   }
+  },
+  "/doctor": {
+   "get": {
+    "operationId": "doctor",
+    "summary": "What the doctor finds",
+    "description": "What the doctor finds. With the next step for each finding. Role: read.",
+    "x-role": "read",
+    "responses": {
+     "200": {
+      "description": "done",
+      "content": {
+       "application/json": {
+        "schema": {
+         "type": "object",
+         "properties": {
+          "findings": {
+           "type": "array",
+           "items": {
+            "type": "object",
+            "properties": {
+             "severity": {
+              "type": "string"
+             },
+             "title": {
+              "type": "string"
+             }
+            },
+            "required": [
+             "severity",
+             "title"
+            ]
+           }
+          }
+         },
+         "required": [
+          "findings"
+         ]
+        }
+       }
+      }
+     },
+     "400": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "401": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     },
+     "403": {
+      "description": "why not",
+      "content": {
+       "application/json": {
+        "schema": {
+         "$ref": "#/components/schemas/Error"
+        }
+       }
+      }
+     }
+    },
+    "parameters": []
+   }
+  }
+ },
+ "components": {
+  "securitySchemes": {
+   "key": {
+    "type": "http",
+    "scheme": "bearer",
+    "description": "from `pctl api-key add`"
+   }
+  },
+  "schemas": {
+   "Error": {
+    "type": "object",
+    "properties": {
+     "error": {
+      "type": "string"
+     },
+     "hint": {
+      "type": [
+       "string",
+       "null"
+      ]
+     }
+    },
+    "required": [
+     "error"
+    ]
+   }
+  }
+ }
+}

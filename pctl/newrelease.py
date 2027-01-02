@@ -26,6 +26,7 @@ import issues
 
 RECORD = Path("/var/lib/paas-upgrades/newest-release.json")      # root's own
 COPY = "newest-release.json"      # in the state tree, for Bridge: its broker cannot see root's; root never reads this one
+LIST = "upgrade-list.json"        # what the last upgrade asked of this server (upgradelist.py), beside it: shown, and root decides nothing by it
 SIGNERS = Path("/etc/paas/release_signers")
 EVERY = 23 * 3600                 # the audit runs every hour; an hour of slack keeps "once a day" from drifting
 OLD_ANSWER_DAYS = 30
@@ -152,3 +153,22 @@ def findings(p, ctx, at: float | None = None) -> list[dict]:
         return [issues.finding("high", f"{tag} closes a security problem of the release this server runs",
                               [*seen, f"Security: {rec['security']}"], [], [how], subject="newer-release")]
     return [issues.finding("low", f"A newer release exists: {tag}", seen, [], [how], subject="newer-release")]
+
+
+def asked(p, ctx) -> dict:
+    d = p.read_json(ctx.state / LIST, {})
+    return d if isinstance(d, dict) and isinstance(d.get("rows"), list) else {}
+
+
+def left(p, ctx) -> list[dict]:
+    import upgradepoints as points
+    d = asked(p, ctx)
+    rows = sorted(points.waiting(d.get("rows")) if d.get("to") == p.VERSION else [], key=lambda r: r["point"] not in points.GRAVE)
+    if not rows:
+        return []
+    says = {x[0]: x[2] for x in points.POINTS}
+    n = len(rows)
+    return [issues.finding(
+        "high" if rows[0]["point"] in points.GRAVE and rows[0]["state"] == "open" else "low", f"The upgrade from {d.get('from')} to {d['to']} left {n} thing{'s' if n > 1 else ''} to do or to look at",
+        [f"{r['subject']}: {says.get(r['point'], r['point'])}: {'not seen from here' if r['state'] == 'look' else r['detail']}" for r in rows[:8]] + ([f"and {n - 8} more"] if n > 8 else []),
+        actions=[issues.act("pctl upgrade-list", "safe", "all of them, with what to do; a row turns to done by itself, or with --done where only you can see it")], subject="upgrade-list")]

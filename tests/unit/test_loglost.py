@@ -35,7 +35,8 @@ class Lost(unittest.TestCase):
         self.ctx = types.SimpleNamespace(state=self.t)
         self.place = self.t / "journal"
         (self.place / "machine").mkdir(parents=True)
-        for m in (mock.patch.object(pctl, "now", lambda: self.now), mock.patch.object(pctl, "run", self.run_), mock.patch.object(loglost, "PLACES", (self.place, self.t / "none"))):
+        for m in (mock.patch.object(pctl, "now", lambda: self.now), mock.patch.object(pctl, "run", self.run_), mock.patch.object(loglost, "PLACES", (self.place, self.t / "none")),
+                  mock.patch.object(loglost, "UNITS", self.t / "units")):               # not this server's own, where the platform is installed
             m.start()
             self.addCleanup(m.stop)
 
@@ -45,13 +46,19 @@ class Lost(unittest.TestCase):
         self.asked.append(cmd[6:])
         if loglost.DROPPED in cmd:
             since = float(next(a for a in cmd if a.startswith("--since=@"))[9:])
-            out = [{"MESSAGE": msg, "__REALTIME_TIMESTAMP": str(round(at * 1e6))} for at, msg in reversed(self.said) if at >= since]
+            self.assertIn(loglost.PAST, cmd, "the relay's as well: two values of one field are either")
+            out = [{**(msg if isinstance(msg, dict) else {"MESSAGE": msg}), "__REALTIME_TIMESTAMP": str(round(at * 1e6))} for at, msg in reversed(self.said) if at >= since]
         else:
             out = [{k: v, "__REALTIME_TIMESTAMP": "1"} for who, n in self.lines for k, _, v in [who.partition("=")] for _ in range(n)]
         return subprocess.CompletedProcess(cmd, 0, "\n".join(["not a line of json", *map(json.dumps, out)]) + "\n", "")
 
     def drop(self, at, n, unit="docker.service"):
         self.said.append((NOW + at, f"Suppressed {n} messages from {unit}"))
+
+    def own(self, at, n, who=NOISY, unit="paas-logs.service"):
+        """The relay's word on one container."""
+        k, _, v = who.partition("=")
+        self.said.append((NOW + at, {"MESSAGE": f"[{n} lines of this container are not in the journal]", "PAAS_DROPPED": str(n), k: v, "_SYSTEMD_UNIT": unit}))
 
     def look(self, at=0.0):
         self.now = NOW + at
@@ -69,6 +76,21 @@ class Recorded(Lost):
         self.assertEqual(self.look(), [{"ts": NOW - 40.25, "n": 7568}, {"ts": NOW - 10, "n": 309199, "who": NOISY, "share": 0.97}])
         self.assertIn(f"--until=@{int(NOW - 10) + 1}", self.asked[1], "of the lines right before, not of those since")
         self.assertIn("_SYSTEMD_UNIT=docker.service", self.asked[1])
+
+    def test_what_one_container_lost_of_its_own(self):
+        """It is known who: nobody is guessed, and the lines before are not read."""
+        self.own(-40, 180000)
+        self.assertEqual(self.look(), [{"ts": NOW - 40, "n": 180000, "own": NOISY}])
+        self.assertTrue(all(loglost.PAST in a for a in self.asked), self.asked)
+        self.drop(5, 7568)
+        self.own(6, 3, DB)
+        self.assertEqual(self.look(60)[1:], [{"ts": NOW + 5, "n": 7568, "who": NOISY, "share": 0.97}, {"ts": NOW + 6, "n": 3, "own": DB}])
+
+    def test_an_app_cannot_say_it_of_itself(self):
+        """The field is the relay's; journald says which unit a record is from."""
+        self.own(-10, 5, unit="docker.service")
+        self.said.append((NOW - 9, {"PAAS_DROPPED": "many", "_SYSTEMD_UNIT": "paas-logs.service"}))
+        self.assertEqual(self.look(), [])
 
     def test_each_is_counted_once(self):
         self.drop(-10.1236, 5)                       # the record has thousandths: before the time itself
@@ -134,6 +156,11 @@ class Marked(Lost):
         self.assertEqual(self.marks((5, 1)), [])
         self.assertEqual(self.marks((70, 1)), [(4, "1")], "its newest may be among those")
 
+    def test_its_own_loss_is_in_its_own_log_already(self):
+        self.own(-10, 5)
+        self.look()
+        self.assertEqual(loglost.marked(pctl, self.ctx, self.LINES), self.LINES)
+
     def test_what_has_no_time(self):
         self.assertEqual(self.marks((20, 1), lines=["-- a text of ours"[3:]]), [])
         self.assertEqual(loglost.marked(pctl, self.ctx, []), [])
@@ -169,6 +196,33 @@ class Told(Lost):
         self.assertEqual([f["title"] for f in r.out], [title])
         self.now = NOW + 86400
         self.assertEqual(self.found(), [])
+
+    def test_one_that_writes_more_than_its_share(self):
+        self.own(-50, 1000)
+        self.own(-40, 180000)
+        self.own(-10, 2000, DB)
+        self.look()
+        (subject, severity, title, saw, cmd), = self.found()
+        self.assertEqual((subject, severity, title), ("host:logs-own", "low", "shop/production/web writes more log lines than are kept"))
+        self.assertIn("shop/production/web: 181,000 lines, service orders: 2,000 lines in the last day, the last time at 2026-12-25T18:44:50Z", saw)
+        self.assertIn("No other app lost any", saw)
+        self.assertEqual(cmd, "pctl logs shop production --service web -n 50")
+        self.drop(-5, 7)
+        self.look()
+        self.assertEqual([f[0] for f in self.found()], ["host:logs-own", "host:logs"], "each by itself")
+
+    def test_a_relay_that_does_not_run(self):
+        units = self.t / "units"
+        units.mkdir()
+        state = ["failed"]
+        with mock.patch.object(loglost, "UNITS", units), mock.patch.object(pctl, "cached", lambda ctx, key, ttl, fn: fn()), \
+                mock.patch.object(pctl, "run", lambda cmd, **k: subprocess.CompletedProcess(cmd, 3, state[0] + "\n", "")):
+            self.assertEqual(self.found(), [], "a server that has none")
+            (units / "paas-logs.service").touch()
+            (subject, severity, title, _, cmd), = self.found()
+            self.assertEqual((subject, severity, title, cmd), ("host:logs-relay", "medium", "The apps' log lines do not reach this server's journal", "systemctl start paas-logs.service"))
+            for state[0] in ("active", "activating", ""):                    # "": Bridge's own user was not answered
+                self.assertEqual(self.found(), [], state[0])
 
     def test_a_database_and_what_is_not_the_platforms(self):
         for who, name, cmd in ((DB, "service orders", "journalctl CONTAINER_TAG=paas/svc/orders -n 50"), ("CONTAINER_NAME=my own; box", "my own; box", "journalctl 'CONTAINER_NAME=my own; box' -n 50"),

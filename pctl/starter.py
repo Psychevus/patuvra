@@ -14,12 +14,16 @@ import safefs
 def known(p, ctx, app: str, env: str | None = None) -> None:
     """A name that is neither on this server nor in the commit that was read last is a slip of the hand, and is answered as one:
     "nothing was held back" and "destroyed" were answers to it. What an environment left behind counts as being there."""
-    base, src = ctx.env_dir(app, env or "any").parent, ctx.repo / "apps" / app / "paas.toml"
+    import desired
+    base = ctx.env_dir(app, env or "any").parent
     try:
         here = [x.name for x in base.iterdir() if x.is_dir()] if base.is_dir() else []
-        if env in here or (not env and here) or (src.is_file() and (not env or p.PREVIEW_RE.match(env))):
+        if env in here or (not env and here):
             return
-        git = list(p.load_paas(ctx.repo, app).get("env") or {}) if src.is_file() else []
+        named = desired.there(p, ctx, app)
+        if named and (not env or p.PREVIEW_RE.match(env)):
+            return
+        git = list(p.load_paas(ctx.repo, app).get("env") or {}) if named else []
     except (p.PctlError, OSError, ValueError):       # not known: the command says what is wrong with the file
         return
     if env in git:
@@ -30,7 +34,6 @@ def known(p, ctx, app: str, env: str | None = None) -> None:
             return
     if have := sorted({*here, *git}):
         raise p.PctlError(f"{app} has no environment {env!r}: it has {', '.join(have)}")
-    import desired
     raise desired.absent(p, ctx, f"no app {app!r}, neither on this server nor", "pctl status lists what is here, pctl plan what Git asks for")
 
 

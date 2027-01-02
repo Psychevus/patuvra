@@ -15,13 +15,9 @@ MEM=${PAAS_POC_MEM_MB:-4096}
 CPUS=${PAAS_POC_CPUS:-4}
 IMAGES=${PAAS_POC_IMAGES:-$D/images}
 OS=${PAAS_POC_OS:-ubuntu2404}
-case $OS in
-  ubuntu2404) B=https://cloud-images.ubuntu.com/releases/24.04/release; IMG=ubuntu-24.04-server-cloudimg-amd64.img ;;
-  debian12)   B=https://cloud.debian.org/images/cloud/bookworm/latest; IMG=debian-12-generic-amd64.qcow2 ;;
-  *) echo "PAAS_POC_OS must be ubuntu2404 or debian12" >&2; exit 2 ;;
-esac
+. "$(dirname "$0")/image.sh"; B=$BASE_URL
 [[ -e /dev/kvm ]] || { echo "/dev/kvm missing (nested virtualization unavailable)" >&2; exit 1; }
-command -v qemu-system-x86_64 >/dev/null || apt-get install -y --no-install-recommends qemu-system-x86 qemu-utils cloud-image-utils
+[[ -x $QEMU ]] || apt-get install -y --no-install-recommends "${QEMU_PACKAGES[@]}" qemu-utils cloud-image-utils
 install -d -m 0700 "$D" "$D/vm" "$D/ssh"
 [[ -d $IMAGES ]] || install -d -m 0700 "$IMAGES"
 cd "$IMAGES"
@@ -59,14 +55,11 @@ systemctl is-active -q "$UNIT" && { echo "already running"; exit 0; }
 # PAAS_POC_DISK_BUS=ide boots the disk the way the production VPS sees it today (i440fx + PIIX IDE,
 # "QEMU HARDDISK" on /dev/sda); the default is virtio-blk (/dev/vda). Used by poc/virtio-rehearsal.sh.
 read -ra EXTRA_ARGS <<< "${PAAS_POC_QEMU_EXTRA:-}"
-BUS=${PAAS_POC_DISK_BUS:-virtio}; MACHINE=${PAAS_POC_MACHINE:-$([[ $BUS == ide ]] && echo pc || echo q35)}
-# QEMU offers the guest IPv6 whether this host has any or not. A guest with an address that leads nowhere is a broken server,
-# which is what its doctor then says.
-V6=on; ip -6 route get 2606:4700:4700::1111 >/dev/null 2>&1 || V6=off
+BUS=${PAAS_POC_DISK_BUS:-virtio}; MACHINE=${PAAS_POC_MACHINE:-$([[ $BUS == ide ]] && echo pc || echo "$QEMU_MACHINE")}
 systemd-run --unit="$UNIT" --description="PaaS PoC test VM (transient)" -p MemoryMax=$((MEM + 1024))M -p CPUWeight=50 \
-  /usr/bin/qemu-system-x86_64 -name "$UNIT" -machine "$MACHINE,accel=kvm" -cpu host -smp "$CPUS" -m "$MEM" \
+  "$QEMU" -name "$UNIT" -machine "$MACHINE,accel=kvm" -cpu host -smp "$CPUS" -m "$MEM" "${QEMU_FIRMWARE[@]}" \
   -drive "file=$D/vm/disk.qcow2,if=$BUS,cache=none,aio=native" \
   -drive "file=$D/vm/seed.iso,if=virtio,format=raw,readonly=on" \
-  -netdev user,id=n0,ipv6=$V6,hostfwd=tcp:127.0.0.1:$PORT-:22 -device virtio-net-pci,netdev=n0 \
+  -netdev "$(guest_net "$PORT")" -device virtio-net-pci,netdev=n0 \
   -display none -serial "file:$D/vm/console.log" -monitor "unix:$D/vm/monitor.sock,server,nowait" "${EXTRA_ARGS[@]}"
 PAAS_POC_UNIT=$UNIT "$(dirname "$0")/isolate.sh"

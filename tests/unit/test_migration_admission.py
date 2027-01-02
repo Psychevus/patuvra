@@ -269,6 +269,8 @@ import test_release_step as trs  # noqa: E402
 import jobs  # noqa: E402
 import services  # noqa: E402
 
+import asroot
+
 rpctl = trs.pctl
 
 
@@ -390,7 +392,7 @@ class Restore(unittest.TestCase):
         self.svcmod = types.SimpleNamespace(_exec=lambda *a, **k: "", FP_SCHEMA="x")
 
     def admit(self, recovered):
-        with mock.patch.object(datastate, "measure_db", lambda q, sql: recovered["db"]):
+        with mock.patch.object(datastate, "measure_pg", lambda p, svc, db: recovered["db"]):
             return self.pitr.restore_admission(self.svcmod, self.p, self.ctx, {"name": "pg"}, {}, "shop")
 
     def test_FIX_a_recovered_schema_older_than_the_running_code_is_held(self):
@@ -401,7 +403,7 @@ class Restore(unittest.TestCase):
         self.assertEqual([x["go"] for x in self.admit(db())], [True])
 
     def test_another_database_is_not_concerned(self):
-        with mock.patch.object(datastate, "measure_db", lambda q, sql: db()["db"]):
+        with mock.patch.object(datastate, "measure_pg", lambda p, svc, db: db()["db"]):
             out = self.pitr.restore_admission(self.svcmod, self.p, self.ctx, {"name": "pg"}, {}, "other")
         self.assertEqual(out, [])
 
@@ -411,7 +413,7 @@ class Restore(unittest.TestCase):
         self.assertIn("--schema-changed-ok", (td.ROOT / "pctl" / "cli.py").read_text())
 
 
-@unittest.skipUnless(__import__("os").geteuid() == 0, "root keeps its copy only as root")
+@asroot.needed("root's own copy of the record")
 class BrokerWrittenHistory(unittest.TestCase):
     """The history is in the state tree, which the broker writes: root keeps its own copy of what each release ran on
     (section 8 of the directive, "broker-writable status representations"), and a history that disagrees with it is
@@ -448,6 +450,22 @@ class BrokerWrittenHistory(unittest.TestCase):
                 pctl.rollback(self.ctx, "shop", "production", reason="watchdog")
         self.assertIn("differs from root's own copy", str(e.exception))
         self.assertEqual(self.f.deployed, [])
+
+    def test_a_history_whose_names_were_taken_out_says_the_same(self):
+        """Up to 0.27 a sealed DB_NAME was taken out of the history, which then "someone had changed": every return to that release was refused."""
+        lines = [json.loads(x) for x in self.hist.read_text().splitlines()]
+        name = next(iter(lines[0]["data"]))
+        whole = lines[0]["data"][name]["database"]
+        for said, same in (("[REDACTED]", True), (whole[:2] + "[REDACTED]", True), ("other[REDACTED]", False), (whole + "x", False)):
+            lines[0]["data"][name]["database"] = said
+            self.hist.write_text("".join(json.dumps(x) + "\n" for x in lines))
+            got = datastate.recorded_for(pctl, self.ctx, "shop", "production", self.f.old)
+            self.assertEqual(datastate.MISMATCH not in got, same, said)
+            if same:
+                self.assertEqual(got, self.f.then, "root's own copy is what counts")
+        lines[0]["data"][name].update(database="[REDACTED]", schema="0" * 16)
+        self.hist.write_text("".join(json.dumps(x) + "\n" for x in lines))
+        self.assertIn(datastate.MISMATCH, datastate.recorded_for(pctl, self.ctx, "shop", "production", self.f.old))
 
     def test_a_copy_that_cannot_be_read_is_no_reason_to_believe_the_history(self):
         """R14-63: it counted as "root has none", and one of the wrong shape ended every rollback in a traceback."""

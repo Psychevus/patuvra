@@ -7,6 +7,8 @@
 #                                                e.g. git archive v0.16.4 | gzip > prev.tgz)
 #   sudo poc/release-gate.sh --previous TREE --only upgrade     one group again (ubuntu, debian,
 #                                                upgrade, upgrade-debian, lost-server or lost-server-debian)
+#   sudo poc/release-gate.sh --previous TREE --ways-later     begin although a way from an older release
+#                                                (release/upgrades.json) has no evidence of this tree yet
 #
 # Groups, each on its own fresh VM (poc/install-test.sh; SSH 127.0.0.1:47222, never the ports of a live build VM):
 #   ubuntu   install test, acceptance suite, fault matrix, reboot, realistic tests on the acceptance VM (Ubuntu 24.04)
@@ -23,10 +25,11 @@
 set -euo pipefail
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 EVPY="$REPO/tools/release/evidence.py"
-PREV="" ONLY=""
+PREV="" ONLY="" LATER=""
 while (($#)); do case $1 in
   --previous) [[ $# -ge 2 && -e $2 ]] || { echo "--previous needs the previous release's tree" >&2; exit 2; }; PREV=$(realpath "$2"); shift ;;
   --only) [[ $# -ge 2 ]] || { echo "--only needs a group (see the top of this file)" >&2; exit 2; }; ONLY=$2; shift ;;
+  --ways-later) LATER=1 ;;
   *) echo "unknown option: $1" >&2; exit 2 ;;
 esac; shift; done
 [[ $EUID == 0 ]] || { echo "run as root" >&2; exit 1; }
@@ -38,6 +41,11 @@ fi
 # against the previous release's register (R11-65): HEAD is not in this exported tree, and would be this very register
 python3 -I "$REPO/tools/register.py" check ${PREV:+--previous-tree "$PREV"} || {
   echo "the engineering register has problems (tools/register.py check)" >&2; exit 1; }
+# the seal asks for the older ways of this very tree too, seven hours from now: what it will miss is said before the first machine starts
+python3 -I "$REPO/tools/release/upgrades.py" check "$REPO" || {
+  echo "the evidence will be refused without them: go these ways again with this tree (docs/release-gate.md, 'Running it')" >&2
+  [[ -n $ONLY || -n $LATER ]] || { echo "nothing was started; --ways-later begins all the same" >&2; exit 1; }
+}
 VERSION=$(sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "$REPO/pctl/pctl.py" | head -1)
 DIGEST=$(python3 -I "$EVPY" digest "$REPO")
 EV=/var/log/paas-release-gate/$VERSION-${DIGEST:0:12}
@@ -71,6 +79,12 @@ guest() {   # guest NAME MACHINE SINCE: what the machine ran (poc/guest-versions
   local f; f=$(newest "guest-$1.json" "$3"); install -d -m 0700 "$EV/guests"; rm -f "$EV/guests/$2.json"
   if [[ -s $f ]]; then cp "$f" "$EV/guests/$2.json"; else echo "  $2: what it ran on was not recorded"; fi
 }
+taken() {   # taken TGZ PATH-IN-IT FILE WHAT: one file of the guest's results, or a line that says it is not there
+  # (up to 0.27 a file that was not there was left out in silence, and so was what it would have measured: E-01)
+  rm -f "$3"
+  if [[ -n $1 ]] && tar -xzf "$1" -O "$2" > "$3" 2>/dev/null && [[ -s $3 ]]; then return 0; fi
+  rm -f "$3"; echo "  $4: not in the guest's results (${2}); the evidence will be refused without it"
+}
 rc_of() { local f=$1; [[ -s $f ]] || { echo 1; return; }; grep -qE '^(FAIL|=== [0-9]+ FAILED)' "$f" && echo 1 || echo 0; }
 
 group() {   # group NAME OS-SUFFIX ARGS...
@@ -87,13 +101,12 @@ group() {   # group NAME OS-SUFFIX ARGS...
   rec "install-$os" "$(rc_of "$EV/install-$os.log")" "$EV/install-$os.log"
   local tgz; tgz=$(newest install-test.tgz "$since")        # the footprint, as measured
   install -d -m 0700 "$EV/measure"
+  # what each machine has to measure is asked by release/gate-suites.json ("measurements"); the two lists are one
   local f; for f in footprint footprint-bridge routine startup deploy-latency guard pitr unit-memory; do  # P-MEM-1, P-BENCH, units
-    [[ -n $tgz ]] && tar -xzf "$tgz" -O "install/$f.json" > "$EV/measure/$f-$os.json" 2>/dev/null \
-      || rm -f "$EV/measure/$f-$os.json"
+    taken "$tgz" "install/$f.json" "$EV/measure/$f-$os.json" "$f-$os"
   done
   install -d -m 0700 "$EV/realistic"          # what each realistic test found, on the installed host
-  [[ -n $tgz ]] && tar -xzf "$tgz" -O install/realistic.jsonl > "$EV/realistic/host-$os.jsonl" 2>/dev/null \
-    || rm -f "$EV/realistic/host-$os.jsonl"
+  taken "$tgz" install/realistic.jsonl "$EV/realistic/host-$os.jsonl" "realistic host-$os"
   rec "acceptance-$os" "$(rc_of "$EV/acceptance-$os.log")" "$EV/acceptance-$os.log"
   part "$log" "== fault matrix" "== reboot" > "$EV/faults-$os.log"; rec "faults-$os" "$(rc_of "$EV/faults-$os.log")" "$EV/faults-$os.log"
   part "$log" "== reboot" "== realistic tests" > "$EV/reboot-$os.log"; rec "reboot-$os" "$(rc_of "$EV/reboot-$os.log")" "$EV/reboot-$os.log"
@@ -101,8 +114,7 @@ group() {   # group NAME OS-SUFFIX ARGS...
     part "$log" "== realistic tests" "" > "$EV/realistic-$os.log"
     rec "realistic-$os" "$(rc_of "$EV/realistic-$os.log")" "$EV/realistic-$os.log"
     local rt; rt=$(newest realistic.tgz "$since")         # ... and on the acceptance VM
-    [[ -n $rt ]] && tar -xzf "$rt" -O realistic/realistic.jsonl > "$EV/realistic/poc-$os.jsonl" 2>/dev/null \
-      || rm -f "$EV/realistic/poc-$os.jsonl"
+    taken "$rt" realistic/realistic.jsonl "$EV/realistic/poc-$os.jsonl" "realistic poc-$os"
   fi
   # the run's exit code has the last word: when it failed outside any counted step, no record of the group passes
   if [[ $rc != 0 ]]; then

@@ -19,6 +19,17 @@ def journal_path(incoming: Path = INCOMING) -> Path:
     return incoming.parent / "promote.journal.json"
 
 
+def stopped_path(incoming: Path = INCOMING) -> Path:
+    """What is known of the last takeover that was asked for here and stopped before anything moved."""
+    return incoming.parent / "promote.stopped.json"
+
+
+def begun(j: dict | None) -> bool:
+    """Something was moved, or the old primary was stopped for it: such a promotion is only ever finished. One whose journal has
+    no step done was cut off before that, and is decided anew."""
+    return bool(j) and bool(j.get("done") or j.get("unreadable") or j.get("status") != "running")
+
+
 def promotion(incoming: Path = INCOMING) -> dict | None:
     """The promotion journal: None before any promote, status running (interrupted: run promote again, it resumes)
     or done. 0.20: a promotion that stopped half way left no record of how far it got; run again, it asked for

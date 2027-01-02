@@ -87,6 +87,15 @@ ask() {
 version_of() {   # version_of REF -> VERSION in that commit's pctl/pctl.py
   git -C "$HERE" show "$1:pctl/pctl.py" 2>/dev/null | sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' | head -1
 }
+tried() {        # tried REF RAN TO: what the release REF says of the way from RAN to it in one go (release/upgrades.json): "yes", or
+                 # the releases it was tried from and the one to stop at. Nothing from a release that does not say
+  git -C "$HERE" show "$1:release/upgrades.json" 2>/dev/null | python3 -I -c 'import json, re, sys
+d, ran, to = json.load(sys.stdin), *sys.argv[1:]
+if d["to"] == to and all(re.fullmatch(r"[0-9]{1,4}([.][0-9]{1,4}){2}", v) for v in [ran, *d["from"]]):
+    num = lambda v: [int(n) for n in v.split(".")]
+    ways = sorted(d["from"], key=num)
+    print("yes" if ran in ways else "{}\n{}".format(", ".join(ways), next((v for v in ways if num(v) > num(ran)), "")))' "$2" "$3" 2>/dev/null || true
+}
 runs() {         # the version pctl says is installed; nothing when it cannot say
   "$PCTL" --json version 2>/dev/null | python3 -I -c 'import json,sys; print(json.load(sys.stdin)["version"])' 2>/dev/null || true
 }
@@ -318,10 +327,30 @@ print(d.get("commit", ""))' "$RECORD" 2>/dev/null || true)
   if ((${raises:-1} > ${knew:-1})); then
     say "  once it has passed its checks there is NO way back to $now_version: $to_version writes the platform's state in a form it cannot read"
   fi
+  if ((ROLLBACK == 0)) && [[ $from != "$target" ]]; then
+    { read -r ways; read -r stop; } < <(tried "$target" "$ran" "$to_version") || true
+    if [[ $ways == yes ]]; then say "  tried      from $ran to $to_version in one go, there and back (docs/upgrade.md of $TO)"
+    elif [[ -n $ways ]]; then
+      say "  warn  nobody has tried the way from $ran to $to_version in one go; tried were the ones from $ways"
+      [[ -z $stop ]] || say "        safer: stop at one of them first (sudo ./install.sh --upgrade --to v$stop), then go on"
+    fi
+  fi
   if [[ $from == "$target" ]]; then
     say "  /etc/paas is copied to $KEEP first; this installs again what is checked out here, so there is no other release to go back to"
   else
     say "  /etc/paas is copied to $KEEP first; if the platform does not serve afterwards, it goes back to ${from:0:12} ($(version_of "$from"))"
+  fi
+  if ((ROLLBACK == 0)) && [[ $from != "$target" ]] && ! older "$to_version" "$ran" && git -C "$HERE" cat-file -e "$target:pctl/upgradelist.py" 2>/dev/null; then
+    # the new release's own list of what it asks of this server and its apps, looked at from its own files; nothing is written
+    step "What it asks of this server"
+    looker=$(mktemp -d "${TMPDIR:-/tmp}/paas-look.XXXXXX"); git -C "$HERE" archive "$target" pctl | tar -x -C "$looker"
+    timeout 120 python3 -I "$looker/pctl/pctl.py" upgrade-list --look --from "$ran" 2>&1 | sed 's/^/  /' || true
+    rm -r -- "${looker:?}"
+    say "  the same list afterwards, with what is done of it: pctl upgrade-list"
+  elif semver "$ran" && semver "$to_version" && older "$to_version" "$ran" && "$PCTL" upgrade-list --help 2>/dev/null | grep -- --back-to >/dev/null; then
+    # what runs now knows what it brought and an older one does not; it is asked before anything changes, while its words can still be acted on
+    step "What $to_version does not know"
+    timeout 120 "$PCTL" upgrade-list --look --back-to "$to_version" 2>&1 | sed 's/^/  /' || true
   fi
   ask "Upgrade to $TO?" || die "stopped, nothing changed"
 
@@ -420,7 +449,7 @@ strangers() {    # strangers REF OTHER: units only OTHER has, installed here. Up
   systemctl daemon-reload 2>/dev/null || true
 }
 run_bootstrap() {     # run_bootstrap [TREE]: that release's own installer steps, from its directory or the checkout
-  local ufw=0 rc=0 tree=${1:-$HERE} was=; [[ $(ufw status 2>/dev/null) != *172.30.0.0/16* ]] || ufw=1
+  local ufw=0 rc=0 tree=${1:-$HERE} was=; [[ ! $(ufw status 2>/dev/null) =~ DENY[^$'\n']*172\.30\.0\.0/16 ]] || ufw=1
   [[ -f $tree/pctl/dockerconf.py ]] || was=$(owners_docker "$tree") || was=
   PAAS_MODE=production PAAS_ENABLE_TIMERS=$timers PAAS_TIMERS_HELD=1 PAAS_ENABLE_CONSOLE=1 PAAS_MANAGE_UFW=$ufw \
     "$tree/host/bootstrap.sh" 9<&- || rc=$?
@@ -714,7 +743,17 @@ os.replace(tmp, sys.argv[1])' "$PREVIOUS" "$FROM" "$(version_of "$FROM")" "$TARG
   say "  previous configuration: $back"
   needs=$(read_key "$KEEP/format.json" min_reader); knew=$(number_of "$FROM" stateformat.py FORMAT)
   if [[ $FROM != "$TARGET" ]] && ((${needs:-1} <= ${knew:-1})); then
-    say "  to go back to $(version_of "$FROM"): sudo ./install.sh --rollback   (it needs no network)"
+    was=$(version_of "$FROM")
+    if git -C "$HERE" show "$TARGET:install.sh" 2>/dev/null | grep -- "--rollback)" >/dev/null; then
+      say "  to go back to $was: sudo ./install.sh --rollback   (it needs no network)"
+    else             # the release that is here now is one from before 0.26: its installer has no such word
+      ref=v$was; [[ $(git -C "$HERE" rev-parse -q --verify "refs/tags/$ref^{commit}" 2>/dev/null) == "$FROM" ]] || ref=${FROM:0:12}
+      say "  to go back to $was: sudo ./install.sh --upgrade --to $ref"
+    fi
+  fi
+  if [[ -z ${PAAS_UPGRADE_OLDER:-} && $FROM != "$TARGET" && -f $(dirname "$(readlink -f "$PCTL")")/upgradelist.py ]]; then
+    timeout 120 "$PCTL" upgrade-list >/dev/null 2>&1 || true       # the first look afterwards; root's hourly audit goes on with it
+    say "  what it asks of this server and its apps, and what of that is done: $(basename "$PCTL") upgrade-list"
   fi
   exit 0
 fi

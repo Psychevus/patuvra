@@ -7,7 +7,6 @@ import importlib.util
 import json
 import os
 import re
-import socket
 import sys
 import tempfile
 import threading
@@ -23,6 +22,7 @@ spec_ = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py"
 pctl = importlib.util.module_from_spec(spec_)
 spec_.loader.exec_module(pctl)
 import intel  # noqa: E402
+import loopport  # noqa: E402
 import openmetrics as om  # noqa: E402
 
 REL = "e" * 64
@@ -127,6 +127,11 @@ class Snapshot(unittest.TestCase):
         self.assertEqual(self.up(spec=two)[app], "0", "one of two runs")
         self.assertEqual(self.up(spec=two, apps=[{**one, "containers": one["containers"] * 2}])[app], "1")
 
+    def test_how_many_copies_run_where_the_load_says_it(self):
+        spec = {"app": "shop", "env": "prod", "compose": {"services": {"web": {"image": "a"}}}, "env_config": {"replicas_max": 3}}
+        self.assertEqual(self.up(spec=spec)['paas_app_copies{app="shop",env="prod"}'], "1")
+        self.assertNotIn('paas_app_copies{app="shop",env="prod"}', self.up(spec={**spec, "env_config": {"replicas": 3}}))
+
     def test_what_docker_cannot_say_is_left_out(self):
         self.assertEqual(self.up(services=[("db", {})], docker=False, proxy=False), {"paas_docker_up": "0"})
         self.assertNotIn("_up", self.text, "a status that says nothing about Docker")
@@ -161,6 +166,23 @@ class Snapshot(unittest.TestCase):
         with self.assertRaises(ValueError):
             d.add("bad-name", "gauge", "h", 1)
 
+    def test_a_link_in_the_collectors_directory_is_not_written_through(self):
+        """node_exporter's account often owns its textfile directory, and root wrote a name there that is always the same: a link that waited at it had root
+        write, and open to all, the file it pointed at (R15-131)."""
+        here, victim = Path(self.tmp.name) / "textfile", Path(self.tmp.name) / "host.conf"
+        here.mkdir()
+        victim.write_text("closed\n")
+        os.chmod(victim, 0o600)
+        for name in ("paas.prom.tmp", "paas.prom"):
+            os.symlink(victim, here / name)
+        self.ctx.p["metrics_textfile_dir"] = str(here)
+        self.addCleanup(self.ctx.p.pop, "metrics_textfile_dir")
+        with mock.patch.dict(os.environ, {"PAAS_METRICS_DIR": str(Path(self.tmp.name) / "m2")}):
+            om.write(self.p, self.ctx, self.text)
+        self.assertEqual((victim.read_text(), victim.stat().st_mode & 0o777), ("closed\n", 0o600))
+        got = here / "paas.prom"
+        self.assertEqual((got.is_symlink(), got.read_text(), got.stat().st_mode & 0o777), (False, self.text, 0o644))
+
     def test_write_and_serve_without_privileges(self):
         out = Path(self.tmp.name) / "m"
         os.environ["PAAS_METRICS_DIR"] = str(out)
@@ -169,10 +191,7 @@ class Snapshot(unittest.TestCase):
         finally:
             del os.environ["PAAS_METRICS_DIR"]
         self.assertEqual(oct(path.stat().st_mode & 0o777), "0o644")
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.close()
+        port = loopport.kept(self.addCleanup)
         threading.Thread(target=om.serve, args=(path,), kwargs={"port": port, "idle": 0}, daemon=True).start()
         for _ in range(50):
             try:

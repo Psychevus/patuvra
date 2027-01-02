@@ -14,9 +14,12 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import asroot  # noqa: E402
 import brokeraccess  # noqa: E402
 import pctl  # noqa: E402
 import standalone  # noqa: E402
+import sshpair  # noqa: E402
 import standby as sb  # noqa: E402
 
 
@@ -305,11 +308,11 @@ class Promote(unittest.TestCase):
             self.assertEqual(f["observations"][1], err)
 
     def test_the_address_the_standby_sees(self):
-        with mock.patch.object(sb, "_from", lambda conf: "10.0.0.5"):
-            self.assertEqual(sb._seen_as({"host": "10.0.0.9"}), "10.0.0.5")
-            self.assertIsNone(sb._seen_as({"host": "8.8." + "8.8"}))                      # translated on the way: a person knows the outer one
-        self.assertEqual(sb._from({"host": "127.0.0.1", "port": 22}), "127.0.0.1")
-        self.assertIsNone(sb._from({"local_dir": "/x"}))
+        with mock.patch.object(sshpair, "address_towards", lambda conf: "10.0.0.5"):
+            self.assertEqual(sshpair.seen_as({"host": "10.0.0.9"}), "10.0.0.5")
+            self.assertIsNone(sshpair.seen_as({"host": "8.8." + "8.8"}))                      # translated on the way: a person knows the outer one
+        self.assertEqual(sshpair.address_towards({"host": "127.0.0.1", "port": 22}), "127.0.0.1")
+        self.assertIsNone(sshpair.address_towards({"local_dir": "/x"}))
 
     def test_links_are_put_back_as_the_primary_had_them(self):
         d = self.t / "vol"
@@ -326,7 +329,7 @@ class FakeP:
     def __init__(self, fail_on=None):
         self.calls, self.fail_on, self.containers, self.volumes = [], fail_on, set(), {}
         self.write_atomic, self.read_json, self.iso, self.redact = pctl.write_atomic, pctl.read_json, pctl.iso, pctl.redact
-        self.read_text = pctl.read_text
+        self.read_text, self.flocked = pctl.read_text, pctl.flocked
 
     PctlError = pctl.PctlError
 
@@ -398,6 +401,7 @@ class Ctx:
 
     def __init__(self, state):
         self.state, self.events = state, []
+        self.run = Path(f"{state}-run")
         self.repo = Path(f"{state}-git/repo")
         self.p = {"age_identity": str(state.parent / "own-etc" / "keys" / "host.agekey")}      # not the etc a test promotes into
 
@@ -508,6 +512,8 @@ class ResumablePromote(unittest.TestCase):
         p.boot = lambda ctx: {"started": ["shop/production"], "failed": [], "recovered": []}
         r = self.go(p, svc, start_override=True)
         self.assertEqual((r["promoted"], sb.promotion(self.inc)["status"]), ("complete", "done"))
+        self.assertEqual(json.loads((self.ctx.state / "jobs/tick.json").read_text())["host"], "a copy",
+                         "which scheduled slots the primary ran since its last copy is not known: none is caught up")
         with self.assertRaisesRegex(sb.StandbyError, "was promoted at"):
             self.go(p, svc)
 
@@ -562,6 +568,7 @@ class ResumablePromote(unittest.TestCase):
         self.assertIn(sb.warm_name("main"), p.containers)     # never removed while unconfirmed
         self.assertNotIn("db:main", sb.promotion(self.inc)["done"])
 
+    @asroot.needed("gives files to the account of the database")
     def test_wal_that_arrived_after_warms_last_run_is_replayed_before_the_promotion(self):
         """0.24 (R11-28): the engine restores only what its archive volume holds; warm copies there once a minute.
         0.23 promoted without the segments that had arrived since, though they were here."""
@@ -652,20 +659,18 @@ class ResumablePromote(unittest.TestCase):
         script = self.t / "fence.sh"
         script.write_text(f"#!/bin/sh\ntest -e {self.t}/allow || exit 7\ntouch {flag}\n")
         script.chmod(0o755)
-        (etc / "standby-fence.json").write_text(json.dumps({"command": [str(script)]}))
+        (etc / "standby-fence.json").write_text(json.dumps({"command": [str(script)], "check": ["/usr/bin/test", "-e", str(flag)]}))
         p = FakeP()
         svc = FakeSvc(p, ["main", "shop"])
         with self.assertRaisesRegex(sb.StandbyError, "exited 7.*nothing was moved"):
             self.go(p, svc)
-        self.assertEqual(sb.promotion(self.inc)["done"], [])                  # not even the key revoked
+        self.assertIsNone(sb.promotion(self.inc), "nothing was moved, not even the key revoked: this server follows as before")
         self.assertIn("paas-standby", self.ak.read_text())
         (self.t / "allow").write_text("")
         r = self.go(p, svc)
         self.assertTrue(flag.exists())
         self.assertEqual(r["done"][0], "fence")
-        # P0 fencing review: a fence command that exits 0 with nothing checking it is not proof (0.23 said "stonith")
-        self.assertEqual(r["fencing"], "stonith-unconfirmed")
-        self.assertEqual(r["fence"]["outcome"], "unconfirmed")
+        self.assertEqual((r["fencing"], r["fence"]["outcome"]), ("stonith", "confirmed"))
         self.assertIsNone(r["override"])
 
     def fence_script(self, code=0, check_code=None):
@@ -728,7 +733,8 @@ if __name__ == "__main__":
     unittest.main()
 
 
-@unittest.skipUnless(os.geteuid() == 0 and shutil.which("rsync"), "needs root (chown) and rsync")
+@asroot.needed("changes owners")
+@unittest.skipUnless(shutil.which("rsync"), "needs rsync")
 class VolumesAcrossRemapRanges(unittest.TestCase):
     """0.24 (R11-30's residual): under userns-remap a container's uid N is host uid base+N, the volumes are shipped and
     restored with rsync --numeric-ids, and nothing compared the two servers' bases. A standby whose /etc/subuid gives
@@ -740,6 +746,8 @@ class VolumesAcrossRemapRanges(unittest.TestCase):
         self.addCleanup(shutil.rmtree, self.t, True)
         os.chmod(self.t, 0o755)
 
+    said: dict = {}
+
     def tree(self, root: Path) -> dict:
         root.mkdir(parents=True)
         os.chown(root, 100000, 100000)
@@ -747,6 +755,8 @@ class VolumesAcrossRemapRanges(unittest.TestCase):
         os.chown(root / "uploads", 100070, 100070)
         (root / "uploads" / "a.png").write_bytes(b"png")
         os.chown(root / "uploads" / "a.png", 100070, 100070)
+        for k, v in self.said.items():
+            os.setxattr(root / "uploads" / "a.png", k, v)
         (root / "suid").write_text("x")
         os.chown(root / "suid", 100000, 100000)
         os.chmod(root / "suid", 0o4755)
@@ -810,6 +820,23 @@ class VolumesAcrossRemapRanges(unittest.TestCase):
         self.assertEqual(got["link"], (100001 - 100000 + 231072,) * 2)
         self.assertEqual(os.stat(self.t / "docker" / "paas.shop.prod.uploads" / "suid").st_mode & 0o7777, 0o4755)
         self.assertEqual(os.stat("/etc/hostname").st_uid, 0)       # the link's target was never touched
+
+    def test_what_a_file_says_of_itself_comes_along(self):
+        """A store of buckets keeps an object's type, checksum and owner in the file's attributes, and an app may have given a file an access
+        list. A backup has them; the copy that is sent to a standby, and what a takeover puts in place, had not (R15-78)."""
+        acl = brokeraccess.encode([(1, 6, brokeraccess.UNDEFINED), (2, 4, 100_033), (4, 4, brokeraccess.UNDEFINED), (0x10, 4, brokeraccess.UNDEFINED), (0x20, 0, brokeraccess.UNDEFINED)])
+        self.said = {"user.etag": b"abc", "user.content-type": b"image/png", brokeraccess.ACCESS: acl}
+        a, out = self.t / "vol", self.t / "sent"
+        self.tree(a)
+        for name, there in (("volumes/paas.shop.prod.uploads", True), ("hostdirs/x", True), ("git", False)):
+            shutil.rmtree(out, True)
+            subprocess.run(sb.rsync_argv({"name": name, "src": str(a)}, str(out), None), check=True, capture_output=True)
+            f = next(x for x in out.rglob("a.png"))
+            self.assertEqual({k: os.getxattr(f, k) for k in os.listxattr(f)} == self.said, there, name)
+        self.promote_with(100000, 231072)
+        f = self.t / "docker" / "paas.shop.prod.uploads" / "uploads" / "a.png"
+        self.assertEqual((os.getxattr(f, "user.etag"), os.getxattr(f, "user.content-type")), (b"abc", b"image/png"))
+        self.assertIn((2, 4, 231_105), brokeraccess.decode(os.getxattr(f, brokeraccess.ACCESS)), "whom the list names is a number as well")
 
     def test_the_same_range_on_both_servers_changes_nothing(self):
         got, j = self.promote_with(100000, 100000)

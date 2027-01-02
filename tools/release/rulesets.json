@@ -11,6 +11,7 @@
              "strict_required_status_checks_policy": false,
              "required_status_checks": [
               {"context": "unit tests", "integration_id": 15368},
+              {"context": "unit tests as an ordinary user", "integration_id": 15368},
               {"context": "publication hygiene", "integration_id": 15368},
               {"context": "shell scripts", "integration_id": 15368},
               {"context": "Bridge without a server", "integration_id": 15368},
@@ -26,5 +27,15 @@
   "bypass_actors": [],
   "conditions": {"ref_name": {"include": ["refs/tags/v*"], "exclude": []}},
   "rules": [{"type": "deletion"}, {"type": "update"}, {"type": "non_fast_forward"}]
+ },
+ "strict": {
+  "about": "What a repository with a second maintainer can ask for on top (R-05 of the review of 0.27.0; docs/governance.md, \"The stricter profile\"). publish.sh does not ask for it: with one maintainer a second approval never comes, and main would be shut for good. rulesets.py check --profile strict names what is not in place; rulesets.py show --profile strict main prints the whole ruleset to apply.",
+  "main": {"rules": [
+   {"type": "required_signatures"},
+   {"type": "required_linear_history"},
+   {"type": "pull_request", "parameters": {
+    "required_approving_review_count": 1, "dismiss_stale_reviews_on_push": true, "require_code_owner_review": false,
+    "require_last_push_approval": true, "required_review_thread_resolution": true}},
+   {"type": "required_status_checks", "parameters": {"strict_required_status_checks_policy": true}}]}
  }
 }

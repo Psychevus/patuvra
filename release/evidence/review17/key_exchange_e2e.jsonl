@@ -1,0 +1,9 @@
+{"check": "connector_quic", "ok": true}
+{"check": "connector_http2", "ok": true}
+{"check": "proxy", "ok": true}
+{"check": "python", "ok": true}
+{"check": "ssh", "ok": true}
+{"check": "posture", "ok": true}
+{"check": "bridge", "ok": true}
+{"measured": "cloudflare_edge", "at": "region1.v2.argotunnel.com:7844", "quic": "gaierror: [Errno -2] Name or service not known", "http2": "gaierror: [Errno -2] Name or service not known"}
+{"ok": true, "passed": 7, "of": 7}

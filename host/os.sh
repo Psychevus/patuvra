@@ -2,6 +2,8 @@
 # Sourced by install.sh, host/bootstrap.sh and host/preflight.sh: which systems the platform installs on, and the
 # few things that differ between them. Prints nothing itself. Needs /etc/os-release sourced first.
 #   os_supported   -> 0 on a supported system
+#   os_arch        -> this processor as Docker, Go and the distributions call it (pctl/machine.py says the same)
+#   os_tried       -> 0 on a processor that the release gate has run on
 #   os_label       -> "Ubuntu 24.04" / "Debian 12" / what was found
 #   os_wanted      -> the sentence for a refusal
 #   apt_idle N     -> 0 as soon as nobody holds the locks of apt and dpkg, for N seconds at most; then it prints who does
@@ -23,6 +25,14 @@ os_supported() {
   esac
   return 1
 }
+os_arch() {
+  case "$(uname -m)" in
+    x86_64) echo amd64 ;;
+    aarch64) echo arm64 ;;
+    *) uname -m ;;
+  esac
+}
+os_tried() { [[ $(os_arch) == amd64 ]]; }
 os_label() {
   case "${ID:-}" in
     ubuntu) echo "Ubuntu ${VERSION_ID:-?}" ;;
@@ -33,6 +43,27 @@ os_label() {
 os_wanted() { echo "Ubuntu 24.04 or Debian 12 is required (found $(os_label))"; }
 # Docker's apt repository for this system (the same signing key serves both)
 os_docker_repo() { echo "https://download.docker.com/linux/${ID}"; }
+# Whose Docker a server gets, and what of it is missing. The one that is there stays (docs/install.md): up to 0.27 Docker's own packages were put over
+# Ubuntu's, apt took docker.io away with all that it ran, and the installation ended half way at a file of Compose that both bring (R15-37)
+#   os_docker_source ASKED        -> docker | ubuntu; 1 and why where something else was asked for than what is there
+#   os_docker_packages SOURCE     -> the packages still to be installed, on one line
+os_has() { [[ $(dpkg-query -W -f='${Status}' "$1" 2>/dev/null) == "install ok installed" ]]; }
+os_docker_source() {
+  local there=
+  if os_has docker-ce; then there=docker; elif os_has docker.io; then there=ubuntu; fi
+  if [[ -n ${1:-} && -n $there && $1 != "$there" ]]; then
+    echo "PAAS_DOCKER_SOURCE=$1, but this server has $([[ $there == docker ]] && echo "Docker's own packages" || echo "the Docker of its distribution (docker.io)"): leave it out and that one is used, or remove it first"
+    return 1
+  fi
+  echo "${there:-${1:-docker}}"
+}
+os_docker_packages() {
+  local want=(docker-ce docker-ce-cli containerd.io) compose=docker-compose-plugin p missing=()
+  if [[ $1 != docker ]]; then want=(docker.io); compose=docker-compose-v2; fi
+  for p in "${want[@]}"; do os_has "$p" || missing+=("$p"); done
+  docker compose version >/dev/null 2>&1 || missing+=("$compose")
+  echo "${missing[*]}"
+}
 # These are fcntl locks, of which flock(1) sees nothing: the check before an installation asked it, said "package manager idle" in the middle of an
 # update, and the installation ended at its first package (R14-321). DPkg::Lock::Timeout is for dpkg's two locks only, not for the one of apt's lists
 APT_LOCKS=${APT_LOCKS:-/var/lib/dpkg/lock-frontend /var/lib/dpkg/lock /var/lib/apt/lists/lock /var/cache/apt/archives/lock}

@@ -11,6 +11,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pctl"))
+import asroot  # noqa: E402
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import making  # noqa: E402
 import newvolumes  # noqa: E402
@@ -75,7 +76,7 @@ class Host(Engine):
         return [c for c in self.did if c[0] == "create"]
 
 
-@unittest.skipUnless(os.geteuid() == 0, "owners are changed by root, as on a server")
+@asroot.needed("changes owners")
 class HandOver(unittest.TestCase):
     def setUp(self):
         d = tempfile.TemporaryDirectory()

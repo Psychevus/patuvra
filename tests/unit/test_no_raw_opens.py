@@ -21,7 +21,16 @@ INTAKE = "the intake's own account and tree (paas-intake), with a random tempora
 OUT = "a destination the operator names on the command line"
 RANDOM = "a fresh random name opened exclusively"
 
+RELAY = "the account of its own that this service has (paas-names, paas-ports): it writes in its own runtime directory, and reads what root wrote in one that is root's"
+SCAN = ROOT_ONLY + " (/var/lib/paas-scan, which the run made and takes away)"
+
 REVIEWED = {
+    ("appfiles.py", "propose"): TMP,
+    ("egressdns.py", "_keep"): RELAY,
+    ("imagescan.py", "unpack"): SCAN,
+    ("imagescan.py", "_java"): SCAN,
+    ("imagescan.py", "_said"): SCAN,
+    ("portrelay.py", "say"): RELAY,
     ("appsettings.py", "_spec"): TMP,
     ("appsettings.py", "commit_and_reconcile"): CLONE + "; links and paths outside it are refused first",
     ("appsettings.py", "hand_over"): OUT,
@@ -48,7 +57,6 @@ REVIEWED = {
     ("onboarding.py", "_materialise"): TMP,
     ("onboarding.py", "apply"): CLONE,
     ("onboarding.py", "validation"): TMP,
-    ("openmetrics.py", "write"): ROOT_ONLY + " (/run/paas-metrics, or the operator's textfile directory)",
     ("publicname.py", "access_tls"): ROOT_ONLY + " (/etc/.gitignore)",
     ("starter.py", "init_project"): OUT + "; an existing file is refused",
     ("standalone.py", "_make_repo"): TMP,

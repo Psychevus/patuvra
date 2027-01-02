@@ -24,6 +24,7 @@ import integrations as ig
 
 KEEP_DAYS = 31                       # the longest month: every object a snapshot needs was uploaded in its month
 REFUSED = (403, 409)                 # a write or a plain delete on a server without versions: as R2 says it
+NO_CONFIGURATION = ("MalformedXML", "MalformedXMLError", "InvalidArgument")        # AWS; others; MinIO: of the text, so the key may
 BYPASS = {"x-amz-bypass-governance-retention": "true"}
 
 
@@ -60,9 +61,9 @@ class Bucket:
         amz = {**(extra or {}), **({"x-amz-security-token": self.token} if self.token else {})}
         for _ in range(2):
             headers = ig.sigv4(method, url, self.cfg, body, region=self.region, extra=amz)
-            if method == "PUT":       # asked for where the bucket sets a retention
+            if method in ("PUT", "POST"):       # asked for where the bucket sets a retention
                 headers["Content-MD5"] = base64.b64encode(hashlib.md5(body, usedforsecurity=False).digest()).decode()
-            code, got, raw = ig.http(method, url, headers, body if method == "PUT" else None)
+            code, got, raw = ig.http(method, url, headers, body if method in ("PUT", "POST") else None)
             text = raw.decode("utf-8", "replace")
             other = _tag(text, "Region") if code == 400 else None
             if not other or other == self.region or not re.fullmatch(r"[a-z0-9-]{1,40}", other):
@@ -135,9 +136,22 @@ def verify(bucket, key: str, now: dt.datetime | None = None) -> dict:
         return {"state": "missing", "mode": mode, "kept_days": days, "detail":
                 f"new objects are kept, but {month}/ was begun before the bucket's retention was set (or it has run out): "
                 "what it holds from then can be deleted; next month's repository is protected from its first object"}
-    return {"state": "granted", "mode": mode, "kept_days": days, "immutable": mode == "COMPLIANCE", "detail":
+    may = rule_can_be_changed(bucket)
+    if may:
+        return {"state": "missing", "mode": mode, "kept_days": days, "detail":
+                f"what {month}/ holds is kept, but the backups' own key may change the bucket's rule: whoever has it can leave the next month's "
+                "repository without protection. Take s3:PutBucketObjectLockConfiguration from it (backup-restore.md)"}
+    return {"state": "granted", "mode": mode, "kept_days": days, "immutable": mode == "COMPLIANCE" and may is False, "detail":
             f"the delete of a version in {month}/ was refused; new objects are kept {days:g} days in {str(mode).lower()} mode"
-            + (", which nobody can shorten" if mode == "COMPLIANCE" else " (an administrator of the account can lift it)")}
+            + (", which nobody can shorten" if mode == "COMPLIANCE" else " (an administrator of the account can lift it)")
+            + ("" if may is False else ". Whether the backups' key may change the bucket's rule for the next month was not answered")}
+
+
+def rule_can_be_changed(bucket) -> bool | None:
+    """May this key take the bucket's default retention away? Up to 0.27 nobody asked, and the highest level was shown for a key that may (R15-38).
+    What is sent is no configuration and changes nothing: a server says whether the key may before it reads what it wants. None: it says neither."""
+    code, _, text = bucket.ask("PUT", "", "object-lock=", b"may this key change the rule?")
+    return False if code in (401, 403) else True if code == 200 or code == 400 and _tag(text, "Code") in NO_CONFIGURATION else None
 
 
 def _without_versions(bucket, key: str, month: str) -> dict:

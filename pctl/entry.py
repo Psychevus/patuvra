@@ -1,6 +1,6 @@
 #!/usr/bin/python3 -I
-"""The one file every installed command starts from: /usr/local/sbin/pctl and the four scripts units run directly
-(the console front, the route watcher, the image intake, the metrics export) are links to it (host/bootstrap.sh).
+"""The one file every installed command starts from: /usr/local/sbin/pctl and the scripts units run directly
+(the console front, the route watcher, the image intake, the metrics export, the log relay, the name server) are links to it (host/bootstrap.sh).
 
 Why a launcher (docs/footprint.md, "Starting from bytecode"): Python never caches the bytecode of the file it is
 asked to run, only of the modules that file imports. Up to 0.22.0 the links pointed at the modules themselves, so
@@ -29,8 +29,11 @@ COMMANDS = {
     "paas-routewatch": "routewatch",
     "paas-intake": "intake",
     "paas-metrics-export": "openmetrics",
+    "paas-logrelay": "logrelay",
+    "paas-names": "egressdns",
+    "paas-ports": "portrelay",
 }
-NEEDS = {"console": ("arrivals",), "intake": ("arrivals", "signatures")}      # what strangers send slowly; RS256
+NEEDS = {"console": ("arrivals",), "intake": ("arrivals", "machine", "signatures"), "logrelay": ("logshare",), "egressdns": ("egressrule", "unittime"), "portrelay": ("portrule", "unittime")}      # what strangers send slowly; RS256
 
 SYSTEM = ("/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin")
 

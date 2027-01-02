@@ -231,18 +231,20 @@ class Source:
 class RestSource(Source):
     def __init__(self, url: str):
         u = urllib.parse.urlsplit(url)
-        if u.scheme not in ("http", "https") or (u.scheme == "http" and u.hostname not in ("127.0.0.1", "localhost", "::1")):
+        here = u.hostname in ("127.0.0.1", "localhost", "::1")
+        if u.scheme not in ("http", "https") or (u.scheme == "http" and not here):
             raise VaultError("rest-server must be on loopback or behind TLS")
         self.auth = None
         if u.username:
             self.auth = "Basic " + base64.b64encode(f"{urllib.parse.unquote(u.username)}:{urllib.parse.unquote(u.password or '')}".encode()).decode()
         host = u.hostname if ":" not in (u.hostname or "") else f"[{u.hostname}]"
         self.base = f"{u.scheme}://{host}{':' + str(u.port) if u.port else ''}{u.path.rstrip('/')}"
+        self._opener = urllib.request.build_opener(*[urllib.request.ProxyHandler({})] if here else [])       # whatever http_proxy says (R15-132)
 
     def _get(self, path: str, accept: str | None = None) -> bytes:
         h = {"User-Agent": vr.UA, **({"Authorization": self.auth} if self.auth else {}), **({"Accept": accept} if accept else {})}
         try:
-            with urllib.request.urlopen(urllib.request.Request(f"{self.base}/{path}", headers=h), timeout=120) as r:
+            with self._opener.open(urllib.request.Request(f"{self.base}/{path}", headers=h), timeout=120) as r:
                 return r.read()
         except (urllib.error.URLError, OSError) as e:
             raise VaultError(f"cannot read the repository ({type(e).__name__})")

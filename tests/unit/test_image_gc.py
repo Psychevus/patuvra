@@ -23,6 +23,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import asroot  # noqa: E402
 import pctl  # noqa: E402
 import intake  # noqa: E402
 import standalone  # noqa: E402
@@ -114,7 +116,7 @@ class FakeDocker:
         self.log: list[list[str]] = []
         self.fail_gc = False
         self.fail_unlink = False
-        self.registry_env = list(standalone.REGISTRY_ENV) if hasattr(standalone, "REGISTRY_ENV") else []
+        self.registry_env = [*standalone.REGISTRY_ENV, standalone.REGISTRY_LOG] if hasattr(standalone, "REGISTRY_ENV") else []
         self.names = ("paas-registry", "poc-registry")        # the registry containers that exist (R11-56)
 
     def pull(self, ref: str, tags=()) -> str:
@@ -306,7 +308,7 @@ class Kept(Base):
         self.assertEqual(ask("import/tried/web", "web"), [f"import/tried/web@{gone}"])
         self.assertIn(("import/tried/db", other), self.reg.manifests)
 
-    @unittest.skipUnless(os.geteuid() == 0, "root's record is root's alone")
+    @asroot.needed("root's own record of the images")
     def test_root_s_record_keeps_what_ran_when_the_releases_are_deleted(self):
         refs = [self.reg.push("web", str(i)) for i in range(6)]
         for i, d in enumerate(refs):
@@ -321,7 +323,7 @@ class Kept(Base):
         for d in refs[3:]:
             self.assertIn(("web", d), self.reg.manifests)
 
-    @unittest.skipUnless(os.geteuid() == 0, "root's record is root's alone")
+    @asroot.needed("root's own record of the images")
     def test_a_destroyed_environment_is_forgotten(self):
         d = self.reg.push("web", "x")
         pctl.record(self.ctx, {"app": "web", "env": "pr-1", "release": "1" * 64, "project": "p",
@@ -654,7 +656,17 @@ class Settle(Base):
         self.assertEqual(run, standalone.registry_argv())
         self.assertIn("REGISTRY_STORAGE_DELETE_ENABLED=false", run)
         self.assertIn("paas-registry:/var/lib/registry", run)
-        self.assertEqual(self.events[-1][0], "registry.settled")
+        self.assertEqual((self.events[-1][0], len(self.events[-1][1]["settings"])), ("registry.settled", 2))
+
+    def test_one_that_writes_each_step_of_each_question_into_the_journal_is_settled_too(self):
+        """registry:3 runs with a developer's settings: 40 MB a day on a server where nobody deploys, in the room that the apps' logs share. The first
+        server's was started with "info" and lost it when an upgrade made it again (R15-119)."""
+        self.docker.registry_env = ["REGISTRY_STORAGE_DELETE_ENABLED=false"]
+        self.assertEqual(imagegc.settle(pctl, self.ctx, reg=self.reg), {"recreated": True})
+        self.assertIn("REGISTRY_LOG_LEVEL=info", self.runs()[-1])
+        info = {"Name": "/company-registry", "Config": {"Labels": {}, "Env": ["REGISTRY_STORAGE_DELETE_ENABLED=false"]}, "Mounts": []}
+        self.assertTrue(standalone.registry_current(info), "what somebody's own writes is theirs to say")
+        self.assertFalse(standalone.registry_current({**info, "Config": {"Labels": {}, "Env": ["REGISTRY_LOG_LEVEL=info"]}}))
 
     def test_a_current_registry_is_left_running(self):
         self.assertEqual(imagegc.settle(pctl, self.ctx, reg=self.reg), {"current": True})
@@ -697,7 +709,7 @@ class Settle(Base):
 
 
 class Locks(Base):
-    @unittest.skipUnless(os.geteuid() == 0, "root's pushers run as root")
+    @asroot.needed("root's pushers run as root")
     def test_a_push_waits_for_the_collector(self):
         order = []
         with intake.registry_lock(exclusive=True, root=True, wait=5):
@@ -708,6 +720,7 @@ class Locks(Base):
         t.join(5)
         self.assertEqual(order, ["collector done", "push"])
 
+    @asroot.needed("root's own lock of the registry")
     def test_a_collection_has_the_deploys_and_the_pushes_out_of_the_way(self):
         """All three locks are held while it looks and while it removes: a deploy that pulls, or a push, waits."""
         held = []

@@ -78,7 +78,7 @@ def an_image(ctx) -> tuple[str, dict]:
         if str(svc.get("user") or "").split(":")[0].isdigit() and svc.get("healthcheck") and not spec["meta"].get("bindings"):
             c = docker("create", "--label", "paas.scratch=true", svc["image"])
             docker("commit", "--change", f"LABEL shelf-e2e={os.getpid()}", c, f"{REPO}:1")
-            docker("rm", c)
+            docker("rm", "-v", c)
             docker("push", "-q", f"{REPO}:1")
             digest = next(d for d in json.loads(docker("image", "inspect", "-f", "{{json .RepoDigests}}", f"{REPO}:1")) if d.startswith(REPO + "@"))
             docker("rmi", f"{REPO}:1", ok=False)

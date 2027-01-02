@@ -19,7 +19,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 BASE=${PAAS_DR_DIR:-/var/lib/paas-dr}
 LINK=$BASE/link.sock
 P_IP=192.168.231.1 S_IP=192.168.231.2
-IMG=ubuntu-24.04-server-cloudimg-amd64.img
+. "$REPO/poc/vm/image.sh"      # IMG
 if [[ -z ${PAAS_POC_IMAGES:-} && -f /var/lib/paas-poc/images/$IMG ]]; then export PAAS_POC_IMAGES=/var/lib/paas-poc/images; fi
 
 role() {            # role primary|standby: the environment poc/vm/*.sh read for that VM (call in a subshell)
@@ -96,7 +96,7 @@ sys.exit(0 if (s.get("main") or {}).get("in_recovery") else 1)' "$st" 2>/dev/nul
     echo "the standby's engine for main is not replaying after 10 minutes:" >&2; echo "$st" >&2; exit 1 ;;
   trial)
     SCEN=${1:?trial crash|partition|pause OUT}; OUT=${2:?trial SCENARIO OUT}; shift 2
-    FENCE=none WARM=300 AFTER=0 FORCE=--force
+    FENCE=none WARM=300 AFTER=0 FORCE='"--force", "--reason", "poc/dr.sh made the failure itself"'
     while [[ $# -gt 0 ]]; do case $1 in
       --fence) FENCE=$2; shift 2 ;; --warmup) WARM=$2; shift 2 ;; --promote-after) AFTER=$2; shift 2 ;;
       --no-force) FORCE=; shift ;; *) echo "unknown $1" >&2; exit 2 ;; esac; done
@@ -119,7 +119,7 @@ sys.exit(0 if (s.get("main") or {}).get("in_recovery") else 1)' "$st" 2>/dev/nul
                                "http://127.0.0.1:8080/healthz"], "timeout": 6}},
  "hooks": {"before": {"cmd": [$(ssh_ standby), "sudo", "pctl", "--json", "standby", "status"], "timeout": 120},
            "fail": {"cmd": $FAIL, "timeout": 60},
-           "promote": {"cmd": [$(ssh_ standby), "sudo", "pctl", "standby", "promote", "--confirm", "PROMOTE"${FORCE:+, \"$FORCE\"}],
+           "promote": {"cmd": [$(ssh_ standby), "sudo", "pctl", "standby", "promote", "--confirm", "PROMOTE"${FORCE:+, $FORCE}],
                        "timeout": 1800},
            "resume": $RESUME},
  "targets": {"rpo_seconds": 150, "rto_seconds": 900}}

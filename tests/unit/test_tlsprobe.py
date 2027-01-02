@@ -16,6 +16,7 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import loopport  # noqa: E402
 import tlsprobe  # noqa: E402
 
 
@@ -76,11 +77,7 @@ class Answers(unittest.TestCase):
         self.assertEqual(tlsprobe.parse_answer(0x15, b"\x02\x28"), {"ok": False, "alert": "handshake_failure"})
 
     def test_nothing_listening_is_an_error_not_an_exception(self):
-        s = socket.socket()
-        s.bind(("127.0.0.1", 0))
-        port = s.getsockname()[1]
-        s.close()
-        r = tlsprobe.probe("127.0.0.1", port, timeout=2)
+        r = tlsprobe.probe("127.0.0.1", loopport.kept(self.addCleanup), timeout=2)
         self.assertFalse(r["ok"])
         self.assertIn("error", r)
 

@@ -1,0 +1,6 @@
+{"check": "found", "ok": true, "exit": 0, "error": null, "counts": {"CRITICAL": 2, "HIGH": 77, "MEDIUM": 114, "LOW": 81, "UNKNOWN": 1}, "first": [{"id": "CVE-2026-31789", "package": "libcrypto3", "has": "3.0.0-r0", "fixed": "3.5.6-r0", "severity": "CRITICAL", "where": "alpine 3.24.4"}], "list": {"digest": "sha256:2dc47783d22bda61fb01aa3588e970285f3cc555522f3e82ea17791fc3c6c9bb", "of": "2026-12-30T13:14:57Z"}}
+{"check": "others", "ok": true, "images": [["docker.io/library/registry:3", {"CRITICAL": 0, "HIGH": 27, "LOW": 17, "MEDIUM": 58, "UNKNOWN": 1}, null], ["docker.io/library/caddy:2-alpine", {"CRITICAL": 0, "HIGH": 22, "LOW": 13, "MEDIUM": 45, "UNKNOWN": 1}, null]]}
+{"check": "once", "ok": true, "at": ["2026-12-30T17:56:40Z", "2026-12-30T17:56:40Z"], "newer_list": false}
+{"check": "confined", "ok": true, "could": ["ran"], "said": ""}
+{"check": "others_kept", "ok": true, "root_to_write": "docker: Error response from daemon: docker guard: host path /var/lib/paas-scan/cache may not be mounted\n\nRun 'docker run --help' for more information\n", "broker": "docker: Error response from daemon: docker guard: host path /var/lib/paas-scan/cache may not be mounted\n\nRun 'docker run --help' for more information\n"}
+{"check": "nothing_left", "ok": true, "left": [".lock"]}

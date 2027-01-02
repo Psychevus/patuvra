@@ -48,8 +48,8 @@ class WhichOnes(unittest.TestCase):
 
     def test_the_one_that_answers_the_visitors_cannot_be_one(self):
         paas = {"name": "shop", "route_service": "web", "port": 8080, "health_path": "/"}
-        ctx = mock.Mock(policy={"allowed_registries": ["registry.x.test/"], "max_memory": "1g", "max_cpus": 2, "require_healthcheck": False},
-                        p={"domain": "x.test"})
+        ctx = mock.Mock(policy={"allowed_registries": ["registry.x.test/"], "max_memory": "1g", "max_cpus": 2, "app_ports": [], "require_healthcheck": False},
+                        p={"domain": "x.test", "allowed_public_ports": []})
         web = {**waits(), "user": "10001"}
         for services, want in (({"web": web, "after": {**waits(web=DONE), "user": "10001"}}, True), ({"web": {**web, **waits(after=DONE)}, "after": web}, False)):
             got = manifest.check_policy(pctl, ctx, "shop", paas, {**pctl.ENV_DEFAULTS, "secrets_for": []}, {"services": services})

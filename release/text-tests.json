@@ -1,5 +1,5 @@
 {
- "about": "Tests that run nothing of the platform: they read its text (reviewed lists, unit files, documents, the console's source) or compare constants. They are lints, not evidence that anything works, and tools/unittest_clean.py counts them apart (docs/release-gate.md, TST-10). One that is not listed fails the run: test what the code does, or add it here.",
+ "about": "Tests that run nothing of the platform: they read its text (reviewed lists, unit files, documents, the console's source) or compare constants. They are not evidence that anything works, and tools/unittest_clean.py counts them apart (docs/release-gate.md, TST-10). One that is not listed fails the run: test what the code does, or add it here. `tests` are lints: they are about the text. Those of `run_elsewhere` stand for something the platform does that a unit test cannot do; each names the steps of the release gate (release/gate-suites.json) in which it is done.",
  "tests": [
   "test_api_doc.ApiReference.test_every_route_is_documented",
   "test_api_doc.ApiReference.test_no_documented_route_is_gone",
@@ -20,20 +20,12 @@
   "test_brand.TestBrand.test_console_never_names_the_product",
   "test_brand.TestBrand.test_no_personal_identifiers_in_code",
   "test_brand.TestBrand.test_python_user_strings_never_name_the_product",
-  "test_broker_user.TheUnits.test_bootstrap_makes_changed_sockets_again_and_starts_the_broker_after_its_access",
-  "test_broker_user.TheUnits.test_its_sockets_to_docker_and_systemd_open_for_its_group_only",
-  "test_broker_user.TheUnits.test_the_broker_runs_as_its_own_user_with_no_capability",
-  "test_broker_view.TheUnit.test_the_hosts_own_secrets_are_hidden",
-  "test_broker_view.TheUnit.test_the_keys_directory_is_an_empty_one_with_a_list_bound_into_it",
-  "test_broker_view.TheUnit.test_what_bootstrap_makes_for_the_broker_exists_before_it_starts",
-  "test_build_tree_writes.TheBrokerUnit.test_the_broker_cannot_write_the_build_tree",
-  "test_builder.ContainerIsolation.test_apparmor_profile_adds_only_user_namespaces",
-  "test_builder.ContainerIsolation.test_id_map_stays_inside_dockers_remapped_range",
   "test_calls_fit.Calls.test_a_name_read_too_early_is_found",
   "test_calls_fit.Calls.test_each_fits",
   "test_calls_fit.Calls.test_no_name_is_read_before_the_function_gives_it",
   "test_calls_fit.Calls.test_what_does_not_fit_is_found",
   "test_catalog.InstalledLayout.test_modules_read_only_repository_files_an_installed_release_has",
+  "test_cli_help.Pages.test_each_command_stands_in_one_place",
   "test_cli_layer.Boundaries.test_a_command_is_not_longer_than_a_screen_or_two",
   "test_cli_layer.Boundaries.test_roles_is_a_leaf",
   "test_cli_layer.Boundaries.test_the_command_line_reaches_the_platform_only_through_the_bound_module",
@@ -41,36 +33,41 @@
   "test_cli_words.HostScripts.test_no_finding_names_a_path_that_only_a_checkout_has",
   "test_comeup.Wiring.test_nobody_else_waits_with_compose",
   "test_console_ui_regressions.Jobs.test_every_background_job_has_a_name",
-  "test_console_ui_regressions.Keys.test_every_g_target_in_the_sheet_is_mapped",
-  "test_console_ui_regressions.Keys.test_the_second_key_of_g_comes_before_every_single_key",
-  "test_console_ui_regressions.TrafficMap.test_the_map_that_holds_links_is_not_an_image",
-  "test_console_ui_regressions.TrafficRedraw.test_a_panel_drawn_again_starts_with_its_streams",
   "test_crypto_vectors.DifferentialRequired.test_the_reference_implementation_is_present",
+  "test_dbmigrate.WhatAProjectHas.test_a_program_that_does_it",
+  "test_dbmigrate.WhatAProjectHas.test_the_address_of_a_database",
   "test_deploy_latency.Regress.test_the_gate_has_the_last_release_beside_this_one",
-  "test_diagnose.Classes.test_every_class_says_how_sure_it_is",
-  "test_diagnose.Classes.test_the_old_name_still_answers",
+  "test_docs.Docs.test_every_interface_has_a_stability_the_promise_defines",
+  "test_docs.Docs.test_every_link_leads_somewhere",
+  "test_docs.Docs.test_every_link_to_a_part_of_a_page_leads_there",
+  "test_docs.Docs.test_every_page_and_section_that_code_names_exists",
+  "test_docs.Docs.test_no_shipped_version_is_called_unreleased",
+  "test_docs.Docs.test_the_index_leads_to_every_page",
+  "test_docs.Docs.test_the_quoted_footprint_is_what_that_releases_evidence_says",
+  "test_doors.Doors.test_no_program_asks_for_the_newest_lines_since_a_time_without_r",
   "test_entry_points.Links.test_every_link_is_a_command_of_the_launcher",
   "test_entry_points.Links.test_nothing_the_platform_runs_needs_a_package_nobody_installs",
   "test_entry_points.Links.test_the_launcher_leaves_sys_path_alone",
   "test_entry_points.Links.test_top_level_imports_are_the_standard_library",
-  "test_entry_points.Links.test_uninstall_removes_every_link",
-  "test_entrypoints.EntryPoints.test_python_entry_points_are_isolated",
-  "test_entrypoints.EntryPoints.test_root_units_with_a_home_set_docker_config",
   "test_entrypoints.EntryPoints.test_the_inline_job_launcher_is_isolated",
   "test_findings.Form.test_every_finding_in_the_sources_has_it",
   "test_footprint.Budget.test_the_gate_judges_both_states",
-  "test_forwarding.Units.test_those_that_turn_them_may",
   "test_hygiene.TheTestsOwnSettings.test_a_variable_a_test_sets_is_one_that_is_read",
   "test_hygiene.TheTestsOwnSettings.test_every_test_is_one_that_runs",
-  "test_ingress.TestHostFiles.test_the_service_has_one_privilege",
   "test_install.AptIsTaken.test_no_installing_script_asks_apt_without_it",
   "test_install.TestInstall.test_no_check_hangs_on_a_pipe_that_ends_early",
-  "test_install.TestInstall.test_the_closing_text_runs_nothing",
-  "test_install.WhoeverCalls.test_every_script_begins_alike",
-  "test_install.WhoeverCalls.test_sudo_is_there_before_its_rules_are_checked",
+  "test_known_keys.AgainstTheSources.test_every_setting_of_an_environment_that_is_read_is_known",
+  "test_known_keys.AgainstTheSources.test_every_setting_of_the_server_that_is_read_is_known",
+  "test_known_keys.AgainstTheSources.test_every_table_of_an_app_and_every_limit_that_is_read_is_known",
+  "test_logrelay.Given.test_every_tag_the_platform_makes_is_one_the_relay_takes",
+  "test_logrelay.Given.test_no_container_that_stays_shares_the_journals_limit",
+  "test_machine.TestVM.test_the_vm_is_started_with_it",
   "test_maintenance_window.Asked.test_nobody_asks_is_active_of_a_unit_that_runs_once",
+  "test_making.Taken.test_every_container_with_a_name_is_made_this_way",
   "test_metrics_home.Readers.test_no_reader_names_the_state_tree_s_file",
-  "test_mutants.TheLists.test_every_environment_says_what_covers_what_it_skips",
+  "test_mutants.Mutants.test_every_area_is_tested_by_modules_that_exist",
+  "test_mutants.Runner.test_what_a_text_test_stands_for_is_run_somewhere",
+  "test_mutants.Runner.test_what_needs_root_is_named_and_run_as_root",
   "test_mutants.TheLists.test_no_helper_takes_the_place_of_what_unittest_fails_with",
   "test_mutants.TheLists.test_what_the_fast_run_leaves_out_exists_and_is_no_text_test",
   "test_no_raw_chmods.NoRawChmods.test_every_chmod_or_chown_by_name_is_reviewed",
@@ -80,17 +77,13 @@
   "test_no_raw_opens.NoRawOpens.test_the_scan_sees_what_it_should",
   "test_no_raw_reads.NoRawReads.test_every_read_by_name_is_reviewed",
   "test_no_raw_reads.NoRawReads.test_no_stale_entries",
-  "test_osupdates.OtherRelease.test_the_installer_goes_by_the_same_list",
-  "test_outofmemory.Ceilings.test_the_ingress_and_the_tunnel",
-  "test_outofmemory.Ceilings.test_the_proxy_holds_what_its_relay_lets_in",
+  "test_outofmemory.Ceilings.test_the_relay_and_the_proxy_have_room_for_what_waits_in_their_sockets",
   "test_own_containers.TheSource.test_every_container_pctl_makes_carries_a_label",
   "test_owner_settings.Lines.test_the_repair_comes_before_the_first_package",
+  "test_patterns.Patterns.test_a_machine_that_is_held_up_is_no_pattern",
   "test_patterns.Patterns.test_none_needs_quadratic_time",
   "test_patterns.Patterns.test_one_that_begins_again_at_each_of_its_own_beginnings_is_found",
   "test_patterns.Patterns.test_the_look_itself_finds_what_it_is_for",
-  "test_pctl.TestUtils.test_age_recipient_regex",
-  "test_pctl.TestWatchPath.test_watch_path_is_a_plain_path",
-  "test_pitr.Engine.test_replication_over_the_local_socket_for_the_superuser_only",
   "test_publication.TestBootstrap.test_its_copies_match_the_repository",
   "test_publication.TestLicence.test_community_files_exist",
   "test_publication.TestLicence.test_templates_and_examples_are_apache",
@@ -101,45 +94,169 @@
   "test_realistic_gate.TheGateRunsThem.test_the_acceptance_vm_runs_the_poc_tests",
   "test_realistic_gate.TheGateRunsThem.test_the_gate_seals_the_results",
   "test_realistic_gate.TheGateRunsThem.test_the_install_test_runs_every_host_test_as_a_step",
-  "test_realistic_gate.TheGateRunsThem.test_what_runs_on_debian_asks_for_nothing_a_fresh_debian_lacks",
+  "test_realistic_gate.TheManifest.test_a_pass_that_a_test_starts_has_read_what_it_wrote",
+  "test_realistic_gate.TheManifest.test_no_check_names_what_it_shows_as_the_runner_names_a_skip",
   "test_realistic_gate.TheManifest.test_none_takes_the_first_name_of_an_image",
   "test_realistic_gate.TheManifest.test_the_places_are_the_ones_the_evidence_asks_for",
   "test_record_parse_cost.NoUnbudgetedParse.test_every_json_file_root_parses_goes_through_a_budget",
   "test_record_parse_cost.NoUnbudgetedParse.test_every_parse_of_something_read_is_bounded_or_not_roots",
   "test_redaction.Made.test_nothing_that_leaves_is_made_without_it",
-  "test_regfence.Wiring.test_boot_fences_before_anything_starts",
-  "test_regfence.Wiring.test_the_unit_runs_before_docker_and_never_opens_on_stop",
+  "test_release_evidence_strict.Gate.test_the_script_fetches_what_the_manifest_asks_for",
+  "test_release_integrity.EveryRootRead.test_export_writes_the_checked_spec_it_read",
+  "test_release_integrity.EveryRootRead.test_root_reads_a_stored_spec_only_through_the_check",
   "test_release_rollback.Floor.test_the_floor_is_this_release",
   "test_resource_hygiene.Policy.test_ci_runs_the_suite_under_the_policy",
-  "test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site",
-  "test_root_home.TheUnits.test_the_home_is_made_root_only_by_each_unit_and_by_bootstrap",
-  "test_root_programs.RootPrograms.test_cloudflared_and_sshd_are_only_asked_for_their_version_and_configuration",
+  "test_restic_locks.LockWait.test_the_wait_is_shorter_than_every_restic_timeout_that_takes_a_lock",
+  "test_root_chmods.Planted.test_the_import_login_is_not_below_the_run_tree",
+  "test_root_home.Curl.test_every_curl_root_runs_reads_no_curlrc",
+  "test_root_programs.RootPrograms.test_sshd_is_only_asked_for_its_configuration",
   "test_root_programs.RootPrograms.test_curl_never_reads_a_curlrc",
   "test_root_programs.RootPrograms.test_every_program_pctl_starts_is_reviewed",
   "test_root_programs.RootPrograms.test_the_search_finds_what_it_should",
   "test_root_programs.RootPrograms.test_the_table_has_no_program_pctl_no_longer_starts",
-  "test_rootcall.TheSigningKey.test_the_broker_unit_hides_the_key_and_not_its_public_half",
-  "test_routine_cost.FromTheUnits.test_every",
   "test_sandbox_dir.RootsTemporaryDirectories.test_every_named_place_has_been_reviewed",
   "test_sandbox_dir.RootsTemporaryDirectories.test_none_is_stale",
-  "test_sandbox_dir.TheBrokersDirectory.test_the_broker_unit_has_its_own_and_hostctl_runs_parsers_only_there",
-  "test_services.RecoveryProofs.test_app_checks_are_single_read_expressions",
-  "test_services.Sizing.test_superuser_never_logs_in_over_the_network",
   "test_silent_failures.RestoreCounts.test_FIX_a_database_that_could_not_be_counted_says_so",
-  "test_silent_failures.RestoreCounts.test_FIX_a_promotion_says_when_its_first_base_backup_failed",
-  "test_sudo_boundary.SudoBoundary.test_no_rule_lets_a_caller_keep_or_set_variables",
-  "test_sudo_boundary.SudoBoundary.test_only_pctl_is_granted_and_only_to_the_platform_groups",
-  "test_sudo_boundary.SudoBoundary.test_pctl_starts_in_isolated_mode",
-  "test_sudo_boundary.SudoBoundary.test_the_platform_command_resets_the_environment_and_refuses_setting_it",
-  "test_supabase.FunctionsPart.test_router_marks_its_own_answers_and_checks_digests",
-  "test_trial.TheInstaller.test_a_server_that_has_a_domain_is_left_alone",
-  "test_uninstall.Purge.test_patterns_stay_inside_the_platforms_names",
-  "test_uninstall.Purge.test_the_known_root_only_directories_are_among_them",
-  "test_uninstall.Run.test_what_the_installer_writes_is_what_the_uninstaller_removes",
-  "test_units.Units.test_daemons_do_not_die_with_docker",
-  "test_units.Units.test_stopping_a_unit_that_serves_is_not_a_failure",
+  "test_soak.Bounds.test_metrics_retention",
+  "test_supabase_catchup.Sql.test_run_history_is_not_carried",
+  "test_svcfence.Address.test_every_network_of_a_service_is_made_so",
   "test_unittime.Units.test_every_unit_with_work_that_can_be_long_listens",
-  "test_vault_signer.TheWindowsScriptAsksForIt.test_restore_vault_ps1_never_runs_the_restore_unpinned",
-  "test_watch.Watch.test_provider_signatures_are_explained"
- ]
+  "test_upgrades.ThisTree.test_the_steps_asked_for_are_the_ones_the_run_has",
+  "test_vault_signer.TheBrokerCannotSign.test_its_public_half_stays_readable_for_bridge",
+  "test_apiv1.Document.test_every_route_has_its_method_and_every_method_its_route",
+  "test_apiv1.Document.test_nothing_that_v1_had_is_gone",
+  "test_competitors.TheRecord.test_a_gap_of_ours_has_a_reason_on_the_page",
+  "test_competitors.TheRecord.test_the_three_closest_were_tried",
+  "test_deepwalk.Everywhere.test_nobody_walks_an_apps_files_with_fwalk",
+  "test_objectives.Declared.test_it_is_known_and_changes_no_other_release",
+  "test_scaling.Settings.test_they_are_known_and_change_no_other_release",
+  "test_supabase.Restore.test_reserved_uids_cover_every_component",
+  "test_telemetry.What.test_the_names_of_the_settings_are_known",
+  "test_loopport.Kept.test_no_test_lets_its_port_go",
+  "test_loopport.Kept.test_nobody_else_gets_it_and_the_program_does"
+ ],
+ "run_elsewhere": {
+  "test_broker_user.TheUnits.test_bootstrap_makes_changed_sockets_again_and_starts_the_broker_after_its_access": [
+   "upgrade: timers run again; no platform unit failed during the upgrade",
+   "acceptance-ubuntu: T40"
+  ],
+  "test_broker_user.TheUnits.test_its_sockets_to_docker_and_systemd_open_for_its_group_only": [
+   "acceptance-ubuntu: T40"
+  ],
+  "test_broker_user.TheUnits.test_the_broker_runs_as_its_own_user_with_no_capability": [
+   "acceptance-ubuntu: T40"
+  ],
+  "test_broker_view.TheUnit.test_the_hosts_own_secrets_are_hidden": [
+   "acceptance-ubuntu: T35",
+   "acceptance-ubuntu: T39",
+   "install-ubuntu: realistic: broker_user_e2e.py"
+  ],
+  "test_broker_view.TheUnit.test_the_keys_directory_is_an_empty_one_with_a_list_bound_into_it": [
+   "acceptance-ubuntu: T35"
+  ],
+  "test_broker_view.TheUnit.test_what_bootstrap_makes_for_the_broker_exists_before_it_starts": [
+   "acceptance-ubuntu: T35"
+  ],
+  "test_build_tree_writes.TheBrokerUnit.test_the_broker_cannot_write_the_build_tree": [
+   "acceptance-ubuntu: T35",
+   "install-ubuntu: realistic: build_tree_links_probe.py"
+  ],
+  "test_builder.ContainerIsolation.test_apparmor_profile_adds_only_user_namespaces": [
+   "install-ubuntu: builds without KVM: a push is built in a container and deployed"
+  ],
+  "test_builder.ContainerIsolation.test_id_map_stays_inside_dockers_remapped_range": [
+   "install-ubuntu: builds without KVM: a push is built in a container and deployed",
+   "install-ubuntu: builds without KVM: a build cannot reach this host or its apps"
+  ],
+  "test_dockerconf.Settings.test_the_installer_and_the_check_before_it_ask": [
+   "upgrade: nothing lost: data, apps, releases, services"
+  ],
+  "test_entrypoints.EntryPoints.test_python_entry_points_are_isolated": [
+   "install-ubuntu: realistic: hostile_units_e2e.py",
+   "install-ubuntu: realistic: hostile_env_e2e.py"
+  ],
+  "test_entrypoints.EntryPoints.test_root_units_with_a_home_set_docker_config": [
+   "install-ubuntu: realistic: hostile_units_e2e.py"
+  ],
+  "test_forwarding.Units.test_those_that_turn_them_may": [
+   "install-ubuntu: the apps' way out switched off by a hardening guide's settings: back within a pass, and told"
+  ],
+  "test_ingress.TestHostFiles.test_the_service_has_one_privilege": [
+   "install-ubuntu: ingress serves HTTPS and redirects HTTP"
+  ],
+  "test_install.WhoeverCalls.test_sudo_is_there_before_its_rules_are_checked": [
+   "install-debian: uninstall",
+   "install-debian: installer again after uninstall, data kept"
+  ],
+  "test_installed_layout.AcceptanceShell.test_the_install_test_pauses_the_host_s_timers_around_the_realistic_tests": [
+   "install-ubuntu: realistic: the host's timers paused"
+  ],
+  "test_logrelay.Given.test_the_unit": [
+   "install-ubuntu: realistic: log_share_e2e.py"
+  ],
+  "test_outofmemory.Ceilings.test_the_ingress_and_the_tunnel": [
+   "acceptance-ubuntu: T44"
+  ],
+  "test_outofmemory.Ceilings.test_the_proxy_holds_what_its_relay_lets_in": [
+   "acceptance-ubuntu: T44"
+  ],
+  "test_pitr.Engine.test_replication_over_the_local_socket_for_the_superuser_only": [
+   "install-ubuntu: realistic: pitr_e2e.py"
+  ],
+  "test_regfence.Wiring.test_the_unit_runs_before_docker_and_never_opens_on_stop": [
+   "install-ubuntu: realistic: registry_fence_e2e.py",
+   "reboot-ubuntu: reboot: secrets restored"
+  ],
+  "test_root_home.TheUnits.test_a_python_program_root_runs_loads_no_user_site": [
+   "install-ubuntu: realistic: hostile_units_e2e.py"
+  ],
+  "test_root_home.TheUnits.test_the_home_is_made_root_only_by_each_unit_and_by_bootstrap": [
+   "acceptance-ubuntu: T41",
+   "install-ubuntu: realistic: hostile_units_e2e.py"
+  ],
+  "test_rootcall.TheSigningKey.test_the_broker_unit_hides_the_key_and_not_its_public_half": [
+   "acceptance-ubuntu: T35",
+   "install-ubuntu: realistic: broker_user_e2e.py"
+  ],
+  "test_sandbox_dir.TheBrokersDirectory.test_the_broker_unit_has_its_own_and_hostctl_runs_parsers_only_there": [
+   "install-ubuntu: realistic: parse_swap_e2e.py"
+  ],
+  "test_services.Sizing.test_superuser_never_logs_in_over_the_network": [
+   "acceptance-ubuntu: T36"
+  ],
+  "test_sudo_boundary.SudoBoundary.test_no_rule_lets_a_caller_keep_or_set_variables": [
+   "install-ubuntu: realistic: hostile_env_e2e.py"
+  ],
+  "test_sudo_boundary.SudoBoundary.test_only_pctl_is_granted_and_only_to_the_platform_groups": [
+   "acceptance-ubuntu: T26",
+   "install-ubuntu: realistic: hostile_env_e2e.py"
+  ],
+  "test_sudo_boundary.SudoBoundary.test_pctl_starts_in_isolated_mode": [
+   "install-ubuntu: realistic: hostile_env_e2e.py"
+  ],
+  "test_sudo_boundary.SudoBoundary.test_the_platform_command_resets_the_environment_and_refuses_setting_it": [
+   "install-ubuntu: realistic: hostile_env_e2e.py"
+  ],
+  "test_supabase.FunctionsPart.test_router_marks_its_own_answers_and_checks_digests": [
+   "install-ubuntu: realistic: supabase_plane_e2e.py"
+  ],
+  "test_uninstall.Purge.test_patterns_stay_inside_the_platforms_names": [
+   "install-ubuntu: uninstall with its data"
+  ],
+  "test_uninstall.Purge.test_the_known_root_only_directories_are_among_them": [
+   "install-ubuntu: uninstall with its data"
+  ],
+  "test_units.Units.test_daemons_do_not_die_with_docker": [
+   "faults-ubuntu: dockerd-stop-20s"
+  ],
+  "test_units.Units.test_stopping_a_unit_that_serves_is_not_a_failure": [
+   "upgrade: timers run again; no platform unit failed during the upgrade"
+  ],
+  "test_vault_signer.TheBrokerCannotSign.test_the_signing_key_is_hidden_from_the_broker": [
+   "install-ubuntu: realistic: broker_user_e2e.py"
+  ],
+  "test_vault_signer.TheWindowsScriptAsksForIt.test_restore_vault_ps1_never_runs_the_restore_unpinned": [
+   "install-ubuntu: realistic: vault_ps1_signer.py"
+  ]
+ }
 }

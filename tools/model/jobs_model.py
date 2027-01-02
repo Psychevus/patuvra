@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Bounded model checking of scheduled job runs, driving the real code (docs/jobs.md, "How a job runs").
 
-    python3 tools/model/jobs_model.py [--tree DIR] [--depth N] [--json]
+    python3 tools/model/jobs_model.py [--tree DIR] [--depth N] [--memory-depth N] [--past EVENT,EVENT] [--json]
 
 One job, a scheduled slot and the one after it. Every sequence of the events below, up to N events long, is explored breadth-first;
 states that differ only in run ids are merged. Decisions are made by the tree's own jobs.execute and
@@ -35,6 +35,14 @@ Events:
   settle         jobs.settle_runs with Docker answering
   settle_down    jobs.settle_runs while Docker does not answer
 
+A second search (0.28, T-01 of the review of 0.27.0) gives the job a past and a clock, which the first cannot express, so it said "no
+violation" of code that ran a job twice (J-01 to J-03). Its events, besides some of the above:
+  skips          the slots of four hours come while things are as they are: each is launched, and those that are skipped are written down
+  fill           130 runs by hand that say much: the history is cut back by its size
+  lost1, lost2, lost   the next slot is launched while Docker loses its first, its second, or every answer about a container
+  tick           a minute passes and the timer's tick runs: what is due, missed or waits for another try is started
+  restore        the server is lost; another one starts from the copy of the state that was made before the slot
+
 A violation is reported with the shortest trace that reaches it. Exit 1 when any invariant is violated.
 """
 from __future__ import annotations
@@ -43,16 +51,20 @@ import argparse
 import collections
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 ap = argparse.ArgumentParser()
 ap.add_argument("--tree", default=str(Path(__file__).resolve().parents[2]))
 ap.add_argument("--depth", type=int, default=5)
+ap.add_argument("--memory-depth", type=int, default=4)
+ap.add_argument("--past", default="", help="the second search with these of its events only, separated by commas")
 ap.add_argument("--json", action="store_true")
 ARGS = ap.parse_args()
 sys.path.insert(0, str(Path(ARGS.tree) / "pctl"))
@@ -60,10 +72,16 @@ import pctl  # noqa: E402
 import jobs  # noqa: E402
 
 APP, ENV, JOB, RID = "shop", "production", "charge", "d" * 64
-MODEL_VERSION = 3                      # 2: noimage, retired*_nonote, deterministic state keys (0.25); 3: cut*, the next slot, J4, J5 (0.27)
+MODEL_VERSION = 4                      # 2: noimage, retired*_nonote, deterministic state keys (0.25); 3: cut*, the next slot, J4, J5 (0.27)
+#                                        4: the second search: a clock, a history that is cut back, lost answers, a restore (0.28)
 jobs.DOCKER_BACK = -1                  # nobody waits for a Docker that is down here, nor for one that answers
 jobs.time.sleep = lambda s: None
-SLOT = 29_000_000                      # a minute, any
+REAL_NAME = jobs.secrets.token_hex
+jobs.secrets = types.SimpleNamespace(token_hex=lambda n: "0" + REAL_NAME(n)[1:])         # no run is called as `fill` calls those it makes up: one in 65,536 was
+os.fsync = lambda fd: None             # a scratch directory: what is not on the disk yet is in the page cache
+SLOT = 29_000_000                      # a minute, any even one: the schedule is every other minute
+NEXT = SLOT + 2
+SKIPS, FILL = 260, 130
 FINAL = getattr(jobs, "FINAL", ("ok", "failed", "timeout", "interrupted"))     # older trees: no run identity
 OUTCOMES = ("ok", "fail", "nomake", "noimage", "created", "kill_before", "kill_running", "kill_after", "inspect_down",
             "retired", "retired_after", "retired_nonote", "retired_after_nonote", "cut_ok", "cut_fail", "cut_down")
@@ -100,8 +118,8 @@ class World:
         self.spec = {"app": APP, "env": ENV, "release": RID, "project": f"{APP}-{ENV}-{RID[:12]}",
                      "secrets_sha256": None, "env_config": {"enabled": True},
                      "meta": {"route_service": "web", "jobs": {JOB: {
-                         "schedule": "* * * * *", "command": ["node", "charge.js"], "timezone": "UTC",
-                         "service": "web", "timeout": 3600, "catch_up": False}}}}      # not over before the search is
+                         "schedule": "*/2 * * * *", "command": ["node", "charge.js"], "timezone": "UTC",
+                         "service": "web", "timeout": 86400, "catch_up": True}}}}      # not over before the search is
         (rd / "spec.json").write_text(json.dumps(self.spec))
         (self.ctx.env_dir(APP, ENV) / "active.json").write_text(json.dumps({"release": RID,
                                                                              "project": self.spec["project"]}))
@@ -111,6 +129,9 @@ class World:
         pctl.materialize_secrets = lambda ctx, spec: []
         pctl.stage_release = lambda ctx, spec, override=None: self.staged
         pctl.log = lambda *a, **k: None
+        self.minute, self.lost = SLOT, ()
+        pctl.now = lambda: self.minute * 60 + 5
+        pctl.run = lambda cmd, **kw: self.docker("ok")(cmd, **kw)            # the tick's own questions
         for name, fake in (("stored_release_problems", lambda *a, **k: []), ("id_of", lambda spec: spec["release"])):
             if hasattr(pctl, name):
                 setattr(pctl, name, fake)
@@ -193,7 +214,9 @@ class World:
                 if outcome == "inspect_down":
                     self.down = True
                 return subprocess.CompletedProcess(cmd, code, "out", "")
-            if self.down:
+            if cmd[:2] in (["docker", "inspect"], ["docker", "ps"]):
+                self.asked = getattr(self, "asked", 0) + 1
+            if self.down or cmd[:2] in (["docker", "inspect"], ["docker", "ps"]) and self.asked in self.lost:
                 return subprocess.CompletedProcess(cmd, 1, "", "Cannot connect to the Docker daemon at "
                                                                "unix:///var/run/docker.sock. Is the docker daemon running?")
             if cmd[:2] == ["docker", "inspect"]:
@@ -201,6 +224,8 @@ class World:
                 if st is None:
                     return subprocess.CompletedProcess(cmd, 1, "[]", f"Error: No such object: {cmd[-1]}")
                 return subprocess.CompletedProcess(cmd, 0, json.dumps(st), "")
+            if cmd[:2] == ["docker", "ps"]:
+                return subprocess.CompletedProcess(cmd, 0, "".join(f"{n}\t{RID}\n" for n, c in self.containers.items() if c["Running"]), "")
             if cmd[:2] == ["docker", "wait"]:
                 self.ends(cmd[-1])
                 return subprocess.CompletedProcess(cmd, 0, "", "")
@@ -222,16 +247,16 @@ class World:
         return {str(f.relative_to(root)): f.read_bytes() for f in sorted(root.rglob("*")) if f.is_file()}
 
     def snapshot(self):
-        return (self.files(), json.dumps(self.containers), json.dumps(self.truth))
+        return (self.files(), json.dumps(self.containers), json.dumps(self.truth), self.minute)
 
     def restore(self, snap):
-        files, cont, truth = snap
+        files, cont, truth, self.minute = snap
         shutil.rmtree(self.ctx.state, ignore_errors=True)
         for rel, data in files.items():
             f = self.ctx.state / rel
             f.parent.mkdir(parents=True, exist_ok=True)
             f.write_bytes(data)
-        self.containers, self.truth, self.down, self.broken = json.loads(cont), json.loads(truth), False, None
+        self.containers, self.truth, self.down, self.broken, self.lost = json.loads(cont), json.loads(truth), False, None, ()
         for x in list(self.staged.iterdir()):
             x.unlink()
 
@@ -254,7 +279,9 @@ class World:
         conts = sorted((norm(k), v) for k, v in self.containers.items())
         truth = sorted((norm(k), v) for k, v in self.truth.items())
         notes = sorted(norm(f.name) for f in self.ctx.state.rglob(".retiring-*"))
-        return json.dumps([json.loads(norm(json.dumps(recs))), conts, truth, notes], sort_keys=True)
+        kept = [norm(f.read_text()) for f in self.ctx.state.rglob("*.state.json")]
+        timer = {k: v for k, v in (pctl.read_json(self.ctx.state / "jobs" / "tick.json", {}) or {}).items() if k in ("minute", "host", "copied")}
+        return json.dumps([json.loads(norm(json.dumps(recs))), conts, truth, notes, kept, timer, self.minute], sort_keys=True)
 
 
 def check(w: World, ev: str) -> str | None:
@@ -265,7 +292,7 @@ def check(w: World, ev: str) -> str | None:
         return f"J1: the slot's command started {max(began.values())} times"
     finals: dict[str, dict] = {}
     for r in w.records():
-        if r.get("result") in FINAL and r.get("run"):
+        if r.get("result") in FINAL and r.get("run") and not r["run"].startswith("f111"):       # `fill` made those up
             finals[r["run"]] = r
     for run, r in finals.items():
         t = w.truth.get(run, {"began": False, "exit": None})
@@ -283,7 +310,8 @@ def check(w: World, ev: str) -> str | None:
 def apply(w: World, ev: str) -> str | None:
     try:
         if ev.startswith(("exec:", "next:")):
-            slot = SLOT + (ev[:4] == "next")
+            slot = NEXT if ev[:4] == "next" else SLOT
+            w.minute = max(w.minute, slot)
             try:
                 jobs.execute(pctl, w.ctx, APP, ENV, JOB, slot=slot, trigger="schedule", runner=w.docker(ev[5:], slot))
             except jobs.JobError:
@@ -296,15 +324,60 @@ def apply(w: World, ev: str) -> str | None:
             if hasattr(jobs, "settle_runs"):
                 jobs.settle_runs(pctl, w.ctx, APP, ENV, JOB, runner=w.docker())
             w.down = False
+        else:
+            PAST[ev](w)
     except Cut:
         pass
-    w.down = False
+    w.down, w.lost = False, ()
     return check(w, ev)
 
 
-def main() -> int:
+# ---- the second search: a past and a clock
+def launch(w: World, slot: int, outcome: str = "ok", lost=()) -> dict | None:
+    w.asked, w.lost, w.minute = 0, lost, max(w.minute, slot)
+    try:
+        return jobs.execute(pctl, w.ctx, APP, ENV, JOB, slot=slot, trigger="schedule", runner=w.docker(outcome, slot))
+    except jobs.JobError:
+        return None
+
+
+def skips(w: World) -> None:
+    """Every slot of the time is launched. When the first is skipped because a run is at work the others are too: they are written as execute
+    writes them, not executed one by one (the search would take hours)."""
+    w.minute += 1
+    first = launch(w, w.minute)
+    if first and first["result"] == "skipped" and "ran" not in str(first.get("why")):
+        for _ in range(SKIPS):
+            w.minute += 1
+            jobs._record(pctl, w.ctx, APP, ENV, JOB, {k: v for k, v in first.items() if k != "ts"} | {"slot": pctl.iso(w.minute * 60)})
+
+
+def fill(w: World) -> None:
+    for n in range(FILL):
+        jobs._record(pctl, w.ctx, APP, ENV, JOB, {"result": "ok", "run": f"f111{n:04x}", "slot": None, "exit": 0, "output": "x" * 4000})
+
+
+def tick(w: World) -> None:
+    w.minute += 1
+    jobs.tick(pctl, w.ctx, launch=lambda p, a, e, j, slot, trigger, timeout: launch(w, slot))
+
+
+def lose_the_server(w: World) -> None:
+    truth, minute = json.dumps(w.truth), w.minute
+    w.restore((w.copy, "{}", truth, minute))
+    if hasattr(jobs, "from_a_copy"):
+        jobs.from_a_copy(pctl, w.ctx)
+    tick(w)                                            # nothing starts a slot there before its timer does
+
+
+PAST = {"skips": skips, "fill": fill, "tick": tick, "restore": lose_the_server,
+        "lost1": lambda w: launch(w, NEXT, lost=(1,)), "lost2": lambda w: launch(w, NEXT, lost=(2,)), "lost": lambda w: launch(w, NEXT, lost=range(1, 99))}
+
+
+def search(events: list[str], depth: int, prepare=None) -> dict:
     w = World()
-    events = [f"exec:{o}" for o in OUTCOMES] + ["next:ok", "next:kill_running", "finish", "settle", "settle_down"]
+    if prepare:
+        prepare(w)
     start = w.snapshot()
     frontier = collections.deque([(start, [])])
     seen = {hashlib.sha1(w.key().encode()).digest()}
@@ -313,7 +386,7 @@ def main() -> int:
     try:
         while frontier:
             snap, trace = frontier.popleft()
-            if len(trace) >= ARGS.depth:
+            if len(trace) >= depth:
                 continue
             for ev in events:
                 w.restore(snap)
@@ -331,14 +404,31 @@ def main() -> int:
                     frontier.append((w.snapshot(), tr))
     finally:
         shutil.rmtree(w.tmp, ignore_errors=True)
-    res = {"model": MODEL_VERSION, "tree": ARGS.tree, "depth": ARGS.depth, "events": events,
-           "canonical": "run ids renamed by first appearance in the run records, then sorted",
-           "states": len(seen), "transitions": explored,
-           "violations": violations}
+    return {"depth": depth, "events": events, "states": len(seen), "transitions": explored, "violations": violations}
+
+
+def a_copy_from_before(w: World) -> None:
+    """The timer has run once, two minutes before the slot; that is what the backup holds."""
+    w.minute = SLOT - 1
+    pctl.now = lambda: w.minute * 60 + 5
+    jobs.tick(pctl, w.ctx, launch=lambda *a: None)
+    w.copy, w.minute = w.files(), SLOT
+
+
+def main() -> int:
+    runs = [f"exec:{o}" for o in OUTCOMES] + ["next:ok", "next:kill_running", "finish", "settle", "settle_down"]
+    past = ["exec:ok", "exec:kill_running", "exec:created", "next:ok", "finish", "settle", "settle_down", *PAST]
+    past = [e for e in past if not ARGS.past or e in ARGS.past.split(",")]
+    one, two = search(runs, ARGS.depth), search(past, ARGS.memory_depth, a_copy_from_before) if ARGS.memory_depth else {}
+    violations = {**one["violations"], **{k: v for k, v in two.get("violations", {}).items() if k not in one["violations"]}}
+    res = {"model": MODEL_VERSION, "tree": ARGS.tree, **one, "canonical": "run ids renamed by first appearance in the run records, then sorted",
+           "memory": two, "violations": violations}
     if ARGS.json:
         print(json.dumps(res, indent=2))
     else:
-        print(f"{len(seen)} states, {explored} transitions, depth {ARGS.depth}")
+        print(f"{one['states']} states, {one['transitions']} transitions, depth {ARGS.depth}")
+        if two:
+            print(f"with a past and a clock: {two['states']} states, {two['transitions']} transitions, depth {ARGS.memory_depth}")
         for kind, tr in sorted(violations.items()):
             print(f"VIOLATION {kind}: " + " -> ".join(tr))
         if not violations:

@@ -476,6 +476,21 @@ class ComeUp(unittest.TestCase):
                 self.assertEqual((len(self.asked), self.said), (1, []))
                 self.assertLess(self.now, 33)
 
+    def test_FIX_a_name_that_docker_is_still_busy_with_is_waited_for(self):
+        """R15-123: a run was killed while Compose asked for a container. Docker goes on making it, and until it is there Compose sees none."""
+        said = 'Error response from daemon: Conflict. The container name "/shop-web-1" is already in use by container "' + "e0" * 32 + '". You have to remove'
+        real = self.p.run
+
+        def run(cmd, **kw):
+            self.error = said if self.now < free else ""
+            return real(cmd, **kw)
+        self.p.run = run
+        for free, want in ((3, (0, "")), (1000, (1, said))):
+            self.now, self.asked = 0.0, []
+            self.assertEqual(self.up(Box("web")), want)
+            self.assertLess(self.now, 35, "somebody else has it: said after half a minute")
+        self.error = ""
+
     def test_any_other_error_is_as_compose_says(self):
         self.error = "Error response from daemon: invalid mount config"
         self.assertEqual(self.up(Box("web")), (1, self.error))

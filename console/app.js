@@ -145,7 +145,7 @@ const envState = (e) => {
 
 // ------------------------------------------------------------------ state + api
 const S = { token: sessionStorage.getItem("paas.token"), role: null, data: null, app: null, route: [], timer: null,
-            updated: 0, error: null, sel: [], tab: "overview", follow: true, filter: "all", logq: "",
+            updated: 0, error: null, sel: [], tab: "overview", follow: true, filter: "all", logq: "", logspan: "live",
             request: null, pageError: null, menuOpen: false, activity: null, activityAt: 0,
             fleetQuery: "", fleetState: "all", fleetEnvironment: "all",
             deployQuery: "", deployFilter: "all", activityQuery: "", loglevel: "all",
@@ -358,7 +358,7 @@ const appTarget = (r) => r[0] === "apps" && r[1] && r[2] ? JSON.stringify(r.slic
 function clearSession() {
   S.request?.abort();
   clearTimeout(S.timer);
-  S.request = S.token = S.role = S.data = S.app = S.deploys = S.activity = S.session = S.sessions = S.people = S.account = null;
+  S.request = S.token = S.role = S.data = S.app = S.deploys = S.activity = S.session = S.sessions = S.people = S.account = S.orgs = S.usage = S.servers = null;
   S.updated = S.deploysAt = S.activityAt = 0;
   S.warned = false;
   S.error = S.pageError = null;
@@ -393,7 +393,9 @@ async function refresh(silent = false) {
   }
   if (page === "access" && S.role === "admin") { panels.sessions = fetchPanel("/api/sessions"); panels.people = fetchPanel("/api/people"); }
   if (page === "access" && S.web) panels.account = fetchPanel("/api/account");
-  if (page === "access") panels.mcp = fetchPanel("/api/mcp");
+  if (page === "access" && (S.web || S.role === "admin")) { panels.orgs = fetchPanel("/api/orgs"); if (!silent || !S.usage) panels.usage = fetchPanel(`/api/usage${S.month ? `?month=${S.month}` : ""}`); }
+  if (page === "access") { panels.mcp = fetchPanel("/api/mcp"); panels.laptops = fetchPanel("/api/laptops"); }
+  if (page === "servers") panels.servers = fetchPanel("/api/servers");
   if (page === "authorize" && current[1] && !S.mcpDone) panels.mcpReq = fetchPanel(`/api/mcp/request?id=${encodeURIComponent(current[1])}`);
   if (page === "activity" && (!silent || Date.now() - S.activityAt > 30000)) {
     S.activityAt = Date.now();
@@ -414,7 +416,7 @@ async function refresh(silent = false) {
     S.error = controller.signal.aborted ? new Error("The request timed out.") : read.overview.reason;
   }
   S.failed = S.failed || {};
-  for (const name of ["app", "deploys", "activity", "sessions", "mcp", "mcpReq", "actions", "people", "account"]) {
+  for (const name of ["app", "deploys", "activity", "sessions", "mcp", "laptops", "mcpReq", "actions", "people", "account", "orgs", "usage", "servers"]) {
     if (read[name]?.status === "fulfilled") { S[name] = read[name].value; delete S.failed[name]; }
     else if (read[name]?.status === "rejected" && !controller.signal.aborted) S.failed[name] = read[name].reason;
   }
@@ -450,7 +452,7 @@ function route() {
   if (appTarget(previous) !== appTarget(current)) {
     S.app = null;
     S.sel = []; S.railAt = null;
-    S.logq = "";
+    S.logq = ""; S.logspan = "live";
     S.follow = true;
   }
   S.route = current;
@@ -544,7 +546,8 @@ function shell(crumbs, content) {
       group("Work", navLink("#/", "overview", "Overview", needs || null, needs > 0), navLink("#/apps", "box", "Applications", null, false, "Apps"),
         navLink("#/deployments", "git", "Deployments", deployAlerts || null, deployAlerts > 0, "Deploys"), navLink("#/activity", "activity", "Activity")),
       group("Infrastructure", navLink("#/platform", "platform", "Platform", null, false, "Server"), navLink("#/data", "data", "Data"),
-        navLink("#/doctor", "doctor", "Doctor", issues || null, issues > 0), navLink("#/recovery", "shield", "Recovery")),
+        navLink("#/doctor", "doctor", "Doctor", issues || null, issues > 0), navLink("#/recovery", "shield", "Recovery"),
+        d?.servers ? navLink("#/servers", "stack", "Servers") : null),
       group("Management", navLink("#/situation", "compass", "Situation", null, false, "Briefing"), navLink("#/integrations", "plug", "Integrations", null, false, "Connect"),
         navLink("#/launch", "launch", "Launch"), navLink("#/access", "key", "Access"))),
     navApps(),
@@ -579,7 +582,7 @@ function shell(crumbs, content) {
 
 // changes an agent prepared (an AI client over MCP, Ask Bridge, pctl): they wait here for a person, on every page
 function waitingForYou() {
-  if (S.route[0] === "authorize") return null;      // one decision at a time on the consent screen
+  if (["authorize", "laptop"].includes(S.route[0])) return null;      // one decision at a time on the consent screen
   const list = (S.actions?.actions || []).filter((a) => a.kind === "rollback" && !S.handled?.has(a.id));
   if (!list.length) return null;
   const ttl = S.actions.ttl_s || 900;
@@ -1651,6 +1654,10 @@ function absentCard(a) {
     r.next ? h("p", null, "Next: ", h("code", null, r.next)) : null,
     f ? h("a", { class: "btn", href: appHref(a.app, a.env, "history") }, "The attempt that failed") : null);
 }
+function scaleWords(s) {
+  const n = `${s.copies} ${s.copies === 1 ? "copy runs" : "copies run"}, between ${s.least} and ${s.most} as the load asks`;
+  return s.limited && s.wanted > s.copies ? `${n}. ${s.wanted} would carry it: ${s.limited}.` : s.changed ? [`${n}; ${s.from} before `, timeTag(s.changed), "."] : `${n}.`;
+}
 function liveCard(a) {
   if (!a.active) return null;
   const d = S.deploys?.apps.find((x) => x.app === a.app);
@@ -1673,6 +1680,8 @@ function liveCard(a) {
       h("span", { class: "muted" }, "deployed ", timeTag(a.active.since))),
     h("p", { class: "muted live-origin" }, liveOrigin(src, d)),
     drift ? h("p", { class: "muted live-origin" }, `The last build of ${d.branch} (${short(d.commit)}) is not what serves now. The next change merged to ${d.branch} replaces this release.`) : null,
+    a.scaling ? h("p", { class: "muted live-origin" }, scaleWords(a.scaling)) : null,
+    ...Object.values(a.objective?.goals || {}).filter((g) => g.breached && a.objective.current).map((g) => h("p", { class: "live-origin" }, h("span", { class: "pill bad" }, "Objective broken"), ` ${g.why}; since `, timeTag(g.since))),
     waits && !src.startsWith("rollback:") ? h("p", { class: "muted live-origin" }, `Not on release ${short(waits.release)}, which Git asks for: ${waits.why}.`) : null,
     configOnly ? h("p", { class: "muted live-origin" }, `Same code as the last build of ${d.branch} (${short(d.commit)}); only its configuration changed since that delivery.`) : null,
     h("div", { class: "live-actions" },
@@ -1750,65 +1759,6 @@ function containersTable(st) {
       h("td", { "data-label": "Restarts" }, String(c.restarts)),
       h("td", { "data-label": "Memory" }, h("span", null, fmtBytes(c.memory), lim ? h("div", { class: "meter inline" }, h("i", { style: `width:${Math.min(100, 100 * c.memory / lim)}%` })) : null)))))));
 }
-function signalsPanel(a) {
-  const box = h("div", { class: "panel" }, h("div", { style: "padding:16px" }, h("div", { class: "skeleton", style: "width:40%" })));
-  api(`/api/signals?app=${a.app}&env=${a.env}&minutes=120`).then((d) => {
-    const rels = Object.entries(d.releases);
-    if (!rels.length) return box.replaceChildren(h("div", { class: "empty" }, h("h2", null, "No traffic observed"), h("div", null, "Signals come from the proxy's access log, per release. Send some requests and check back.")));
-    const prev = d.previous && d.releases[d.previous];
-    // change against the previous release, with its unit; the verdict pill says whether it matters, not the arrow's colour
-    const delta = (cur, old, fmt) => (old == null || cur == null || fmt(Math.abs(cur - old)) === fmt(0)) ? null
-      : h("span", { class: "delta", title: "Compared with the previous release" }, ` ${cur > old ? "+" : "−"}${fmt(Math.abs(cur - old))}`);
-    const pp = (v) => `${(v * 100).toFixed(2)}\u00a0pp`, msx = (v) => `${Math.round(v)}\u00a0ms`;
-    box.replaceChildren(h("div", { class: "row", style: "padding:12px 14px;border-bottom:1px solid var(--line)" }, h("b", null, "Golden signals by release"), h("span", { class: "muted" }, `last ${d.minutes} min`),
-      h("span", { class: "grow" }), d.verdict ? verdictPill(d.verdict.verdict, d.verdict.reason) : null),
-      h("table", { class: "table stack" }, h("thead", null, h("tr", null, ["Release", "Requests", "5xx rate", "p50", "p95", "p99"].map((t) => h("th", null, t)))),
-        h("tbody", null, rels.map(([rid, s]) => h("tr", null, h("td", { "data-label": "Release" }, h("span", null, h("code", null, short(rid)), rid === d.current ? h("span", { class: "pill ok", style: "margin-left:6px" }, "Live") : null)),
-          h("td", { "data-label": "Requests" }, countText(s.requests)), h("td", { "data-label": "5xx rate" }, h("span", null, `${((s.error_rate || 0) * 100).toFixed(2)}%`, rid === d.current && prev ? delta(s.error_rate, prev.error_rate, pp) : null)),
-          h("td", { "data-label": "p50" }, `${s.p50_ms} ms`), h("td", { "data-label": "p95" }, h("span", null, `${s.p95_ms} ms`, rid === d.current && prev ? delta(s.p95_ms, prev.p95_ms, msx) : null)), h("td", { "data-label": "p99" }, `${s.p99_ms} ms`))))),
-      d.verdict ? h("p", { class: "muted", style: "padding:10px 14px 12px;margin:0" }, cap(d.verdict.reason || "") + (d.verdict.reason ? "." : "")) : null);
-  }).catch((e) => box.replaceChildren(h("div", { class: "empty" }, `Signals unavailable: ${e.message}`)));
-  return box;
-}
-function logsPanel(a) {
-  const box = h("div", { class: "logs", role: "log", tabindex: "0", "aria-label": "Logs", "aria-live": "off" });
-  const filter = h("input", { class: "input grow", placeholder: "Filter lines…", value: S.logq, "aria-label": "Filter log lines" });
-  const follow = h("button", { class: "btn", "aria-pressed": String(S.follow), onclick: () => { S.follow = !S.follow; follow.setAttribute("aria-pressed", String(S.follow)); follow.textContent = S.follow ? "Following" : "Paused"; } }, S.follow ? "Following" : "Paused");
-  let lines = [], shown = [];
-  const kind = (l) => /"level":\s*"(error|fatal)"|\berror\b|traceback|exception/i.test(l) ? "e" : /"level":\s*"warn|\bwarn/i.test(l) ? "w" : "";
-  const count = h("output", { class: "results-count", "aria-live": "polite" });
-  const level = filterField("Log level", S.loglevel, [["all", "All lines"], ["warn", "Warnings and errors"], ["error", "Errors only"]], (v) => { S.loglevel = v; draw(); });
-  const copy = h("button", { class: "btn", title: "Copy the lines shown", onclick: async () => {
-    try { await navigator.clipboard.writeText(shown.join("\n")); toast("ok", `Copied ${plural(shown.length, "line")}`); }
-    catch { toast("bad", "Copy failed", "The browser refused clipboard access."); }
-  } }, icon("copy"), "Copy");
-  const save = h("button", { class: "btn", title: "Download the lines shown", onclick: () => {
-    const url = URL.createObjectURL(new Blob([shown.join("\n") + "\n"], { type: "text/plain" }));
-    const link = h("a", { href: url, download: `${a.app}-${a.env}-${new Date().toISOString().slice(0, 19).replace(/:/g, "")}.log` });
-    document.body.append(link); link.click(); link.remove(); setTimeout(() => URL.revokeObjectURL(url), 1000);
-  } }, icon("download"), "Download");
-  const draw = () => {
-    const q = S.logq.toLowerCase();
-    shown = lines.filter((l) => (!q || l.toLowerCase().includes(q)) && (S.loglevel === "all" || (S.loglevel === "error" ? kind(l) === "e" : kind(l) !== "")));
-    count.textContent = `${shown.length} of ${plural(lines.length, "line")}`;
-    box.replaceChildren(...shown.map((l) => {
-      const cls = kind(l);
-      if (!q) return h("div", { class: cls }, l);
-      const i = l.toLowerCase().indexOf(q); return h("div", { class: cls }, l.slice(0, i), h("mark", null, l.slice(i, i + q.length)), l.slice(i + q.length));
-    }));
-    if (!shown.length) box.append(h("div", { class: "muted" }, lines.length ? "No lines match these filters." : "No log lines yet."));
-    if (S.follow) box.scrollTop = box.scrollHeight;
-  };
-  filter.addEventListener("input", () => { S.logq = filter.value; draw(); });
-  const spec = a.active && a.releases[a.active.release], first = spec?.meta.route_service;
-  const all = Object.keys(spec?.compose.services || {}).sort((x, y) => (y === first) - (x === first));
-  let from = first;
-  const which = all.length > 1 ? filterField("Service", from, all.map((s) => [s, s]), (v) => { from = v; lines = []; draw(); load(); }) : null;
-  const load = (of = from) => api(`/api/logs?app=${a.app}&env=${a.env}&n=400${of ? `&service=${of}` : ""}`).then((d) => { if (of === from) { lines = d.lines; draw(); } }).catch((e) => box.replaceChildren(h("div", { class: "e" }, `Logs unavailable: ${e.message}`)));
-  load(); const t = setInterval(() => { if (!document.body.contains(box)) return clearInterval(t); if (S.follow && document.visibilityState === "visible") load(); }, 3000);
-  return [h("div", { class: "row log-tools", style: "margin-bottom:10px" }, which, filter, level, follow, copy, save, count), box,
-    h("p", { class: "muted" }, "Known secret values and token patterns are redacted before logs leave the host.")];
-}
 
 function viewApp() {
   const [, app, env] = S.route, a = S.app;
@@ -1845,12 +1795,10 @@ function viewApp() {
   // the release that waits for a person: here for every app, not only for one that Deployments lists (0.26)
   const waits = a.pending?.release ? pagesReady() ? approvalBox(a, env, a) : h("div") : null;
   const compare = S.tab === "history" && S.sel.length === 2 ? [h("h2", null, "Comparison"), h("div", null)] : null;
-  if (S.tab === "signals") tabBody = signalsPanel(a);
-  else if (S.tab === "logs") tabBody = logsPanel(a);
-  else if (S.tab === "history") tabBody = h("div", null, waits, h("div", { class: "panel" }, rail(rels)),
+  if (S.tab === "history") tabBody = h("div", null, waits, h("div", { class: "panel" }, rail(rels)),
     h("div", { class: "release-details" }, releaseDetails(selected, a)), compare,
     h("h2", null, "Every deploy and rollback"), h("div", { class: "panel" }, attempts(a.history)));
-  else if (S.tab === "jobs" || S.tab === "settings") tabBody = pagesReady() ? (S.tab === "jobs" ? jobsPanel : settingsPanel)(a) : h("div", { class: "panel pad" }, h("div", { class: "skeleton", style: "width:60%" }));
+  else if (["signals", "logs", "jobs", "settings"].includes(S.tab)) tabBody = pagesReady() ? tabPanel(a) : h("div", { class: "panel pad" }, h("div", { class: "skeleton", style: "width:60%" }));
   else if (!a.active) tabBody = h("div", null, waits, absentCard(a));
   else tabBody = h("div", null, waits, canarySlot(a), appPulse(a), liveCard(a),
     resourcePanel(`${app}/${env}`, "Resources"), h("h2", null, "Containers"), containersTable(st));
@@ -1901,7 +1849,8 @@ const DSTATE = {
   queued: ["Queued", "idle", ""], error: ["Error", "bad", ""], "config-error": ["Config error", "bad", ""],
 };
 const dstate = (s, a) => s === "waiting-for-build" && a && a.source === "server"
-  ? ["Queued", "run", "Queued for a build on this server"]
+  ? ["Queued", "run", `Queued for a build on ${a.build_on || "this server"}`]
+  : s === "building" && a && a.build_on ? ["Building", "run", `Building this commit on ${a.build_on}`]
   : s === "building" && a && a.build_isolation === "container" ? DSTATE["building-container"]
   : DSTATE[s] || [s || "Unknown", "idle", ""];
 // An app that never delivered an image (CI builds) is waiting for its first build, not building: no pulse until one
@@ -2089,7 +2038,7 @@ const later = (title, view) => () => pagesReady() ? view() : [viewHeading(title)
 function viewPlatform() {
   const d = S.data; if (!d) return [h("h1", null, "Platform")];
   const lr = d.last_reconcile;
-  return [h("h1", null, "Platform"), h("p", { class: "lede" }, "How traffic reaches your apps, the machine and network they run on, and the guarantees the platform enforces."),
+  return [h("h1", null, "Platform"), h("p", { class: "lede" }, "How traffic reaches your apps, the machine and network they run on, and the guarantees the platform enforces. ", h("a", { href: "#/servers" }, "Other servers")),
     h("div", { class: "panel topo", style: "padding:12px", tabindex: "0" }, topology(d)),
     pathLens(d),
     ...(machineReady() ? machineSections() : [h("div", { class: "panel pad" }, h("div", { class: "skeleton", style: "width:60%" }))]),
@@ -2328,7 +2277,9 @@ const PAGES = {
   activity: ["Activity", later("Activity", () => viewActivity())], platform: ["Platform", viewPlatform], data: ["Data", later("Data", () => viewData())],
   doctor: ["Doctor", later("Doctor", () => viewDoctor())], recovery: ["Recovery", later("Recovery", () => viewRecovery())], situation: ["Situation", later("Situation", () => viewSituation())],
   integrations: ["Integrations", later("Integrations", () => viewIntegrations())], launch: ["Launch", later("Launch an app", () => viewLaunch())], access: ["Access", later("Access", () => viewAccess())],
+  servers: ["Servers", later("Servers", () => viewServers())],
   authorize: ["Connect an AI client", later("Connect an AI client", () => viewAuthorize())],
+  laptop: ["Let a laptop in", later("Let a laptop in", () => viewLaptop())],
 };
 
 function render() {

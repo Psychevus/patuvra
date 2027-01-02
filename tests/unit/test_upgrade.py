@@ -16,6 +16,8 @@ import time
 import unittest
 from pathlib import Path
 
+import asroot
+
 ROOT = Path(__file__).resolve().parents[2]
 HERMETIC = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_NOSYSTEM": "1"}    # no signing defaults of the machine running this
 TOOLS = all(shutil.which(t) for t in ("git", "ssh-keygen", "curl"))
@@ -110,7 +112,8 @@ def program(version: str, extra: str = "") -> str:
     return (f'VERSION = "{version}"\nimport json, sys\nif "version" in sys.argv: print(json.dumps({{"version": VERSION}}))\n' + extra)
 
 
-@unittest.skipUnless(TOOLS and os.geteuid() == 0, "needs root, git, ssh-keygen and curl")
+@asroot.needed("installs releases as on a server")
+@unittest.skipUnless(TOOLS, "needs git, ssh-keygen and curl")
 class Upgrade(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
@@ -940,6 +943,25 @@ echo "error: unable to write file pctl/only_next.py" >&2; exit 1
         r = self.upgrade("--rollback")                                                 # and forward again
         self.assertEqual((r.returncode, self.installed()), (0, "0.2.0"), r.stdout + r.stderr)
 
+    def test_the_way_back_it_names_is_one_that_the_release_now_here_knows(self):
+        # after going back to 0.25.0 it said `./install.sh --rollback`, which that release's installer does not have
+        self.trust()
+        self.git("tag", "-d", "v0.3.0")
+        r = self.upgrade()
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("to go back to 0.1.0: sudo ./install.sh --upgrade --to v0.1.0", r.stdout)
+        self.git("checkout", "-q", "v0.2.0")
+        (self.repo / "install.sh").write_text('case $1 in\n  --rollback) exec host/upgrade.sh --rollback ;;\nesac\n')
+        self.release("0.4.0", "release")
+        self.git("checkout", "-q", "v0.2.0")
+        r = self.upgrade("--to", "v0.4.0")
+        self.assertIn("to go back to 0.2.0: sudo ./install.sh --rollback", r.stdout, r.stderr)
+        self.git("tag", "-d", "v0.4.0")
+        r = self.upgrade("--rollback")
+        self.assertEqual((r.returncode, self.installed()), (0, "0.2.0"), r.stdout + r.stderr)
+        self.assertRegex(r.stdout, r"to go back to 0\.4\.0: sudo \./install\.sh --upgrade --to [0-9a-f]{12}\n")
+        self.assertNotIn("sudo ./install.sh --rollback", r.stdout)
+
     def test_an_older_release_is_installed_by_the_newer_one_s_script(self):
         # what the newer release left behind (its journal, its units) is known to the newer script only
         self.trust()
@@ -959,6 +981,81 @@ echo "error: unable to write file pctl/only_next.py" >&2; exit 1
         self.assertEqual(r.returncode, 1)
         self.assertIn("reads this platform's state up to format 1", r.stderr)
         self.assertEqual(self.installed(), "0.1.0")
+
+    def test_what_the_new_release_asks_is_said_before_anything_is_asked(self):
+        """R15-42: its own list, from its own files, before the question; and the installed one's afterwards."""
+        self.trust()
+        (self.repo / "pctl" / "upgradelist.py").write_text('"""list"""\n')
+        said = "import sys, os\nif 'upgrade-list' in sys.argv:\n    print('LOOKED', *sys.argv[1:], os.path.exists(os.path.join(os.path.dirname(__file__), 'upgradelist.py')))\n    sys.exit(1)\n"
+        self.release("0.4.0", "release", extra=said)
+        self.git("checkout", "-q", "v0.1.0")
+        r = subprocess.run(["bash", str(self.repo / "host" / "upgrade.sh"), "--to", "v0.4.0"], env=self.env(TMPDIR=self.tmp.name), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertIn("  LOOKED upgrade-list --look --from 0.1.0 True", r.stdout)
+        self.assertIn("answer needed", r.stderr)
+        self.assertEqual(self.installed(), "0.1.0")
+        self.assertEqual(list(Path(self.tmp.name).glob("paas-look.*")), [])
+        r = self.upgrade("--to", "v0.4.0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("upgrade-list", r.stdout.partition("==> Upgraded")[2])
+        self.assertNotIn("What it asks of this server", self.upgrade("--rollback").stdout)
+
+    def test_what_the_older_release_does_not_know_is_said_before_going_back(self):
+        """R15-86: by what runs now, before the question. A release that cannot say it says nothing."""
+        self.trust()
+        knows = Path(self.tmp.name) / "knows"
+        look = (f"import os, sys\nif 'upgrade-list' in sys.argv and os.path.exists({str(knows)!r}):\n    ask = '--help' in sys.argv\n"
+                "    print('--back-to X.Y.Z' if ask else ' '.join(['SAID', *sys.argv[1:]]))\n    sys.exit(not ask)\n")
+        self.pctl.write_text(self.pctl.read_text().replace("import json, os, sys\n", "import json, os, sys\n" + look, 1))
+        knows.touch()
+        self.release("0.4.0", "release")
+        self.git("checkout", "-q", "v0.1.0")
+        r = self.upgrade("--to", "v0.4.0")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("does not know", r.stdout)
+        r = subprocess.run(["bash", str(self.repo / "host" / "upgrade.sh"), "--rollback"], env=self.env(), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+        self.assertIn("answer needed", r.stderr)
+        self.assertIn("==> What 0.1.0 does not know\n  SAID upgrade-list --look --back-to 0.1.0\n", r.stdout)
+        self.assertEqual(self.installed(), "0.4.0")
+        r = self.upgrade("--rollback")
+        self.assertEqual((r.returncode, self.installed()), (0, "0.1.0"), r.stdout + r.stderr)
+        self.assertLess(r.stdout.index("SAID upgrade-list --look --back-to 0.1.0"), r.stdout.index("==> Preparing"))
+        knows.unlink()
+        self.upgrade("--to", "v0.4.0")
+        r = self.upgrade("--rollback")
+        self.assertEqual((r.returncode, "does not know" in r.stdout), (0, False), "one that has no such look")
+
+    def test_the_plan_says_when_nobody_has_gone_this_way(self):
+        """R15-40: a release is tried from the one before and from a few older ones. A server that skips more than that was told nothing."""
+        self.trust()
+        (self.repo / "release").mkdir()
+        lst = self.repo / "release" / "upgrades.json"
+        for frm, says, stop in ((["0.1.0", "0.3.0"], "tried      from 0.1.0 to 0.4.0 in one go", None),
+                                (["0.10.0", "0.2.0", "0.3.0"], "nobody has tried the way from 0.1.0 to 0.4.0 in one go; tried were the ones from 0.2.0, 0.3.0, 0.10.0", "v0.2.0"),
+                                (["0.0.9"], "nobody has tried the way from 0.1.0 to 0.4.0 in one go; tried were the ones from 0.0.9", None)):
+            with self.subTest(frm=frm):
+                self.git("checkout", "-q", "main")
+                lst.write_text(json.dumps({"to": "0.4.0", "from": {v: {"how": "gate"} for v in frm}}))
+                self.release("0.4.0", "release")
+                self.git("checkout", "-q", "v0.1.0")
+                r = subprocess.run(["bash", str(self.repo / "host" / "upgrade.sh"), "--to", "v0.4.0"], env=self.env(), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                self.assertIn(says, r.stdout)
+                self.assertLess(r.stdout.index(says), len(r.stdout))
+                self.assertIn("answer needed", r.stderr, "it is said before anything is asked")
+                self.assertEqual(f"--upgrade --to {stop}" in r.stdout, bool(stop), r.stdout)
+                self.git("tag", "-d", "v0.4.0")
+        for text in ('{"to": "0.3.9", "from": {"0.0.9": {}}}', "[]", "{", '{"to": "0.4.0", "from": {"0.0.9; rm": {}}}', None):
+            with self.subTest(text=text):
+                self.git("checkout", "-q", "main")
+                lst.write_text(text) if text else lst.unlink()
+                self.release("0.4.0", "release")
+                self.git("checkout", "-q", "v0.1.0")
+                r = self.upgrade("--to", "v0.4.0") if text is None else subprocess.run(
+                    ["bash", str(self.repo / "host" / "upgrade.sh"), "--to", "v0.4.0"], env=self.env(), capture_output=True, text=True, stdin=subprocess.DEVNULL)
+                self.assertNotIn("tried", r.stdout)
+                self.assertIn("==> Plan", r.stdout)
+                self.assertNotIn("Traceback", r.stderr)
+                self.assertEqual(r.returncode, 0 if text is None else 1, r.stderr)
+                self.git("tag", "-d", "v0.4.0")
 
     def test_the_plan_says_what_it_does_to_the_apps_and_when_there_is_no_way_back(self):
         self.trust()

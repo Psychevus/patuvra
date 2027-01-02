@@ -289,8 +289,15 @@ def recipe_of(root: Path, imported: dict | None = None) -> dict:
 
 def server_builds(ctx) -> dict:
     """Can this host build images itself (docs/autodeploy.md)? The throwaway build VM needs KVM and enough memory;
-    a host without KVM can opt in to builds in a hardened container (build_isolation = "container")."""
+    a host without KVM can opt in to builds in a hardened container (build_isolation = "container"), and any host can give
+    them to another machine (`pctl build remote`)."""
     import builder
+    try:
+        away = builder.elsewhere(ctx)
+    except builder.BuildError as e:
+        return {"ok": False, "why": str(e), "isolation": None}
+    if away:
+        return {"ok": True, "isolation": "away", "on": away["host"], "why": f"its images are built on {away['host']}"}
     total = 0
     with contextlib.suppress(OSError, ValueError):
         total = next(int(l.split()[1]) // 1024 for l in safefs.read_text(Path("/proc/meminfo")).splitlines() if l.startswith("MemTotal:"))
@@ -400,9 +407,8 @@ def discover_env(root: Path, packages: str = "") -> list[dict]:
         else:
             kind, why = "config", "plain configuration"
         here = dbmigrate.served_here(n, packages)
-        hint = (f"a {dbmigrate.SERVED[here]} address: this server can run {'the database' if here == 'postgres' else 'it'} (create it under Data, then choose "
-                f"it when you launch), or paste another one") if here else \
-            "a MySQL address: paste the one of a server that runs it (under Data there is PostgreSQL and Redis)" if dbmigrate.served_here(n) else None
+        hint = (f"a {dbmigrate.SERVED[here]}{' or MySQL' if here == 'mariadb' else ''} address: this server can run {'it' if here == 'valkey' else 'the database'} "
+                "(create it under Data, then choose it when you launch), or paste another one") if here else None
         out.append({"name": n, "kind": kind, "why": why, "where": v["where"], "default": v["default"],
                     "only_in_example": v["sources"] == {"example"}, "hint": hint, "service": here})
     order = {"secret": 0, "config": 1, "build-public": 2, "platform": 3}
@@ -494,7 +500,7 @@ def bound_later(app: str, env: list[dict]) -> list[str]:
     nothing else that says where it goes (R14-356)."""
     out = []
     for v in addresses(env):
-        service = f"{app[:25]}-{'db' if v['service'] == 'postgres' else 'cache'}"
+        service = f"{app[:25]}-{'cache' if v['service'] == 'valkey' else 'db'}"
         out += [f"# [bindings.{v['name']}]   # {dbmigrate.SERVED[v['service']]} on this server: `{PRODUCT['cli']} service create {v['service']} {service}`, then switch "
                 f"these lines on (docs/services.md)", *(f"# {ln}" for ln in binds(service, v["service"])), ""]
     return out
@@ -1226,6 +1232,14 @@ def apply(pctl, ctx, analysis: dict, opts: dict, secret_values: dict, who: str) 
     return {"app": name, "env": envs[0], "commit": sha, "unit": unit, "hosts": pr["hosts"], "since": pctl.iso()}
 
 
+def _of_this_change(pctl, ctx, rec: dict, commit: str) -> bool:
+    """Whether a deploy in the history already had this commit. One of the change before may have ended in the same second as this one was made, or later: up to
+    0.27 its success was then told as this one's, and a deploy that failed looked like one that had worked."""
+    made_of = re.fullmatch(r"git:([0-9a-f]{7,40})", str(rec.get("source") or ""))
+    return not made_of or commit.startswith(made_of[1]) or not (ctx.repo / ".git").exists() \
+        or pctl.git(ctx, "-C", str(ctx.repo), "merge-base", "--is-ancestor", commit, made_of[1], check=False).returncode == 0
+
+
 def progress(pctl, ctx, app: str, env: str, commit: str, unit: str, since: str) -> dict:
     """Live launch progress from facts on the host: the reconcile unit, the applied commit, the deploy
     journal, the containers, the release history and finally an HTTP probe through the proxy."""
@@ -1244,8 +1258,7 @@ def progress(pctl, ctx, app: str, env: str, commit: str, unit: str, since: str) 
         if (pctl.load_paas(ctx.repo, app).get("autodeploy") or {}).get("build") == "server":
             import autodeploy
             ad = autodeploy.load_record(ctx, app)
-    hist = [r for r in ctx.history(app, env) if r.get("ts", "") >= since]
-    last = hist[-1] if hist else None
+    last = next((r for r in reversed(ctx.history(app, env)) if r.get("ts", "") >= since and _of_this_change(pctl, ctx, r, commit)), None)
     jr = pctl.read_json(ctx.env_dir(app, env) / "deploy.json") or {}
     st = pctl.status(ctx)
     cur = next((a for a in st["apps"] if a["app"] == app and a["env"] == env), None)

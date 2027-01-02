@@ -1,0 +1,18 @@
+R15-132: what the platform asks on its own server went through the proxy that http_proxy names. 2027-01-01.
+
+How it was seen. tests/realistic/supabase_plane_e2e.py --quick was run on a lab server (Ubuntu 24.04, a fresh installation of 0.28.0) in a shell that
+had http_proxy set, for the images. NO_PROXY named the private networks as 172.16.0.0/12, which Docker understands and Python's urllib does not.
+  the import, before the repair   "check": "imported", "ok": false, "differs": {"file": [true, false]}, objects 2, copied 0
+                                  pics/ada/big.bin: HTTPError: HTTP Error 405: Method Not Allowed   (the answer of the proxy, not of Storage)
+  the same tree without a proxy   every check of the test true
+  the import, after the repair    "check": "imported", "ok": true, with the same http_proxy
+
+What it means for an owner. Only with http_proxy in the environment of root's shell. The import said itself that no file had come over; nothing was lost.
+The proxy could read the service key of the project that was imported and of the new one, as these requests stay on the server and have no TLS.
+
+Where else. Every request in pctl/ that urllib makes was looked at. One more stayed on the server and had a secret in it: the vault's to a rest-server on
+loopback (the repository's password). Both are asked directly now. Addresses elsewhere are still asked as the environment says: a server behind a
+company's proxy could not reach them otherwise. What goes to the front door, to the functions of a
+Supabase plane and to an AI model on loopback was direct before (R14-279).
+
+Tests: test_supabase StorageEgressPublic and test_vault TheRepositoryOnThisServer, both red on the code of before; planted errors SP14, SP15, SP16, FB19.

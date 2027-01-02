@@ -7,18 +7,28 @@ import json
 import os
 import re
 import subprocess
+import sys
+from pathlib import Path
 
 LOCK_WAIT = "5m"
 NO_WAIT = {"version", "init", "unlock", "help"}
 SSH_ARGS = "PAAS_BACKUP_SSH"      # beside restic's own settings: what the ssh to an SFTP target is told (backupstate.backup_env)
 
 
+EXPORT = "export:"                # a repository of this kind is a directory `pctl export` made: openrepo.py speaks restic's language there
+
+
+def export_dir(env: dict | None) -> str | None:
+    repo = str((env or {}).get("RESTIC_REPOSITORY") or "")
+    return repo[len(EXPORT):] if repo.startswith(EXPORT) else None
+
+
 def argv(cmd: list[str], env: dict | None = None) -> list[str]:
-    """A restic command that meets another restic process's lock waits for it (up to LOCK_WAIT) instead of failing at once:
-    the nightly backup, `pctl backup verify`, a service dump and a drill can overlap. Commands that take no lock are left
-    as they are, and so is anything that is not restic. To an SFTP target it goes with the backups' own key."""
+    """A restic command as it is run: it waits for a lock, has the backups' own key for an SFTP target, and an export is read by openrepo.py."""
     if len(cmd) < 2 or cmd[0] != "restic":
         return cmd
+    if (repo := str((env or {}).get("RESTIC_REPOSITORY"))).startswith(EXPORT):
+        return [sys.executable, "-I", str(Path(__file__).with_name("openrepo.py")), repo[len(EXPORT):], *cmd[1:]]
     wait = cmd[1] not in NO_WAIT and "--no-lock" not in cmd and "--retry-lock" not in cmd
     ssh = (env or {}).get(SSH_ARGS)
     return [cmd[0], *(["--retry-lock", LOCK_WAIT] if wait else []), *(["-o", f"sftp.args={ssh}"] if ssh else []), *cmd[1:]]

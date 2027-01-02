@@ -60,7 +60,7 @@ class EvidenceKept(unittest.TestCase):
             with self.subTest(where=where):
                 (self.ctx.state / rpctl.EVIDENCE_KEPT).unlink(missing_ok=True)
                 calls = self.retire(where, note_fails=True)
-                self.assertNotIn(["docker", "rm", "-f", "cid-j1"], calls)
+                self.assertEqual([c for c in calls if c[1] == "rm"], [])
                 it = self.listed().get(NAME)
                 self.assertIsNotNone(it, "kept, so listed")
                 self.assertEqual((it["app"], it["env"], it["kind"]), ("shop", "production", "scheduled job cleanup"))
@@ -71,7 +71,7 @@ class EvidenceKept(unittest.TestCase):
                 self.assertIn(NAME, "\n".join(f[0]["observations"]))
                 # the next pass can write the note: the container goes and so does the entry
                 calls = self.retire(where, note_fails=False)
-                self.assertIn(["docker", "rm", "-f", "cid-j1"], calls)
+                self.assertIn(["docker", "rm", "-f", "-v", "cid-j1"], calls, "with the volumes that Docker made for it alone (R15-88)")
                 self.assertNotIn(NAME, self.listed())
                 self.assertEqual(attention.evidence_kept_findings(rpctl, self.ctx, since + 601), [])
 
@@ -91,7 +91,7 @@ class EvidenceKept(unittest.TestCase):
             return real(path, *a, **kw)
         with mock.patch.object(rpctl, "write_atomic", write):
             calls = self.retire("teardown", note_fails=True)
-        self.assertNotIn(["docker", "rm", "-f", "cid-j1"], calls)
+        self.assertEqual([c for c in calls if c[1] == "rm"], [])
 
     def test_a_torn_list_is_no_finding_and_no_crash(self):
         self.ctx.state.mkdir(parents=True, exist_ok=True)

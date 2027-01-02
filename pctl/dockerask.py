@@ -53,3 +53,9 @@ def or_down(run, cmd: list, **kw) -> subprocess.CompletedProcess:
         return run(cmd, check=False, **kw)
     except Silent as e:
         return subprocess.CompletedProcess(cmd, 124, "", str(e))
+
+
+def answers(c: dict) -> bool:
+    """Whether this container (as `docker inspect` gives it) is well: requests go to it."""
+    st = c["State"]
+    return bool(st["Running"]) and not st.get("Restarting") and not st.get("Paused") and (st.get("Health") or {}).get("Status", "none") in ("healthy", "none")

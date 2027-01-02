@@ -73,7 +73,7 @@ def load_redactions(pctl, ctx, app: str, env: str) -> None:
     the running release (secrets and bindings, on tmpfs; that covers the bindings' passwords, which the secrets file
     does not hold) and the release's secrets file. Root's: the broker's user reads neither since A-BROKER-UID step 3b
     (the files are the containers', the host's age identity is hidden from it), so it asks host control for an app's
-    logs and root redacts them there (app_journal, journal_redactor)."""
+    logs and root redacts them there (app_journal, logfollow.follower)."""
     if pctl.in_broker():
         return
     act = ctx.active(app, env)
@@ -82,6 +82,10 @@ def load_redactions(pctl, ctx, app: str, env: str) -> None:
     pctl.tmpfs_redactions(ctx, f"{app}-{env}-{act['release'][:12]}")
     with contextlib.suppress(pctl.PctlError):
         spec = pctl.load_release(ctx, app, env, act["release"])
+        import services
+        for b in ((spec.get("meta") or {}).get("bindings") or {}).values():
+            with contextlib.suppress(services.ServiceError, OSError, ValueError):
+                services.load(ctx, b.get("service") or "")          # which says what of a binding is a name (redaction.names)
         if spec.get("_secrets_ct"):
             pctl.decrypt_secrets(ctx, spec["_secrets_ct"], f"{app}/{env}")
 
@@ -214,10 +218,11 @@ def secrets_restore(pctl, ctx) -> dict:
             failed.append(f"{app}/{env}: {e}")
     import services as _svc
     for svc in _svc.all_services(ctx):            # data planes: their components' files live on tmpfs too
-        if svc.get("kind") == "supabase":
+        if svc.get("kind") in ("supabase", "s3"):
             try:
+                import objectstore
                 import supabase as _sb
-                _sb.materialize(_svc, pctl, ctx, svc)
+                (_sb if svc["kind"] == "supabase" else objectstore).materialize(_svc, pctl, ctx, svc)
                 done.append(f"service {svc['name']}")
             except Exception as e:  # noqa: BLE001
                 failed.append(f"service {svc['name']}: {e}")

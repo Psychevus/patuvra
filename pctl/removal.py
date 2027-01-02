@@ -12,9 +12,11 @@ import json
 import re
 import shutil
 
+import egress
 import issues
+import ports
 
-OF_THE_OLD_ONE = ("pending.json", "retry.json", "reported.json", "rollback-stuck.json", "desired-state-failed")
+OF_THE_OLD_ONE = ("pending.json", "retry.json", "reported.json", "rollback-stuck.json", "desired-state-failed", "scale.json")
 """Files of the environment's directory that speak of the environment that ended."""
 LEFT = "removal-unfinished"
 """There from before the first thing goes until the last one is gone, with what stayed. Up to 0.25 a removal that was cut
@@ -145,7 +147,7 @@ def destroy(p, ctx, app: str, env: str, purge_volumes: bool = False) -> None:
     if edir.is_dir():
         p.write_atomic(edir / LEFT, json.dumps(begun))
     for c in p.containers([f"paas.app={app}", f"paas.env={env}"], jobs=True):
-        p.run(["docker", "rm", "-f", c["Id"]], check=False)
+        p.run(["docker", "rm", "-f", *(["-v"] if purge_volumes else []), c["Id"]], check=False)      # -v: those Docker made for a path the image declares
     in_volumes = purge_volumes and epochs.ends_with_its_volumes(p, ctx, app, env)
     _forget(p, ctx, app, env)
     if p.container_running(ctx.p["proxy_container"]):
@@ -154,6 +156,8 @@ def destroy(p, ctx, app: str, env: str, purge_volumes: bool = False) -> None:
         p.run(["docker", "network", "disconnect", "-f", net, ctx.p["proxy_container"]], check=False)
         p.run(["docker", "network", "rm", net], check=False)
     networks(p, ctx, set(), app, env)
+    egress.forget(p, ctx, app, env)
+    ports.keep(p, ctx)
     gone, stay = _volumes(p, app, env) if purge_volumes else ([], [])
     own = re.compile(rf"^{re.escape(app)}-{re.escape(env)}-[0-9a-f]{{12}}$")  # exact: never another app's dirs
     secrets = ctx.run / "secrets"

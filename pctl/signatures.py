@@ -166,6 +166,12 @@ def ed25519_verify(public: bytes, msg: bytes, sig: bytes) -> bool:
     return vault_restore.ed25519_verify(public, msg, sig)
 
 
+def ed25519ph_verify(public: bytes, msg: bytes, sig: bytes) -> bool:
+    """The signature of the message's SHA-512 (RFC 8032, 5.1): what cosign makes with an Ed25519 key since 3.0."""
+    import vault_restore
+    return vault_restore.ed25519_verify(public, hashlib.sha512(msg).digest(), sig, b"SigEd25519 no Ed25519 collisions\x01\x00")
+
+
 # ------------------------------------------------------------------------------------------------ JOSE keys
 def jwk_verify(jwk: dict, alg: str, msg: bytes, sig: bytes) -> bool:
     """A JWS signature (RFC 7515) by a key from a JWKS (RFC 7517/7518/8037)."""

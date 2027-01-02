@@ -31,7 +31,7 @@ import sys
 import time
 from pathlib import Path
 
-VERSION = "0.27.0"
+VERSION = "0.28.0"
 RENDER_VERSION = 2  # bump when override rendering changes semantics (2: init, stop_grace_period, 12-hex projects)
 CONF_PATH = Path(os.environ.get("PAAS_CONF", "/etc/paas/platform.toml"))
 
@@ -58,13 +58,14 @@ DEFAULT_CONF = {
         "proxy_url": "http://127.0.0.1:8080",
         "edge_log_drop_headers": [],         # request headers never written to the access log (a secret the CDN adds)
         "notify_url": "", "alive_url": "",
-        "notify_format": "",
+        "notify_format": "", "notify_second_url": "", "notify_second_format": "",
         "auto_rollback_window": 1800,
         "keep_releases": 5,
         "release_check": True,               # once a day: does the platform's repository have a newer release (newrelease.py)?
         "release_repository": "",            # another repository to ask than the public one, a mirror for example
         "image_gc": True,                    # paas-image-gc.timer removes images no release needs (pctl image-gc)
         "image_gc_grace_days": 7,            # never an image first seen less than this many days ago
+        "image_scan": False,                 # once a day: which images that run have known faults (pctl scan)
         "docker_restart_after": 5,           # minutes a Docker daemon may leave every question unanswered; 0: never restarted
         "allowed_public_ports": [22],
         "direct_https": False,               # TLS on 80/443 of this server instead of (or beside) the tunnel: pctl ingress
@@ -85,6 +86,7 @@ DEFAULT_CONF = {
         "allowed_cap_add": [],
         "require_healthcheck": True,
         "auto_apply_max_risk": 4,
+        "app_ports": [],                     # TCP ports of this server that apps may ask for (docs/ports.md): [8883, "25565-25570"]
     },
 }
 
@@ -117,11 +119,10 @@ VOL_RE = re.compile(r"^[a-z][a-z0-9_-]{0,30}\Z")
 # full sha256 for new releases (approvals cannot be collided); 16-hex ids from 0.1.x stay loadable for upgrades
 RID_RE = re.compile(r"^[0-9a-f]{16}(?:[0-9a-f]{48})?\Z")
 HOST_RE = re.compile(r"^(?=.{1,253}$)([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}\Z")
-# container root; 10100 = Caddy; 70/10079 = stateful services (postgres, valkey); 100 and 10201-10204 = the
+# container root; 10100 = Caddy; 70/10079/10080/10081 = stateful services (postgres, valkey, mariadb, s3); 100 and 10201-10204 = the
 # Supabase-compatible data plane (engine, auth, rest, gateway, tls): an app never shares a uid with them
-RESERVED_UIDS = {0, 10100, 70, 10079, 100, 10201, 10202, 10203, 10204, 10205, 10206, 10207}
+RESERVED_UIDS = {0, 10100, 70, 10079, 10080, 10081, 100, 10201, 10202, 10203, 10204, 10205, 10206, 10207}
 SECRET_KEY_RE = re.compile(r"^[A-Z_][A-Z0-9_]{0,63}$")
-AGE_RECIPIENT_RE = re.compile(r"^age1[02-9ac-hj-np-z]{58}\Z")
 SIZE_RE = re.compile(r"^(\d+(?:\.\d+)?)\s*([kmg]?)i?b?$", re.I)
 
 
@@ -273,16 +274,16 @@ def run(cmd: list[str], *, check: bool = True, input: str | bytes | None = None,
     return p
 
 
-def net_name(app: str, env: str, egress: str = "open") -> str:
+def net_name(app: str, env: str, egress: str | list = "open") -> str:
     # "." cannot appear in app/env/volume names, so these names are unambiguous. A sealed environment
     # (egress = "none") lives on its own Docker *internal* network: no route out, no DNS forwarding; the edge proxy
     # joins it like any app network. Docker cannot change that flag in place, so switching mode gives the new
     # release the other network: blue/green stays zero-downtime.
-    return f"paas.{app}.{env}" + (".sealed" if egress == "none" else "")
+    return f"paas.{app}.{env}" + (".sealed" if egress == "none" else ".limited" if isinstance(egress, list) else "")
 
 
-def app_net_names(app: str, env: str) -> tuple[str, str]:
-    return net_name(app, env), net_name(app, env, "none")
+def app_net_names(app: str, env: str) -> tuple[str, ...]:
+    return net_name(app, env), net_name(app, env, "none"), net_name(app, env, [])
 
 
 def vol_name(app: str, env: str, vol: str) -> str:
@@ -411,12 +412,11 @@ def flocked(path: Path, blocking: bool = True):
 def append_jsonl(path: Path, rec: dict) -> None:
     line = (redact(json.dumps(rec, default=str)) + "\n").encode()
     try:
-        fd = safefs.open_file(Path(path), os.O_WRONLY | os.O_APPEND | os.O_CREAT, 0o600, _UNTRUSTED_TREES)
+        fd = safefs.open_file(Path(path), os.O_RDWR | os.O_APPEND | os.O_CREAT, 0o600, _UNTRUSTED_TREES)
     except safefs.LinkRefused as e:
         raise PctlError(e.strerror) from e
     try:
-        os.write(fd, line)  # one write per record: no interleaving between processes
-        os.fsync(fd)
+        safefs.append_whole(fd, line)  # one write per record: no interleaving between processes
     finally:
         os.close(fd)
 
@@ -532,25 +532,23 @@ class Ctx:
 
     def notify_conf(self) -> dict:
         """Where notifications go: platform.toml (`pctl notify --set`) first, else the address connected in Bridge
-        (Integrations > Notifications, kept encrypted like every credential), else, on a standby, the primary's. {}: none."""
-        if self.p.get("notify_url"):
-            return {"notify_url": self.p["notify_url"], "notify_format": self.p.get("notify_format") or "",
-                    "notify_source": "platform.toml"}
+        (Integrations > Notifications, kept encrypted like every credential), else, on a standby, the primary's. {}: none.
+        `second`: the address for what that one does not take."""
+        import notify
+        if (own := notify.settings(self.p, "platform.toml")).get("notify_url"):
+            return own
         try:
             import integrations as ig
-            f = ig.SECRET_DIR / "notify.age"
-            mtime = f.stat().st_mtime
+            mtime = (ig.SECRET_DIR / "notify.age").stat().st_mtime
         except (OSError, ImportError):          # not connected, or not readable by this user
-            return __import__("standbycare").primarys_address()
+            return {**__import__("standbycare").primarys_address(), **own}
         if not self._notify_ig or self._notify_ig[0] != mtime:
-            conf: dict = {}
+            cfg: dict = {}
             with contextlib.suppress(Exception):
                 cfg = ig.load_secret(self, "notify") or {}
-                if cfg.get("url"):
-                    _KNOWN_SECRETS.add(cfg["url"])                                  # never printed in a log line
-                    conf = {"notify_url": cfg["url"], "notify_format": cfg.get("format") or "", "notify_source": "Bridge"}
-            self._notify_ig = (mtime, conf)
-        return self._notify_ig[1]
+            _KNOWN_SECRETS.update(filter(None, (cfg.get("url"), cfg.get("second_url"))))               # never printed in a log line
+            self._notify_ig = (mtime, notify.settings({f"notify_{k}": cfg.get(k) for k in ("url", "format", "second_url", "second_format")}, "Bridge"))
+        return {**self._notify_ig[1], **own}
 
     # docker userns-remap awareness: container uid N -> host uid base+N.
     # Derived from daemon.json + /etc/subuid (no docker call) so it also works
@@ -664,9 +662,9 @@ def expected_containers(spec: dict) -> int:
     return manifest.expected_containers(_SELF, spec)
 
 
-def services_memory(compose: dict, envc: dict) -> int:
+def services_memory(compose: dict, envc: dict, copies: int | None = None) -> int:
     import manifest
-    return manifest.services_memory(_SELF, compose, envc)
+    return manifest.services_memory(_SELF, compose, envc, copies)
 
 
 # ----------------------------------------------------------------------------- from files to a release: releasespec.py
@@ -684,6 +682,11 @@ def host_dir_paths(ctx: Ctx) -> list[str]:
 def build_spec(ctx: Ctx, app: str, env: str, *, repo: Path | None = None) -> dict:
     import releasespec
     return releasespec.build_spec(_SELF, ctx, app, env, repo=repo)
+
+
+def of_one_commit(repo: Path, app: str, made):
+    import desired
+    return desired.of_one_commit(_SELF, repo, app, made)
 
 
 def render_override(ctx: Ctx, spec: dict) -> dict:
@@ -823,12 +826,12 @@ def _check_owner(kind: str, name: str, existing: dict, labels: dict) -> None:
         raise PctlError(f"{kind} {name} exists but belongs to {have.get('paas.app')}/{have.get('paas.env')}; refusing to reuse")
 
 
-def ensure_network(ctx: Ctx, name: str, labels: dict, internal: bool = False) -> None:
+def ensure_network(ctx: Ctx, name: str, labels: dict, internal: bool = False, link: str | None = None) -> None:
     p = run(["docker", "network", "inspect", name], check=False)
     if p.returncode == 0 and bool(json.loads(p.stdout)[0].get("Internal")) != internal:
         raise PctlError(f"network {name} exists with internal={not internal}; refusing to attach a release to it")
     if p.returncode != 0:
-        cmd = ["docker", "network", "create", "--driver", "bridge"] + (["--internal"] if internal else [])
+        cmd = ["docker", "network", "create", "--driver", "bridge"] + (["--internal"] if internal else []) + (["-o", f"com.docker.network.bridge.name={link}"] if link else [])
         for k, v in labels.items():
             cmd += ["--label", f"{k}={v}"]
         run(cmd + [name])
@@ -1118,49 +1121,14 @@ def assess_risk(ctx: Ctx, spec: dict, active_spec: dict | None) -> dict:
             **({"approval_required": True} if need_approval else {})}
 
 
-def committed_memory(ctx: Ctx, exclude: tuple[str, str] | None = None) -> int:
-    import services as _svc
-    total = sum(parse_size(s["memory"]) for s in _svc.all_services(ctx) if not s.get("stopped"))  # stopped: nothing reserved
-    for app, env in all_active(ctx):
-        if exclude and (app, env) == exclude:
-            continue
-        act = ctx.active(app, env)
-        if not act:          # removed concurrently (destroy/gc) since all_active() listed it
-            continue
-        spec = stored_spec(ctx, app, env, act["release"])
-        if spec:
-            total += services_memory(spec["compose"], spec["env_config"])
-    import canary as _canary                     # a canary runs beside its previous release
-    for app, env, st in (_canary.all_running(_SELF, ctx) if ctx is not None else []):
-        if exclude and (app, env) == exclude:
-            continue
-        spec = stored_spec(ctx, app, env, st["release"])
-        if spec:
-            total += services_memory(spec["compose"], spec["env_config"])
-    return total
+def committed_memory(ctx: Ctx, exclude: tuple[str, str] | None = None, least: bool = False) -> int:
+    import capacity
+    return capacity.committed_memory(_SELF, ctx, exclude, least)
 
 
 def capacity_check(ctx: Ctx, spec: dict, active_spec: dict | None) -> dict:
-    budget = parse_size(ctx.p["memory_budget"])
-    others = committed_memory(ctx, exclude=(spec["app"], spec["env"]))
-    new = services_memory(spec["compose"], spec["env_config"])
-    old = services_memory(active_spec["compose"], active_spec["env_config"]) if active_spec else 0
-    transient = others + new + (old if spec["env_config"]["strategy"] in ("blue-green", "canary") else 0)
-    steady = others + new
-    ok = transient <= budget
-    reason = "" if ok else f"memory admission denied: peak {fmt_bytes(transient)} > budget {fmt_bytes(budget)}"
-    if ok and spec["env_config"].get("preview"):  # previews share their own budget: a PR never starves production
-        pbudget = parse_size(ctx.p.get("preview_budget", "1536m"))
-        pused = 0
-        for a, e in all_active(ctx):
-            if PREVIEW_RE.match(e) and (a, e) != (spec["app"], spec["env"]):
-                act_ = ctx.active(a, e)
-                ps = stored_spec(ctx, a, e, act_["release"]) if act_ else None
-                pused += services_memory(ps["compose"], ps["env_config"]) if ps else 0
-        if pused + new > pbudget:
-            ok, reason = False, f"preview budget exhausted: {fmt_bytes(pused + new)} > {fmt_bytes(pbudget)}"
-    return {"ok": ok, "budget": budget, "steady": steady, "transient_peak": transient,
-            "headroom_pct": 100 * (budget - steady) / budget, "reason": reason}
+    import capacity
+    return capacity.capacity_check(_SELF, ctx, spec, active_spec)
 
 
 def all_active(ctx: Ctx) -> list[tuple[str, str]]:
@@ -1243,6 +1211,11 @@ def seal_legacy(ctx: Ctx, again: bool = False) -> dict:
 def stored_spec(ctx: Ctx, app: str, env: str, rid: str) -> dict | None:
     import storedrelease
     return storedrelease.stored_spec(_SELF, ctx, app, env, rid)
+
+
+def spec_as_stored(ctx: Ctx, app: str, env: str, rid: str) -> dict | None:
+    import storedrelease
+    return storedrelease.spec_as_stored(_SELF, ctx, app, env, rid)
 
 
 def load_release(ctx: Ctx, app: str, env: str, rid: str) -> dict:
@@ -1479,9 +1452,9 @@ def request_path(ctx: Ctx) -> dict:
     return hostfacts.request_path(_SELF, ctx)
 
 
-def crypto_posture(ctx: Ctx) -> dict:
+def crypto_posture(ctx: Ctx, asked: dict | None = None) -> dict:
     import hostfacts
-    return hostfacts.crypto_posture(_SELF, ctx)
+    return hostfacts.crypto_posture(_SELF, ctx, asked)
 
 
 def readiness(ctx: Ctx) -> dict:
@@ -1917,11 +1890,6 @@ def app_journal(ctx: Ctx, app: str, env: str, service: str | None, n: int, fmt: 
     return readmodels.app_journal(_SELF, ctx, app, env, service, n, fmt)
 
 
-def journal_redactor(ctx: Ctx):
-    import readmodels
-    return readmodels.journal_redactor(_SELF, ctx)
-
-
 def read_logs(ctx: Ctx, app: str, env: str, service: str | None, n: int) -> list[str]:
     import readmodels
     return readmodels.read_logs(_SELF, ctx, app, env, service, n)
@@ -2054,8 +2022,8 @@ def main(argv: list[str] | None = None) -> int:
     return _cli().main(argv)
 
 
-def build_parser() -> argparse.ArgumentParser:
-    return _cli().build_parser()
+def build_parser(only: str | None = None) -> argparse.ArgumentParser:
+    return _cli().build_parser(only)
 
 
 def __getattr__(name: str):

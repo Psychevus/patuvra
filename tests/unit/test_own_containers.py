@@ -55,7 +55,7 @@ class TheAudit(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.state = Path(tmp.name)
         (self.state / "apps" / "shop" / "production").mkdir(parents=True)
-        self.ctx = types.SimpleNamespace(p={"allowed_public_ports": []}, state=self.state, repo=self.state / "none", repo_ignored=None,
+        self.ctx = types.SimpleNamespace(p={"allowed_public_ports": []}, state=self.state, run=self.state / "run", repo=self.state / "none", repo_ignored=None,
                                          env_dir=lambda app, env: self.state / "apps" / app / env)
 
     def named(self, *boxes: dict) -> list[tuple[str, str]]:
@@ -68,14 +68,16 @@ class TheAudit(unittest.TestCase):
                                     box("shop-1", {"paas.managed": "true", "paas.app": "shop", "paas.env": "production"})), [])
 
     def test_the_fences_are_looked_at_where_they_can_be_seen(self):
-        """The one of the registry and the one between the apps of a data service (R14-256); Bridge's broker may not look."""
+        """The one of the registry, the one between the apps of a data service (R14-256), and what limits where an app may go (R15-60); Bridge's broker may not look."""
+        import egress
         import ingress
         import regfence
         import svcfence
         p = Platform([])
         with mock.patch.object(regfence, "finding", return_value={"kind": "registry_open", "detail": "", "severity": "high"}), \
-                mock.patch.object(svcfence, "finding", return_value={"kind": "services_open", "detail": "", "severity": "high"}), mock.patch.object(ingress, "firewall"):
-            for sees, want in ((False, []), (True, ["registry_open", "services_open"])):
+                mock.patch.object(svcfence, "finding", return_value={"kind": "services_open", "detail": "", "severity": "high"}), mock.patch.object(ingress, "firewall"), \
+                mock.patch.object(egress, "finding", return_value={"kind": "egress_open", "detail": "", "severity": "high"}):
+            for sees, want in ((False, []), (True, ["registry_open", "services_open", "egress_open"])):
                 p.can_read_firewall = lambda sees=sees: sees
                 self.assertEqual([f["kind"] for f in exposure.audit(p, self.ctx, emit=False)["findings"] if f["kind"].endswith("_open")], want)
 

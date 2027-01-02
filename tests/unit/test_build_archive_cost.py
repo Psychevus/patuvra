@@ -36,12 +36,12 @@ PRELUDE = textwrap.dedent('''
 
     def measure(fn):
         before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        t0 = time.monotonic()
+        t0 = time.process_time()          # its own work: what else the machine does is not in it
         try:
             fn(); err = None
         except Exception as e:
             err = f"{type(e).__name__}: {str(e)[:120]}"
-        print(json.dumps({"seconds": round(time.monotonic() - t0, 2), "error": err,
+        print(json.dumps({"seconds": round(time.process_time() - t0, 2), "error": err,
                           "added_mb": (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before) // 1024}))
 ''')
 

@@ -50,6 +50,9 @@ def drop(kind, names):
             d[kind].remove(o)
     json.dump(d, open(f, "w")); sys.exit(rc)
 if a[0] == "info": pass
+elif a[0] == "ps" and "publish=5000" in a:
+    for c in d["containers"]:
+        if "registry" in c["name"]: print(c["id"])
 elif a[0] == "ps":
     for c in d["containers"]: show(fmt, c)
 elif a[0] == "inspect":
@@ -212,18 +215,33 @@ class Run(unittest.TestCase):
         self.assertIn(".timer", disabled[0])                                # what starts the others first
         self.assertIn(".service", disabled[-1])
 
+    def test_the_keys_of_other_servers_go_and_the_owners_stay(self):
+        self.put("root/.ssh/authorized_keys")
+        f = self.root / "root/.ssh/authorized_keys"
+        own = "ssh-ed25519 AAAA me@laptop\nssh-ed25519 BBBB paas-standby notes of mine\n"
+        f.write_text(own + "restrict,from=\"10.0.0.5\",command=\"rrsync -wo /x\" ssh-ed25519 CCCC paas-standby\n"
+                     "restrict,from=\"10.0.0.5\",command=\"/usr/local/sbin/pctl build serve abc\" ssh-ed25519 DDDD paas-build-for\n")
+        f.chmod(0o600)
+        self.script("--yes", "--dry-run")
+        self.assertIn("paas-build-for", f.read_text())
+        self.script("--yes")
+        self.assertEqual((f.read_text(), f.stat().st_mode & 0o777), (own, 0o600))
+
     def test_what_the_installer_writes_is_what_the_uninstaller_removes(self):
-        """The sudo rules' file, the tmpfiles entry and what needrestart is told, by the names host/bootstrap.sh gives them."""
-        boot, text = (ROOT / "host" / "bootstrap.sh").read_text(), SCRIPT.read_text()
-        self.assertIn("/etc/sudoers.d/patuvra", boot)
-        self.assertIn("/etc/sudoers.d/$PRODUCT_ID", text)
-        written = set(re.findall(r"/etc/(?:tmpfiles\.d|needrestart/conf\.d|systemd/[a-z.]+\.d|systemd/system/[a-z]+\.service\.d)/paas[a-z.-]*", boot))
-        self.assertIn("/etc/needrestart/conf.d/paas.conf", written)
+        """The sudo rules' file, the tmpfiles entries, what systemd and needrestart are told and every command, by the names host/bootstrap.sh and
+        host/releases.sh give them: laid down in the stand-in for the server, and gone when the script has run."""
+        boot = (ROOT / "host" / "bootstrap.sh").read_text()
+        written = set(re.findall(r"/etc/(?:sudoers\.d/patuvra|(?:tmpfiles\.d|needrestart/conf\.d|systemd/[a-z.]+\.d|systemd/system/[a-z]+\.service\.d)/paas[a-z.-]*)", boot))
+        self.assertLessEqual({"/etc/sudoers.d/patuvra", "/etc/needrestart/conf.d/paas.conf"}, written)
+        commands = re.search(r"^COMMANDS=\(([^)]+)\)", (ROOT / "host" / "releases.sh").read_text(), re.M)[1].split()
+        self.assertIn("pctl", commands)
+        written |= {f"/usr/local/sbin/{c}" for c in commands}
         for f in written:
-            self.assertIn(f, text)
+            self.put(f[1:])
         self.put("etc/needrestart/needrestart.conf")                                # a server that has needrestart keeps it
         self.script("--yes")
-        self.assertEqual((self.left("etc/needrestart/needrestart.conf"), self.left("etc/needrestart/conf.d/paas.conf")), (True, False))
+        self.assertEqual([f for f in sorted(written) if self.left(f[1:])], [])
+        self.assertTrue(self.left("etc/needrestart/needrestart.conf"))
 
     def test_the_data_stays_and_the_way_back_to_it_is_said(self):
         out = self.script("--yes")
@@ -236,6 +254,17 @@ class Run(unittest.TestCase):
         self.put("../stub/ingress")
         self.script("--yes")
         self.assertIn("ufw delete allow 443/tcp", self.calls())
+
+    def test_the_registrys_port_is_anybodys_again_once_the_registry_is_gone(self):
+        """R15-88: the fence stayed until the next boot, and whoever used port 5000 next on this server was refused; the name server's address stayed too."""
+        self.script("--yes")
+        self.assertIn("nft delete table inet paas_registry\n", self.calls())
+        self.assertIn("ip address del 169.254.53.53/32 dev lo\n", self.calls())
+
+    def test_a_registry_that_does_not_go_keeps_its_fence(self):
+        self.world["containers"][3]["stuck"] = True
+        self.script("--yes", expect=1)
+        self.assertNotIn("paas_registry", self.calls())
 
     def test_a_container_that_does_not_go_is_named_and_the_exit_says_so(self):
         self.world["containers"][2]["stuck"] = True

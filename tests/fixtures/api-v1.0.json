@@ -1,0 +1,170 @@
+{
+ "/server": {
+  "method": "GET",
+  "role": "read",
+  "asked": {},
+  "always": [
+   "api",
+   "product",
+   "version",
+   "mode"
+  ]
+ },
+ "/environments": {
+  "method": "GET",
+  "role": "read",
+  "asked": {},
+  "always": [
+   "environments"
+  ]
+ },
+ "/app": {
+  "method": "GET",
+  "role": "read",
+  "asked": {
+   "app": true
+  },
+  "always": [
+   "app",
+   "exists",
+   "files",
+   "base",
+   "mode",
+   "environments"
+  ]
+ },
+ "/app/review": {
+  "method": "POST",
+  "role": "admin",
+  "asked": {
+   "app": true,
+   "files": true
+  },
+  "always": [
+   "app",
+   "new",
+   "base",
+   "changed",
+   "nothing",
+   "diff",
+   "environments",
+   "leaves",
+   "validation",
+   "risks",
+   "mode"
+  ]
+ },
+ "/app/apply": {
+  "method": "POST",
+  "role": "admin",
+  "asked": {
+   "app": true,
+   "files": true,
+   "base": true,
+   "end": false
+  },
+  "always": [
+   "app",
+   "commit",
+   "unit",
+   "since",
+   "ended",
+   "base"
+  ]
+ },
+ "/app/remove": {
+  "method": "POST",
+  "role": "admin",
+  "asked": {
+   "app": true,
+   "confirm": true
+  },
+  "always": [
+   "app",
+   "ended"
+  ]
+ },
+ "/progress": {
+  "method": "GET",
+  "role": "read",
+  "asked": {
+   "app": true,
+   "env": true,
+   "commit": true,
+   "unit": true,
+   "since": true
+  },
+  "always": [
+   "done",
+   "stages"
+  ]
+ },
+ "/releases": {
+  "method": "GET",
+  "role": "read",
+  "asked": {
+   "app": true,
+   "env": true
+  },
+  "always": [
+   "active",
+   "history"
+  ]
+ },
+ "/rollback": {
+  "method": "POST",
+  "role": "deploy",
+  "asked": {
+   "app": true,
+   "env": true,
+   "confirm": true,
+   "to": false
+  },
+  "always": [
+   "result"
+  ]
+ },
+ "/approve": {
+  "method": "POST",
+  "role": "deploy",
+  "asked": {
+   "app": true,
+   "env": true,
+   "release": true
+  },
+  "always": [
+   "approved"
+  ]
+ },
+ "/logs": {
+  "method": "GET",
+  "role": "read",
+  "asked": {
+   "app": true,
+   "env": true,
+   "service": false,
+   "n": false
+  },
+  "always": [
+   "lines"
+  ]
+ },
+ "/events": {
+  "method": "GET",
+  "role": "read",
+  "asked": {
+   "limit": false
+  },
+  "always": [
+   "events"
+  ]
+ },
+ "/doctor": {
+  "method": "GET",
+  "role": "read",
+  "asked": {},
+  "always": [
+   "findings"
+  ]
+ }
+}

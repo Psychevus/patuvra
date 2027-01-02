@@ -13,7 +13,7 @@ before it is used (numeric user 1000 or higher, a healthcheck without shell, nam
 
 ## How it works
 1. **Fetch** (`sudo pctl catalog fetch ID`, or the Fetch button). The server downloads exactly the pinned
-   manifest of the linux/amd64 image and refuses it unless its sha256 equals the pin. Then the config and every
+   manifest of the image for its processor (`digest` for x86_64, `digest_arm64` for ARM64) and refuses it unless its sha256 equals the pin. Then the config and every
    layer stream to disk and are checked against their digest and size; a layer that is longer than its manifest
    says is cut off. The same bytes go into this server's own registry as `catalog/<id>:<tag>`. Nothing is
    unpacked or run. Bridge starts the copy in the background (`paas-catalog-<id>-*` unit) and shows its progress.
@@ -36,6 +36,6 @@ cannot change or stop what runs here. Launching from Bridge needs the local stat
 pull request, and CI is not needed because the image is already pinned.
 
 ## Updating an entry
-A new tag means a new digest (the linux/amd64 manifest, not the index), a review of the image's user, writable
+A new tag means a new digest for each processor (`digest` and `digest_arm64`: the image's manifest, not the index), a review of the image's user, writable
 paths and health tool (`python3 -I poc/catalog-inspect.py ID` downloads it with the same checks and reports them), and a run of the install test that launches both apps (`poc/install-test.sh`, steps
 `catalog:`). Apps already running keep their digest until their `compose.yaml` is changed.

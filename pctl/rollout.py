@@ -21,11 +21,15 @@ import time
 
 import canary
 import comeup
+import copycount
+import egress
 import failures
 import fetching
 import hostclaims
+import ports
 import reach
 import routing
+import scaling
 import unittime
 
 
@@ -167,6 +171,8 @@ class Rollout:
         """One owner for each public name: what Git moved here is this environment's, what it moved away since stays there. And
         a rollback opens the environment to nobody new, nor closes it."""
         self.without, self.keeps, refused = hostclaims.settled(self.p, self.ctx, f"{self.app}/{self.env}", self.spec["env_config"].get("hosts"))
+        if not self.goes_back:                 # one that comes back leaves its port with whoever has it now, as it leaves its names (ports.keep)
+            refused = [*refused, *ports.refusals(self.p, self.ctx, self.app, self.env, self.spec["env_config"])]
         self.spec["violations"] = [*(self.spec.get("violations") or []), *refused]
         self.private = hostclaims.as_it_was(self.p, self.ctx, self.spec) if self.goes_back else None
 
@@ -221,13 +227,13 @@ class Rollout:
                 p.step(ctx, "bind", ", ".join(f"{k}->{b['service']}/{b['database']}" for k, b in spec["meta"]["bindings"].items()))
                 for b in spec["meta"]["bindings"].values():
                     services.ensure_binding(p, ctx, b)
+            scaling.make_room(p, ctx, copycount.with_copies(ctx, spec), self.active and p.stored_spec(ctx, app, env, self.active["release"]))
             self.secret_keys = p.materialize_secrets(ctx, spec)
             p.step(ctx, "secrets", f"{len(self.secret_keys)} on tmpfs")
             override = p.render_override(ctx, spec)
             p.persist_release(ctx, spec, override)
             self.xdir = p.stage_release(ctx, spec, override)
-            egress = spec["env_config"].get("egress", "open")
-            p.ensure_network(ctx, p.net_name(app, env, egress), {"paas.app": app, "paas.env": env}, internal=egress == "none")
+            egress.network(p, ctx, spec)
             import seeding
             for vname in spec["compose"].get("volumes", {}) or {}:
                 seeded = seeding.volume(p, ctx, spec, vname)
@@ -282,7 +288,7 @@ class Rollout:
     def answers(self) -> bool:
         """It is asked where the proxy will ask it, while the visitors are still with the release before it."""
         try:
-            bad = routing.ready(self.p, self.ctx, self.spec, self.names[0], self.began) if self.names else ""
+            bad = (routing.ready(self.p, self.ctx, self.spec, self.names[0], self.began) if self.names else "") or ports.ready(self.p, self.ctx, self.spec)
         except self.p.PctlError as e:           # Docker does not answer
             self.stage, self.err = "proxy", str(e)
             return False
@@ -318,8 +324,10 @@ class Rollout:
         """active.json is the single source of truth and is written *before* the old release is retired."""
         p, ctx, spec, app, env, rid = self.p, self.ctx, self.spec, self.app, self.env, self.rid
         hostclaims.goes_live(p, ctx, spec, self.source, self.serving, self.without, self.keeps, self.private)
+        ports.keep(p, ctx)
         failures.clear(ctx, app, env, rid)
         self.journal("committed")
+        scaling.settled(p, ctx, spec)
         p.step(ctx, "switch", "proxy serves the new release" + (f", also on {', '.join(self.keeps)}, as before" if self.keeps else "")
                + ("" if self.private is None else ", private as before" if self.private else ", open to everybody as before"))
         p.fault("after-commit")

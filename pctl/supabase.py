@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import errno
 import hashlib
 import hmac
 import json
@@ -44,7 +45,10 @@ import tempfile
 import time
 import uuid
 from pathlib import Path
+import logshare
 import making
+import openrepo
+import pgrights
 import resticcmd
 import safefs
 import schemaproof
@@ -730,6 +734,10 @@ def runtime_dir(ctx, svc: dict) -> Path:
     return ctx.run / "svc" / svc["name"]
 
 
+def fed(ctx, svc: dict) -> bool:
+    return (runtime_dir(ctx, svc) / "rest" / "postgrest.conf").exists()
+
+
 def materialize(S, p, ctx, svc: dict) -> dict:
     """Docker-free (boot path, before dockerd): every component's files on tmpfs, owned by its uid, 0400."""
     keys = keys_of(S, p, ctx, svc)
@@ -755,12 +763,14 @@ def materialize(S, p, ctx, svc: dict) -> dict:
         import supabase_functions as _fx
         files["functions"] = {"index.ts": _fx.ROUTER_TS, "functions.json": json.dumps(functions_conf(svc)),
                               "env.json": json.dumps(functions_env(S, p, ctx, svc, keys)), "jwks.json": keys["jwks"]}
+    base = runtime_dir(ctx, svc)
+    for x in (*(base / comp for comp in files), base / "engine-certs", base, base.parent):       # before anything is written into them
+        safefs.not_dockers(x, ctx.host_uid(0))
     write_engine_certs(ctx, svc)
     # a service's runtime files are not the broker's (excluded, so private: no ACL). Every
     # directory on a descriptor: up to 0.23 they were chmodded (and the components' chowned, after an is_symlink
     # check) by name in the run tree, which the broker writes, so a link it left there gave its target a 0711 or the
     # component's group
-    base = runtime_dir(ctx, svc)
     p.ensure_dir(base.parent, 0o711, private=True)
     p.ensure_dir(base, 0o711, private=True, expect_uid=0)
     written = {}
@@ -894,7 +904,7 @@ def engine_args(p, svc: dict, mem: int, name: str | None = None, network: str | 
     args += ["--user", f"{e['uid']}:{e['gid']}", "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true",
              "--memory", str(mem), "--memory-swap", str(mem), "--cpus", str(svc["cpus"]), "--pids-limit", "512",
              "--stop-timeout", "120", "--label", "paas.platform=true", "--label", "paas.stateful=supabase",
-             "--label", f"paas.service-name={svc['name']}", "--log-driver", "journald", "--log-opt", f"tag=paas/svc/{svc['name']}",
+             "--label", f"paas.service-name={svc['name']}", *logshare.flags(f"paas/svc/{svc['name']}"),
              "--tmpfs", f"/var/run/postgresql:uid={e['uid']},gid={e['gid']},mode=0775", "--tmpfs", "/tmp", "--shm-size", "128m",
              "-v", f"{v['data']}:{e['data']}", "-v", f"{v['config']}:{e['config']}", *(["-v", f"{v['scratch']}:/restore"] if v.get("scratch") else []),
              "--health-cmd", "pg_isready -q -U postgres -h /var/run/postgresql", "--health-interval", "10s", *making.SOON, "--health-retries", "6",
@@ -917,7 +927,7 @@ def component_args(p, ctx, svc: dict, comp: str, mem: int) -> list[str]:
             "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", str(mem), "--memory-swap", str(mem),
             "--cpus", "0.5", "--pids-limit", "128", "--label", "paas.platform=true", "--label", "paas.stateful=supabase",
             "--label", f"paas.service-name={svc['name']}", "--label", f"paas.service-component={comp}",
-            "--log-driver", "journald", "--log-opt", f"tag=paas/svc/{svc['name']}/{comp}", "--tmpfs", "/tmp:size=16m",
+            *logshare.flags(f"paas/svc/{svc['name']}/{comp}"), "--tmpfs", "/tmp:size=16m",
             *(SOCKET_BUFFERS if comp != "egress" else [])]                    # its other end is the internet, where a buffer is speed
     if comp == "auth":
         env = []
@@ -1014,7 +1024,7 @@ def start_components(S, p, ctx, svc: dict, only: list[str] | None = None) -> Non
         if made or runs != "true":
             with making.way(p, cn, {svc["network"]: component_ip(svc, comp), public_network(svc): public_gw_ip(svc) if comp == "gw" else None}):
                 if made := made or not making.started(p, cn):
-                    p.run(component_args(p, ctx, svc, comp, mems[comp]))
+                    making.named(p, component_args(p, ctx, svc, comp, mems[comp]))
                     if comp == "egress":
                         ensure_egress_network(p, svc)
                         p.run(["docker", "network", "connect", egress_network(svc), cn])
@@ -1088,14 +1098,14 @@ def init_engine(p, svc: dict, vols: dict, admin_pw: str, name: str, wait: int = 
         p.run(["docker", "run", "--rm", "--label", "paas.step=true", "--network", "none", "--cap-drop", "ALL", "--cap-add", "CHOWN", "-v", f"{vol}:/d",
                "--entrypoint", "chown", e["image"], f"{e['uid']}:{e['gid']}", "/d"])
     p.run(["docker", "rm", "-f", name], check=False)
-    p.run(["docker", "run", "-d", "--name", name, "--network", "none", "--user", f"{e['uid']}:{e['gid']}", "--read-only",
-           "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "768m",
-           "--tmpfs", f"/var/run/postgresql:uid={e['uid']},gid={e['gid']},mode=0775", "--tmpfs", "/tmp",
-           "-v", f"{vols['data']}:{e['data']}", "-v", f"{vols['config']}:{e['config']}",
-           "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_DB=postgres", "-e", "PGDATABASE=postgres", "-e", "POSTGRES_HOST=/var/run/postgresql",
-           "-e", "PGPORT=5432", "-e", "POSTGRES_PORT=5432", "-e", "PGPASSWORD",
-           "--label", "paas.platform=true", e["image"], "postgres", "-c", "config_file=/etc/postgresql/postgresql.conf",
-           "-c", "listen_addresses="], env={**os.environ, "POSTGRES_PASSWORD": admin_pw, "PGPASSWORD": admin_pw})
+    making.named(p, ["docker", "run", "-d", "--name", name, "--network", "none", "--user", f"{e['uid']}:{e['gid']}", "--read-only",
+                    "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", "768m",
+                    "--tmpfs", f"/var/run/postgresql:uid={e['uid']},gid={e['gid']},mode=0775", "--tmpfs", "/tmp",
+                    "-v", f"{vols['data']}:{e['data']}", "-v", f"{vols['config']}:{e['config']}",
+                    "-e", "POSTGRES_PASSWORD", "-e", "POSTGRES_DB=postgres", "-e", "PGDATABASE=postgres", "-e", "POSTGRES_HOST=/var/run/postgresql",
+                    "-e", "PGPORT=5432", "-e", "POSTGRES_PORT=5432", "-e", "PGPASSWORD",
+                    "--label", "paas.platform=true", e["image"], "postgres", "-c", "config_file=/etc/postgresql/postgresql.conf",
+                    "-c", "listen_addresses="], env={**os.environ, "POSTGRES_PASSWORD": admin_pw, "PGPASSWORD": admin_pw})
     try:
         end, done = time.time() + wait, False
         while time.time() < end:
@@ -1318,56 +1328,8 @@ TABLE_FP_SQL = ("SELECT count(*)::text || ':' || coalesce(sum(('x' || left(md5(r
                 "FROM {table} AS r")
 
 
-class Session:
-    """psql session driven line by line (snapshot holder and query runner) inside a container."""
-
-    def __init__(self, cmd: list[str], env: dict | None = None):
-        import subprocess
-        self.proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-                                     env={**os.environ, **(env or {})})
-        self.out, self.err, self.n = b"", b"", 0
-
-    def q(self, sql: str, many: bool = False, timeout: float = 1800):
-        """One statement; returns its last output line (all lines with many=True); raises on an error."""
-        import select
-        self.n += 1
-        marker = f"__paas_end_{self.n}__".encode()
-        self.proc.stdin.write((sql.strip().rstrip(";") + ";\n\\echo " + marker.decode() + "\n").encode())
-        self.proc.stdin.flush()
-        end = time.monotonic() + timeout
-        out_fd, err_fd = self.proc.stdout, self.proc.stderr
-        while marker not in self.out:
-            left = end - time.monotonic()
-            if left <= 0:
-                raise SupabaseError("query timed out")
-            ready, _, _ = select.select([out_fd, err_fd], [], [], left)
-            for f in ready:
-                chunk = os.read(f.fileno(), 1 << 20)
-                if not chunk:
-                    raise SupabaseError("psql session ended: " + self.err.decode(errors="replace")[-300:])
-                if f is err_fd:
-                    self.err += chunk
-                else:
-                    self.out += chunk
-        while select.select([err_fd], [], [], 0.05)[0]:     # an error is written just before the marker
-            chunk = os.read(err_fd.fileno(), 1 << 20)
-            if not chunk:
-                break
-            self.err += chunk
-        body, _, self.out = self.out.partition(marker + b"\n")
-        err, self.err = self.err, b""
-        if b"ERROR" in err or b"FATAL" in err:
-            raise SupabaseError(err.decode(errors="replace").strip()[-300:])
-        lines = [x for x in body.decode().splitlines() if x != ""]
-        return lines if many else (lines[-1] if lines else "")
-
-    def close(self) -> None:
-        try:
-            self.proc.stdin.write(b"COMMIT;\n\\q\n")
-            self.proc.stdin.close()
-            self.proc.wait(timeout=30)
-        except Exception:  # noqa: BLE001
-            self.proc.kill()
+class Session(pgrights.Session):
+    Error = SupabaseError
 
 
 def local_session(container: str, user: str = "supabase_admin") -> Session:
@@ -1605,6 +1567,12 @@ def roles_checks(src: dict, dst: dict) -> dict:
 
 # --------------------------------------------------------------------------- backup and drill
 
+def _store_cmd(name: str, kind: str, env: dict) -> list[str]:
+    """A backup is encrypted as a whole. An export is not, and the dump of the Vault has its secrets as they are: there it is encrypted by itself."""
+    return ["restic", "backup", "--stdin", "--stdin-filename", f"services/{name}/{kind}.sql", "--tag", f"svc:{name}", "--tag", f"sb:{kind}",
+            *(["--tag", openrepo.SEALED] if kind == "vault" and resticcmd.export_dir(env) else []), "--json"]
+
+
 def backup(S, p, ctx, svc: dict, env: dict | None = None) -> dict:
     """Supabase-format role/schema/data dumps of one consistent snapshot, streamed into the encrypted restic
     repository, with the inventory and the content/schema proof taken inside that same snapshot."""
@@ -1621,9 +1589,7 @@ def backup(S, p, ctx, svc: dict, env: dict | None = None) -> dict:
             raise SupabaseError(f"unexpected snapshot id {snap[:40]!r}")
         inv = inventory(sess)
         for kind, _ in DUMPS:
-            dst = ["restic", "backup", "--stdin", "--stdin-filename", f"services/{name}/{kind}.sql", "--tag", f"svc:{name}",
-                   "--tag", f"sb:{kind}", "--json"]
-            digest, size, out = S._pipe(_dump_cmd(kind, prefix, snap, storage), dst, dst_env=env)
+            digest, size, out = S._pipe(_dump_cmd(kind, prefix, snap, storage), _store_cmd(name, kind, env), dst_env=env)
             parts[kind] = {"bytes": size, "sha256": digest,
                            "snapshot": next((json.loads(x)["snapshot_id"] for x in out.decode().splitlines() if '"summary"' in x), None)}
         try:
@@ -1700,7 +1666,7 @@ def fresh_engine(S, p, ctx, svc: dict, tag: str, mem: int = 768 * 2**20, vols: d
             p.run(["docker", "volume", "create", "--label", "paas.drill=true", v])
     init_engine(p, svc, vols, admin or S._password(), name=f"{tag}-init")
     # restored jobs must not run in the copy: they would change the rows being compared
-    p.run(engine_args(p, svc, mem, name=tag, network="none", vols=vols) + ["-c", "cron.launch_active_jobs=off"])
+    making.named(p, engine_args(p, svc, mem, name=tag, network="none", vols=vols) + ["-c", "cron.launch_active_jobs=off"])
     if not wait_healthy(p, tag, 180):
         raise SupabaseError("isolated engine did not become healthy")
     auth_v = auth_migrate(p, svc, tag) if "auth" in svc.get("components", ORDER) else None
@@ -1825,43 +1791,79 @@ def _safe_join(root: Path, rel: str) -> Path:
     return out
 
 
+def _object_dir(root: Path, parts: list[str], uid: int) -> int:
+    """A descriptor of the directory an object goes to, made where it is missing. Storage runs while an import writes, and the volume is its own: each
+    directory is opened below the one before without following a link, so one that takes a directory's place meanwhile is refused (R15-130)."""
+    fd, whole = os.open(root, safefs.DIR_FLAGS), False
+    try:
+        for seg in parts:
+            made = False
+            with contextlib.suppress(FileExistsError):
+                os.mkdir(seg, 0o755, dir_fd=fd)
+                made = True
+            try:
+                below = os.open(seg, safefs.DIR_FLAGS, dir_fd=fd)
+            except OSError as e:
+                if e.errno in (errno.ELOOP, errno.ENOTDIR):
+                    raise SupabaseError(f"no directory inside the storage volume, or a link: {seg[:80]!r} of {'/'.join(parts)[:200]!r}") from e
+                raise
+            os.close(fd)
+            fd = below
+            if made:
+                os.fchown(fd, uid, uid)
+        whole = True
+        return fd
+    finally:
+        if not whole:
+            os.close(fd)
+
+
 def write_object(root: Path, rel: str, src, uid: int, meta: dict) -> tuple[str, int]:
     """Write one object as Storage itself would: temp file, metadata as user.supabase.* xattrs, then rename.
     Directories and file belong to the Storage component's uid. Returns (sha256, size)."""
-    dst = _safe_join(root, rel)
-    d = root
-    for seg in dst.relative_to(root).parts[:-1]:
-        d = d / seg
-        if d.is_symlink():
-            raise SupabaseError(f"symlink inside the storage volume: {d}")
-        if not d.exists():
-            d.mkdir(mode=0o755)
-            os.chown(d, uid, uid)
-    tmp = dst.parent / f".paas-{secrets.token_hex(8)}.tmp"
+    *way, name = rel.split("/")
+    if any(x in ("", ".", "..") or "\x00" in x for x in (*way, name)):
+        raise SupabaseError(f"object path leaves the storage volume: {rel!r}")
+    tmp = f".paas-{secrets.token_hex(8)}.tmp"
     h, n = hashlib.sha256(), 0
+    at = _object_dir(root, way, uid)
     try:
-        with open(tmp, "xb") as out:
+        with open(os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600, dir_fd=at), "wb") as out:
             while chunk := src.read(1 << 20):
                 h.update(chunk)
                 n += len(chunk)
                 out.write(chunk)
             out.flush()
+            for key, attr in (("mimetype", "user.supabase.content-type"), ("cache_control", "user.supabase.cache-control")):
+                if meta.get(key):
+                    os.setxattr(out.fileno(), attr, str(meta[key]).encode())
+            os.fchmod(out.fileno(), 0o644)
+            os.fchown(out.fileno(), uid, uid)
             os.fsync(out.fileno())
-        for key, attr in (("mimetype", "user.supabase.content-type"), ("cache_control", "user.supabase.cache-control")):
-            if meta.get(key):
-                os.setxattr(tmp, attr, str(meta[key]).encode())
-        os.chmod(tmp, 0o644)
-        os.chown(tmp, uid, uid)
-        os.replace(tmp, dst)
+        os.replace(tmp, name, src_dir_fd=at, dst_dir_fd=at)
     finally:
-        if tmp.exists():
-            tmp.unlink()
+        with contextlib.suppress(FileNotFoundError):
+            os.unlink(tmp, dir_fd=at)
+        os.close(at)
     return h.hexdigest(), n
 
 
+def _near(host: str) -> bool:
+    """Is this this server, or an address that no proxy on the way out is for?"""
+    import ipaddress
+    try:
+        return not ipaddress.ip_address(host).is_global
+    except ValueError:
+        return host == "localhost"
+
+
 def _http(url: str, headers: dict, timeout: int = 120):
+    """These requests carry a service key. What is asked at a private address never goes through the proxy that http_proxy
+    names, which would read that key (R15-132); a hosted project is asked as the environment says."""
     import urllib.request
-    return urllib.request.urlopen(urllib.request.Request(url, headers=headers), timeout=timeout)
+    from urllib.parse import urlsplit
+    direct = [urllib.request.ProxyHandler({})] if _near(urlsplit(url).hostname or "") else []
+    return urllib.request.build_opener(*direct).open(urllib.request.Request(url, headers=headers), timeout=timeout)
 
 
 def _key_headers(key: str) -> dict:

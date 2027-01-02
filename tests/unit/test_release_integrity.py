@@ -275,7 +275,7 @@ class EveryRootRead(unittest.TestCase):
 
     # modules that run as root and the functions there allowed to name a release's spec.json
     ALLOWED = {("storedrelease.py", "persist_release"), ("storedrelease.py", "_stored"), ("storedrelease.py", "load_release"),
-               ("export.py", "export"),
+               ("export.py", "_apps"),                                  # the name of the copy it writes; the contents come from p.stored_spec
                # image-gc reads it as text for image references to KEEP: an edited spec can only make root keep more
                # (what a rollback needs is kept by root's own record of what ran, test_image_gc)
                ("imagegc.py", "release_texts")}

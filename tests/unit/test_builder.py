@@ -1,6 +1,7 @@
 """Builds on this server (builder.py): config, the guest command line, the VM's isolation and sandbox, the build
 queue and its states, the import of a build's OCI archive (each blob against its digest) and the checks autodeploy
 runs before it deploys a server build. No VM starts here: QEMU, SSH and the registry are not touched."""
+import contextlib
 import hashlib
 import importlib.util
 import io
@@ -24,6 +25,7 @@ spec.loader.exec_module(pctl)
 import exposure  # noqa: E402
 import autodeploy as ad  # noqa: E402
 import builder as bd  # noqa: E402
+import safefs  # noqa: E402
 
 PAAS = {"name": "shop", "route_service": "web", "port": 3000, "health_path": "/", "env": {"production": {}}}
 SERVER = {"repo": "github-shop:Acme/shop.git", "build": "server"}
@@ -316,7 +318,7 @@ class ContainerIsolation(unittest.TestCase):
         self.assertIn("label:org.opencontainers.image.source=https://github.com/Acme/shop", build)
         self.assertIn(f"id=buildenv,src={bd.CTR_WORK}/buildenv", build)
         self.assertEqual(build[build.index("--output") + 1].split(",")[:2], ["type=oci", "dest=-"])
-        self.assertTrue(c.endswith("|| rc=$?; buildctl-daemonless.sh prune --keep-storage 12288 >&2 || true; exit ${rc:-0}"))
+        self.assertTrue(c.endswith(f"|| rc=$?; echo '{bd.TIDYING}' >&2; buildctl-daemonless.sh prune --keep-storage 12288 >&2 || true; exit ${{rc:-0}}"))
         check = bd.ctr_command(j, target="test")
         self.assertIn("--opt target=test", check)
         self.assertNotIn("--output", check)                    # the check stage only fills the cache
@@ -371,6 +373,48 @@ class ContainerIsolation(unittest.TestCase):
         body = prof.split("{", 1)[1]
         rules = [ln.strip() for ln in body.splitlines() if ln.strip() and not ln.strip().startswith(("#", "}", "include"))]
         self.assertEqual(rules, ["userns,"])
+
+
+class HowAContainerEnded(unittest.TestCase):
+    def test_a_container_that_was_killed_says_what_its_log_said_last(self):
+        # up to 0.27 the build's log had no name to read it by, and the record of such a build said "TypeError: argument should be a str or an os.PathLike object ..."
+        with tempfile.TemporaryDirectory() as t:
+            ctx = ctx_in(Path(t))
+            P = bd.Paths(ctx)
+            P.logs.mkdir(parents=True)
+
+            def run(argv, **k):
+                k["stderr"].write(b"#9 [4/6] RUN npm ci\nKilled\n" + bd.TIDYING.encode() + b"\nReclaimable:\t0B\nTotal:\t0B\n")
+                k["stderr"].flush()
+                return subprocess.CompletedProcess(argv, 137)
+            with safefs.fopen(P.logs / "x.log", "ab", {P.root}) as log, mock.patch.object(bd, "ctr_args", lambda *a: ["docker"]), mock.patch.object(bd, "ctr_stop"), \
+                    mock.patch.object(bd.subprocess, "run", run), self.assertRaises(bd.BuildError) as e:
+                log.write(b"an earlier build said this\n")
+                bd._ctr_run(ctx, P, "shop", "image", "apparmor=x", "true", stdin=None, stdout=None, log=log, timeout=5)
+            self.assertEqual(str(e.exception), "the build container exited with 137: Killed")
+
+    def test_one_that_was_killed_a_moment_ago_does_not_end_the_next_build(self):
+        """R15-123: the worker comes back at once after a kill, and Docker may still be making the container that the last one asked for."""
+        said = f'docker: Error response from daemon: Conflict. The container name "/{bd.CTR}" is already in use by container "{"ab" * 32}". You have to remove it.\n'
+        for runs, ends in ((2, None), (999, "exited with 125: docker: Error response.*already in use")):
+            asked, now = [], [0.0]
+
+            def run(argv, **k):
+                asked.append(argv[1])
+                if argv[1] != "run" or asked.count("run") > runs:                       # inspect: not there yet
+                    return subprocess.CompletedProcess(argv, int(argv[1] == "inspect"), "", "")
+                k["stderr"].write(said.encode())
+                k["stderr"].flush()
+                return subprocess.CompletedProcess(argv, 125)
+            clock = types.SimpleNamespace(monotonic=lambda: now[0], sleep=lambda s: now.__setitem__(0, now[0] + s))
+            with tempfile.TemporaryDirectory() as t, mock.patch.object(bd, "ctr_args", lambda *a: ["docker", "run"]), mock.patch.object(bd.subprocess, "run", run), \
+                    mock.patch.object(bd.making, "time", clock), mock.patch.object(bd.time, "monotonic", clock.monotonic):
+                ctx = ctx_in(Path(t))
+                P = bd.Paths(ctx)
+                P.logs.mkdir(parents=True)
+                with safefs.fopen(P.logs / "x.log", "ab", {P.root}) as log, self.assertRaisesRegex(bd.BuildError, ends) if ends else contextlib.nullcontext():
+                    bd._ctr_run(ctx, P, "shop", "image", "apparmor=x", "true", stdin=None, stdout=None, log=log, timeout=5)
+            self.assertEqual(asked.count("run") > 99 and 29 < now[0] < 31 if ends else asked.count("run") == 3, True, (asked.count("run"), now))
 
 
 class AuditOfTheBuildContainer(unittest.TestCase):
@@ -536,7 +580,6 @@ class LogReadableToTheBroker(unittest.TestCase):
 
     def test_a_new_log_keeps_the_read_its_directory_hands_down(self):
         import brokeraccess as ba
-        import safefs
         with tempfile.TemporaryDirectory() as t:
             ctx = ctx_in(Path(t))
             P = bd.Paths(ctx)
@@ -563,7 +606,6 @@ class LogReadableToTheBroker(unittest.TestCase):
         # the VM builder's layout chmod'ed records/ and logs/ 0700 at every setup: their ACL's mask went to nothing,
         # and Bridge lost the build history (setup_container already kept it). Fails on 7a618f8.
         import brokeraccess as ba
-        import safefs
         with tempfile.TemporaryDirectory() as t:
             ctx = ctx_in(Path(t))
             P = bd.Paths(ctx)

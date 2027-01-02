@@ -23,6 +23,8 @@ Every minute, `paas-metrics.timer` writes one snapshot of the platform in the Op
 | `paas_release_info`, `paas_release_since_timestamp_seconds`, `paas_release_pending` | `app`, `env`, `release`, `source` | what is live, since when, and whether a release waits for approval |
 | `paas_docker_up`, `paas_edge_up` | | 1 when Docker, and the proxy in front of the apps, answer. While Docker does not, nothing below that needs it is in the snapshot |
 | `paas_app_up` | `app`, `env` | 1 when every container of the live release runs and is healthy; 0 also for an app that has none left |
+| `paas_app_copies` | `app`, `env` | how many copies of the app run now, only where the number follows the load (`replicas_max`, since 0.28) |
+| `paas_objective_breached`, `paas_objective_used_ratio` | `app`, `env`, `objective` | whether the app keeps what it promises ([objectives.md](objectives.md)), and how much of what a day allows was used in the last one; only for apps with an objective (since 0.28) |
 | `paas_service_up` | `service`, `kind` | the same for a data service, unless it is stopped on purpose |
 | `paas_container_healthy`, `_restarts_total`, `_memory_bytes`, `_cpu_seconds_total`, `_cpu_throttled_seconds_total` | `app`, `env`, `container` | each container of a live release |
 | `paas_http_requests_5m`, `paas_http_error_ratio_5m`, `paas_http_latency_5m_seconds` | `app`, `env`, `release`, `quantile` | the edge's golden signals per release, last 5 minutes |

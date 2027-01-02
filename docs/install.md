@@ -69,8 +69,9 @@ A server without a domain, to see what this is before you touch a DNS zone:
 curl -fsSL https://psychevus.com/patuvra/get.sh | sudo bash -s -- --trial
 ```
 It says what it will do and asks once. Then it installs, keeps desired state on this server, switches automation and
-direct HTTPS on (ports 80 and 443 open), deploys a first app, and prints its address and how long all of it took. On a server that has Docker
-already it was half a minute in our lab; without Docker, add the time its packages need.
+direct HTTPS on (ports 80 and 443 open), deploys a first app, and prints its address and how long all of it took. In our lab
+that was 43 seconds on a server that had Docker already and 55 on one that had not, and an app of one's own from a Compose file came 9 seconds later
+(`release/evidence/review17/first_deploy*.json`). `tools/bench/first_deploy.py` measures it on a server of yours; downloads are most of the difference.
 
 The names are made of the server's address: `203.0.113.7` is `203-0-113-7.sslip.io`, and the public DNS service
 [sslip.io](https://sslip.io) answers every name below that with the address in it. That is what makes it a trial:
@@ -144,10 +145,32 @@ that is cut off is finished or undone by itself. Details, release keys and recov
 | Ubuntu 24.04 LTS | The reference system. Security updates are on out of the box. |
 | Debian 12 | The installer also switches on daily security updates (`unattended-upgrades`, Debian's default origins) and, because Debian 12 logs to the journal only, points fail2ban's SSH jail at the journal. Builds in a container (the opt-in for servers without KVM) run without an AppArmor profile there: Debian 12 does not restrict user namespaces, so the container runs unconfined, which is what the Ubuntu profile amounts to. |
 
-Both need x86_64, systemd 252 or later, cgroup v2 and Python 3.11 or later (all part of the system). Docker comes from
+Both need x86_64 (for ARM64 see below), systemd 252 or later, cgroup v2 and Python 3.11 or later (all part of the system). Docker comes from
 Docker's own repository for the system; every release is tested with the one that is current. The build VM is an Ubuntu cloud image on either system; on Debian 12 the
 key Ubuntu signs it with comes from the `ubuntu-keyring` package. Other systems are refused by `--check` with what
 was found. Each supported system is tested by `PAAS_POC_OS=ubuntu2404|debian12 poc/install-test.sh` on a fresh VM.
+
+### ARM64
+Everything this platform fetches has a pinned form for ARM64 beside the one for x86_64: images, restic, age, uv, the build VM and its
+firmware, the catalog's apps. `tools/release/machines.py` asks the registries for each of them. **No release has passed its gate on an ARM64
+server yet, so ARM64 is not supported.** The installer refuses it and names the option:
+```bash
+sudo ./install.sh --domain example.com --try-arm64
+```
+Take a server for it that you can lose. The doctor there keeps an information, "No release has been tried on this server's processor".
+What to know before:
+- **An image is for one processor.** Everything that comes in (a build here, CI, a Compose import, the catalog, a migration) is looked at, and one
+  for the other processor is refused with both names. CI builds for this server when the workflow says so: `PLATFORM: linux/arm64` in the
+  `env:` of `deploy.yml` ([autodeploy.md](autodeploy.md)).
+- **A standby needs the same processor as its primary.** The images it copied would not start there. Its doctor says so (high), and
+  `pctl standby promote` refuses without `--force`.
+- **Builds in the VM need KVM.** Many ARM64 servers one can rent have none; builds in a container are the way there
+  ([autodeploy.md](autodeploy.md), "Servers without KVM").
+- An old `requirements.txt` gets the newest Python for which its packages are published ready made. That table was made for x86_64; on ARM64 a
+  package without a ready-made file for it is compiled, or the build says what is missing.
+
+The gate runs on an ARM64 host as it is (`poc/vm/image.sh` takes the guest's processor from the host). Once it has passed there, this section and the
+installer change.
 
 **Leave the server on its system.** Ubuntu offers its next release at every login (`do-release-upgrade`). Do not take it here before this
 table names it: the platform is not tried there, its own next upgrade stops at the check with nothing changed, and Docker gets no
@@ -164,11 +187,16 @@ A Docker with nothing in it is used as it is, from version 25 on and with Docker
   (`userns-remap`), and Docker then works in another directory: what it held before would stop and be out of sight. The installer
   names what it found and changes nothing. Take a server without them, or empty this one first. With its containers stopped, a volume
   is saved with `sudo tar -C /var/lib/docker/volumes/NAME/_data -cpf NAME.tar .`.
+- **`PAAS_DOCKER_SOURCE` that says something else than what is there.** Leave it out: Ubuntu's own packages (`docker.io`,
+  `docker-compose-v2`) and Docker's own are both fine. It chooses only where no Docker is.
 - **The Docker of Ubuntu's snap store.** It is another program under the same name. When nothing in it is needed any more:
   `sudo snap remove docker`.
 
 **Up to 0.26** an installation went ahead where Docker had address ranges of its own, and the containers were gone from
 `docker ps` afterwards (R14-314). They were not deleted: `/var/lib/docker/containers` and `/var/lib/docker/volumes` still hold them.
+
+**Up to 0.27** Ubuntu's own Docker was taken away for Docker's packages, and the installation ended half way with "dpkg returned an
+error code" (R15-37). This release installs over that; with an older one, `sudo apt-get purge docker-compose-v2` first.
 
 ## Remove
 ```bash

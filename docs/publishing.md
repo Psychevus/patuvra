@@ -5,6 +5,10 @@ how it is set up, and what keeps private things out of it. Who may change it, an
 [governance.md](governance.md).
 
 ## With every release
+Before the commit is frozen, what others do is read again: `tools/competitors.py tags` names what they released since, `fetch DIR` and
+`verify DIR` hold each cell of [the comparison](comparison.md) against that source. It is part of what the gate seals, so it cannot be
+corrected afterwards; `publish.sh` only says when it is older than seven days.
+
 1. The release gate proves the commit on virtual machines ([release-gate.md](release-gate.md)); its evidence is committed.
 2. The commit goes to `candidate/VERSION`, every required check passes on it there, and `main` takes it
    ([governance.md](governance.md#how-a-release-reaches-main)).

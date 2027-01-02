@@ -15,6 +15,7 @@
 #                     state repository on this server, direct HTTPS (opens ports 80 and 443), automation on and a
 #                     first app; not for production (docs/install.md, "Try it first"; pctl setup --domain ends it)
 #   --address IPV4    with --trial: the address visitors reach, when it is not the one this server sends from
+#   --try-arm64       install on an ARM64 server although no release has been tried on one (docs/install.md, "ARM64")
 #   --name TEXT       how this installation names itself in the console (default: the host name)
 #   --yes             answer yes to every question (unattended installs)
 #   --no-harden       never touch ufw or fail2ban; the preflight then requires that you set them up yourself
@@ -36,7 +37,7 @@ id -nGz -- "${SUDO_USER:-root}" 2>/dev/null | grep -qzxE 'paas-admin|sudo|admin|
 git() { command git -c safe.directory='*' "$@"; }      # the checkout may be the owner's own, not root's (host/os.sh)
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]:-$0}")" && pwd)"
-DOMAIN=""; TRIAL=0; ADDRESS=""; INSTANCE=""; YES=0; HARDEN=1; MODE=install; REPAIR=0      # not NAME: /etc/os-release sets that (UPG-15)
+DOMAIN=""; TRIAL=0; ADDRESS=""; INSTANCE=""; YES=0; HARDEN=1; MODE=install; REPAIR=0; ARM=0      # not NAME: /etc/os-release sets that (UPG-15)
 CONF=/etc/paas/platform.toml
 TEMPLATE="$HERE/host/files/platform.production.toml"
 
@@ -54,6 +55,7 @@ while (($#)); do
     --address=*) ADDRESS=${1#*=} ;;
     --name) [[ $# -ge 2 ]] || die "--name needs a value"; INSTANCE=$2; shift ;;
     --name=*) INSTANCE=${1#*=} ;;
+    --try-arm64) ARM=1 ;;
     --yes|-y) YES=1 ;;
     --no-harden) HARDEN=0 ;;
     --check) MODE=check ;;
@@ -128,7 +130,13 @@ if [[ $MODE == print ]]; then render_config; exit 0; fi
 [[ -r /etc/os-release ]] || die "cannot read /etc/os-release"
 . /etc/os-release
 os_supported || die "$(os_wanted)"
-[[ $(uname -m) == x86_64 ]] || die "x86_64 is the supported architecture (found $(uname -m)): the pinned restic and age builds are amd64"
+[[ ! -e $CONF ]] || ARM=2                         # it runs here already: whoever let it in was told
+case $(os_arch):$ARM in
+  amd64:* | arm64:2) ;;
+  arm64:1) say "An ARM64 server: no release has been tried on one. Keep nothing here that you cannot lose (docs/install.md, \"ARM64\")." ;;
+  arm64:0) die "x86_64 is the supported processor and this server has ARM64, on which no release has been tried. For a look at it, on a server you can lose: --try-arm64 (docs/install.md, \"ARM64\")" ;;
+  *) die "x86_64 is the supported processor (found $(uname -m)): there are no builds of restic and age for this one here" ;;
+esac
 
 ask() {   # ask "question" -> 0 for yes. Unattended runs need --yes: a closed stdin never means consent.
   ((YES)) && return 0
@@ -327,6 +335,8 @@ not_started
 if ((!MANAGE_UFW)); then
   say "  note  --no-harden: add this rule yourself so containers cannot reach the host's services:"
   say "        ufw insert 1 deny from 172.30.0.0/16 to any comment 'containers -> host'"
+  say "        and, above it, for apps with an egress list (docs/egress.md):"
+  say "        ufw insert 1 allow in from 172.30.0.0/16 to 169.254.53.53 port 15353"
 fi
 
 # Releases are trusted from here on by the keys this checkout lists (release-signers): an upgrade verifies the

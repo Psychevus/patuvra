@@ -1,17 +1,19 @@
-# Stateful services (databases and caches)
+# Stateful services (databases, caches, buckets for files)
 
-Patuvra runs databases and caches itself, as first-class infrastructure with a lifecycle of their own.
+Patuvra runs databases, caches and stores for files itself, as first-class infrastructure with a lifecycle of their own.
 Apps deploy blue/green; a database does not. It outlives every release, keeps its data on its own
 volume and is never replaced by a switch. External providers (Neon, Supabase) stay fully supported
 and optional (Integrations).
 
 Engines today:
 - **PostgreSQL 17.12**, with `pg_stat_statements`;
+- **MariaDB 12.3.4** (0.28), for apps that speak MySQL: WordPress, most PHP programs, Laravel, Ghost ([below](#mariadb-kind--mariadb));
 - **Valkey 8.1.12** (Redis protocol);
+- **S3 buckets** (0.28), for files an app keeps outside its own volume: the Versity Gateway 1.12.0 ([below](#s3-buckets-kind--s3));
 - **Supabase-compatible data plane** (`kind = "supabase"`, 0.13): supabase/postgres 17.6.1.136 with Auth,
   the Data API and the API gateway, for apps written against Supabase (section below).
 
-Both are pinned by image digest in `pctl/services.py` (`CATALOG`). A minor update changes only that
+All are pinned by image digest in `pctl/services.py` (`CATALOG`). A minor update changes only that
 table.
 
 ## Records root trusts only after checking (`pctl service check`)
@@ -28,9 +30,10 @@ differs is refused ("changed outside pctl") and the service is left alone. `pctl
 | Network | Its own **internal** Docker network (no egress, no published port, no host route); a **fixed address** chosen by the platform | Only bound apps can reach it. Apps connect by address, so Docker's DNS is not needed on the data path (lesson of 0.6). Docker gives the apps their addresses out of the upper half (127 containers at the same time), so none ever has the service's. |
 | Between the apps | In that network an app reaches the service and its own containers, no other app's: a **fence** in the kernel (nftables, table `bridge paas_services`), loaded before Docker starts | Sharing a database is no reason to share anything else. An app that is to call another one uses its public name. `pctl audit` says when the fence is not there; `pctl registry-fence apply` loads it. |
 | Data | Its own named volume, used by exactly **one** container | The single-writer guard refuses to start the service while any other container (running or stopped) mounts the volume. Drills restore into a separate, throw-away volume. |
-| Privileges | Engine runs as its own uid (postgres 70, valkey 10079, reserved by policy), `--read-only`, `cap-drop ALL`, no-new-privileges, memory, CPU and pids limits | The superuser cannot log in over the network (`pg_hba`: reject, ahead of every allow rule). Valkey's default user is disabled. |
+| Privileges | Engine runs as its own uid (postgres 70, valkey 10079, mariadb 10080, s3 10081, reserved by policy), `--read-only`, `cap-drop ALL`, no-new-privileges, memory, CPU and pids limits | The superuser cannot log in over the network (`pg_hba`: reject, ahead of every allow rule). Valkey's default user is disabled. |
 | Credentials | Generated, never chosen; **age-encrypted on disk** (`/etc/paas/services/<name>/`); delivered like any secret | Bindings default to a file in `/run/secrets/<NAME>` (tmpfs, 0400). `inject = "env"` is opt-in for frameworks that only read environment variables. The boot path restores them without Docker. |
 | App access | Per app environment: **own database and own role** (`<app>_<env>`), CONNECT only to it, no superuser, CREATEDB or CREATEROLE rights, a connection limit | Staging can never share a database with production: the environment is always part of the name. A database that exists is bound only by the role that owns it (PostgreSQL's catalogue decides, not the service record), and a seed copies only a database one of the same app's environments owns: `database` in paas.toml names a database of the app's own, never another app's (R11-19). `postgres`/`template1` CONNECT is revoked from PUBLIC. Valkey: an ACL user per binding without `@dangerous` (no FLUSHALL, CONFIG, …). |
+| The platform's own look | In an app's database the platform reads, copies and restores as a **role made for that one session**, which may do nothing elsewhere; the superuser asks the catalogue only, by PostgreSQL's own names | A view, a function, a cast or an index is the app's to write, and runs with the rights of whoever meets it. See [below](#with-whose-rights-the-platform-works). |
 | Admission | Service memory counts against `platform.memory_budget` together with apps | A database cannot be created if it would not fit; nothing is overcommitted silently. |
 | Sizing | Derived from the memory budget (`pg_settings`) | `shared_buffers` 25 %; `max_connections` budget/6, between 20 and 100; `work_mem` sized so that buffers plus all connections fit the container limit; checkpoints, slow statements over 500 ms and I/O timing are logged. |
 
@@ -48,8 +51,23 @@ checks = ["SELECT count(*) > 0 FROM orders"]   # optional: restore checks, run a
 service = "cache"
 inject = "env"          # optional: environment variable instead of /run/secrets/CACHE_URL
 ```
-`scheme = "postgresql"` (0.27, PostgreSQL only) lets the address begin with `postgresql://`, which SQLAlchemy asks for; without it
-it begins with `postgres://`, as it always did. PostgreSQL's own programs and drivers take both.
+`scheme = "postgresql"` (0.27) lets the address begin with `postgresql://`, which SQLAlchemy asks for; without it
+it begins with `postgres://`, as it always did. PostgreSQL's own programs and drivers take both. For MariaDB the address begins with
+`mysql://`, or with `mariadb://`, `mysql2://` or `mysql+pymysql://` when `scheme` says so (without the `://`).
+
+An app that wants host, name and password each for itself gets them with `outputs`, under the names it knows (0.28; Supabase and S3 have
+outputs of their own):
+
+```toml
+[bindings.DATABASE_URL]
+service = "press"
+kind = "mariadb"
+inject = "env"
+outputs = { url = false, host = "WORDPRESS_DB_HOST", user = "WORDPRESS_DB_USER", password = "WORDPRESS_DB_PASSWORD", database = "WORDPRESS_DB_NAME" }
+```
+The parts are `url`, `host`, `port`, `user`, `password` and `database`; `true` delivers one as `DATABASE_URL_HOST` and so on, `url = false` leaves the
+address itself out.
+
 `checks`: up to 10 single `SELECT`/`WITH` expressions (no `;`, at most 500 characters), each must
 return true. They run in the drill's throw-away copy, as the app's own role, in a read-only
 transaction.
@@ -59,7 +77,7 @@ you choose one ([onboarding.md](onboarding.md#an-app-with-a-database)).
 On deploy, the platform creates the database and role (idempotent), seals the credentials, attaches the
 release's containers to the service network and delivers the URL. Bindings are part of the release
 identity, so changing one is a new, health-gated release. Previews never get the app's bindings: only what
-`[env.preview.bindings.NAME]` declares, PostgreSQL only, always in a database and role of their own
+`[env.preview.bindings.NAME]` declares, PostgreSQL, MariaDB and S3 only, always in a database (or bucket) and role of their own
 (`<db>_pr_<n>`). `seed = "production"` starts that database as a copy of production's (owned by the preview's
 role, copied `cron.job` rows switched off); it is left out of backups and `paas-db-jobs` and dropped with the
 preview. A regular environment can start the same way: `seed = "<env>"` in `[env.<env>]`
@@ -70,10 +88,30 @@ records the schema and the migration ledgers of its databases, and a rollback to
 schema waits for a person to confirm it (the watchdog holds instead of rolling back): [rollback.md](rollback.md).
 A release that ran an irreversible migration needs a forward fix or a restore.
 
+## With whose rights the platform works
+An engine is shared by apps that need not trust each other, and what an app puts in its database runs when somebody looks at it. So the platform never
+looks with the engine's own rights:
+
+- **What a deploy asks, a backup's proof, a drill's comparison**: a role (`paas-read-…`; in MariaDB a login at the socket) that may read this one database, in a
+  transaction that changes nothing. It is gone when the work is done; one that a killed run left goes a day later, and none is ever in a backup.
+- **A restore, a preview's copy, a database brought back to a moment**: the superuser makes the database, its schemas and extensions and what a superuser owned. Tables,
+  functions and views, every row, key and index are made by a role for that one load, or by the preview's own. In MariaDB the views of a restore come last, when the tables
+  of every database are there, made by a login that may read all of them and write in none.
+- **Scheduled SQL** (`cron.job` in a PostgreSQL database, run by `paas-db-jobs`): a job signs in as the role it names, which has to be the one that owns the job tables or one
+  that role is a member of; never as a superuser. If a superuser owns the tables, as after an import by hand, it is the database's owner. If the schema and the two tables
+  belong to several roles, nothing of them runs until all three belong to one; `paas-db-jobs list` and the unit's log say so. The program is not
+  installed by itself: copy `host/db-jobs/paas-db-jobs` to `/usr/local/sbin/` and its `.service` to `/etc/systemd/system/`, and do the first again after an upgrade that names it (`pctl upgrade-list`).
+- **MariaDB's binary log**, replayed for a [moment](pitr.md#mariadb): rows are written as they were; a statement that could call a function runs as the login it belongs to. What cannot be
+  brought back that way is named at the end of the restore and stops nothing.
+
+An extension, an event trigger or a publication of all tables needs a superuser: `docker exec` as root is the way to them, as before, and a restore brings them back. A
+[Supabase plane](#supabase-compatible-data-plane-kind--supabase) belongs to one app; within it, what that app writes may act with the plane's administrator's rights. Tried with an app that has put a trap in every one of
+these ways: `tests/realistic/pg_rights_e2e.py`, `tests/realistic/mariadb_rights_e2e.py`.
+
 ## Backups, drills, recovery
 - **Backup** (`pctl service backup NAME`; nightly with the platform backup):
   - Postgres, per database (the engine's own `postgres` included, once something is in it: some apps are pointed at it,
-    and until 0.25 it was left out without a word): a psql session opens `REPEATABLE READ, READ ONLY` and exports its
+    and until 0.25 it was left out without a word): a session of a role that may only read opens `REPEATABLE READ, READ ONLY` and exports its
     snapshot; `pg_dump -Fc --snapshot=<id>` streams the dump **from that snapshot** while the same
     transaction records the evidence the drill will check:
     - a content fingerprint of every table (row count plus an order-independent sum of 64-bit row
@@ -128,7 +166,7 @@ A release that ran an irreversible migration needs a forward fix or a restore.
   a database with such a constraint had a drill that failed each time, although its backup was sound.
 - **Recovery levels this gives** (single server; no claims beyond them):
   - logical restore of any database to its last backup (RPO: the backup interval, nightly by default);
-  - any second inside a window you choose, for a Postgres service with point-in-time recovery on: [pitr.md](pitr.md);
+  - any second inside a window you choose, for a PostgreSQL, MariaDB or Valkey service with point-in-time recovery on: [pitr.md](pitr.md);
   - whole-host loss is covered once the restic repository is off the server (R2) and the recovery kit is confirmed:
     [runbooks/disaster-recovery.md](runbooks/disaster-recovery.md);
   - a warm standby with minutes of loss: [standby.md](standby.md). There are no replicas and there is no high availability
@@ -234,6 +272,7 @@ plane: the engine gets what Auth, Data API, gateway, TLS, Storage and the others
   unknown. Nothing the engine does today is squeezed.
 - **Higher:** admitted against `platform.memory_budget`, like a create.
 - **Not yet for Valkey:** it fixes `maxmemory` when it starts.
+- **S3** is started again with its new memory, which takes a second or two; the SDKs ask again meanwhile.
 
 What it can give back, on a server with five small planes (databases of 23-28 MB, engines that peaked at 95-135 MiB): from
 4.6 to 3.6 GiB for the planes. A sixth one had to stay at 1300m, because its engine had peaked at 354 MiB during an import.
@@ -264,6 +303,76 @@ enabled = false     # nothing deploys here: reconcile skips it; push-to-deploy r
 then `pctl destroy APP staging` (its containers; releases and images stay) and `pctl service stop` for each plane it
 bound. Reverse it in the opposite order: start the planes, `enabled = true` (and the env back in `[autodeploy]
 envs`), `pctl deploy APP staging`.
+
+## MariaDB (`kind = "mariadb"`)
+
+`pctl service create mariadb press --memory 512m`, then a binding as above. Everything on this page holds for it as well: its own network and volume,
+a database and a login per app and environment, nightly backups that a drill proves, `service restore`, `update`, `resize`, copies for previews and
+new environments, the rehearsal of a release, the export. What is its own:
+
+* **Who may do what.** The engine's administrator has no login over the network, not even with a password: the platform speaks to it over the socket inside
+  its container. An app's login may do anything in its own database (tables, views, triggers, routines, events) and knows of no other. Nothing that leaves the
+  engine names a password, only what the server itself keeps of it; an app may open half of the connections there are, and a transaction left open ends after ten minutes.
+* **Backups** are `mariadb-dump`, one per database, with the logins and their rights beside them. While a dump goes into the repository its digest is
+  taken part by part (each table's definition and its rows, views, triggers, routines, events). A drill loads it, dumps it again with the same program and compares
+  part by part, so it proves the content and not a number of rows. The dump takes a moment of InnoDB tables; tables of another engine are named by the
+  service's health, because one of them is read while it is written.
+* **`FLOAT` columns are rounded in a dump** to six digits: `mariadb-dump` writes no more. The backup's record, each drill and each restore name the columns.
+  `DOUBLE` and `DECIMAL` are exact, and a base backup for [point-in-time recovery](pitr.md#mariadb) holds the files as they are.
+* **What runs by the clock** (`CREATE EVENT`) runs in the service, and in no copy: not in a drill, a recovered database beside the live one, a rehearsal or a preview.
+* **An import of a dump you have:** `docker exec` is not needed; let the app's own login load it from a [scheduled job](jobs.md) or a release command.
+  A program that needs MySQL 8's own additions (`utf8mb4_0900_ai_ci`, `caching_sha2_password`) has to be told otherwise: MariaDB is not MySQL.
+* **A standby** is not fed its log: after a takeover it comes back from the nightly backup, and `pctl standby status` says so.
+
+Measured on 12.3.4 with 128 MB: 400,000 rows written, joins and a dump of 312 MB stay under 134 MB. A fresh engine uses about 55 MB.
+Proof: `tests/realistic/mariadb_e2e.py`, on an installed server with a real app.
+
+## S3 buckets (`kind = "s3"`)
+
+For uploads, exports, pictures: files that several copies of an app share, or that a browser fetches without going through the app.
+
+```bash
+pctl service create s3 files                                       # 128 MB of memory are enough
+pctl service configure files --public-host files.example.com       # only for links that a browser opens
+```
+```toml
+[bindings.FILES]
+service = "files"
+kind = "s3"
+inject = "env"
+bucket = "shop"         # optional, the app's name otherwise; the bucket is always "<name>-<env>"
+outputs = { endpoint = "AWS_ENDPOINT_URL_S3", access_key = "AWS_ACCESS_KEY_ID", secret_key = "AWS_SECRET_ACCESS_KEY", region = "AWS_REGION", bucket = "S3_BUCKET" }
+```
+With these names AWS's own SDKs need nothing else. Without `outputs` the parts are `FILES_ENDPOINT`, `FILES_BUCKET`, `FILES_ACCESS_KEY`, `FILES_SECRET_KEY`,
+`FILES_REGION`, and `FILES_PUBLIC_ENDPOINT` once there is a public name. The region is `us-east-1`.
+
+* **Whose a file is.** Each app environment has a bucket and a key pair of its own. The key opens that bucket and nothing else: no other bucket is listed, read
+  or written with it, and it makes none (the platform does, at the deploy). The gateway's administration listens inside its container only. An app may let
+  others read its bucket with a bucket policy.
+* **What works:** uploads in parts, ranges, copies, tags, metadata, conditional writes, versions, bucket policies, CORS, links and forms signed in advance. Tried with
+  boto3 and rclone.
+* **The public name** goes through this server's front door like an app's. It serves signed requests and signed links, and without a signature only what a
+  bucket's own policy opens. An app signs its links for `public_endpoint`, not for `endpoint`: the host is part of the signature. It gets
+  the name with its next deploy. Two SDKs need a word there: JavaScript `forcePathStyle: true`, because a bucket has no name of its own in the DNS, and boto3
+  `Config(signature_version="s3v4")`, because it still signs links the old way for this region. A bucket that a page writes into needs a CORS rule.
+* **Backups** are the files themselves, each with its type, tags, metadata, checksum and versions, in the same encrypted repository; only what is new is
+  sent. The app goes on meanwhile. What was there before and after the backup is compared: what both have is in it, and the record says how many came or
+  went. A drill compares every file with that by name, size, checksum and attributes. Then an engine without a network serves the copy: each app's
+  own key has to open its bucket, and up to 16 files of each are fetched and their MD5 compared. For the contents of all the others restic vouches: it compares
+  each piece it gives back with its SHA-256.
+* **A preview** gets an empty bucket, which is in no backup and goes with the preview. A new environment starts empty as well: `seed` copies databases.
+* **A standby** gets the files every 15 minutes, like the volumes. There is no point-in-time recovery: turn versions on for a bucket that needs it.
+* **In an export** (`pctl export`) the files lie in `volumes/VOLUME.tar` as `buckets/BUCKET/KEY`. No program is needed to read them.
+
+What it does not do, because a file is a file here:
+
+* `photos` and `photos/a.jpg` cannot both be objects: the second is refused with 409. No part of a key between two `/` is longer than 255 bytes.
+* Lifecycle rules, object lock by an app, events and storage classes are not there. Uploads in parts that nobody went on with for 7 days are taken away.
+* A bucket policy of more than about 4 KB is refused on ext4.
+* An app that insists on making its bucket itself is told 403. Most look first whether it is there.
+
+Measured on 1.12.0 with 128 MB: 32 uploads of 30 MB at the same time in 1.5 s with 76 MB in use; 6,000 small files written in 4 s and read for a backup in a quarter of a
+second. Proof: `tests/realistic/s3_e2e.py`, on an installed server with rclone as the app.
 
 ## Supabase-compatible data plane (`kind = "supabase"`)
 For an app written against Supabase: Auth (password, refresh rotation, TOTP MFA, admin API), the Data API

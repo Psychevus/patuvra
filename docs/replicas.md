@@ -21,6 +21,43 @@ replicas = 3            # 1 to 8, default 1
   moves (blue/green), then the old copies stop. A canary splits its share over the copies of both releases, so
   `canary_steps = [10, 50]` still means 10 % and 50 % of the traffic.
 
+## By itself
+
+The number can follow the load, between two limits (since 0.28):
+
+```toml
+[env.production]
+replicas = 1            # at least (default 1)
+replicas_max = 4        # at most, 2 to 8; without it the number is fixed
+scale_cpu = 70          # how much of its copies' `cpus` is meant to be in use, in percent (10 to 95, default 70)
+scale_requests = 40     # and how many requests a second one copy is meant to answer (default 0: not asked)
+scale_down_after = 600  # seconds of less load before copies go (at least 60, default 600)
+```
+
+The watchdog looks twice a minute at what all copies together use, and reckons how many would carry it at `scale_cpu`, and at `scale_requests` when
+that is set; the larger number counts. Within a tenth of what is meant nothing changes.
+
+- **More**, when two looks in a row ask for it, at once as many as both ask for. A new copy gets requests as soon as it is healthy. The work of its first
+  minute does not count as load.
+- **Fewer**, when the load was watched for `scale_down_after` seconds and no look of that time asked for more. When nothing could be measured for longer
+  than a fifth of it (but for 90 seconds at least, and never for more than five minutes), that time begins anew. It goes to the most that any of them asked for, so a pause between two waves
+  takes nothing away. A copy that goes gets no more requests, has `drain_seconds` for those it is answering, and then its own stop grace. No request is lost
+  either way.
+- **What cannot be measured decides nothing:** the number stays. With `scale_requests` set, one of the two measures alone can bring more copies, and never
+  takes one away. So it does while a canary has a part of the load, on a fenced server and on a standby.
+- **Only where there is room.** More copies come only as far as `memory_budget` has room for them, the server has the memory free, and its processors are not
+  all in use: then a copy more would only take from the others. When a load would need more copies than it may have, the doctor names the app, and one message
+  says why (`scale.limited`, at most every six hours).
+- **A release comes first.** Copies above `replicas` never stand in the way of a deploy, of this app or another: they are given back when it needs their memory. A
+  new release starts with as many copies as run now, or with as many as fit beside them, and then follows the load.
+
+`pctl scale` shows how many run, what was measured and what was changed last; so do the app's page in Bridge and `paas_app_copies` in the
+[metrics](metrics-export.md). How many run now is no part of the release: a rollback runs as many as run at that moment. The five settings are part of it, so
+changing one is a new release.
+
+It is for an app whose work is in its own processes. When the time goes into a database, more copies only ask it more. And give the app `cpus` that one copy
+can use: a single-threaded program with `cpus = 2` never uses more than half of them, and `scale_cpu = 70` is never reached.
+
 ## What it is not
 
 - It is one server. Replicas protect against a process failing, not the machine. For the machine: a warm standby
@@ -36,6 +73,7 @@ replicas = 3            # 1 to 8, default 1
   admission counts them (twice during a blue/green switch).
 - Not with `strategy = "recreate"`, and not when the routed service mounts a volume: the copies would write the
   same files at once. Previews run one copy.
+- With `replicas_max` admission counts the copies that run now, and for a new release those of `replicas`.
 - Changing `replicas` is a new release. Apps that do not set it keep their release ids.
 
 ## Who gets the requests
@@ -71,7 +109,12 @@ on, `-web-4`, not with the free number), takes their addresses on the app networ
 address, rewrites files and never reloads the proxy. The watchdog revives a release that has fewer containers than its
 services plus copies, and Doctor reports `2/4 containers running`.
 
-Verified on a real Docker daemon and the pinned Caddy image: `tests/realistic/replicas_e2e.py` (three copies,
+With `replicas_max` the number that runs now stands beside the release (`scale.json` in the environment's directory), written before anything is started or
+stopped: cut off in between, the next look of the watchdog brings what is missing or takes what is too many. A number outside the two limits counts as the
+nearer one. The rule is in `pctl/scalerule.py`, by itself, and is tried against random loads (`tests/unit/test_scaling.py`).
+
+Verified on an installed server with real load: `tests/realistic/autoscale_e2e.py` (one copy to four and back, a memory budget that has room for two, a
+release in the middle of it, every visitor answered). On a real Docker daemon and the pinned Caddy image: `tests/realistic/replicas_e2e.py` (three copies,
 spread, label, a stopped copy skipped with no failed request, a copy coming back on a new address reached again
 without a reload, another app that is down, a request that gets no answer, one address that never gives one while others
 ask, a POST that waits for its app).

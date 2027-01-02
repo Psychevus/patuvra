@@ -1,6 +1,6 @@
 """Any public image into this server's registry, pinned: the image half of Compose import.
 
-`resolve` turns a reference as people write it (postgres:16, ghcr.io/owner/app:1.2) into the one linux/amd64 image it
+`resolve` turns a reference as people write it (postgres:16, ghcr.io/owner/app:1.2) into the one image for this server's processor it
 names today: the manifest's sha256, its config (user, ports, volumes, healthcheck) and its size. `copy` then moves
 exactly those bytes into the loopback registry (every blob checked against its digest while it streams to disk) and
 answers 127.0.0.1:5000/<target>@<digest>, which is what a release runs. A tag that moves upstream later changes
@@ -17,6 +17,7 @@ that names it. What was copied until then stays in this server's registry, and t
 """
 from __future__ import annotations
 
+import functools
 import gzip
 import hashlib
 import http.client
@@ -30,6 +31,7 @@ import urllib.error
 import urllib.parse
 import urllib.request
 from pathlib import Path
+import machine
 
 REGISTRY = "127.0.0.1:5000"
 DOCKER_HUB = "registry-1.docker.io"
@@ -104,7 +106,15 @@ class _Redirect(urllib.request.HTTPRedirectHandler):
         return new
 
 
-_urlopen = urllib.request.build_opener(_Redirect()).open
+@functools.cache
+def _opener():
+    """Made when it is first asked for something: it reads every certificate authority of the system, 28 ms of CPU each time, and a timer loads
+    this module every minute."""
+    return urllib.request.build_opener(_Redirect())
+
+
+def _urlopen(*a, **k):
+    return _opener().open(*a, **k)
 
 
 def _challenge(header: str) -> dict:
@@ -202,30 +212,30 @@ def _read_manifest(up: Upstream, ref: str) -> tuple[bytes, str]:
 
 
 def resolve(ref: str, opener=None, public=_public) -> dict:
-    """The linux/amd64 image a reference names now: digest, manifest, config and size. Downloads only small files."""
+    """The image for this server's processor that a reference names now: digest, manifest, config and size. Downloads only small files."""
     import intake
     r = parse_ref(ref)
     up = Upstream(r["host"], r["repo"], opener, public)
     raw, media = _read_manifest(up, r["digest"] or r["tag"])
     if r["digest"] and "sha256:" + hashlib.sha256(raw).hexdigest() != r["digest"]:
         raise ImageError(f"{r['display']}: the registry answered another manifest than the pinned digest")
-    index_digest = None
+    index_digest = index_text = None
     if media in INDEX_TYPES:
-        index_digest = "sha256:" + hashlib.sha256(raw).hexdigest()
+        index_digest, index_text = "sha256:" + hashlib.sha256(raw).hexdigest(), raw.decode(errors="replace")
         try:
             idx = json.loads(raw)
         except ValueError as e:
             raise ImageError(f"{r['display']}: the image index is not JSON") from e
-        pick = [m for m in idx.get("manifests") or [] if isinstance(m, dict) and (m.get("platform") or {}).get("os") == "linux"
-                and (m.get("platform") or {}).get("architecture") == "amd64" and DIGEST_RE.match(str(m.get("digest", "")))]
+        pick = [m for m in idx.get("manifests") or [] if isinstance(m, dict) and machine.is_ours(m.get("platform"))
+                and DIGEST_RE.match(str(m.get("digest", "")))]
         if not pick:
             archs = sorted({f"{(m.get('platform') or {}).get('os')}/{(m.get('platform') or {}).get('architecture')}"
                             for m in idx.get("manifests") or [] if isinstance(m, dict)})
-            raise ImageError(f"{r['display']}: no linux/amd64 image (it has {', '.join(archs[:6]) or 'none'})")
+            raise ImageError(f"{r['display']}: no {machine.platform()} image (it has {', '.join(archs[:6]) or 'none'})")
         digest = pick[0]["digest"]
         raw, media = _read_manifest(up, digest)
         if "sha256:" + hashlib.sha256(raw).hexdigest() != digest:
-            raise ImageError(f"{r['display']}: the linux/amd64 manifest does not match its digest")
+            raise ImageError(f"{r['display']}: the {machine.platform()} manifest does not match its digest")
     else:
         digest = "sha256:" + hashlib.sha256(raw).hexdigest()
     try:
@@ -239,10 +249,10 @@ def resolve(ref: str, opener=None, public=_public) -> dict:
     if "sha256:" + hashlib.sha256(cfg_raw).hexdigest() != cfg_desc["digest"]:
         raise ImageError(f"{r['display']}: the image config does not match its digest")
     cfg = json.loads(cfg_raw)
-    if (cfg.get("os"), cfg.get("architecture")) != ("linux", "amd64"):
-        raise ImageError(f"{r['display']}: the image is {cfg.get('os')}/{cfg.get('architecture')}, not linux/amd64")
+    if not machine.is_ours(cfg):
+        raise ImageError(f"{r['display']}: the image is {machine.named(cfg)}, not {machine.platform()}")
     c = cfg.get("config") or {}
-    return {"ref": r["display"], "host": r["host"], "repo": r["repo"], "tag": r["tag"], "index": index_digest,
+    return {"ref": r["display"], "host": r["host"], "repo": r["repo"], "tag": r["tag"], "index": index_digest, "index_text": index_text,
             "digest": digest, "media": media or m["mediaType"], "manifest": raw.decode(), "blobs": blobs,
             "size": sum(b["size"] for b in blobs),
             "config": {"user": str(c.get("User") or ""), "ports": sorted((c.get("ExposedPorts") or {}).keys()),

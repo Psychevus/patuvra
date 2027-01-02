@@ -2,7 +2,9 @@
 
 Replicas and point-in-time recovery protect against a process or a mistake. A **warm standby** protects against
 losing the machine: a second server, installed with the same version, that keeps up with this one and takes over in
-minutes with at most about two minutes of database writes lost.
+minutes, with at most about two minutes of writes lost **in the databases it keeps warm**, as long as what is written there arrives here every minute. A
+primary that is cut off and goes on serving loses more: everything it takes until it is fenced, with a lease (below) that whole time. Other data is
+older: see "What is lost, store by store".
 
 ```
 # on the primary
@@ -15,15 +17,17 @@ sudo pctl standby ship --force                               # then paas-standby
 # on the standby
 sudo pctl standby status                                     # what arrived, how far each database follows
 sudo pctl standby promote --plan                             # the steps and anything that blocks them
-sudo pctl standby promote --confirm PROMOTE [--force]        # take over
+sudo pctl standby promote --confirm PROMOTE [--force --reason WHY]   # take over
 ```
+
+A move that you plan (another provider, a larger machine, work on this one) loses nothing: "A planned move", below.
 
 ## What travels, and how often
 
 | What | How often | Why |
 |---|---|---|
 | Each PostgreSQL service's WAL archive and base backups (docs/pitr.md) | every minute, also while a large volume is on its way (up to 0.26 they waited for it) | the standby's engine replays it as it arrives |
-| Volumes labelled for backup (app data), Valkey data, the local image registry | every 15 minutes | apps start on the standby with their files and the images built here |
+| Volumes labelled for backup (app data), Valkey data, S3 buckets, the local image registry | every 15 minutes | apps start on the standby with their files and the images built here |
 | Directories of the server that apps were given (`[host_dirs]`) | every 15 minutes | the same apps need them; up to 0.26 they stayed behind without a word |
 | The SQLite files of both that were written while they were copied | right after the copy | SQLite's own copy of each, whole, which takes the plain file's place in a takeover (below) |
 | A list of facts: which volume has which labels, which images run here, which automation is on, the numbers of the platform's users | every 15 minutes | the takeover gives files to the standby's own users, fetches the images beforehand and switches the same automation on |
@@ -48,7 +52,24 @@ files and does not start when one that its list names is missing: its files are 
 were copied like photos, and nothing said so (R14-209). The files of any other database are not whole in such a copy: that belongs
 in a [service](services.md).
 
-What stays behind is named, never guessed at: `pctl standby status` lists a Supabase plane, a PostgreSQL service without
+## What is lost, store by store
+
+One number for a takeover would be wrong for most of what a server holds. Each store has its own recovery point:
+
+| Store | Comes from | What is lost at most |
+|---|---|---|
+| PostgreSQL service with point-in-time recovery on | its write-ahead log, replayed on the standby | about two minutes of writes: a segment is closed after a minute, and shipped every minute |
+| Volumes in the backup, Valkey data, S3 buckets, granted directories, the image registry | a copy | what was written since the last copy that arrived whole: 15 minutes, and longer when a copy fails or a large one is on its way |
+| Configuration, state, Git | a copy | 15 minutes; within a minute of a new release |
+| PostgreSQL service without point-in-time recovery, a MariaDB service, a Supabase plane | its nightly backup, by `pctl service restore` after the takeover | up to a day; everything when the backup went with the server |
+| An app volume that `[backup] volumes` leaves out | nothing | all of it: it comes up **empty** |
+
+`pctl standby promote --plan` and `pctl standby status --json` (`stores`) name every store of this server with its source and the
+time its last whole copy is of, and the takeover's own answer and record say them again with what was found: the last write each
+database holds here, how many files each volume has, and which came up empty (0.28). A failed copy never counts: up to 0.27
+nothing said that a volume was hours old. A target of no lost writes at all needs a synchronous replica, which this is not.
+
+What stays behind is named, never guessed at: `pctl standby status` lists a Supabase plane, a MariaDB service, a PostgreSQL service without
 point-in-time recovery and every app volume that `[backup] volumes` leaves out, as "not covered".
 
 ## Warm, not cold
@@ -137,6 +158,54 @@ finishes the rest. An engine that vanished before it left recovery is started ag
 the operator to run `warm`, which refuses once a promotion exists), and no standby engine is ever started on a data
 volume another container already mounts (two PostgreSQL servers on one data folder both accept writes).
 
+## A planned move
+
+For another provider, a larger machine or work on this one, nothing has to be lost, and nobody has to guess whether the other
+server is really down: it says so itself (0.28). Pair the new server as above, let it follow for a while, then:
+
+```
+# on the new server, first: it waits for the old one's word
+sudo pctl standby promote --when-handed-over --confirm PROMOTE
+# on the old server
+sudo pctl standby hand-over --plan                           # what stops, what travels, what is in the way
+sudo pctl standby hand-over --confirm HAND-OVER
+```
+
+**What happens on the old server.** It copies everything while the apps serve, however long that takes, and with it what a takeover
+after a crash does not have: the data of MariaDB services, of Supabase planes and of PostgreSQL services without point-in-time
+recovery, and the app volumes that no backup takes. It lets jobs that run come to their end (ten minutes; `--force` stops them). Then
+it stops the apps, then the stores, and closes itself as a fenced server does: Docker is asked what still runs, and
+nothing may start again. Each PostgreSQL says in its own files how far it wrote and that all of its log is archived. It copies what was
+written since, and only when all of that has arrived does its next heartbeat carry **the word**: nothing runs here
+any more, the copy is whole, and each database was at this position.
+
+**What happens on the new one.** With the word it asks for no silence, no public answer and no fence. It checks that every volume the word names is here
+and that every engine is the database it names, replays each one's log up to the position, not just to the last segment it happens to have,
+and takes over as after a crash. The stores that came for the move are put in place like the others, and a Cloudflare Tunnel whose
+connection the old server closed is opened here. Direct HTTPS and DNS stay yours: `next` prints the command.
+
+**Nobody is served** from the moment the old server stops its apps until the new one has started them: the stop, the copy of what
+changed since the first one, and the takeover. Measured from outside between two installed servers in containers of one machine, with one
+PostgreSQL and two apps (docs/dr-test.md): 14 and 16 seconds in which nobody could write, 26 seconds until the public name was answered by the new
+one, no acknowledged write lost.
+
+**When it does not work out.** Until the word is given the old server is the only one that serves, and it comes back by itself: when a
+copy does not arrive, an engine does not close its files, the link is cut, or the command is killed or the machine restarted (then the next
+minute's look at the fence brings it back). After the word it stays stopped, whatever it sees of the other one:
+
+```
+sudo pctl standby hand-over --undo --confirm TAKE-BACK       # on the old server: it takes the word back and serves again
+```
+
+That works for as long as the new server has not taken over, and asks it first: a word that was taken back while the other command was already
+running stops that one before it moves anything. When the new server does not answer, nobody can know whether it took over, and the old one stays
+stopped; `--standby-is-gone` says that you know: it is off for good and did not take over. Which of the two comes first was tried in every order
+(`tests/unit/test_handover.py`): both serving never happens.
+
+**After it** the old server is what an old primary always is ("After a takeover", below): it stays stopped, and its data is the older copy from
+now on. What does not travel: the history of measurements and the central log, and the recovery window of each database, which begins anew
+with the first base backup on the new server. The new server needs 0.28 or later, and no older version than the old one has.
+
 ## Fencing
 
 One mechanism is always on, two are optional; `pctl standby status` shows the configured level (`stonith`, `lease`,
@@ -148,17 +217,26 @@ One mechanism is always on, two are optional; `pctl standby status` shows the co
   been switched off could stop a healthy primary (DR-07). It guarantees nothing while the two cannot reach each other.
 
 * **A fence command on the standby** (`pctl standby fence-command --run /usr/local/bin/fence-primary ARGS
-  --check /usr/local/bin/primary-is-off ARGS`): promote runs it first, and a promotion whose fence command or check
-  fails stops there (`--force` goes on and records that fencing was skipped). Use the provider's API to power the
-  old primary off or detach its network: that is the only fencing that holds when the primary is alive but cut
+  --check /usr/local/bin/primary-is-off ARGS`): promote runs it first, then asks the check every 5 seconds for up to 3
+  minutes until it exits 0 (a provider needs a while to power a server off). A promotion whose fence command or check
+  fails stops there, with nothing moved. **So does one whose fence command has no check** (0.28): its exit status says
+  only that the provider took the request, and two servers that write split the data. Such a promotion is refused before
+  anything is asked of the provider; `--plan`, the status and the doctor say it beforehand. Use the provider's API to power
+  the old primary off or detach its network: that is the only fencing that holds when the primary is alive but cut
   off. Executables must be absolute paths; they run with a minimal environment and a 3 minute limit.
+* **A person who knows better** (`--force --reason "how you know"`): goes past all of these, for the hour in which the provider's
+  API is down as well. Who did it, when, why and past which risks stands in the promotion's record, goes out as
+  `standby.unsafe_override`, and stays in the doctor of the new server for as long as the copy it was made from is there
+  ("nothing proved that the old primary had stopped"). Without `--reason` it says that none was given.
 * **A lease on the primary** (`pctl standby lease 600`), only for a server that must rather stop than write beside a
   standby it cannot see. **A standby that is off for longer than the lease stops this server too**: that is why it is off
   by default and not recommended. Every shipment that reaches the standby renews it, on
   `CLOCK_BOOTTIME` (immune to wall-clock jumps) and the boot id. When the lease runs out (the standby has not been
   reachable for that long), the primary fences itself: restart policies off, every app and stateful container
   stopped, a critical finding; boot, watchdog, deploys, scheduled jobs and backups refuse while fenced. The standby waits the lease plus a
-  3 minute margin before it may promote without `--force`. `pctl standby unfence --confirm UNFENCE` lifts it, and only
+  3 minute margin before it may promote without `--force`. **It costs writes**: everything the cut-off server still took until
+  its lease ran out is not on the standby (with a lease of 300 seconds: the last 351 seconds of writes, and none taken by both).
+  `pctl standby unfence --confirm UNFENCE` lifts it, and only
   after a shipment has reached the standby again. When the standby is gone for good: `pctl standby unfence
   --standby-is-gone --confirm STANDBY-IS-GONE`, which turns the lease off as well. A primary whose standby answers that
   it took over is never lifted: this server's data is the older copy.
@@ -218,23 +296,33 @@ configured:
 | `fencing` | meaning |
 |---|---|
 | `stonith` | the fence command exited 0 and then the separate check command exited 0 |
-| `stonith-unconfirmed` | the fence command exited 0 and no check command is set: the provider took the request, nothing read the result |
+| `stonith-unconfirmed` | the fence command exited 0, no check command is set, and somebody went past that with `--force` (up to 0.27 nobody had to): the provider took the request, nothing read the result |
 | `stonith-failed` | the fence command or its check failed and the promotion was forced past it |
 | `lease` | no fence command; the old primary's own lease (see the limits above) |
 | `none` | witness only |
 
 A promotion forced past anything that would have stopped it (the silence the lease needs, the primary's names still
 answered by this platform's edge, a failed fence) records each risk under `override` in the journal and sends
-`standby.unsafe_override` once. The fence and check commands must be idempotent: an interrupted promotion runs them
-again.
+`standby.unsafe_override` once. The fence and check commands must be idempotent: a promotion that stops at its fence, or is
+cut off there, has moved nothing. The standby goes on following the primary, the doctor says what was asked for and why it
+stopped, and the next try asks everything again: whether the primary is heard from, whether its names still answer, and the
+fence. Up to 0.27 such a promotion counted as begun: nothing was kept warm any more, and the next try asked for none of it.
 
 Not covered by these mechanisms, by design: writes a frozen primary makes in the seconds between resuming and its
 next timer run; writes that reach the old primary through paths outside this platform (a client with a direct
 connection to its database). Only the provider's fence (power or network) closes those.
 
+## How long it takes
+
+`seconds` in promote's answer is how long **that command** ran, and nothing else. What a visitor waits begins with the first
+request that fails and ends with the first one that is answered again through the public name: in between lie the silence until
+somebody is told (`standby.primary_silent` after five minutes), the time a person takes to decide, the promotion, and the way of
+the traffic (DNS, a tunnel). [docs/dr-test.md](dr-test.md) measures all of them on one clock. A figure in this project's records that
+says "promotion" is of the command alone.
+
 ## A promotion that stops half way
 
-Each step of promote (revoke the key, the generation, each database, this server's own configuration kept aside,
+Each step of promote after the fence (revoke the key, the generation, each database, this server's own configuration kept aside,
 configuration, state, each volume, the state repository, registry, archives, networks) is written to
 `/var/lib/paas-standby/promote.journal.json` once it is done and checked. If promote stops (a lost SSH session, a
 full disk, a failed copy), run it again: it resumes from the first step not done, never bumps the generation twice
@@ -242,14 +330,17 @@ and never takes the shipped configuration for this server's own. A database coun
 engine answers that it has left recovery; an engine that is gone before that is reported, not assumed.
 `pctl standby status` shows the journal.
 
-Promote first turns `paas-standby-warm.timer` off and holds its lock, and warm refuses once a promotion exists:
+Once the fence is behind it, promote turns `paas-standby-warm.timer` off, and holds its lock from the start, and warm refuses once a promotion exists:
 before 0.20 the timer started a recovering engine again on the promoted data, beside the service (two PostgreSQL
 servers on one data folder).
 
 ## After a takeover
 
 The server that took over is a normal server from now on: `pctl standby status` says `PROMOTION done`, its own backups
-run, and nothing of the old roles comes back by itself. It has **no standby** until you give it one. The way back is not
+run, and nothing of the old roles comes back by itself. It has **no standby** until you give it one, and **no backup of its own**
+until its first run: the record that came with the state is of the old primary, and says so by name on every surface (0.28; up to
+0.27 Bridge showed it as this server's). `sudo pctl backup run` makes the first one now; the doctor asks for it (high) until it
+is there. The way back is not
 "the old primary again": it is a second pair with the roles exchanged.
 
 1. **The old primary, when it can be started again.** Leave its network to the new one open: it asks before it starts
@@ -327,15 +418,16 @@ copies go on during both upgrades; the standby's waits up to two minutes for a p
   while one of them, with a new base backup of its own, is itself on its way;
   files in volumes since the last 15-minute copy. Promote replays every segment that arrived, also those that came
   after warm's last run (0.24, R11-28). `tools/dr/dr.py` measures it (docs/dr-test.md).
-* A PostgreSQL service without point-in-time recovery, and a Supabase plane, are not kept warm: promote names them,
-  and they come back from their nightly backups.
+* A PostgreSQL service without point-in-time recovery, a MariaDB service and a Supabase plane are not kept warm: promote names them,
+  and they come back from their nightly backups. In a planned move they travel whole.
 * One standby per primary; the standby serves nothing while it is a standby, and nothing of its own is made on it.
 * Tried between two installed servers that were systemd containers of one machine (0.27): the primary was cut off while its
   apps were written to, the standby took over, the old primary was started again, stopped itself, was purged, installed
   anew and became the standby, and that one took over in its turn. The second takeover, with six apps, two databases, Valkey, a
   Supabase plane's files and a granted directory, took 65 seconds from the command to the last app, and the writes of the
   last 59 seconds before the loss were not there (`release/evidence/review16/standby.txt`).
-* RPO and RTO are **not** measured on two separate machines yet; the harness that measures them is ready (docs/dr-test.md).
+* RPO and RTO are **not** measured on two separate machines yet; the harness that measures them is ready, and what it measured between
+  two installed servers on one machine is in docs/dr-test.md.
 * The parts are proven between two Docker daemons and a real SSH hop in `tests/realistic/standby_e2e.py` (pairing, shipping,
   write-only key, warm replay, follow, refusals, promote with every row and the volume's files, links and owners;
   with `--standby-remap-base`, also between two daemons whose remapped ranges differ).

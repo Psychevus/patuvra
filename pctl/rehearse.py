@@ -11,7 +11,7 @@ A fingerprint sees a schema and a declaration is a promise; neither shows that g
     ignore = ["$.generated_at"]       values of a JSON answer that say nothing about the data
     before_deploy = true              a deploy rehearses first, and one that fails it waits for a person
 
-The copies are the environment's volumes (SQLite files by SQLite's own backup) and its databases in PostgreSQL and Valkey
+The copies are the environment's volumes (SQLite files by SQLite's own backup) and its databases in PostgreSQL, MariaDB and Valkey
 services, poured into engines of the rehearsal's own. Everything runs in a network without a way out, under the label
 paas.rehearsal, with the memory limits of the release; nothing of production is written to. What a kill leaves goes with the
 next `pctl gc` (sweep).
@@ -41,7 +41,9 @@ import comeup
 import composefile
 import livecopy
 import making
+import mariadb
 import newvolumes
+import objectstore
 
 LABEL = "paas.rehearsal"
 PREFIX = "paas_rehearsal_"            # "_" is in no app name, so no release's project is called this
@@ -50,7 +52,7 @@ PATH = re.compile(r"^/[!-~]{0,299}\Z")
 POINTER = re.compile(r"^\$(?:\.[A-Za-z0-9_-]{1,64}|\[(?:\*|[0-9]{1,5})\]){1,12}\Z")
 BODY = 256 * 1024                     # of an answer; what is longer is compared up to here
 KEPT = 20                             # verdicts for each environment
-ENGINE_MB = {"postgres": 512, "valkey": 256}
+ENGINE_MB = {"postgres": 512, "mariadb": 512, "valkey": 256, "s3": 128}
 ROOM = 1.25                           # free memory needed, for each byte the rehearsal may use
 WITHIN = 900                          # seconds for one that a deploy waits for
 
@@ -273,7 +275,7 @@ def not_covered(S, ctx, specs: list[dict]) -> str | None:
         for b in (spec["meta"].get("bindings") or {}).values():
             svc = S.load(ctx, b["service"])
             if svc and svc["kind"] not in ENGINE_MB:
-                return f"it is bound to {b['service']} ({svc['kind']}); PostgreSQL and Valkey services are copied, this kind is not"
+                return f"it is bound to {b['service']} ({svc['kind']}); PostgreSQL, MariaDB, Valkey and s3 services are copied, this kind is not"
     return None
 
 
@@ -317,8 +319,8 @@ class _Stage:
             livecopy.tree(p, src, dst)
         return vol
 
-    def engine(self, S, name: str, bindings: list[dict]) -> dict[str, str]:
-        """The databases of one service that these bindings name, in an engine of the rehearsal's own: {role: url}. The
+    def engine(self, S, name: str, bindings: list[dict]) -> dict[str, tuple[str, str, str]]:
+        """The databases of one service that these bindings name, in an engine of the rehearsal's own: {role: (kind, address, password)}. The
         roles have passwords of their own here."""
         p, ctx, live = self.p, self.ctx, S.load(self.ctx, name)
         if not live:
@@ -335,11 +337,11 @@ class _Stage:
                 "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", f"{mb}m", "--memory-swap", f"{mb}m", "--pids-limit", "256",
                 "--tmpfs", "/tmp", "--log-driver", "local", "-v", f"{vol}:{cat['data']}"]
         if kind == "postgres":
-            have = {d: S._exec(p, live, f"SELECT pg_database_size(datname) FROM pg_database WHERE datname = '{d}'").strip() for d in dbs}
-            self.room(sum(int(x or 0) for x in have.values()))
+            have = {d: S.database_bytes(p, live, d) for d in dbs}
+            self.room(sum(have.values()))
             conf = {**S.pg_settings(mb, live.get("planner")), "listen_addresses": "*", "archive_mode": "off", "fsync": "off"}
-            p.run([*base, "--tmpfs", f"/var/run/postgresql:uid={cat['uid']},gid={cat['uid']},mode=0700", "--shm-size", "64m", live["image"], "postgres",
-                   *[x for k, v in conf.items() for x in ("-c", f"{k}={v}")]])
+            making.named(p, [*base, "--tmpfs", f"/var/run/postgresql:uid={cat['uid']},gid={cat['uid']},mode=0700", "--shm-size", "64m", live["image"], "postgres",
+                            *[x for k, v in conf.items() for x in ("-c", f"{k}={v}")]])
             self._ready(["docker", "exec", cname, "pg_isready", "-q", "-U", "postgres", "-h", "/var/run/postgresql"], cname)
             for role, word in words.items():
                 S._exec(p, svc, f"CREATE ROLE {S._q(role)} LOGIN PASSWORD '{word}'")
@@ -347,17 +349,26 @@ class _Stage:
                 S._exec(p, svc, f"CREATE DATABASE {S._q(db)} OWNER {S._q(role)}")
                 if have[db]:
                     S.seed_copy(p, live, db, db, role, timeout=int(self.left(1800)), fresh=True, into=svc)
+        elif kind == "mariadb":
+            self.room(sum(S.database_bytes(p, live, d) for d in dbs))
+            # reached by the copies on this network; what the data says is to run by the clock stays off
+            making.named(p, mariadb.run_args(live, base, cat["uid"], mb, [], {"event_scheduler": "OFF", "innodb_flush_log_at_trx_commit": "0"}))
+            mariadb.ready(p, cname)
+            for db, role in dbs.items():
+                mariadb.bind(S, p, svc, {"service": name, "database": db, "role": role, **({"seed": db} if mariadb.exists(p, live, db) else {})}, words[role], source=live)
+        elif kind == "s3":
+            objectstore.stand_in(p, ctx, live, {**svc, "name": cname}, cat["uid"], base, dbs, words, self.room, mb)
         else:
             admin = S._open(p, ctx, S.secret_dir(ctx) / name / "admin.age").strip()
             self.room(S.mb(p, live["memory"]) * 1024 * 1024)
             put = ["docker", "run", "--rm", "-i", "--network", "none", "--user", f"{cat['uid']}:{cat['uid']}", "--cap-drop", "ALL", *self.label,
                    "-v", f"{vol}:/data", "--entrypoint", "sh", live["image"], "-c", "cat > /data/dump.rdb"]
             S._pipe(S.rdb_stream(live["container"]), put, src_env=S._with(REDISCLI_AUTH=admin), timeout=int(self.left(1800)))
-            p.run([*base, live["image"], "valkey-server", "--dir", "/data", "--port", "6379", "--aclfile", "/data/users.acl", "--protected-mode", "no",
-                   "--appendonly", "no", "--save", ""])
+            making.named(p, [*base, live["image"], "valkey-server", "--dir", "/data", "--port", "6379", "--aclfile", "/data/users.acl", "--protected-mode", "no",
+                            "--appendonly", "no", "--save", ""])
             self._ready(["docker", "exec", cname, "sh", "-c", "valkey-cli ping 2>&1 | grep -qE 'PONG|NOAUTH'"], cname)
         ip = self.address(cname)
-        return {b["role"]: S.connection_url(kind, ip, b["role"], words[b["role"]], b["database"]) for b in bindings}
+        return {role: (kind, ip, word) for role, word in words.items()}
 
     def _ready(self, cmd: list[str], cname: str, wait: int = 120) -> None:
         end = time.monotonic() + wait
@@ -370,14 +381,15 @@ class _Stage:
     def address(self, cname: str) -> str:
         return self.p.inspect([cname])[0]["NetworkSettings"]["Networks"][self.tag]["IPAddress"]
 
-    def files(self, spec: dict, vols: dict[str, str], urls: dict[str, dict[str, str]]) -> Path:
+    def files(self, spec: dict, vols: dict[str, str], engines: dict[str, dict[str, tuple[str, str, str]]]) -> Path:
         """The release's own Compose files with the copies, the closed network and this rehearsal's labels in place of its own."""
         p, ctx, meta = self.p, self.ctx, spec["meta"]
         mine = {**copy.deepcopy({k: v for k, v in spec.items() if k != "_secrets_ct"}), "_secrets_ct": spec.get("_secrets_ct"), "project": self.tag}
         import services
-        bound = {n: services.begins_with(urls[b["service"]][b["role"]], b) for n, b in (meta.get("bindings") or {}).items()}
-        env = {n for n, b in (meta.get("bindings") or {}).items() if b.get("inject") == "env"}
-        p.materialize_secrets(ctx, mine, bound=({n: u for n, u in bound.items() if n not in env}, {n: bound[n] for n in env}))
+        files, envs = {}, {}
+        for n, b in (meta.get("bindings") or {}).items():
+            (envs if b.get("inject") == "env" else files).update(services.delivered(n, b, *engines[b["service"]][b["role"]]))
+        p.materialize_secrets(ctx, mine, bound=(files, envs))
         over, comp = p.render_override(ctx, mine), mine["compose"]
         for name, s in comp["services"].items():
             nets = s.get("networks")
@@ -476,12 +488,12 @@ def _acts(p, ctx, S, st: _Stage, new: dict, old: dict) -> dict:
     for s in (old, new):
         for b in (s["meta"].get("bindings") or {}).values():
             want.setdefault(b["service"], {})[(b["role"], b["database"])] = b
-    urls = {n: st.engine(S, n, list(bs.values())) for n, bs in want.items()}
+    engines = {n: st.engine(S, n, list(bs.values())) for n, bs in want.items()}
     say(f"copy of the data: {p.fmt_bytes(st.bytes)}")
     out = {"paths": len(conf["paths"]), "compared": 0, "differences": [], "not_compared": [], "new": None}
 
     def staged(spec: dict) -> Path:
-        d = st.files(spec, vols, urls)
+        d = st.files(spec, vols, engines)
         missing = [s["image"] for s in spec["compose"]["services"].values() if p.run(["docker", "image", "inspect", s["image"]], check=False).returncode != 0]
         for image in dict.fromkeys(missing):
             p.run(["docker", "pull", "--quiet", image], timeout=600)
@@ -593,8 +605,8 @@ def sweep(p, ctx, tag: str | None = None) -> list[str]:
         elif ids:
             p.run(["docker", *rm, *ids], check=False, timeout=300)
             out += ids
-    for base in (ctx.run / "secrets", p.exec_root(ctx)):
-        for d in sorted(base.glob((tag or PREFIX + "*"))) if base.is_dir() else []:
+    for base in (ctx.run / "secrets", ctx.run / "svc", p.exec_root(ctx)):          # the second: a store's keys
+        for d in sorted(base.glob((tag or PREFIX) + "*")) if base.is_dir() else []:
             if not d.is_symlink():
                 shutil.rmtree(d, ignore_errors=True)
                 out.append(d.name)

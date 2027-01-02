@@ -26,11 +26,16 @@ import collections
 import contextlib
 import json
 
+import portrule
 import safefs
 
 
-def _asks(p, ctx, repos: dict) -> dict[str, set]:
-    """The names Git gives to each environment. One that is switched off, or whose file cannot be read, is not in it."""
+def _names(conf: dict) -> set:
+    return {str(h).lower() for h in conf.get("hosts") or []}
+
+
+def asked(p, ctx, repos: dict, what=_names) -> dict[str, set]:
+    """The names Git gives to each environment (or its ports: ports.py). One that is switched off, or whose file cannot be read, is not in it."""
     out = {}
     for app, repo in repos.items():
         with contextlib.suppress(p.PctlError, OSError, ValueError, KeyError, TypeError):
@@ -40,7 +45,7 @@ def _asks(p, ctx, repos: dict) -> dict[str, set]:
                     continue
                 conf = p.env_config(ctx, paas, env)
                 if conf.get("enabled", True) is not False:
-                    out[f"{app}/{env}"] = {str(h).lower() for h in conf.get("hosts") or []}
+                    out[f"{app}/{env}"] = what(conf)
     return out
 
 
@@ -50,7 +55,7 @@ def _said(key: str, git: dict) -> str:
 
 def _taken(p, ctx, repos: dict, but: str, runs: bool = True) -> dict:
     """Whose each name is among the environments, but for one (`APP/ENV`): what Git gives them, and what others run with."""
-    asks = _asks(p, ctx, repos)
+    asks = asked(p, ctx, repos)
     out = {h: _said(k, asks) for k, (hosts, _) in _live(p, ctx).items() if k not in asks and k != but for h in hosts} if runs else {}
     return {**out, **{h: k for k, hosts in asks.items() if k != but for h in hosts}}
 
@@ -90,7 +95,7 @@ def refusals(p, ctx, app: str, env: str, hosts, repo=None, alone: bool = False) 
 def _git(p, ctx) -> dict[str, set]:
     """What Git gives to each environment now; nothing, if the checkout cannot be read."""
     with contextlib.suppress(p.PctlError, OSError):
-        return _asks(p, ctx, {a: ctx.repo for a in p.list_apps(ctx.repo)})
+        return asked(p, ctx, {a: ctx.repo for a in p.list_apps(ctx.repo)})
     return {}
 
 
@@ -267,6 +272,8 @@ def risks(p, ctx, spec: dict, active_spec: dict) -> list[tuple[int, str]]:
     was, will = closed(p, ctx, f"{spec['app']}/{spec['env']}") if ctx is not None else None, p.is_private(new)
     if was is not None and was != will and new.get("hosts"):
         out.append((1, "it becomes private: only who holds its link opens it") if will else (2, "it becomes public: everybody can open it"))
+    if opens := portrule.changed(old.get("ports"), new.get("ports")):
+        out.append(opens)
     return out
 
 

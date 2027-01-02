@@ -19,6 +19,7 @@ notify_url = ""                             # set with: pctl notify --set https:
 
 [policy]
 allowed_registries = ["ghcr.io/OWNER/"]
+# image_signatures = { "ghcr.io/OWNER/" = "owner.pub" }   # whose signature an image from there needs (docs/image-signatures.md)
 max_memory = "1g"
 max_cpus = 2.0
 allowed_cap_add = []

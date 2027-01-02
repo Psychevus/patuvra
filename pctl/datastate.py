@@ -5,13 +5,13 @@ hand, by a job), the older code meets a schema it was never written for. Often t
 sometimes it is not (a column was renamed, dropped or retyped), and then the older code fails or, worse, writes
 the wrong thing. The platform cannot know which; it can know whether anything changed, and what.
 
-For every PostgreSQL database an environment is bound to (`[bindings]`, docs/services.md), a deploy records:
+For every PostgreSQL or MariaDB database an environment is bound to (`[bindings]`, docs/services.md), a deploy records:
 * the schema fingerprint: tables, columns, types, constraints, indexes, views, functions, triggers, types and
   extensions, each section as a count and a digest (the same queries the backup drills use, services.FP_SCHEMA);
 * which database it is (its cluster and its number there): one that was put back from a backup since is a copy, and
   PostgreSQL writes some expressions in another way in a copy, so there they are compared as the drills do (0.27);
 * the migration ledgers it finds: Prisma, Django, Alembic, Rails and golang-migrate, Knex, Drizzle, Flyway,
-  Sequelize, TypeORM and `pctl service migrate` (paas.migrations): how many entries and the last ones.
+  Sequelize, TypeORM, Laravel and `pctl service migrate` (paas.migrations): how many entries and the last ones.
 
 It reads only the catalog and the small ledger tables, never the rows (about 0.1 s for 80 tables and 300
 migrations, tests/unit/test_datastate.py). A database that cannot be measured is recorded as unknown and never
@@ -50,6 +50,19 @@ LEDGERS = (
     ("Sequelize", 'public."SequelizeMeta"', 'SELECT name FROM public."SequelizeMeta" ORDER BY name'),
     ("TypeORM", "public.migrations", "SELECT name FROM public.migrations ORDER BY id"),
     ("pctl service migrate", "paas.migrations", "SELECT name FROM paas.migrations ORDER BY applied_at, name"),
+)
+# the same tools on MariaDB, which has no schemas inside a database; Laravel's table has TypeORM's name and other columns
+LEDGERS_MARIADB = (
+    ("Prisma", "_prisma_migrations", "SELECT migration_name FROM _prisma_migrations WHERE finished_at IS NOT NULL AND rolled_back_at IS NULL ORDER BY finished_at, migration_name"),
+    ("Laravel", "migrations", "SELECT migration FROM migrations ORDER BY id"),
+    ("Django", "django_migrations", "SELECT CONCAT(app, '.', name) FROM django_migrations ORDER BY id"),
+    ("Alembic", "alembic_version", "SELECT version_num FROM alembic_version ORDER BY 1"),
+    ("Rails or golang-migrate", "schema_migrations", "SELECT version FROM schema_migrations ORDER BY 1"),
+    ("Knex", "knex_migrations", "SELECT name FROM knex_migrations ORDER BY id"),
+    ("Drizzle", "__drizzle_migrations", "SELECT hash FROM __drizzle_migrations ORDER BY id"),
+    ("Flyway", "flyway_schema_history", "SELECT CONCAT(COALESCE(version, ''), ' ', script) FROM flyway_schema_history WHERE success ORDER BY installed_rank"),
+    ("Sequelize", "SequelizeMeta", "SELECT name FROM SequelizeMeta ORDER BY name"),
+    ("TypeORM", "migrations", "SELECT name FROM migrations ORDER BY id"),
 )
 TAIL = 20                      # ledger entries kept per release (the newest)
 SECTION_NAMES = {"columns": "tables and columns", "constraints": "constraints", "indexes": "indexes",
@@ -91,21 +104,48 @@ def measure_db(q, schema_sql: str, items_sql: str | None = None) -> dict:
         copy = {k: got[k] for k in ("id", "alike") if got.get(k)}
     except Exception:                              # noqa: BLE001 - without it a restored copy is compared by its text, as up to 0.26
         copy = {}
-    ledgers = {}
-    for name, table, sql in LEDGERS:
+    return {"schema": _digest(sections), "sections": sections, "ledgers": _ledgers(q, LEDGERS, found),
+            **({"items": items} if items is not None else {}), **copy}
+
+
+def measure_pg(p, svc: dict, db: str) -> dict:
+    """The same, asked by a role that may read the database and nothing else: any table named above may be a view the app wrote."""
+    import pgrights
+    import services as svcs
+    if svc.get("kind") == "supabase":              # an engine of its own: one app's, whose administrator asks
+        return measure_db(lambda sql: svcs._exec(p, svc, sql, db=db, timeout=20).strip(), svcs.FP_SCHEMA)
+    with pgrights.reading(svcs, p, svc, db, tries=3) as r:
+        return measure_db(lambda sql: "\n".join(r.q(sql, many=True, timeout=20)), svcs.FP_SCHEMA)
+
+
+def _ledgers(q, known: tuple, found: set[str]) -> dict:
+    out = {}
+    for name, table, sql in known:
         if table not in found:
             continue
         try:
             entries = [e for e in (q(sql) or "").split("\n") if e]
         except Exception:                          # a table of that name that is not this tool's ledger
             continue
-        ledgers[name] = {"count": len(entries), "digest": _digest(entries), "tail": entries[-TAIL:]}
+        out[name] = {"count": len(entries), "digest": _digest(entries), "tail": entries[-TAIL:]}
+    return out
+
+
+def measure_mariadb(p, svc: dict, db: str) -> dict:
+    """The same of a MariaDB database. One that was put back from a backup says all this in the same words, so nothing here asks which copy it is."""
+    import mariadb
+    names = ", ".join(mariadb.lit(t) for t in sorted({t for _, t, _ in LEDGERS_MARIADB}))
+    with mariadb.momentary(p, svc["container"], db) as r:
+        sections, items = mariadb.shape(r, db)
+        found = {x[0] for x in r.rows(f"SELECT TABLE_NAME FROM information_schema.TABLES WHERE TABLE_SCHEMA = {mariadb.lit(db)} AND TABLE_NAME IN ({names});", timeout=20)}
+        ledgers = _ledgers(lambda text: "\n".join("\t".join(x) for x in r.rows(text + ";", db, timeout=20)), LEDGERS_MARIADB, found)
+    whole = sum(map(len, items.values())) <= ITEMS_MAX
     return {"schema": _digest(sections), "sections": sections, "ledgers": ledgers,
-            **({"items": items} if items is not None else {}), **copy}
+            **({"items": {k: sorted(v.values()) for k, v in items.items()}} if whole else {})}
 
 
 def measure(p, ctx, spec: dict) -> dict | None:
-    """{binding: state} for every PostgreSQL binding of a release; None when it has no binding at all. Never raises.
+    """{binding: state} for every PostgreSQL and MariaDB binding of a release; None when it has no binding at all. Never raises.
 
     A binding whose service cannot be found or read is recorded as unknown, never left out: 0.20
     skipped it, so a release whose only database service had been removed, renamed or refused looked like a release
@@ -121,12 +161,14 @@ def measure(p, ctx, spec: dict) -> dict | None:
                 out[name] = {"service": b.get("service"), "database": b.get("database"),
                              "unknown": f"service {b.get('service')!r} is not on this server"}
                 continue
+            if svc.get("kind") == "mariadb":
+                out[name] = {"service": svc["name"], "database": b["database"], **measure_mariadb(p, svc, b["database"])}
+                continue
             if svc.get("kind") not in ("postgres", "supabase"):
                 out[name] = {"service": svc["name"], "kind": svc.get("kind"), "schemaless": True}
                 continue
             db = "postgres" if svc["kind"] == "supabase" else b["database"]
-            q = lambda sql, _svc=svc, _db=db: svcs._exec(p, _svc, sql, db=_db, timeout=20).strip()
-            out[name] = {"service": svc["name"], "database": db, **measure_db(q, svcs.FP_SCHEMA)}
+            out[name] = {"service": svc["name"], "database": db, **measure_pg(p, svc, db)}
         except Exception as e:                     # noqa: BLE001 - measuring never blocks a deploy
             out[name] = {"service": b.get("service"), "database": b.get("database"), "unknown": str(e)[:160]}
     return out or None
@@ -164,6 +206,16 @@ def note(p, ctx, app: str, env: str, release: str, data) -> None:
               error=str(e)[:160])
 
 
+def _with_names_taken_out(hist, mine) -> bool:
+    """Whether the history says what root's copy says, but for text that up to 0.27 was taken out of it on the way (redaction.names). What counts is root's copy."""
+    if isinstance(hist, dict) and isinstance(mine, dict):
+        return hist.keys() == mine.keys() and all(_with_names_taken_out(v, mine[k]) for k, v in hist.items())
+    if isinstance(hist, str) and isinstance(mine, str) and "[REDACTED]" in hist:
+        first, *rest = hist.split("[REDACTED]")
+        return mine.startswith(first) and mine[len(first):].endswith(rest[-1])
+    return hist == mine
+
+
 def recorded_for(p, ctx, app: str, env: str, release: str) -> dict | None:
     """What the release saw the last time it went live: root's own copy when it has one (and the history's must agree
     with it), else the history's (a release that went live before 0.25, or a reader that is not root). A history that
@@ -181,7 +233,7 @@ def recorded_for(p, ctx, app: str, env: str, release: str) -> dict | None:
     mine = next((r for r in runs if isinstance(r, dict) and r.get("release") == release), None)
     if mine is None:
         return hist
-    if hist is not None and _digest(hist) != _digest(mine.get("data")):
+    if hist is not None and _digest(hist) != _digest(mine.get("data")) and not _with_names_taken_out(hist, mine.get("data")):
         return {MISMATCH: f"the release history's record of what {release[:12]} ran on differs from root's own copy "
                           "(someone changed the history)"}
     return mine.get("data")

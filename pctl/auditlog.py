@@ -178,12 +178,14 @@ def file_events(state: Path) -> list[dict]:
     return out
 
 
-def export(ctx, since: str, until: str | None = None, out: str | None = None, runner=subprocess.run) -> dict:
+def gathered(ctx, since: str, until: str | None = None, runner=subprocess.run, only=None) -> tuple[list[dict], dict]:
+    """The journal's events of the window, and how the file differs from them. `only(event)`: whose they are to be."""
     since = window_time(since, runner)[1]                # one form for the journal, the file and the summary
     until = window_time(until, runner)[1] if until else None
-    jev = journal(since, until, runner)
-    cmp = compare(jev, file_events(ctx.state), since, until)
-    lines = [json.dumps(e, sort_keys=True, default=str) for e in jev]
+    jev, written = journal(since, until, runner), file_events(ctx.state)
+    if only:
+        jev, written = [e for e in jev if only(e)], [e for e in written if only(e)]
+    cmp = compare(jev, written, since, until)
     summary = {"since": since, "until": until, **{k: v for k, v in cmp.items() if not k.startswith("only_in_") or
                                                   k.endswith("_count")},
                "only_in_file": cmp["only_in_file"], "only_in_journal": cmp["only_in_journal"],
@@ -191,6 +193,12 @@ def export(ctx, since: str, until: str | None = None, out: str | None = None, ru
     for e in jev:
         u = (e.get("source") or {}).get("systemd_unit") or "(no unit)"
         summary["by_source"][u] = summary["by_source"].get(u, 0) + 1
+    return jev, summary
+
+
+def export(ctx, since: str, until: str | None = None, out: str | None = None, runner=subprocess.run) -> dict:
+    jev, summary = gathered(ctx, since, until, runner)
+    lines = [json.dumps(e, sort_keys=True, default=str) for e in jev]
     if out:
         fd = os.open(out, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600)
         with os.fdopen(fd, "w") as f:

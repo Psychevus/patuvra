@@ -1,4 +1,5 @@
 """What is being made and is not whole yet (pctl/making.py, R14-51): written down first, taken away by the next run."""
+import ast
 import contextlib
 import json
 import os
@@ -116,6 +117,92 @@ class Started(Base):
             with self.assertRaisesRegex(ValueError, "docker start failed.*" + err[:20]):
                 self.start(err)
             self.assertIn("db", self.p.containers)
+
+
+class Taken(unittest.TestCase):
+    """R15-123: a restore was killed while Docker made its engine, and the same command said "already in use" of a container that nobody was shown (a
+    check on GitHub, killed 7.12 s into it; on Docker 29 the name was taken and not to be seen for 18 ms, and for longer on a busy disk)."""
+    ID = "e07765a3861a8e6daf75eecf761740d01fd8e3bcfdf2af68de0db817c891e64d"
+    DOCKER = """#!/bin/bash
+    cd "$(dirname "$0")"; echo "$*" >> asked; n=$(grep -c '^inspect' asked)
+    case $1 in
+      run|create) if [[ -e taken ]]; then echo "docker: Error response from daemon: Conflict. The container name \\"/$(cat taken)\\" is already in use by container \\"%s\\"." >&2; exit 125; fi
+           cat > given; echo made;;
+      inspect) if [[ -e gives-up-after ]] && ((n > $(cat gives-up-after))); then rm taken; echo "No such object" >&2; exit 1; fi
+           if ((n <= $(cat hidden))); then echo "No such object" >&2; exit 1; fi; cat state;;
+      rm) rm taken;;
+    esac
+    """.replace("\n    ", "\n") % ID
+
+    def ask(self, state="created", hidden=2, taken="db", cmd=("run", "-d", "--name", "db", "-v", "x:/y", "img"), **files):
+        import pctl
+        with tempfile.TemporaryDirectory() as d:
+            for name, text in {"docker": self.DOCKER, "taken": taken, "state": state, "hidden": hidden, **files}.items():
+                (Path(d) / name.replace("_", "-")).write_text(str(text))
+            (Path(d) / "docker").chmod(0o755)
+            with mock.patch.dict(os.environ, {"PATH": f"{d}:/usr/bin:/bin"}), mock.patch.object(making, "STILL", 3):
+                try:
+                    out = making.named(pctl, ["docker", *cmd], input="data").stdout.strip()
+                except pctl.PctlError as e:
+                    out = str(e)
+            return out, (Path(d) / "asked").read_text().splitlines(), (Path(d) / "given").read_text() if (Path(d) / "given").exists() else None
+
+    def test_FIX_what_a_killed_run_had_asked_for_is_waited_for_and_taken_away(self):
+        out, asked, given = self.ask()
+        self.assertEqual((out, given), ("made", "data"))
+        self.assertEqual([x.split()[0] for x in asked], ["run", "inspect", "run", "inspect", "run", "inspect", "rm", "run"])
+        self.assertEqual(asked[-2], f"rm -v {self.ID}", "that one, not whoever has the name by then")
+
+    def test_docker_gave_it_up_and_the_name_is_free(self):
+        self.assertEqual(self.ask(hidden=99, gives_up_after=3)[0], "made")
+
+    def test_one_that_is_only_made_too(self):
+        """A new volume gets what the image has for it so (newvolumes.py), and that may take long."""
+        self.assertEqual(self.ask(cmd=("create", "--name", "db", "img"))[0], "made")
+
+    def test_one_that_runs_or_ever_did_is_somebodys(self):
+        for state in ("running", "exited", "restarting", "paused"):
+            out, asked, _ = self.ask(state=state, hidden=0)
+            self.assertIn("is already in use", out)
+            self.assertEqual([x.split()[0] for x in asked], ["run", "inspect"], state)
+
+    def test_what_never_comes_is_an_error_in_the_end(self):
+        self.assertIn("is already in use", self.ask(hidden=999)[0])
+
+    def test_another_name_than_the_one_asked_for_is_not_touched(self):
+        self.assertEqual(len(self.ask(taken="other")[1]), 1)
+
+    def test_one_who_only_wants_to_know_gets_the_same(self):
+        said = 'The container name "/db" is already in use by container "' + "ab" * 32 + '".'
+        p = types.SimpleNamespace(run=lambda cmd, check=True, **_kw: subprocess.CompletedProcess(cmd, 125 if cmd[1] == "run" else 0, "running", said))
+        self.assertEqual(making.named(p, ["docker", "run", "--name", "db", "img"], check=False).stderr, said)
+
+    def test_every_container_with_a_name_is_made_this_way(self):
+        """No `p.run` of a command that has a --name: one that is written there, comes out of a function that writes one, or is handed in as `run` or `base`."""
+        trees = {f.name: ast.parse(f.read_text()) for f in sorted((Path(making.__file__).parent).glob("*.py"))}
+
+        def writes(node) -> bool:
+            return any(isinstance(x, ast.List) and {"docker", "--name"} <= (words := {e.value for e in x.elts if isinstance(e, ast.Constant)}) and words & {"run", "create"}
+                       for x in ast.walk(node))
+        functions = [(name, f) for name, tree in trees.items() for f in ast.walk(tree) if isinstance(f, ast.FunctionDef)]
+        makers = {f.name for _, f in functions if any(isinstance(x, ast.Return) and x.value and writes(x.value) for x in ast.walk(f))} | {"run_args", "component_args"}
+        found, asked = [], 0
+        for name, f in functions:
+            lists = {a.arg for a in f.args.args if a.arg in ("run", "base") and a.annotation and ast.unparse(a.annotation) == "list[str]"}
+            lists |= {t.id for x in ast.walk(f) if isinstance(x, ast.Assign) and writes(x.value) for t in x.targets if isinstance(t, ast.Name)}
+            for c in (x for x in ast.walk(f) if isinstance(x, ast.Call) and x.args and isinstance(x.func, ast.Attribute)):
+                arg = c.args[1] if (ours := c.func.attr == "named") and len(c.args) > 1 else c.args[0]
+                first = arg.left if isinstance(arg, ast.BinOp) else arg
+                first = first.elts[0] if isinstance(first, ast.List) and first.elts else first
+                first = first.value if isinstance(first, ast.Starred) else first
+                called = first.func.attr if isinstance(first, ast.Call) and isinstance(first.func, ast.Attribute) else first.func.id if isinstance(
+                    first, ast.Call) and isinstance(first.func, ast.Name) else ""
+                if writes(arg) or isinstance(first, ast.Name) and first.id in lists or called in makers | {"isolated"}:
+                    asked += ours
+                    if c.func.attr == "run" and name != "builder.py":           # the builder waits by itself: its output goes into the log
+                        found.append(f"{name}:{c.lineno} {ast.unparse(c)[:90]}")
+        self.assertEqual(found, [])
+        self.assertGreater(asked, 18)
 
 
 class CutOff(Base):

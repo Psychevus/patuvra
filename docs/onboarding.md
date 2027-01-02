@@ -62,8 +62,8 @@ A database elsewhere works as well: paste its address. Launched before it has an
 comments. Make the database with the command that stands there, take the `#` away and commit: the next release runs the migrations
 and has the address. An app that needs its database for its first page does not come up until then.
 
-MySQL is not among the databases that this server runs by itself: bring one with a
-[Compose file](compose-import.md), or paste the address of one elsewhere.
+An app that speaks MySQL is offered [MariaDB](services.md#mariadb-kind--mariadb), which this server runs by itself since 0.28. One that needs MySQL itself:
+bring it with a [Compose file](compose-import.md), or paste the address of one elsewhere.
 
 ## When it does not come up
 

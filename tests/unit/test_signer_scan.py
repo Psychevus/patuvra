@@ -5,7 +5,7 @@ root here can sign desired state, and the signature check proves nothing), and t
 deploys, launches, imports, settings) which key to sign with. Up to 0.24 it globbed every directory of KEY_SEARCH,
 /home included, and read each *.pub by name, taking its second word for a key whenever a file of the same name
 without .pub stood beside it. Measured on 42cd394 as root over a local user's home (no platform group;
-/home/user/work/keysearch/probe.py, release/evidence/apex3/signer_scan-r11-44.txt):
+release/evidence/apex3/signer_scan-r11-44.txt):
 
   - a link leak.pub -> a root-only file had root read that file and keep its second word as a key in
     cache/signer-facts.json, in the state tree the console reads;

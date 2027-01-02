@@ -1,0 +1,6 @@
+{"check": "checkpoint_at_the_start", "ok": true, "caught": 2, "failed": 0, "error": [], "slots_left": "0"}
+{"check": "busy_base", "ok": true, "error": null, "base": "20270101T205242Z", "seconds": 13.6, "writer_batches": 13, "writer_errors": 0}
+{"check": "self_contained", "ok": true, "streamed_segments": 11, "rows": 249856, "loaded_before": 196608, "unpack_error": null, "log": null}
+{"check": "restorable", "ok": true, "base": "20270101T205242Z", "rows": 249856, "want": 249856, "seconds": 10.3}
+{"check": "behind", "ok": true, "said": "the archive holds nothing after 2027-01-01T20:53:21Z yet: pitrbusy wrote more, and its archive is behind (pctl service pitr pitrbusy status). Try again in a few minutes, or ask for a moment before that", "rows_without_a_word": null, "rows_afterwards": "2"}
+rc=0

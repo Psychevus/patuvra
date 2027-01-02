@@ -20,10 +20,11 @@ import urllib.parse
 from pathlib import Path
 
 import fetching
+import handnote
 import issues
 import safefs
 import succession
-from standbyrole import ROLE, SILENT, in_short
+from standbyrole import ROLE, SILENT, in_short, stopped_path
 
 STANDING = 900          # an engine that has something to replay and did not move for this long is told, or built anew
 RETRY = 3600            # an image that could not be pulled is tried again after this long
@@ -180,6 +181,7 @@ def primarys_address(incoming: Path | None = None) -> dict:
     """A standby with no address of its own tells whom the primary tells: the owner set it once, over there, in
     platform.toml or in Bridge (kept encrypted; its key travels with it). {} on every other server."""
     import integrations as ig
+    import notify
     import standby
     incoming = incoming or standby.INCOMING
     if ig.in_broker() or not standby.waiting(incoming):
@@ -187,12 +189,11 @@ def primarys_address(incoming: Path | None = None) -> dict:
     conf, etc = {}, incoming / "etc"
     with contextlib.suppress(OSError, ValueError):                  # TOMLDecodeError is a ValueError
         conf = tomllib.loads(safefs.read_text(etc / "platform.toml")).get("platform") or {}
-    if not conf.get("notify_url"):
-        got = ig.opened(etc / "integrations" / "notify.age", etc / "keys" / ig.KEY_NAME) or {}
-        conf = {"notify_url": got.get("url"), "notify_format": got.get("format")}
-    if not isinstance(conf["notify_url"], str) or not conf["notify_url"]:
-        return {}
-    return {"notify_url": conf["notify_url"], "notify_format": str(conf.get("notify_format") or ""), "notify_source": "the primary's settings"}
+    own = notify.settings(conf, "the primary's settings")
+    if own.get("notify_url"):
+        return own
+    got = ig.opened(etc / "integrations" / "notify.age", etc / "keys" / ig.KEY_NAME) or {}
+    return {**notify.settings({f"notify_{k}": got.get(k) for k in ("url", "format", "second_url", "second_format")}, "the primary's settings"), **own}
 
 
 def watch_primary(p, ctx, incoming: Path, age: float | None) -> None:
@@ -200,7 +201,8 @@ def watch_primary(p, ctx, incoming: Path, age: float | None) -> None:
     import standby
     f = incoming.parent / "told.json"
     told = p.read_json(f, {}) or {}
-    if age is None or bool(told.get("silent")) == (age >= SILENT) or (standby.heartbeat(incoming) or {}).get("ended"):
+    hb = standby.heartbeat(incoming) or {}
+    if age is None or bool(told.get("silent")) == (age >= SILENT) or hb.get("ended") or handnote.given(hb):
         return
     if age >= SILENT:
         ctx.event("standby.primary_silent", detail=f"nothing heard from it for {round(age / 60)} minutes; if it is down, this server can take "
@@ -284,17 +286,47 @@ def timer_on(p) -> bool | None:
     return (r.stdout or "").strip() == "active" if r.returncode == 0 else None
 
 
+def stopped(p, incoming: Path, heard: float | None) -> dict | None:
+    """The takeover that was asked for and stopped with nothing moved, until the primary is `heard` from again after it."""
+    was = p.read_json(stopped_path(incoming), None)
+    return was if isinstance(was, dict) and float(was.get("epoch") or 0) > (heard or 0) else None
+
+
+def past_a_check(j: dict) -> list[dict]:
+    """What a takeover went past, for as long as the copy it was made from is here: two servers may have written since."""
+    o = j.get("override") or {}
+    if not o:
+        return []
+    unproven = j.get("fencing") in ("stonith-unconfirmed", "stonith-failed")
+    return [issues.finding("high" if unproven else "medium",
+                           "This server took over and nothing proved that the old primary had stopped" if unproven else
+                           "This server took over past a safety check",
+                           [f"{o.get('by') or 'somebody'} went past it at {o.get('at')}. Reason: {o.get('reason') or 'none was given'}", *o.get("risks", [])[:5]],
+                           [{"text": "If the old primary served on, each server has writes the other lacks", "confidence": "medium"}],
+                           [issues.act("pctl standby status", "safe", "on the old primary: it says whether it stopped, and when"),
+                            issues.act("sudo rm -rf /var/lib/paas-standby/incoming", "destructive",
+                                       "once the old primary is known to be off and nothing is missing here: this message ends with it")], subject="standby")]
+
+
 def findings(here: dict) -> list[dict]:
     """The standby's own (standby.standby_status), for its status and its doctor."""
     j, hb, out = here.get("promotion"), here.get("heartbeat"), []
     if j and j.get("status") == "done":
-        return [issues.finding("low", "The copy this server was made from is still here", [f"{here['incoming']}: the old primary's data and keys, once more"], [],
+        return past_a_check(j) + [issues.finding("low", "The copy this server was made from is still here", [f"{here['incoming']}: the old primary's data and keys, once more"], [],
                                [issues.act(f"sudo rm -rf {here['incoming']}", "destructive", "once you are content with what serves here")], subject="standby")]
     if j:
-        return [issues.finding("critical", "A promotion was started here and is not finished",
+        return past_a_check(j) + [issues.finding("critical", "A promotion was started here and is not finished",
                                [f"it stands at {j['failed']['step']}: {j['failed']['error']}"] if j.get("failed") else ["it was cut off"], [],
                                [issues.act("sudo pctl standby promote --confirm PROMOTE", "changes-state", "goes on from the step it stopped at")],
                                subject="standby")]
+    if was := here.get("stopped"):
+        out.append(issues.finding("high", "A takeover was asked for here and stopped before anything moved",
+                                  [f"asked at {was.get('at')} by {was.get('by')}: {was.get('why')}", "this server follows the primary as before"], [],
+                                  [issues.act("pctl standby promote --plan", "safe", "what a takeover would do now, and what blocks it")], subject="standby"))
+    if no := here.get("fence_proves_nothing"):
+        out.append(issues.finding("medium", "A takeover would stop at its fence command", [no], [],
+                                  [issues.act("sudo pctl standby fence-command --run … --check …", "changes-state",
+                                              "the check reads from the provider whether the old primary is off: exit 0 when it is")], subject="standby"))
     if here.get("timer") is False:
         out.append(issues.finding("high", "Nothing keeps the standby warm: its timer is off",
                                   [f"{TIMER} is not active, so no database here follows the primary"], [],
@@ -306,10 +338,18 @@ def findings(here: dict) -> list[dict]:
     elif hb.get("ended"):
         out.append(issues.finding("low", "The other server has ended this pair", ["it ships nothing here any more; its copy, with its keys, is still here"], [],
                                   [issues.act("sudo pctl standby unpair", "destructive", "deletes that copy, and this server is one of its own")], subject="standby"))
+    elif word := here.get("handed_over"):
+        out.append(issues.finding("critical", "The other server has handed over to this one, and waits", [f"since {word['at']} it serves nobody, and everything it had is here"], [],
+                                  [issues.act("sudo pctl standby promote --confirm PROMOTE", "changes-state", "this server takes over"),
+                                   issues.act("sudo pctl standby hand-over --undo --confirm TAKE-BACK", "changes-state", "on the other server, to go back instead")], subject="standby"))
     elif hb["age"] >= SILENT:
         out.append(issues.finding("high", "The primary is silent", [f"last heard from {round(hb['age'] / 60)} minutes ago"], [],
                                   [issues.act("pctl standby promote --plan", "safe", "if it is down for good: what a takeover would do, and what blocks it"),
                                    issues.act("pctl standby status", "safe", "on the primary, if it runs: why nothing arrives")], subject="standby"))
+    if here.get("other_processor"):
+        out.append(issues.finding("high", "This standby has another processor than its primary",
+                                  [here["other_processor"], "the apps' images were made for the primary's: after a takeover none of them would start"], [],
+                                  [issues.act("sudo pctl standby unpair --confirm UNPAIR", "changes-state", "then pair a server with the primary's processor")], subject="standby"))
     if here.get("older"):
         out.append(issues.finding("medium", "This standby runs an older release than its primary",
                                   [here["older"], "a takeover would read with the older one what the newer one wrote"], [],

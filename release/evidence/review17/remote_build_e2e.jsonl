@@ -1,0 +1,12 @@
+{"check": "paired", "ok": true, "isolation": "container", "memory_mb": 1024, "wrong": "6:jiQE8qPhxkrvjxyz+I12ydP6OFZUxu7niQw5ylXzHB8, not SHA256:AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA: this is another machine, or somebody stands in between\"}\n"}
+{"check": "one_command", "ok": true, "shell": "{\"refused\": \"this key is for `pctl build remote` of another server, and starts nothing else\"}", "tunnel": "channel 0: open failed: administratively prohibited: open failed\nstdio forwarding failed"}
+{"check": "built", "ok": true, "seconds": 12.1, "steps": {"source": 0.0, "container": 0.2, "build": 3.3, "link": 0.5, "import": 0.1}, "isolation": "container", "size": 2241226}
+{"check": "variables", "ok": true}
+{"check": "isolated", "ok": true, "said": ["shut-10.77.0.8", "shut-10.77.0.7", "shut-169.254.169.254"], "control": ["10.77.0.8", "10.77.0.7"]}
+{"check": "relieved", "ok": true, "there": ["paas-build-cache-rbuilde2e-a1608fd8ef7c"], "left": ""}
+{"check": "failing", "ok": true, "detail": "the Dockerfile build: error: failed to solve: process \"/bin/sh -c echo 'the test fails on purpose' >&2 && exit 7\" did not complete successfully: exit code: 7"}
+{"check": "stopped", "ok": true, "detail": "the build on 10.77.0.8: it was stopped (pctl build stop)"}
+{"check": "lost", "ok": true, "stopped_there_after": 2.0, "why": "waiting for the build machine: the connection to 10.77.0.8 was lost while it built"}
+{"check": "busy", "ok": true, "why": "waiting for the build machine: another build runs there"}
+{"check": "shut_out", "ok": true, "why": "waiting for the build machine: 10.77.0.8 does not answer: root@10.77.0.8: Permission denied (publickey,password)."}
+{"check": "home", "ok": true, "isolation": "container"}

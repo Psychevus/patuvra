@@ -15,6 +15,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SCRIPT = ROOT / "install.sh"
 TEMPLATE = ROOT / "host" / "files" / "platform.production.toml"
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import asroot  # noqa: E402
 import builder  # noqa: E402
 
 
@@ -91,6 +93,7 @@ class Firewall(unittest.TestCase):
         rc, _, did = self.goes(sockets=self.WEB, rules="### tuple ### allow tcp 80,443 0.0.0.0/0 any 0.0.0.0/0 Nginx%20Full - in\n")
         self.assertEqual((rc, did[-1]), (0, "preflight 0 active"))
 
+    @asroot.needed("the check before an installation goes on for root only")
     def test_a_firewall_that_is_on_is_left_as_it_is(self):
         """Also one without a rule for SSH that is meant for everybody: with --yes it got one, and the server stood open to the internet (R14-319)."""
         for banning in (True, False):
@@ -163,7 +166,7 @@ class TestInstall(unittest.TestCase):
                                  env=fake_sshd(d, []))
             self.assertEqual(out.stdout.strip(), "22")                     # nothing readable: the usual port
 
-    @unittest.skipUnless(os.geteuid() == 0, "needs root")
+    @asroot.needed("the check before an installation goes on for root only")
     def test_over_another_release_it_is_an_upgrade_or_nothing(self):
         """get.sh on a server with 0.24 changed its version with no copy, no check and no way back (UPG-14)."""
         with tempfile.TemporaryDirectory() as d:
@@ -198,11 +201,15 @@ class TestInstall(unittest.TestCase):
             self.assertEqual(sh("--rollback").stdout.splitlines()[-1], "UPGRADE --rollback")
 
     def test_the_closing_text_runs_nothing(self):
-        """Its here-document is expanded, so a bare `command` in it would run as root (up to 0.25: pctl ingress)."""
-        text = SCRIPT.read_text()
-        closing = text[text.rindex("cat <<EOF"):text.rindex("\nEOF")]
-        self.assertIn("pctl ingress", closing)
-        self.assertNotRegex(closing, r"(?<!\\)`|\$\(")
+        """Its here-document is expanded, so a bare `command` in it would run as root (up to 0.25: pctl ingress). Printed here by a shell in which every
+        command is a trap: only `cat` is let through."""
+        closing = re.findall(r"cat <<EOF\n.*?\nEOF\n", SCRIPT.read_text(), re.S)
+        self.assertGreaterEqual(len(closing), 2)
+        for text in closing:
+            r = subprocess.run(["/bin/bash", "-c", 'cat() { /bin/cat; }; command_not_found_handle() { echo "ran $*" >&2; }; PATH=/nonexistent\n' + text],
+                               env={k: k.lower() for k in set(re.findall(r"\$\{?([A-Z_]+)", text))}, capture_output=True, text=True, timeout=20)
+            self.assertEqual((r.returncode, r.stderr), (0, ""), text[:80])
+        self.assertIn("pctl ingress", r.stdout)
 
     def test_what_a_removed_installation_left_is_started_again(self):
         """It said "Nothing is deployed yet" over the data of six environments, and nothing said that the ways in were off."""
@@ -254,6 +261,7 @@ class TestInstall(unittest.TestCase):
                                     "PAAS_PREFLIGHT_PCTL": f"{d}/no-pctl", "APT_LOCKS": f"{d}/no-lock", **env})   # whatever this machine has
         return r.stdout.splitlines()
 
+    @asroot.needed("the check before an installation goes on for root only")
     def test_the_check_names_what_the_firewall_will_close(self):
         serves = {"ss": "echo 'tcp LISTEN 0 511 0.0.0.0:8443 0.0.0.0:* users:((\"nginx\",pid=7,fd=6))'"}
         for ufw, installer, there in (("inactive", "1", True), ("active", "1", False), ("inactive", "0", False)):
@@ -420,6 +428,34 @@ class TestInstall(unittest.TestCase):
             self.assertIn("os.sh", text, script)
             self.assertNotIn("VERSION_ID == 24.04", text, script)
 
+    def test_the_docker_that_is_there_stays(self):
+        """docs/install.md: "its packages go on coming from where they came from". Up to 0.27 a server with Ubuntu's Docker lost it to Docker's own packages,
+        and the installation ended at the file of Compose that both bring; an upgrade without PAAS_DOCKER_SOURCE=ubuntu did the same below running apps (R15-37)."""
+        def ask(there, asked="", compose=True):
+            with tempfile.TemporaryDirectory() as d:
+                for name, body in (("dpkg-query", f'case " {there} " in *" ${{@: -1}} "*) printf "install ok installed" ;; *) echo "no packages found" >&2; exit 1 ;; esac'),
+                                   ("docker", "exit " + ("0" if compose else "1"))):
+                    Path(d, name).write_text(f"#!/bin/bash\n{body}\n")
+                    Path(d, name).chmod(0o755)
+                r = subprocess.run(["bash", "-c", f'set -euo pipefail; ID=ubuntu; . {ROOT}/host/os.sh; s=$(os_docker_source "$1") || {{ echo "$s"; exit 7; }}; echo "$s: $(os_docker_packages "$s")"',
+                                    "-", asked], capture_output=True, text=True, env={**os.environ, "PATH": f"{d}:{os.environ['PATH']}"})
+                return r.returncode, r.stdout.strip()
+        new = "docker-ce docker-ce-cli containerd.io docker-compose-plugin"
+        for case, want in (((("", "", False)), f"docker: {new}"), (("", "ubuntu", False), "ubuntu: docker.io docker-compose-v2"),
+                           (("docker.io docker-compose-v2",), "ubuntu:"), (("docker.io docker-compose-v2", "ubuntu"), "ubuntu:"), (("docker.io", "", False), "ubuntu: docker-compose-v2"),
+                           (("docker-ce docker-ce-cli containerd.io docker-compose-plugin",), "docker:"), (("docker-ce docker-ce-cli containerd.io", "", False), "docker: docker-compose-plugin"),
+                           (("docker-ce docker-ce-cli containerd.io docker-compose-v2",), "docker:")):       # Compose of the other house does as well
+            self.assertEqual(ask(*case), (0, want), case)
+        for there, asked, whose in (("docker.io", "docker", "the Docker of its distribution"), ("docker-ce", "ubuntu", "Docker's own packages")):
+            code, said = ask(there, asked)
+            self.assertEqual(code, 7)
+            self.assertIn(whose, said)
+        text = (ROOT / "host/bootstrap.sh").read_text()
+        self.assertIn('\napt_install $(os_docker_packages "$DOCKER_SOURCE")\n', text)
+        self.assertNotRegex(text, r"(?m)^\s*apt_install (docker|containerd)")
+        self.assertRegex(text, r"(?m)^install_file \"\$REPO_DIR/host/files/52paas-unattended-upgrades\"", "whichever Docker it is, its updates wait for the window")
+        self.assertLess(text.index('DOCKER_SOURCE=$(os_docker_source "${PAAS_DOCKER_SOURCE:-}")'), text.index("apt_install sudo"))
+
     def test_bad_input_is_refused_before_anything_runs(self):
         for args, msg in ((("--domain", "bad domain"), "not a domain name"), (("--domain", "localhost"), "not a domain name"),
                           (("--domain", "a.b\"; rm -rf /"), "not a domain name"), (("--name", 'a"b'), "no quotes"),
@@ -448,18 +484,25 @@ class WhoeverCalls(unittest.TestCase):
 
     def test_every_script_begins_alike(self):
         """In English, also those that compute: awk writes 0,25 for a German. With the sbin directories, which `su` on Debian leaves out: "FAIL  sshd config
-        valid" was said of a server whose sshd was not found (R14-323). And with files that the services can read."""
+        valid" was said of a server whose sshd was not found (R14-323). With files that the services can read, and with this server's own Docker (R14-329).
+        The first lines of each are run for such a caller, and then asked what they are left with."""
         scripts = [SCRIPT, ROOT / "get.sh", *(f for f in sorted((ROOT / "host").glob("*.sh")) if f.read_text().startswith("#!"))]
         self.assertGreater(len(scripts), 12)
         parts = [f for f in (ROOT / "host").glob("*.sh") if f not in scripts]            # read by others: shellcheck in CI asks which shell they are for
         self.assertEqual([f.name for f in parts if f.read_text().splitlines()[0] != "# shellcheck shell=bash"], [])
+        caller = {"LC_ALL": "de_DE.UTF-8", "LANG": "de_DE.UTF-8", "LANGUAGE": "de", "CDPATH": "/etc", "PATH": "/usr/bin:/bin", "HOME": "/nonexistent",
+                  "DOCKER_HOST": "tcp://192.0.2.1:2375", "DOCKER_CONTEXT": "elsewhere"}
+        ask = '\nprintf "%s|" "$LC_ALL" "${LANGUAGE-}" "${CDPATH-}" "$(umask)" "${DOCKER_HOST-}" "${DOCKER_CONTEXT-}" "$-" "$PATH"'
         for f in scripts:
-            lines = [ln for ln in f.read_text().splitlines() if ln.strip() and not ln.startswith("#")]
             if f.name == "tools.sh":                      # a part of bootstrap.sh and of upgrade.sh, which have it
                 continue
-            self.assertRegex(lines[0], r"^set -", f.name)
-            self.assertRegex(lines[1], r'^export LC_ALL=C\.UTF-8 PATH="\$PATH:/usr/local/sbin:/usr/sbin:/sbin"; unset LANGUAGE CDPATH; umask 022( |$)', f.name)
-            self.assertEqual(lines[2], self.DOCKER, f.name)
+            first = [ln for ln in f.read_text().splitlines() if ln.strip() and not ln.startswith("#")][:3]
+            r = subprocess.run(["bash", "-c", "umask 077\n" + "\n".join(first) + ask], env=caller, capture_output=True, text=True, timeout=20)
+            self.assertEqual(r.returncode, 0, f"{f.name}: {r.stderr}")
+            lang, language, cdpath, umask, host, context, flags, path = r.stdout.split("|")[:8]
+            self.assertEqual((lang, language, cdpath, umask, host, context), ("C.UTF-8", "", "", "0022", "", "default"), f.name)
+            self.assertLessEqual({"/usr/local/sbin", "/usr/sbin", "/sbin"}, set(path.split(":")), f.name)
+            self.assertIn("u", flags, f"{f.name}: a variable nobody set is an error")
 
     DOCKER = 'for v in ${!DOCKER_@} ${!COMPOSE_@}; do [[ $v == DOCKER_CONFIG ]] || unset "$v"; done; export DOCKER_CONTEXT=default'
 

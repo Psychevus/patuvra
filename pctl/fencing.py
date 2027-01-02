@@ -44,6 +44,7 @@ import os
 import subprocess
 import time
 from pathlib import Path
+import handnote
 import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
 
 LEASE_MIN, LEASE_MAX = 300, 86400
@@ -184,7 +185,8 @@ def fenced(ctx) -> dict | None:
 # What the fence record says happened (0.24, P0 fencing review). The marker alone was "fenced" before the containers
 # were even listed: a Docker that did not answer left a record that said fenced, with 0 containers, and every later
 # check returned the record without looking again, so a container that dockerd or a person started afterwards wrote on.
-#   requested  the decision is on disk (written first: a crash after it still stops watchdog, boot and deploy)
+#   requested  the decision is on disk (written first: a crash after it still stops watchdog, boot and deploy). With "stopping"
+#              a hand-over is stopping things in order, and nothing is killed while its process lives (handover.py)
 #   attempted  restart policies turned off and the kill sent, but whether anything still runs could not be read
 #   failed     after the kill, containers of apps or services still run (their ids are in "running")
 #   confirmed  Docker lists no running app or service container, read after the kill
@@ -257,6 +259,39 @@ def _close_tunnel(p) -> bool:
         return False
     p.run(["systemctl", "stop", TUNNEL], check=False, timeout=60)
     return True
+
+
+def hold(p, ctx, why: str) -> dict:
+    """The fence of a server that hands over (handover.py): written down before anything stops, so nothing new starts from here on, and
+    what runs is not killed: it is being stopped in order, by this process, for as long as it lives."""
+    rec = {"at": p.iso(), "why": why, "cause": "hand-over", "state": "requested",
+           "stopping": {"boot": _boot_id(), "pid": os.getpid(), "born": _born(os.getpid())}}
+    if lost := _record(p, ctx, rec):
+        raise FenceError(lost)
+    return rec
+
+
+def _born(pid: int) -> str | None:
+    """When this process began, in the kernel's own count: a number that is used again is another process."""
+    with contextlib.suppress(OSError, ValueError, IndexError):
+        return safefs.read_text(Path(f"/proc/{int(pid)}/stat")).rpartition(")")[2].split()[19]
+    return None
+
+
+def _by_hand_over(p, ctx, rec: dict | None) -> str | None:
+    """Where a hand-over stands that has not given its word yet: "runs", or "over" when its process is gone (a power cut, a kill). Then
+    the other server was never told, for the word is written down before it leaves: this one goes on as the primary, and whoever asked
+    may start what was stopped. None: this fence is no such one, and holds."""
+    home = Path(f"{ctx.state}-standby")
+    if (rec or {}).get("cause") != "hand-over" or (handnote.record(home) or {}).get("state") != "stopping":
+        return None
+    s = rec.get("stopping") or {}
+    if s.get("born") and s.get("boot") == _boot_id() and _born(s.get("pid") or 0) == s["born"]:
+        return "runs"
+    lift(p, ctx)
+    (home / handnote.RECORD).unlink(missing_ok=True)
+    ctx.event("standby.hand_over_failed", why="it was cut off before the standby was told; this server goes on serving")
+    return "over"
 
 
 def enforce(p, ctx, why: str, cause: str = "lease") -> dict:
@@ -334,8 +369,9 @@ def enforce(p, ctx, why: str, cause: str = "lease") -> dict:
         if state == "confirmed":                # nothing runs, but nothing remembers that nothing may
             rec["state"] = state = "attempted"
     if killed or state != was and not lost:
-        if state == "confirmed":
-            ctx.event("standby.fenced", why=rec.get("why"), containers=len(every), killed=killed, state=state)
+        if state == "confirmed":                # a planned hand-over says itself what became of it (handover.py)
+            if rec.get("cause") != "hand-over":
+                ctx.event("standby.fenced", why=rec.get("why"), containers=len(every), killed=killed, state=state)
         else:
             ctx.event("standby.fence_unconfirmed", why=rec.get("why"), state=state,
                       detail=(rec.get("error") or f"{len(rec.get('running') or [])} container(s) still run")[:200])
@@ -359,7 +395,12 @@ def check(p, ctx) -> dict | None:
     the fenced record when this server must not write, else None. A server that is fenced is fenced again each time
     (a container that dockerd or a person started since is killed), so the record never says more than was seen."""
     if fenced(ctx) or fenced_path(ctx).exists():
-        return enforce(p, ctx, (fenced(ctx) or {}).get("why") or "fence record unreadable")
+        rec = fenced(ctx)
+        by = _by_hand_over(p, ctx, rec)
+        if by == "runs":
+            return rec                              # nothing starts, and nothing is killed: it is stopped in order
+        if by is None:
+            return enforce(p, ctx, (rec or {}).get("why") or "fence record unreadable")
     st = lease_state(ctx)
     if st.get("on") and not st.get("valid"):
         return enforce(p, ctx, st.get("why") or "lease expired")
@@ -375,6 +416,8 @@ def unfence(p, ctx, confirm: str, ship=None, gone: bool = False) -> dict:
         raise FenceError(f"type {want} to confirm (--confirm {want})")
     if not fenced_path(ctx).exists() and lease_state(ctx).get("valid", True):
         return {"fenced": False, "note": "not fenced"}
+    if (fenced(ctx) or {}).get("cause") == "hand-over":
+        raise FenceError("this server handed over to its standby, which may take over with what it was told: pctl standby hand-over --undo")
     import standby
     r = (ship or (lambda: standby.beat(p, ctx)))()
     if r.get("took_over"):
@@ -385,21 +428,33 @@ def unfence(p, ctx, confirm: str, ship=None, gone: bool = False) -> dict:
                          "`pctl standby status` on the standby before anything else. When that server is gone for good and "
                          f"was not promoted: pctl standby unfence --standby-is-gone --confirm {GONE}")
     if gone and not r.get("heartbeat"):
-        conf = standby.load_conf(ctx) or {}
-        if conf.pop("lease_seconds", None) is not None:
-            p.write_atomic(standby.conf_path(ctx), json.dumps(conf, indent=1))
+        no_lease(p, ctx)
     else:
         renewed(p, ctx)
-    left = _start_again_by_themselves(p, (fenced(ctx) or {}).get("restart_policies") or {})
-    if (fenced(ctx) or {}).get("tunnel"):
-        p.run(["systemctl", "start", TUNNEL], check=False, timeout=60)
-    while fenced_path(ctx).exists():                # here, and where 0.26 put it
-        fenced_path(ctx).unlink()
+    left = lift(p, ctx)
     ctx.event("standby.unfenced", standby="gone" if gone and not r.get("heartbeat") else "answers")
     return {"fenced": False, "note": "the fence is lifted: `pctl boot` starts the apps and services again"
             + (f"; {len(left)} container(s) did not get their restart policy back (docker update --restart unless-stopped "
                + " ".join(i[:12] for i in left) + ")" if left else "")
             + ("; the lease is off (pctl standby pair HOST pairs another standby)" if gone and not r.get("heartbeat") else "")}
+
+
+def no_lease(p, ctx) -> None:
+    """Nobody is there any more to renew it."""
+    import standby
+    conf = standby.load_conf(ctx) or {}
+    if conf.pop("lease_seconds", None) is not None:
+        p.write_atomic(standby.conf_path(ctx), json.dumps(conf, indent=1))
+
+
+def lift(p, ctx) -> list[str]:
+    """The fence goes, whoever decided it: the restart policies and the tunnel as they were. Those without theirs."""
+    left = _start_again_by_themselves(p, (fenced(ctx) or {}).get("restart_policies") or {})
+    if (fenced(ctx) or {}).get("tunnel"):
+        p.run(["systemctl", "start", TUNNEL], check=False, timeout=60)
+    while fenced_path(ctx).exists():                # here, and where 0.26 put it
+        fenced_path(ctx).unlink()
+    return left
 
 
 # ------------------------------------------------------------------------------------------------- the standby
@@ -431,11 +486,26 @@ def set_fence_command(p, ctx, command: list[str], check_cmd: list[str] | None = 
         raise FenceError(f"{check_cmd[0]}: the check command must be an executable given by its absolute path")
     rec = {"command": list(command), "check": list(check_cmd or []) or None}
     p.write_atomic(fence_conf_path(ctx), json.dumps(rec, indent=1), mode=0o600)
-    return {"fence": rec}
+    return {"fence": rec, **({"note": f"{NO_CHECK}: a takeover stops at it until --check names a command that reads whether "
+                                      "the old primary is off"} if not check_cmd else {})}
+
+
+NO_CHECK = "the fence command has no check, so its success says only that the request was taken"
+CHECK_EVERY, CHECK_FOR = 5, 180      # a provider takes a while to power a server off: its check is asked again for this long
+
+
+def _ran(what: str, argv: list[str]) -> dict:
+    try:
+        r = subprocess.run(argv, capture_output=True, text=True, timeout=FENCE_TIMEOUT, env={
+            "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"})
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise FenceError(f"the fence {what} could not finish: {e}") from e
+    return {"exit": r.returncode, "output": ((r.stdout or "") + (r.stderr or "")).strip()[-300:]}
 
 
 def fence_other(p, ctx, conf: dict | None = None) -> dict:
-    """Run the stored fence command (and its check). Raises FenceError unless both exit 0.
+    """Run the stored fence command (and its check). Raises FenceError unless both exit 0. The check is asked again until it
+    says yes or CHECK_FOR is over: right after the request most providers still show the server as running.
 
     {"fenced": True, "outcome": "confirmed" | "unconfirmed"}: "confirmed" only when a separate check command ran after
     the fence command and exited 0 (the postcondition was read); a fence command alone that exits 0 said it sent the
@@ -444,19 +514,18 @@ def fence_other(p, ctx, conf: dict | None = None) -> dict:
     conf = conf or fence_conf(ctx)
     if not conf:
         raise FenceError("no fence command is set here (pctl standby fence-command -- ARGV...)")
-    out = {}
-    for what in ("command", "check"):
-        argv = conf.get(what)
-        if not argv:
-            continue
-        try:
-            r = subprocess.run(argv, capture_output=True, text=True, timeout=FENCE_TIMEOUT, env={
-                "PATH": "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin", "LANG": "C.UTF-8"})
-        except (OSError, subprocess.TimeoutExpired) as e:
-            raise FenceError(f"the fence {what} could not finish: {e}") from e
-        out[what] = {"exit": r.returncode, "output": ((r.stdout or "") + (r.stderr or ""))[-300:]}
-        if r.returncode != 0:
-            raise FenceError(f"the fence {what} exited {r.returncode}: {out[what]['output'][-200:]}")
+    out = {"command": _ran("command", conf["command"])}
+    if out["command"]["exit"] != 0:
+        raise FenceError(f"the fence command exited {out['command']['exit']}: {out['command']['output'][-200:]}")
+    if conf.get("check"):
+        t0, asked = time.monotonic(), 1
+        while (got := _ran("check", conf["check"]))["exit"] != 0:
+            if time.monotonic() - t0 + CHECK_EVERY > CHECK_FOR:
+                raise FenceError(f"the fence check exited {got['exit']}, asked {asked} time(s) in {round(time.monotonic() - t0)} s: "
+                                 + got["output"][-200:])
+            time.sleep(CHECK_EVERY)
+            asked += 1
+        out["check"] = {**got, "asked": asked}
     return {"fenced": True, "outcome": "confirmed" if conf.get("check") else "unconfirmed", **out}
 
 
@@ -473,6 +542,13 @@ def required_silence(hb: dict | None, stale: int) -> int:
     the primary advertises one, otherwise the plain witness rule."""
     secs = lease_seconds({"lease_seconds": (hb or {}).get("lease_seconds")})
     return max(stale, secs + LEASE_MARGIN) if secs else stale
+
+
+def proves_nothing(ctx, etc: Path | None = None) -> str | None:
+    """Why the stored fence command could never confirm a fence, else None. Known before anything is asked of a provider: a
+    takeover that will stop at it says so first, and powers nobody off for nothing."""
+    conf = fence_conf(ctx, etc)
+    return NO_CHECK if conf and not conf.get("check") else None
 
 
 def level(ctx, hb: dict | None, etc: Path | None = None) -> str:

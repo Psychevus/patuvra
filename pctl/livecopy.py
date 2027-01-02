@@ -4,6 +4,8 @@
     Meanwhile(base)       its copy(p, stage) afterwards: SQLite's own copies of the databases that were written meanwhile
     store(src)            the folder of a running Valkey as it is at one moment, for a copy that takes its time
     state(path)           another one later: the database was written in between
+    find(dirs)            [(directory, relative path, size)] of the SQLite files there, in each directory the one written last first
+    copy_all(p, dirs, stage)   {"copies": [{"path", "copy", "bytes"}], "failed": [{"path", "error"}]}: SQLite's own copy of each
 
 A file the app removes meanwhile is no failure, as in a backup. A SQLite file it writes meanwhile is not that database in
 a plain copy: it is taken once more, by SQLite (sqlitecopy.py).
@@ -19,6 +21,7 @@ import stat
 import time
 from pathlib import Path
 
+import deepwalk
 import safefs
 import sqlitecopy
 import written
@@ -34,17 +37,40 @@ def state(path: str) -> tuple:
     return tuple(written.of(path + x) for x in ("", "-wal", "-journal"))
 
 
+def find(dirs: list[str], since: int = 0) -> list[tuple[str, str, int]]:
+    """(directory, relative path, size) of every SQLite file below `dirs`; in each directory the one written last is first.
+    since: only those made, replaced or written after that moment (ns)."""
+    out: list[tuple[str, str, int]] = []
+    for base in dirs:
+        if not os.path.isdir(base) or os.path.islink(base):
+            continue
+        here = []
+        for root, _dirs, files, dfd in deepwalk.walk(base):
+            for name in files:
+                if (seen := sqlitecopy.is_one(name, dfd, since)):
+                    here.append((*seen, os.path.relpath(os.path.join(root, name), base)))
+        out += [(base, rel, size) for _at, size, rel in sorted(here, reverse=True)]
+    return out
+
+
+def copy_all(p, dirs: list[str], stage: Path, still: bool = False) -> dict:
+    """A consistent copy of every SQLite file below `dirs`, each in its own directory of `stage` (made anew). still: the files are copies themselves,
+    as they were at one moment (standstill.py): one that was in the middle of a transaction then is brought to its end first, as after a power cut,
+    which reading alone may not do."""
+    return sqlitecopy.copy_these(p, find(dirs), stage, "finish" if still else "copy")
+
+
 class Meanwhile:
     """The SQLite files below `base` while a plain copy of everything there is made. In the ones that nothing writes in the
     meantime the plain copy is whole, so a large one that lies still costs nothing."""
 
     def __init__(self, base: str):
         self.base, self.since = base, time.time_ns() - written.TICK
-        self.was = {rel: state(os.path.join(base, rel)) for _b, rel, _s in sqlitecopy.find([base])}
+        self.was = {rel: state(os.path.join(base, rel)) for _b, rel, _s in find([base])}
 
     def copy(self, p, stage: Path) -> dict:
-        """{"copies", "failed"}, as sqlitecopy.copy_all answers."""
-        new = [x for x in sqlitecopy.find([self.base], self.since) if x[1] not in self.was]
+        """{"copies", "failed"}, as copy_all answers."""
+        new = [x for x in find([self.base], self.since) if x[1] not in self.was]
         old = []
         for rel, was in self.was.items():
             path = os.path.join(self.base, rel)
@@ -56,7 +82,7 @@ class Meanwhile:
 
 def tree(p, src: str, dst: str) -> None:
     seen = Meanwhile(src)
-    _files(p, src, dst)
+    files(p, src, dst)
     stage = Path(dst) / f".paas-{secrets.token_hex(8)}"         # on the disk that has room for it, and gone with the directory
     try:
         got = seen.copy(p, stage)
@@ -74,7 +100,7 @@ def tree(p, src: str, dst: str) -> None:
         sqlitecopy.discard(stage)
 
 
-def _files(p, src: str, dst: str) -> None:
+def files(p, src: str, dst: str) -> None:
     """cp leaves out a file that is replaced under its hands (an app's way to write one safely): all of it once more, then."""
     env = {**os.environ, "LC_ALL": "C"}
     for left in reversed(range(TRIES)):

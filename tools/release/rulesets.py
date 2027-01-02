@@ -3,8 +3,12 @@
 repository back from GitHub's API and compares them with tools/release/rulesets.json: main is never rewritten or deleted
 and takes only a commit whose checks passed, a release tag is never moved or deleted, and nobody is exempt.
 
-    tools/release/rulesets.py check OWNER/REPO [--api URL]
+    tools/release/rulesets.py check OWNER/REPO [--profile strict] [--api URL]
+    tools/release/rulesets.py show main|tags [--profile strict]        one ruleset, as GitHub's API takes it
     tools/release/rulesets.py passed OWNER/REPO COMMIT [--api URL]     did every required check pass on this commit?
+
+The profile "strict" asks for what needs a second person as well: an approval by somebody else than who pushed last, signed
+commits, checks on the newest main (R-05 of the review of 0.27.0). It is the owner's to apply, and nothing here requires it.
 
 tools/release/publish.sh runs it before it makes a tag and refuses to go on when it fails. GH_TOKEN or GITHUB_TOKEN is
 used when it is there; a public repository answers without one, but only an administrator is shown who may bypass a
@@ -34,9 +38,29 @@ def get(api: str, path: str):
         return json.load(r)
 
 
-def wanted(path: Path = WANTED) -> list[dict]:
+PROFILES = ("base", "strict")
+YES_OR_MORE = ("required_approving_review_count", "dismiss_stale_reviews_on_push", "require_code_owner_review", "require_last_push_approval",
+               "required_review_thread_resolution", "strict_required_status_checks_policy")      # more of it is stricter
+
+
+def wanted(path: Path = WANTED, profile: str = "base") -> list[dict]:
+    """The rulesets of the file; a profile's rules are added to them, or their parameters to a rule that is there."""
     d = json.loads(path.read_text())
-    return [v for v in d.values() if isinstance(v, dict)]
+    out = {k: v for k, v in d.items() if isinstance(v, dict) and "target" in v}
+    for key, more in (d[profile] if profile != "base" else {}).items():
+        if key not in out:                                      # its "about"
+            continue
+        have = {r["type"]: r for r in out[key]["rules"]}
+        for rule in more["rules"]:
+            was = have.setdefault(rule["type"], {"type": rule["type"]})
+            if "parameters" in rule:
+                was["parameters"] = {**was.get("parameters", {}), **rule["parameters"]}
+        out[key]["rules"] = list(have.values())
+    return list(out.values())
+
+
+def parameters(ruleset: dict) -> dict[str, dict]:
+    return {str(r.get("type")): r.get("parameters") or {} for r in ruleset.get("rules") or []}
 
 
 def required_checks(ruleset: dict) -> dict:
@@ -64,6 +88,11 @@ def covers(have: dict, want: dict) -> list[str]:
             out.append(f"it does not require the check {name}")
         elif asked and app and asked[name] != app:
             out.append(f"it takes the check {name} from anyone, not only from app {app}")
+    got = parameters(have)
+    for kind, asks in parameters(want).items():
+        for name in YES_OR_MORE:
+            if kind in got and asks.get(name) and not (got[kind].get(name) or 0) >= asks[name]:
+                out.append(f"{kind}: {name} is {json.dumps(got[kind].get(name))}, and {json.dumps(asks[name])} is asked for")
     if have.get("bypass_actors"):
         out.append(f"{len(have['bypass_actors'])} may bypass it")
     return out
@@ -108,12 +137,19 @@ def passed(api: str, repo: str, commit: str, want: list[dict]) -> list[str]:
 
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("what", choices=["check", "passed"])
-    ap.add_argument("repo")
+    ap.add_argument("what", choices=["check", "passed", "show"])
+    ap.add_argument("repo", help="OWNER/REPO; for show: main or tags")
     ap.add_argument("commit", nargs="?")
     ap.add_argument("--api", default="https://api.github.com")
     ap.add_argument("--need-bypass", action="store_true", help="fail when GitHub does not say who may bypass a ruleset")
+    ap.add_argument("--profile", choices=PROFILES, default="base")
     a = ap.parse_args(argv)
+    if a.what == "show":
+        targets = {"main": "branch", "tags": "tag"}
+        if a.repo not in targets or a.commit:
+            ap.error("show takes main or tags")
+        print(json.dumps(next(w for w in wanted(profile=a.profile) if w["target"] == targets[a.repo]), indent=1))
+        return 0
     if not re.fullmatch(r"[\w.-]+/[\w.-]+", a.repo):
         ap.error("the repository is OWNER/REPO")
     if (a.what == "passed") != bool(a.commit) or a.commit and not re.fullmatch(r"[0-9a-f]{40}", a.commit):
@@ -130,7 +166,7 @@ def main(argv: list[str] | None = None) -> int:
                                f"every required check passed on {a.commit[:12]}"), file=sys.stderr if bad else sys.stdout)
         return 1 if bad else 0
     try:
-        bad, unseen = check(a.api.rstrip("/"), a.repo, wanted())
+        bad, unseen = check(a.api.rstrip("/"), a.repo, wanted(profile=a.profile))
     except (OSError, ValueError, KeyError, TypeError, urllib.error.URLError) as e:
         print(f"the rulesets of {a.repo} could not be read ({e}): not known to be protected", file=sys.stderr)
         return 1
@@ -139,7 +175,7 @@ def main(argv: list[str] | None = None) -> int:
     if a.need_bypass:
         bad += unseen
     if bad:
-        print(f"{a.repo} is not protected as docs/governance.md says:\n  " + "\n  ".join(bad), file=sys.stderr)
+        print(f"{a.repo} is not protected as docs/governance.md says{' for the stricter profile' if a.profile == 'strict' else ''}:\n  " + "\n  ".join(bad), file=sys.stderr)
         return 1
     print(f"{a.repo}: main and the release tags are protected, read back from GitHub")
     return 0

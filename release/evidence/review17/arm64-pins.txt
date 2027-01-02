@@ -1,0 +1,48 @@
+Asked on 2026-12-30T17:12:02Z: tools/release/machines.py on this tree. Each line is one pinned image, program or package, looked for where it is published.
+
+ok  docker.io/cloudflare/cloudflared:2026.11.2
+ok  docker.io/envoyproxy/envoy:v1.39.6
+ok  docker.io/library/busybox:1.37.0
+ok  docker.io/library/caddy:2-alpine
+ok  docker.io/library/caddy:2.11.9-alpine
+ok  docker.io/library/golang:1.25-trixie
+ok  docker.io/library/golang:1.26-trixie
+ok  docker.io/library/golang:1.27-trixie
+ok  docker.io/library/node:22-trixie
+ok  docker.io/library/node:22-trixie-slim
+ok  docker.io/library/node:24-trixie
+ok  docker.io/library/node:24-trixie-slim
+ok  docker.io/library/node:26-trixie
+ok  docker.io/library/node:26-trixie-slim
+ok  docker.io/library/postgres:17-alpine
+ok  docker.io/library/python:3.11-slim-trixie
+ok  docker.io/library/python:3.11-trixie
+ok  docker.io/library/python:3.12-slim-trixie
+ok  docker.io/library/python:3.12-trixie
+ok  docker.io/library/python:3.13-slim-trixie
+ok  docker.io/library/python:3.13-trixie
+ok  docker.io/library/python:3.14-slim-trixie
+ok  docker.io/library/python:3.14-trixie
+ok  docker.io/library/python:3.15-slim-trixie
+ok  docker.io/library/python:3.15-trixie
+ok  docker.io/library/registry:3
+ok  docker.io/library/rust:1-slim-trixie
+ok  docker.io/moby/buildkit:v0.35.1-rootless
+ok  docker.io/oven/bun:1-slim
+ok  docker.io/postgrest/postgrest:v14.18
+ok  docker.io/supabase/edge-runtime:v1.79.2
+ok  docker.io/supabase/gotrue:v2.199.0
+ok  docker.io/supabase/postgres:17.6.1.136
+ok  docker.io/supabase/storage-api:v1.98.7
+ok  docker.io/valkey/valkey:8-alpine
+ok  gcr.io/distroless/cc-debian13:nonroot
+ok  gcr.io/distroless/static-debian13:nonroot
+ok  restic 0.20.0 amd64
+ok  restic 0.20.0 arm64
+ok  age 1.3.2 amd64
+ok  age 1.3.2 arm64
+ok  ready-made app uptime-kuma amd64
+ok  ready-made app uptime-kuma arm64
+ok  ready-made app gitea amd64
+ok  ready-made app gitea arm64
+45 pins for amd64 and arm64: 45 there, 0 not

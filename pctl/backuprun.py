@@ -35,6 +35,7 @@ import time
 from pathlib import Path
 
 import clock
+import deepwalk
 import issues
 import lostdata
 import resticcmd
@@ -171,7 +172,7 @@ def file_manifest(dirs: list[str], signs: dict | None = None, over: dict | None 
     for base in dirs:
         if not os.path.isdir(base) or os.path.islink(base):
             continue
-        for root, _dirs, files, dfd in os.fwalk(base, follow_symlinks=False):  # race-safe traversal
+        for root, _dirs, files, dfd in deepwalk.walk(base):
             for fn in files:
                 if len(man) >= LISTED or room < 0:
                     if over is not None:
@@ -220,7 +221,7 @@ def _files(p, ctx, env: dict, fail) -> dict:
     import sqlitecopy
     src, stage = paths(p, ctx), sqlite_stage(ctx)
     apps, tags, signs, over = app_files(p, ctx, src), ["--tag", "paas"], {}, {}
-    lite = sqlitecopy.copy_all(p, apps, stage)
+    lite = livecopy.copy_all(p, apps, stage)
     plain = {x["path"]: livecopy.state(x["path"]) for x in lite["failed"]}
     try:
         data = json.dumps(file_manifest(apps, signs=signs, over=over), indent=1)
@@ -273,7 +274,6 @@ def sqlite_stage(ctx) -> Path:
 
 def run(p, ctx) -> dict:
     env = p.backup_env(ctx)
-    import pitr
     import services
     t0, failed, done = p.now(), [], {}
 
@@ -300,9 +300,9 @@ def run(p, ctx) -> dict:
         away = not still_there()
     svcs = [s for s in services.all_services(ctx) if not s.get("stopped")]    # a stopped one was backed up then
     for svc in svcs:                             # point-in-time recovery: tonight's base backup rides this snapshot
-        if pitr.on(svc):
+        if (archive := services.archive_of(svc)) and archive.on(svc):
             try:
-                pitr.maintain(services, p, ctx, svc["name"])
+                archive.maintain(services, p, ctx, svc["name"])
             except Exception as e:  # noqa: BLE001 - one service must not stop the others; it is part of the result
                 fail(f"pitr:{svc['name']}", e)
     import svcrecord

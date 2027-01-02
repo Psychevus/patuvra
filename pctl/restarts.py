@@ -16,6 +16,8 @@ import time
 import clock
 import comeup
 import composefile
+import copycount
+import dockerask
 import fetching
 import issues
 import stale
@@ -49,7 +51,7 @@ def restart(p, ctx, app: str, env: str, by: str = "cli", why: str = "") -> dict:
                               hint=f"pctl service show {b['service']}") from None
     p.materialize_secrets(ctx, spec)
     xdir, parts, wait = p.stage_release(ctx, spec), sorted(spec["compose"]["services"]), int(spec["env_config"]["wait_timeout"])
-    front, copies = spec["meta"].get("route_service"), p.replicas(spec["env_config"])
+    front, copies = spec["meta"].get("route_service"), copycount.now(p, spec)
 
     def up(*how: str, only: list[str] | None = None) -> None:
         r = comeup.up(p, spec["project"], xdir, wait, *how, *(only or []), parts=only)
@@ -70,7 +72,7 @@ def restart(p, ctx, app: str, env: str, by: str = "cli", why: str = "") -> dict:
         if others := [x for x in parts if x != front and x not in composefile.once(spec["compose"])]:      # those run again before each copy that starts
             up("--force-recreate", "--no-deps", only=others)
         mine = [c for c in p.containers([f"paas.app={app}", f"paas.env={env}", f"paas.release={rid}"]) if c["Config"]["Labels"].get("paas.service") == front]
-        for name in [c["Name"].lstrip("/") for c in sorted(mine, key=transitions.answers)]:       # one that does not answer first: the others do meanwhile
+        for name in [c["Name"].lstrip("/") for c in sorted(mine, key=dockerask.answers)]:       # one that does not answer first: the others do meanwhile
             try:
                 transitions.leave(p, ctx, name)
                 p.refresh_live(ctx)

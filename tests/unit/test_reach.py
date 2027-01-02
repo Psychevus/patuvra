@@ -14,6 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 
+import loopport  # noqa: E402
 import intel  # noqa: E402
 import notify  # noqa: E402
 import pctl  # noqa: E402
@@ -26,9 +27,8 @@ R1, R2 = "1" * 64, "2" * 64
 class Connections(unittest.TestCase):
     def test_who_takes_one_who_refuses_and_who_says_nothing(self):
         here, full = socket.create_server(("127.0.0.1", 0)), socket.create_server(("127.0.0.1", 0), backlog=0)
-        gone = socket.create_server(("127.0.0.1", 0))
-        name = {k: "127.0.0.1:%d" % s.getsockname()[1] for k, s in (("here", here), ("full", full), ("gone", gone))}
-        gone.close()
+        name = {k: "127.0.0.1:%d" % s.getsockname()[1] for k, s in (("here", here), ("full", full))}
+        name["gone"] = f"127.0.0.1:{loopport.kept(self.addCleanup)}"
         waiting = []
         for _ in range(3):                                       # its queue is full: the next one gets no answer, as from a firewall that drops
             s = socket.socket()

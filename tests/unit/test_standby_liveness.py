@@ -198,9 +198,15 @@ class ALongCopyIsNotSilence(Base):
         self.assertEqual((sorted(r["shipped"]), r["failed"]), (["volumes/big", "wal/main"], []))
 
     def test_what_is_not_due_is_not_copied_beside_it(self):
-        seen = self.copies(("volumes/big", 900), ("wal/main", 60), big=lambda seen: threading.Event().wait(0.1))
+        meanwhile = []
+
+        def big(seen):
+            before = len(seen)
+            threading.Event().wait(0.1)
+            meanwhile.append(seen[before:])
+        seen = self.copies(("volumes/big", 900), ("wal/main", 60), big=big)
         sb.ship(self.p, self.ctx, force=True)
-        self.assertEqual(seen, ["/wal/main", "/volumes/big"])                                    # one copy of it at a time, by the same clock
+        self.assertEqual((seen[0], seen[-1], meanwhile), ("/wal/main", "/volumes/big", [[]]))     # one copy of it at a time, by the same clock
 
     def test_a_copy_that_takes_too_long_costs_the_others_nothing(self):
         def never(seen):

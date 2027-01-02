@@ -16,14 +16,21 @@ from __future__ import annotations
 import os
 import socket
 import struct
+import time
 
 GROUPS = {"X25519MLKEM768": 0x11EC, "X25519": 0x001D, "secp256r1": 0x0017, "secp384r1": 0x0018,
-          "SecP256r1MLKEM768": 0x11EB}
+          "SecP256r1MLKEM768": 0x11EB, "SecP384r1MLKEM1024": 0x11ED, "P256Kyber768Draft00": 0xFE32,
+          "secp521r1": 0x0019, "X448": 0x001E, "ffdhe2048": 0x0100, "ffdhe3072": 0x0101, "ffdhe4096": 0x0102}
 NAMES = {v: k for k, v in GROUPS.items()}
 HRR_RANDOM = bytes.fromhex("cf21ad74e59a6111be1d8c021e65b891c2a211167abb8c5e079e09e2c8a8339c")
 ALERTS = {40: "handshake_failure", 47: "illegal_parameter", 70: "protocol_version", 71: "insufficient_security",
           80: "internal_error", 109: "missing_extension", 112: "unrecognized_name", 120: "no_application_protocol"}
 MLKEM768_EK = 1184                                  # 3 * 384 + 32 (FIPS 203, ML-KEM-768)
+# What the tunnel's connector offers, in its order: read from the first packet of the one in the pinned image, which
+# tests/realistic/key_exchange_e2e.py does again. (Its source and the program on its release page name one more, an older draft.)
+CLOUDFLARED = ("X25519MLKEM768", "secp256r1")
+BROWSER = ("X25519MLKEM768", "X25519")
+HYBRID = ("X25519MLKEM768", "SecP256r1MLKEM768", "SecP384r1MLKEM1024")
 
 
 def _share(group: int) -> bytes:
@@ -38,8 +45,11 @@ def _ext(kind: int, body: bytes) -> bytes:
     return struct.pack("!HH", kind, len(body)) + body
 
 
-def client_hello(host: str, groups: list[int], shares: list[int] | None = None) -> bytes:
+def hello(host: str, groups: list[int], shares: list[int] | None = None, alpn: tuple[str, ...] = ("h2", "http/1.1"),
+          sid: bytes | None = None, more: bytes = b"") -> bytes:
+    """The ClientHello alone, as TLS over TCP and QUIC both carry it. `more`: extensions of the carrier's own."""
     shares = groups if shares is None else shares
+    sid = os.urandom(32) if sid is None else sid
     sni = host.encode("idna") if host and not _is_ip(host) else b""
     exts = b""
     if sni:
@@ -51,11 +61,61 @@ def client_hello(host: str, groups: list[int], shares: list[int] | None = None) 
     ks = b"".join(struct.pack("!HH", g, len(k)) + k for g, k in ((g, _share(g)) for g in shares))
     exts += _ext(0x0033, struct.pack("!H", len(ks)) + ks)
     exts += _ext(0x002D, b"\x01\x01")                                       # psk_dhe_ke
-    exts += _ext(0x0010, b"\x00\x0c\x02h2\x08http/1.1")                     # ALPN, as a browser sends it
-    body = (b"\x03\x03" + os.urandom(32) + b"\x20" + os.urandom(32) + b"\x00\x06\x13\x01\x13\x02\x13\x03" + b"\x01\x00"
+    if alpn:
+        names = b"".join(bytes([len(a)]) + a.encode() for a in alpn)
+        exts += _ext(0x0010, struct.pack("!H", len(names)) + names)
+    exts += more
+    body = (b"\x03\x03" + os.urandom(32) + bytes([len(sid)]) + sid + b"\x00\x06\x13\x01\x13\x02\x13\x03" + b"\x01\x00"
             + struct.pack("!H", len(exts)) + exts)
-    hs = b"\x01" + struct.pack("!I", len(body))[1:] + body
+    return b"\x01" + struct.pack("!I", len(body))[1:] + body
+
+
+def client_hello(host: str, groups: list[int], shares: list[int] | None = None,
+                 alpn: tuple[str, ...] = ("h2", "http/1.1")) -> bytes:
+    """One TLS record with the ClientHello; the ALPN list is what a browser sends unless another is asked for."""
+    hs = hello(host, groups, shares, alpn)
     return b"\x16\x03\x01" + struct.pack("!H", len(hs)) + hs
+
+
+def offer_of(message: bytes) -> dict:
+    """What a ClientHello offers: {"groups": [...], "shares": [...], "server_name", "alpn"}, in its own order. ValueError
+    for what is no ClientHello."""
+    if len(message) < 39 or message[0] != 0x01:
+        raise ValueError("no ClientHello")
+    p = message[4:]
+    out: dict = {"groups": [], "shares": [], "server_name": "", "alpn": []}
+    try:
+        q = 35 + p[34]
+        q += 2 + struct.unpack("!H", p[q:q + 2])[0]                          # cipher suites
+        q += 1 + p[q]                                                        # compression
+        end = q + 2 + struct.unpack("!H", p[q:q + 2])[0]
+        q += 2
+        while q + 4 <= end:
+            kind, n = struct.unpack("!HH", p[q:q + 4])
+            d = p[q + 4:q + 4 + n]
+            q += 4 + n
+            if kind == 0x0000 and n > 5:
+                out["server_name"] = d[5:].decode("ascii", "replace")
+            elif kind == 0x000A:
+                out["groups"] = [named(g) for g, in struct.iter_unpack("!H", d[2:])]
+            elif kind == 0x0010:
+                k = 2
+                while k < n:
+                    out["alpn"].append(d[k + 1:k + 1 + d[k]].decode("ascii", "replace"))
+                    k += 1 + d[k]
+            elif kind == 0x0033:
+                k = 2
+                while k + 4 <= n:
+                    g, size = struct.unpack("!HH", d[k:k + 4])
+                    out["shares"].append(named(g))
+                    k += 4 + size
+    except (IndexError, struct.error) as e:
+        raise ValueError("a ClientHello that ends too early") from e
+    return out
+
+
+def named(group: int) -> str:
+    return NAMES.get(group, f"{group:#06x}")
 
 
 def _is_ip(host: str) -> bool:
@@ -68,9 +128,14 @@ def _is_ip(host: str) -> bool:
     return False
 
 
-def _recv_exact(s: socket.socket, n: int) -> bytes:
+def _recv_exact(s: socket.socket, n: int, end: float | None = None) -> bytes:
+    """`end`: when all of it has to be here (time.monotonic). A socket's own limit begins anew with each byte."""
     buf = b""
     while len(buf) < n:
+        if end is not None:
+            if (left := end - time.monotonic()) <= 0:
+                raise TimeoutError("it answers a piece at a time and never ends")
+            s.settimeout(left)
         b = s.recv(n - len(buf))
         if not b:
             raise ConnectionError("closed by the server")
@@ -99,7 +164,7 @@ def parse_answer(rec_type: int, payload: bytes) -> dict:
             out["version"] = "1.3" if data == b"\x03\x04" else data.hex()
         elif kind == 0x0033 and n >= 2:
             g = struct.unpack("!H", data[:2])[0]
-            out["group"] = NAMES.get(g, f"{g:#06x}")
+            out["group"] = named(g)
             if n >= 4:
                 out["share_bytes"] = struct.unpack("!H", data[2:4])[0]
         q += 4 + n
@@ -107,19 +172,21 @@ def parse_answer(rec_type: int, payload: bytes) -> dict:
 
 
 def probe(host: str, port: int = 443, groups: tuple[str, ...] = ("X25519MLKEM768", "X25519"),
-          shares: tuple[str, ...] | None = None, server_name: str | None = None, timeout: float = 6.0) -> dict:
+          shares: tuple[str, ...] | None = None, server_name: str | None = None, timeout: float = 6.0,
+          alpn: tuple[str, ...] = ("h2", "http/1.1")) -> dict:
     """{"ok", "group", "hrr", "version"} or {"ok": False, "alert" | "error"}. Never raises for the network."""
     ids = [GROUPS[g] for g in groups]
     sh = [GROUPS[g] for g in (shares if shares is not None else groups)]
     try:
         with socket.create_connection((host, port), timeout=timeout) as s:
             s.settimeout(timeout)
-            s.sendall(client_hello(server_name or host, ids, sh))
-            head = _recv_exact(s, 5)
+            end = time.monotonic() + 2 * timeout
+            s.sendall(client_hello(server_name or host, ids, sh, alpn))
+            head = _recv_exact(s, 5, end)
             n = struct.unpack("!H", head[3:5])[0]
             if n > 1 << 15:
                 return {"ok": False, "error": "record too long"}
-            return {**parse_answer(head[0], _recv_exact(s, n)), "offered": list(groups)}
+            return {**parse_answer(head[0], _recv_exact(s, n, end)), "offered": list(groups)}
     except (OSError, ConnectionError, struct.error, IndexError) as e:
         return {"ok": False, "error": type(e).__name__ + (f": {e}" if str(e) else ""), "offered": list(groups)}
 

@@ -139,7 +139,7 @@ function offerSignInAgain() {
 
 // ================================================================== Access page: your account, People, single sign-on
 function teamPanels() {
-  return [S.web ? accountPanel() : null, S.role === "admin" ? peoplePanel() : null, S.role === "admin" ? ssoPanel() : null].filter(Boolean);
+  return [S.web ? accountPanel() : null, S.role === "admin" ? peoplePanel() : null, orgsPanel(), usagePanel(), S.role === "admin" ? ssoPanel() : null].filter(Boolean);
 }
 async function teamCall(path, body, done) {
   try { const r = await api(path, { method: "POST", body: JSON.stringify(body || {}) }); if (done) done(r); refresh(); return r; }
@@ -211,7 +211,7 @@ function peoplePanel() {
       h("td", null, h("div", { class: "person" }, h("b", null, u.name || u.email || "Owner"), u.name && u.email ? h("span", { class: "muted" }, u.email) : null,
         mine ? h("span", { class: "pill accent" }, "you") : null)),
       h("td", null, h("span", { class: `pill ${u.role === "admin" ? "warn" : u.role === "deploy" ? "accent" : ""}` }, ROLE_NAME[u.role]),
-        appsNote(u.apps)),
+        appsNote(u.apps), (u.orgs || []).map((o) => h("span", { class: "muted apps-note" }, ` ${o.name}${o.role === "manager" ? " (manager)" : ""}`))),
       h("td", null, u.status !== "active" ? h("span", { class: "pill idle" }, "turned off") : u.reset_pending ? h("span", { class: "pill warn" }, "waiting for new sign-in")
         : h("span", { class: "ways" }, u.ways.map((w) => h("span", { class: "way" }, w === "passkey" && u.passkeys.length > 1 ? `${u.passkeys.length} passkeys` : WAY_NAME[w])))),
       h("td", null, u.last_sign_in ? timeTag(isoOf(u.last_sign_in.at)) : h("span", { class: "muted" }, "never")),
@@ -224,7 +224,7 @@ function peoplePanel() {
         () => toast("ok", "Invitation withdrawn", `The link sent to ${i.email} no longer works.`)) }, "Withdraw"))))) : null;
   return h("section", { class: "panel people" }, head,
     h("div", { class: "table-scroll", role: "region", tabindex: "0", "aria-label": "People" }, h("table", { class: "table" },
-      h("thead", null, h("tr", null, ["Person", "Role", "Signs in with", "Last sign-in", ""].map((c) => h("th", null, c)))), h("tbody", null, rows))),
+      h("thead", null, h("tr", null, ["Person", "Role", "Signs in with", "Last sign-in"].map((c) => h("th", null, c)), h("th", null, h("span", { class: "sr-only" }, "Action")))), h("tbody", null, rows))),
     invites,
     web.role !== "admin" ? h("p", { class: "muted pad-x" }, `Web sign-in is capped at ${ROLE_NAME[web.role].toLowerCase()}: nobody gets more than that on ${web.host}.`) : null);
 }
@@ -279,6 +279,131 @@ function personMenu(u) {
         : act("Turn on", () => teamCall("/api/people/update", { id: u.id, active: true }, () => toast("ok", "Account turned on", who))),
       act("Remove", () => confirmPlain(`Remove ${who}?`, "The account and its ways to sign in are deleted and its sessions end. To let them back in, invite them again.", "Remove",
         () => teamCall("/api/people/remove", { id: u.id }, () => toast("ok", "Account removed", who))))));
+}
+
+// ================================================================== organizations (docs/organizations.md): some of the apps and the people who work on them
+const ORG_ROLE = { read: "Read-only", deploy: "Deploy", manager: "Manager" };
+const ORG_WORDS = { read: "Sees the organization's apps and changes nothing.", deploy: "Also rolls back and approves releases of these apps.",
+  manager: "Also invites, changes and removes the organization's people." };
+const peopleOf = (n) => n === 1 ? "1\u00a0person" : `${n}\u00a0people`;
+function orgsPanel() {
+  const d = S.orgs, admin = !!d?.admin;
+  if (!d) return S.role !== "admin" ? null : S.failed?.orgs ? loadFailed("Organizations", S.failed.orgs) : h("section", { class: "panel pad" }, h("div", { class: "skeleton", style: "width:40%" }));
+  if (!d.orgs.length && !admin) return null;
+  return h("section", { class: "panel orgs", "aria-label": "Organizations" },
+    h("div", { class: "row panel-head" }, h("b", null, admin || d.orgs.length > 1 ? "Organizations" : "Your organization"), admin ? h("span", { class: "muted" }, plural(d.orgs.length, "organization")) : null, h("span", { class: "grow" }),
+      admin ? h("button", { class: "btn", onclick: () => orgDialog(null) }, icon("plus"), "New organization") : null),
+    d.orgs.length ? d.orgs.map((o) => orgBlock(o, admin, d.me)) : h("p", { class: "muted pad-x" }, "An organization is some of the apps and the people who work on them: they see those apps and nothing else of this server, and a manager looks after the people."));
+}
+function orgBlock(o, admin, me) {
+  const apps = o.apps.length ? h("span", { class: "org-apps" }, o.apps.map((a) => h("span", { class: "pill" }, a))) : h("span", { class: "muted" }, "no apps yet");
+  if (!o.people) return h("div", { class: "org" }, h("div", { class: "row pad-x" }, h("b", null, o.name), apps, h("span", { class: "muted" }, peopleOf(o.size))));
+  const rows = o.people.map((x) => h("tr", { class: x.status !== "active" ? "dim" : "" },
+    h("td", null, h("div", { class: "person" }, h("b", null, x.name || x.email || x.id), x.name && x.email ? h("span", { class: "muted" }, x.email) : null, x.id === me ? h("span", { class: "pill accent" }, "you") : null)),
+    h("td", null, h("span", { class: `pill ${x.role === "manager" ? "warn" : x.role === "deploy" ? "accent" : ""}` }, ORG_ROLE[x.role]),
+      Object.entries(x.apps).map(([a, r]) => h("span", { class: "muted apps-note" }, ` ${a}: ${r === "none" ? "hidden" : ROLE_NAME[r].toLowerCase()}`))),
+    h("td", null, x.last_sign_in ? timeTag(isoOf(x.last_sign_in.at)) : h("span", { class: "muted" }, "never")),
+    h("td", { class: "cell-action" }, x.id === me && !admin ? null : [
+      h("button", { class: "btn ghost", "aria-label": `Change ${x.email || x.id} in ${o.name}`, onclick: () => orgPersonDialog(o, x, admin) }, "Change"),
+      h("button", { class: "btn ghost", "aria-label": `Take ${x.email || x.id} out of ${o.name}`, onclick: () => confirmPlain(`Take ${x.email || x.id} out of ${o.name}?`,
+        "They no longer see its apps from their next click on. The account stays, with what it was given besides.", "Take out",
+        () => teamCall("/api/org/leave", { org: o.id, id: x.id }, () => toast("ok", "Taken out", x.email || x.id))) }, "Take out")])));
+  return h("details", { class: "org", "data-disclosure": `org-${o.id}`, open: !admin || null },
+    h("summary", { class: "row pad-x" }, h("b", null, o.name), apps, h("span", { class: "grow" }), h("span", { class: "muted" }, peopleOf(o.people.length), o.customer ? ` · billed as ${o.customer}` : ""), icon("chev")),
+    rows.length ? h("div", { class: "table-scroll", role: "region", tabindex: "0", "aria-label": `People of ${o.name}` }, h("table", { class: "table" },
+      h("thead", null, h("tr", null, ["Person", "Role here", "Last sign-in"].map((c) => h("th", null, c)), h("th", null, h("span", { class: "sr-only" }, "Action")))), h("tbody", null, rows))) : h("p", { class: "muted pad-x" }, "Nobody is in it yet."),
+    o.invites.length ? h("div", { class: "invites" }, h("b", null, "Waiting for an answer"), h("ul", null, o.invites.map((i) => h("li", null, h("span", null, i.email),
+      h("span", { class: "muted" }, ORG_ROLE[i.role], " · link ends ", h("time", { datetime: isoOf(i.exp), title: fullTime(i.exp * 1000) }, until(isoOf(i.exp)))),
+      h("button", { class: "btn ghost", "aria-label": `Withdraw the invitation to ${i.email}`, onclick: () => teamCall("/api/org/withdraw", { org: o.id, id: i.id },
+        () => toast("ok", "Invitation withdrawn", `The link sent to ${i.email} no longer works.`)) }, "Withdraw"))))) : null,
+    h("div", { class: "actions start pad-x" },
+      h("button", { class: "btn primary", onclick: () => orgPersonDialog(o, null, admin) }, icon("plus"), "Invite someone"),
+      admin ? h("button", { class: "btn", onclick: () => orgAddDialog(o) }, "Add an account") : null,
+      admin ? h("button", { class: "btn", onclick: () => orgDialog(o) }, "Name and apps") : null,
+      admin ? h("button", { class: "btn ghost", onclick: () => confirmPlain(`Remove ${o.name}?`, "Its apps go on running. Its people keep their accounts and see only what they were given besides. Its open invitations end.", "Remove",
+        () => teamCall("/api/org/remove", { org: o.id }, () => toast("ok", "Organization removed", o.name))) }, "Remove") : null));
+}
+const fieldOf = (label, input, more) => h("div", { class: "field" }, h("label", null, label), input, more ? h("p", { class: "muted" }, more) : null);
+function orgForm(title, fields, button, send) {
+  const ok = h("button", { class: "btn primary", type: "submit" }, button);
+  const close = overlay(h("form", { class: "modal", role: "dialog", "aria-label": title, onsubmit: async (e) => { e.preventDefault(); ok.disabled = true; if (await send()) close(); else ok.disabled = false; } },
+    h("h3", null, title), fields, h("div", { class: "actions" }, h("button", { class: "btn", type: "button", onclick: () => close() }, "Cancel"), ok)));
+}
+function orgDialog(o) {
+  const taken = new Map((S.orgs?.orgs || []).filter((x) => x.id !== o?.id).flatMap((x) => x.apps.map((a) => [a, x.name])));
+  const pick = new Set(o?.apps || []), known = [...new Set([...(S.data?.apps || []).map((a) => a.name), ...pick])].sort();
+  const name = h("input", { class: "input", required: true, maxlength: "80", value: o?.name || "", "aria-label": "Name" });
+  const id = h("input", { class: "input", required: true, maxlength: "31", pattern: "[a-z][a-z0-9\\-]*", value: o?.id || "", disabled: !!o, "aria-label": "Short id", autocapitalize: "none", spellcheck: "false" });
+  const customer = h("input", { class: "input", maxlength: "100", value: o?.customer || "", "aria-label": "Customer in your billing", autocomplete: "off" });
+  if (!o) name.addEventListener("input", () => { if (!id.dataset.own) id.value = name.value.normalize("NFD").replace(/[\u0300-\u036f]/g, "").toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^[^a-z]+|-+$/g, "").slice(0, 31); });
+  id.addEventListener("input", () => { id.dataset.own = "1"; });
+  orgForm(o ? `Change ${o.name}` : "New organization", [fieldOf("Name", name), fieldOf("Short id", id, o ? null : "Small letters, digits and hyphens. It stays as it is."),
+    fieldOf(["Customer in your billing ", h("small", null, "optional")], customer, "What the usage events call it, for example a customer id."),
+    h("div", { class: "field" }, h("b", null, "Its apps"), known.length ? h("ul", { class: "scope-list" }, known.map((a) => h("li", { class: "scope-row" }, h("label", { for: `org-${a}` },
+      h("input", { type: "checkbox", id: `org-${a}`, checked: pick.has(a), disabled: taken.has(a), onchange: (e) => { if (e.target.checked) pick.add(a); else pick.delete(a); } }),
+      h("span", null, a, taken.has(a) ? h("span", { class: "muted" }, ` belongs to ${taken.get(a)}`) : null))))) : h("p", { class: "muted" }, "No apps yet."))], o ? "Save" : "Make it",
+  () => teamCall(o ? "/api/org/change" : "/api/org/make", { org: id.value.trim(), name: name.value.trim(), customer: customer.value.trim(), apps: [...pick] }, () => toast("ok", o ? "Saved" : "Organization made", name.value.trim())));
+  if (!o) name.focus();
+}
+function orgRole(o, x, admin) {
+  const f = { role: x?.role || "read", apps: { ...(x?.apps || {}) } };
+  const words = h("p", { class: "muted role-words" }), list = h("div", { class: "field" }), seg = h("div", { class: "seg", role: "radiogroup", "aria-label": `Role in ${o.name}` });
+  const draw = () => {
+    words.textContent = ORG_WORDS[f.role];
+    seg.replaceChildren(...Object.keys(ORG_ROLE).map((r) => h("button", { type: "button", class: `seg-b ${f.role === r ? "on" : ""}`, role: "radio", "aria-checked": String(f.role === r),
+      onclick: () => { f.role = r; if (r === "manager") f.apps = {}; draw(); } }, ORG_ROLE[r])));
+    list.replaceChildren(...(f.role === "manager" || !o.apps.length ? [] : [h("b", null, "On single apps ", h("small", { class: "muted" }, "optional")), h("ul", { class: "scope-list" }, o.apps.map((a) => h("li", { class: "scope-row" }, h("label", { for: `role-${a}` }, a),
+      h("select", { class: "input", id: `role-${a}`, onchange: (e) => { if (e.target.value) f.apps[a] = e.target.value; else delete f.apps[a]; } },
+        [["", `As above (${ORG_ROLE[f.role].toLowerCase()})`], ["none", "Hidden"], ["read", "Read-only"], ["deploy", "Deploy"]].map(([v, t]) => h("option", { value: v, selected: (f.apps[a] || "") === v || null }, t))))))]));
+  };
+  draw();
+  return [f, [h("div", { class: "field" }, h("b", null, "Role"), seg, words), list]];
+}
+function orgPersonDialog(o, x, admin) {
+  const [f, parts] = orgRole(o, x, admin);
+  if (x) return orgForm(`${x.email || x.id} in ${o.name}`, parts, "Save",
+    () => teamCall("/api/org/person", { org: o.id, id: x.id, role: f.role, apps: f.apps }, () => toast("ok", "Saved", "It applies at their next click.")));
+  const email = h("input", { class: "input", type: "email", required: true, maxlength: "320", autocomplete: "off", "aria-label": "Email address" });
+  let link = null;
+  orgForm(`Invite someone to ${o.name}`, [h("p", null, "They get a link that works once, and an account that sees this organization's apps only."), fieldOf("Email address", email), ...parts], "Create link", async () => {
+    link = await teamCall("/api/org/invite", { org: o.id, email: email.value.trim(), role: f.role, apps: f.apps });
+    if (link) linkDialog("Send this invitation", link.invite.email, link.link, link.invite.expires);
+    return link;
+  });
+  email.focus();
+}
+function orgAddDialog(o) {
+  const free = (S.people?.users || []).filter((u) => u.role !== "admin" && !o.people.some((x) => x.id === u.id));
+  if (!free.length) return toast("bad", "Nobody to add", "Every other account is in it already or is an admin of the server, who has every organization. Invite someone instead.");
+  const who = h("select", { class: "input", "aria-label": "Account" }, free.map((u) => h("option", { value: u.id }, u.email || u.name || u.id)));
+  const note = h("p", { class: "muted" }), [f, parts] = orgRole(o, null, true);
+  const say = () => { const u = free.find((x) => x.id === who.value); note.textContent = u.limited || (u.orgs || []).length ? "They keep what they see now and get this besides." : "Until now they see every app of this server. From then on they see this organization's only."; };
+  who.addEventListener("change", say); say();
+  orgForm(`Add an account to ${o.name}`, [fieldOf("Account", who), note, ...parts], "Add", () => teamCall("/api/org/person", { org: o.id, id: who.value, role: f.role, apps: f.apps }, () => toast("ok", "Added", o.name)));
+}
+
+// what the apps used, hour by hour (docs/usage.md)
+const amount = (v, digits = 1) => v == null ? "not measured" : v.toLocaleString(undefined, { maximumFractionDigits: v < 10 ? 2 : digits });
+function monthsBack(n) {
+  const t = new Date();
+  return Array.from({ length: n }, (_, i) => new Date(Date.UTC(t.getUTCFullYear(), t.getUTCMonth() - i, 1)).toISOString().slice(0, 7));
+}
+function usagePanel() {
+  const d = S.usage;
+  if (!d || (!d.on && !d.rows.length)) return S.role === "admin" && d ? h("section", { class: "panel pad" }, h("div", { class: "row" }, h("b", null, "Usage"), h("span", { class: "muted" }, "is not counted. To count what each app uses, by the hour, for a bill or to know: "), h("code", null, "sudo pctl usage --on"))) : null;
+  const months = h("select", { class: "input month", "aria-label": "Month", onchange: (e) => { S.month = e.target.value; refresh(); } },
+    monthsBack(14).map((m) => h("option", { value: m, selected: m === (S.month || monthsBack(1)[0]) || null }, new Date(`${m}-01T00:00:00Z`).toLocaleDateString(undefined, { month: "long", year: "numeric", timeZone: "UTC" }))));
+  const orgs = new Map((S.orgs?.orgs || []).map((o) => [o.id, o.name]));
+  const rows = d.rows.map((r) => h("tr", null, h("td", null, h("b", null, r.app), h("span", { class: "muted" }, ` ${r.env}`)), h("td", null, r.org ? orgs.get(r.org) || r.org : h("span", { class: "muted" }, "none")),
+    ...[amount(r.cpu_seconds / 3600), amount(r.memory_gib_hours), amount(r.storage_gib_hours), r.requests.toLocaleString(), amount(r.response_bytes / 1e9)].map((v) => h("td", { class: "num" }, v)),
+    h("td", { class: "num" }, amount(r.minutes / 60))));
+  return h("section", { class: "panel usage", "aria-label": "Usage" },
+    h("div", { class: "row panel-head" }, h("b", null, "Usage"), h("span", { class: "muted" }, d.counted_to ? ["counted to ", h("time", { datetime: d.counted_to, title: fullTime(Date.parse(d.counted_to)) }, new Date(d.counted_to).toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" }))] : "no finished hour yet"),
+      h("span", { class: "grow" }), months),
+    d.failing ? h("p", { class: "igerr", role: "alert" }, `Your billing has not taken it since ${fullTime(Date.parse(d.failing.since))}: ${d.failing.why}. Nothing is lost: it is sent until it is taken.`) : null,
+    rows.length ? h("div", { class: "table-scroll", role: "region", tabindex: "0", "aria-label": "Usage by app" }, h("table", { class: "table" },
+      h("thead", null, h("tr", null, ["App", "Organization"].map((c) => h("th", null, c)), ["CPU hours", "Memory GiB-h", "Storage GiB-h", "Requests", "Sent GB", "Hours seen"].map((c) => h("th", { class: "num" }, c)))), h("tbody", null, rows)))
+      : h("p", { class: "muted pad-x" }, "Nothing was counted in that month."));
 }
 function inviteDialog() {
   const f = { role: "read", days: 3 };

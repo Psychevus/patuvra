@@ -17,6 +17,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(pctl)
@@ -313,7 +314,8 @@ class Requests(unittest.TestCase):
                 "import-propose": {"text": "services: {}", "options": {}},
                 "import-apply": {"text": "services: {}", "options": {"name": "x"}},
                 "onboard-propose": {"analysis": {}, "options": {}},
-                "onboard-apply": {"analysis": {}, "options": {}, "secrets": {"K": "v"}}}
+                "onboard-apply": {"analysis": {}, "options": {}, "secrets": {"K": "v"}},
+                "app-review": {"files": {}}, "app-apply": {"files": {"paas.toml": ""}, "base": "b", "end": ["qa"], "key": "k"}, "app-remove": {"confirm": "shop", "key": "k"}}
 
     def test_every_request_action_has_a_shape_and_passes(self):
         self.assertEqual(set(self.good()), set(self.rc.PAYLOADS))
@@ -484,7 +486,7 @@ class HostctlShapes(unittest.TestCase):
 ROOT_ENV = {k: v for k, v in os.environ.items() if not k.startswith("SUDO_")}
 
 
-@unittest.skipUnless(os.geteuid() == 0, "runs pctl as root (as a caller without a role it answers 77)")
+@asroot.needed("runs pctl itself, which answers 77 to a caller without a role")
 class RootSide(Base):
     """``pctl --json bridge``: one envelope; never inside the broker."""
 

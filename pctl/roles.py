@@ -29,28 +29,31 @@ CMD_ROLE = {"version": "none", "init": "none", "convert": "none", "status": "rea
             "dashboard": "admin", "serve": "admin", "broker": "admin", "routes": "deploy", "watch": "read", "net": "read", "host": "admin", "service": "admin", "actions": "read", "confirm": "deploy",
             "automation": "read", "recovery-kit": "admin", "export": "admin", "integrations": "read", "readiness": "read", "domain": "read", "context": "read", "situation": "read",
             "access": "read", "vault": "read", "crypto": "read", "autodeploy": "read", "build": "read", "setup": "read",
-            "ingress": "read", "guide": "read", "notify": "read", "ask": "read", "catalog": "read", "config": "read", "import": "admin",
+            "ingress": "read", "guide": "read", "notify": "read", "telemetry": "read", "usage": "read", "ask": "read", "catalog": "read", "config": "read", "import": "admin",
             "repo": "read", "users": "read", "report": "read", "jobs": "read", "bridge": "admin", "image-gc": "read", "data": "read",
-            "rehearse": "deploy"}
+            "rehearse": "deploy", "upgrade-list": "read", "image-signatures": "read", "scan": "read", "scale": "read", "egress": "read", "ports": "read", "objectives": "read", "api-doc": "read",
+            "servers": "read"}
 
 
 # A command whose actions need different roles lists them here; an action that is not listed needs admin, so a new
 # action is closed until someone decides otherwise (tests/unit/test_roles.py keeps the whole table in view).
-ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "broker-access": {"check": "read"}, "release-integrity": {"check": "read"}, "vault": {"status": "read"}, "events": {"list": "read"},
+ACTION_ROLE = {"access": {"status": "read", "devices": "read"}, "broker-access": {"check": "read"}, "release-integrity": {"check": "read"}, "vault": {"status": "read"}, "events": {"list": "read", "verify": "read", "key": "read"},
                "domain": {"status": "read"}, "integrations": {"list": "read"}, "automation": {"status": "read"},
                "autodeploy": {"status": "read", "run": "deploy"},
                "build": {"status": "read", "log": "read", "recipe": "read", "run": "deploy", "work": "deploy",
                          "stop": "deploy", "reset-cache": "deploy", "cache": "read"},             # cache --apply: admin
                "catalog": {"list": "read"}, "config": {"show": "read"}, "repo": {"check": "read"},
-               "users": {"list": "read", "sso": "read"}, "routes": {"refresh": "deploy"},
-               "jobs": {"list": "read", "history": "read", "run": "deploy"},                 # tick, exec: admin
+               "api-key": {"list": "read"},                                                                 # add, revoke: admin
+               "users": {"list": "read", "sso": "read"}, "org": {"list": "read"}, "routes": {"refresh": "deploy"},
+               "jobs": {"list": "read", "history": "read", "run": "deploy", "resolve": "deploy"},   # tick, exec, copied: admin
                "docker-guard": {"status": "read", "check": "read"},                                          # serve: admin
                "registry-fence": {"status": "read"},                                         # apply, remove: admin
-               "canary": {"status": "read", "promote": "deploy", "abort": "deploy"},
+               "canary": {"status": "read", "history": "read", "promote": "deploy", "abort": "deploy"},
                "release-step": {"status": "read", "rerun": "deploy", "done": "deploy"},
                "metrics": {"export": "read"},
                "recovery": {"list": "read", "show": "read"},                                 # prove, files, images, restore: admin
                "standby": {"status": "read"},
+               "servers": {"list": "read", "deploy": "deploy", "approve": "deploy", "rollback": "deploy", "restart": "deploy"},      # add, remove, accept, refuse, serve: admin
                "service": {"check": "read"}}                                               # the rest: admin                                               # collect: admin
 
 
@@ -68,11 +71,17 @@ def required_role(args) -> str:
              "build": c == "build" and (args.action == "recipe" and bool(args.eject)
                                         or args.action == "cache" and bool(args.apply)),
              "ingress": c == "ingress" and bool(args.apply or args.off),
+             "ports": c == "ports" and bool(args.apply),
              "notify": c == "notify" and bool(args.set or args.off or args.test),
+             "telemetry": c == "telemetry" and bool(args.set or args.off or args.test or args.requests or args.events or args.traceparent or args.headers),
+             "usage": c == "usage" and bool(args.on or args.off or args.url or args.new_secret or args.test or args.resend),
              "setup": c == "setup" and bool(args.apply or args.move_signer),
              "data": c == "data" and args.set_epoch is not None,
              "console": c == "console" and bool(args.list or args.revoke),
              "ask": c == "ask" and bool(args.words) and args.words[0] == "engine",
+             "upgrade-list": c == "upgrade-list" and bool(args.done),
+             "image-signatures": c == "image-signatures" and bool(args.fetch),
+             "scan": c == "scan" and bool(args.now or args.timer or args.accept),
              "image-gc": c == "image-gc" and bool(args.apply or args.grace_days is not None or args.settle)}
     if flags.get(c):
         need = "admin"

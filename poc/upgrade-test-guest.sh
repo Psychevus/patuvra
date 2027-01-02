@@ -5,6 +5,9 @@
 # data, an upgrade that fails and has to go back to it by itself, the upgrade while visitors keep arriving, the days
 # after it (poc/day2-guest.py), an upgrade that is killed half way with nobody there, and going back without a network.
 # Every step is recorded; the result is $OUT/result.json (poc/release-gate.sh reads it).
+# PAAS_UPGRADE_PART=path runs the way there and back only, without the days after it: for each older release from which an
+# upgrade is to be called tried (release/upgrades.json, docs/upgrade.md). PAAS_UPGRADE_AS=X.Y.Z names this tree while its version is
+# still the one of the last release.
 set -uo pipefail
 P=${PAAS_REPO:-/opt/platform}
 PREV_TREE=${PAAS_PREVIOUS:-/opt/previous}
@@ -15,7 +18,7 @@ REL=/root/rel
 FAILS=0; N=0; STEPS=(); WITHOUT=""       # WITHOUT: what the steps that are left would work on, and is not there
 export DEBIAN_FRONTEND=noninteractive
 
-step() {   # step "name" function...
+step() {   # step "name" function...: the function and what it is given are the step's id (tools/release/upgrades.py)
   local name=$1; shift
   N=$((N + 1)); local log t0 rc; log=$(printf '%s/%02d.log' "$OUT" "$N"); t0=$(date +%s)
   if [[ -n $WITHOUT ]]; then echo "not run: $WITHOUT" >"$log"; rc=1
@@ -23,13 +26,13 @@ step() {   # step "name" function...
   local secs=$(($(date +%s) - t0))
   if [[ $rc == 0 ]]; then printf 'ok    %2d  %s (%ss)\n' "$N" "$name" "$secs"
   else printf 'FAIL  %2d  %s (%ss)\n' "$N" "$name" "$secs"; tail -n 30 "$log" | sed 's/^/        | /'; FAILS=$((FAILS + 1)); fi
-  STEPS+=("$(python3 -I -c 'import json,sys; print(json.dumps({"name": sys.argv[1], "ok": sys.argv[2] == "0", "seconds": int(sys.argv[3])}))' "$name" "$rc" "$secs")")
+  STEPS+=("$(python3 -I -c 'import json,sys; print(json.dumps({"id": sys.argv[4], "name": sys.argv[1], "ok": sys.argv[2] == "0", "seconds": int(sys.argv[3])}))' "$name" "$rc" "$secs" "$*")")
 }
 json() { python3 -I -c 'import json,sys; d=json.load(sys.stdin); print(eval(sys.argv[1], {"d": d}))' "$1"; }
 wait_for() { local n=$1; shift; for _ in $(seq 1 "$n"); do "$@" >/dev/null 2>&1 && return 0; sleep 1; done; "$@"; }
 version_in() { sed -n 's/^VERSION = "\([^"]*\)".*/\1/p' "$1/pctl/pctl.py" | head -1; }
 installed() { pctl --json version | json "d['version'] + ' ' + str((d.get('installed') or {}).get('release'))"; }
-PREV=$(version_in "$PREV_TREE"); CUR=$(version_in "$P"); NEXT="${CUR%.*}.$(( ${CUR##*.} + 1 ))"   # a later release to fail
+PREV=$(version_in "$PREV_TREE"); CUR=${PAAS_UPGRADE_AS:-$(version_in "$P")}; PART=${PAAS_UPGRADE_PART:-all}; NEXT="${CUR%.*}.$(( ${CUR##*.} + 1 ))"   # a later release to fail
 etc_digest() { (cd /etc/paas && find . -type f -print0 | sort -z | xargs -0 sha256sum) | sha256sum | cut -c1-16; }
 pg() { docker run --rm -i --network paas-svc-upg --user 70 --entrypoint psql "$(docker inspect -f '{{.Config.Image}}' paas-svc-upg)" -X -q -At "$(cat "/run/paas/secrets/$(json "d['project']" </var/lib/paas/apps/dbapp/production/active.json)/DATABASE_URL")" "$@"; }
 rows() { pg -c "SELECT count(*) || ':' || md5(string_agg(id || ':' || note, ',' ORDER BY id)) FROM orders"; }
@@ -102,6 +105,18 @@ f = "/etc/docker/daemon.json"
 d = json.load(open(f))
 json.dump({**d, "data-root": "/var/lib/docker", "max-concurrent-downloads": 4}, open(f, "w"), indent=1)
 PY
+  # as a server has it whose clone of the state repository was made again (a restore, a repair): up to 0.25 its files are the
+  # repository's own under a second name. The new release takes them apart, and Bridge has to read both afterwards (R15-39)
+  systemctl stop paas-reconcile.timer; rm -rf /var/lib/paas-git/repo; pctl reconcile || return 1; systemctl start paas-reconcile.timer
+  # and those are from before Bridge had a user of its own (0.22): no entry of it, and a file with two names was never given one
+  python3 -I - <<'PY'                                     # (Debian has no setfacl of its own)
+import contextlib, os, pathlib
+two = [p for p in pathlib.Path("/srv/git/state.git/objects").rglob("*") if p.is_file() and p.stat().st_nlink > 1]
+for p in two:
+    with contextlib.suppress(OSError):                      # one without an entry has nothing to lose
+        os.removexattr(p, "system.posix_acl_access")
+print("files with two names in the state repository:", len(two))
+PY
   systemctl reset-failed docker; systemctl restart docker     # its unit refuses a fourth start within a minute, and the installation had three
   docker_since > "$OUT/docker.since"
   for a in hello dbapp; do wait_for 120 curl -fsS -H "Host: $a.$DOMAIN" http://127.0.0.1:8080/ || { pctl status; return 1; }; done
@@ -118,46 +133,23 @@ PY
 }
 
 # ------------------------------------------------------------ the upgrade, while visitors keep arriving
-LOAD=/root/load.py
-write_load() {
-  cat > "$LOAD" <<'PY'
-import http.client, json, os, sys, threading, time
-stop, out, hosts = sys.argv[1], sys.argv[2], sys.argv[3:]
-res = {h: {"requests": 0, "errors": 0, "kinds": {}} for h in hosts}
-lock = threading.Lock()
-def probe(h):
-    while not os.path.exists(stop):
-        ok, kind = False, ""
-        try:
-            c = http.client.HTTPConnection("127.0.0.1", 8080, timeout=5)
-            c.request("GET", "/", headers={"Host": h}); r = c.getresponse(); r.read(); c.close()
-            ok, kind = r.status == 200, str(r.status)
-        except Exception as e:
-            kind = type(e).__name__
-        with lock:
-            res[h]["requests"] += 1
-            if not ok:
-                res[h]["errors"] += 1; res[h]["kinds"][kind] = res[h]["kinds"].get(kind, 0) + 1
-        time.sleep(0.02)
-ts = [threading.Thread(target=probe, args=(h,)) for h in hosts for _ in range(2)]
-for t in ts: t.start()
-for t in ts: t.join()
-json.dump(res, open(out, "w"))
-PY
-}
 under_load() {   # under_load OUTFILE command...: run the command while both apps are asked continuously
   local out=$1; shift; rm -f /root/load.stop
-  python3 -I "$LOAD" /root/load.stop "$out" "hello.$DOMAIN" "dbapp.$DOMAIN" & local lp=$!
+  date -u +%s > "$out.since"
+  python3 -I "$P/poc/upgrade-load.py" ask /root/load.stop "$out" "hello.$DOMAIN" "dbapp.$DOMAIN" & local lp=$!
   sleep 2; local rc=0; "$@" || rc=$?; sleep 3; touch /root/load.stop; wait "$lp"
   cat "$out"; echo; return $rc
 }
+no_failed_request() {   # no_failed_request OUTFILE: what the visitors of under_load got, beside the proxy's own log of its reloads
+  docker logs --since "$(cat "$1.since")" paas-edge-caddy-1 2>&1 | python3 -I "$P/poc/upgrade-load.py" judge "$1"
+}
 failed_units() { systemctl list-units --failed --plain --no-legend 'paas-*' 2>/dev/null | awk '{print $1}' | sort; }
 upgrade_under_load() {
-  write_load; etc_digest > "$OUT/etc.before"; failed_units > "$OUT/failed.before"; date -u +%s > "$OUT/upgrade.started"
+  etc_digest > "$OUT/etc.before"; failed_units > "$OUT/failed.before"; date -u +%s > "$OUT/upgrade.started"
   pctl --json doctor > "$OUT/doctor.before.json" || true      # what the previous release reports, for doctor_after
   cd "$REL"; under_load "$OUT/load-upgrade.json" ./install.sh --upgrade --to "v$CUR" --yes
   [[ $(installed) == "$CUR v$CUR" ]] || { installed; return 1; }
-  python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); bad={h:v for h,v in r.items() if v["errors"] or not v["requests"]}; print(bad or "no failed request"); sys.exit(1 if bad else 0)' "$OUT/load-upgrade.json"
+  no_failed_request "$OUT/load-upgrade.json"
 }
 nothing_lost() {
   local now; now=$(rows); echo "rows before $(cat "$OUT/rows.before"), after $now"; [[ $now == "$(cat "$OUT/rows.before")" ]]
@@ -174,6 +166,10 @@ timers_back() {   # the timers held while the control plane was replaced run aga
   new=$(comm -13 "$OUT/failed.before" <(failed_units))
   [[ -z $new ]] || { echo "failed during the upgrade: $new"; systemctl status $new --no-pager -n 30 || true; return 1; }
   echo "timers active; no platform unit failed (before: $(wc -l < "$OUT/failed.before"))"
+  # the first pass splits files that had two names, and those come without the entry of Bridge's user: a check right after
+  # the upgrade says all is well, and an hour later the panel shows no commits (R15-39)
+  systemctl start paas-reconcile.service || { journalctl -u paas-reconcile.service -n 30 --no-pager; return 1; }
+  pctl broker-access check || return 1
 }
 # the network probe's findings measure the guest's path out (0.24.0 gate round 1: full-size IPv6 packets lost on the
 # gate VM's user-mode network after the upgrade, not before): an upgrade does not change it. Reported, not judged
@@ -211,7 +207,8 @@ doctor_after() {   # nothing high or critical but what is true of this guest, no
   # to say so: it judges by its own rules, not by the answers the previous release left on the server (R14-227)
   high=$(grep -E '^\[(high|critical)\]' <<<"$d" | grep -vE "^\[[a-z]+\] $NET_PROBE  " || true)
   if [[ $(wc -l <<<"$high") != 1 || $high != "[high] Backups are not configured"* ]]; then
-    echo "doctor reports as high or critical, where only the missing backup is: ${high:-nothing}"; return 1
+    echo "doctor reports as high or critical, where only the missing backup is: ${high:-nothing}"
+    grep -E -A5 '^\[(high|critical)\]' <<<"$d" | grep observed || true; return 1
   fi
   # what the upgrade itself left: after its upgrade to 0.23.0 the live server showed two medium findings this step
   # did not fail on (R11-46: the broker's access to the state tree, the proxy's configuration). The watchdog (30 s)
@@ -230,6 +227,28 @@ doctor_after() {   # nothing high or critical but what is true of this guest, no
 s = socket.socket(socket.AF_UNIX); s.settimeout(5); s.connect(sys.argv[1])' /run/paas-hostctl/ctl.sock \
       || { ls -ld /run/paas-hostctl /run/paas-hostctl/ctl.sock; echo "the console broker cannot reach host control"; return 1; }
     echo "the console broker reaches host control"
+  fi
+}
+asks_and_done() {   # what the upgrade asks of this server and its apps, as rows with an end (R15-42): the app that was deployed since is done, the other is not
+  local rc=0; pctl upgrade-list --json > "$OUT/asks.json" || rc=$?
+  python3 -I - "$OUT/asks.json" "$PREV" "$CUR" "$rc" <<'PY'
+import json, sys
+d = json.load(open(sys.argv[1])); prev, cur, rc = sys.argv[2:]
+rows = {(r["point"], r["subject"]): r["state"] for r in d["rows"]}
+print(*(f"{r['state']:<8}{r['point']:<13}{r['subject']}: {r['detail']}" for r in d["rows"]), sep="\n")
+assert (d["from"], d["to"]) == (prev, cur), "of another upgrade"
+assert "unknown" not in rows.values(), "a look failed"
+old = tuple(map(int, prev.split("."))) < (0, 28, 0)
+if old:
+    assert (rows["logs", "dbapp/production"], rows["logs", "hello/production"]) == ("done", "later"), "one was deployed since, the other was not"
+if tuple(map(int, prev.split("."))) < (0, 26, 0):
+    assert rows["kit", "this server"] == "open", "no kit was made of the keys in use"
+assert (rc == "1") == any(s in ("open", "look") for s in rows.values()), f"exit {rc}"
+PY
+  [[ $? == 0 ]] || return 1
+  if grep -q '"point": "scripts"' "$OUT/asks.json"; then
+    pctl upgrade-list --done scripts > "$OUT/asks-done.json" || true
+    python3 -I -c 'import json,sys; r, = [x for x in json.load(open(sys.argv[1]))["rows"] if x["point"] == "scripts"]; print(r); sys.exit(r["state"] != "done")' "$OUT/asks-done.json"
   fi
 }
 deploy_after() {   # the new version deploys, and records the database for a later rollback
@@ -272,11 +291,11 @@ went_back() {        # went_back VERSION ETC-DIGEST LOAD-RESULT: that release ag
   [[ $(etc_digest) == "$2" ]] || { echo "/etc/paas differs after going back"; return 1; }
   [[ ! -e /var/lib/paas-upgrades/unfinished.json ]] || { echo "the upgrade is still recorded as unfinished"; return 1; }
   systemctl is-active -q paas-reconcile.timer || { echo "paas-reconcile.timer is not active"; return 1; }
-  python3 -I -c 'import json,sys; r=json.load(open(sys.argv[1])); bad={h:v for h,v in r.items() if v["errors"] or not v["requests"]}; print(bad or "no failed request"); sys.exit(1 if bad else 0)' "$3"
+  no_failed_request "$3" || return 1
   [[ $(rows) == "$(cat "$OUT/rows.before")" ]]
 }
 failed_upgrade_goes_back() {   # from the previous release to this tree: modules, units and users differ
-  local before rc=0; before=$(etc_digest); write_load; cd "$REL"
+  local before rc=0; before=$(etc_digest); cd "$REL"
   under_load "$OUT/load-failed.json" env PAAS_UPGRADE_FAULT=health ./install.sh --upgrade --to "v$CUR" --yes || rc=$?
   [[ $rc == 1 ]] || { echo "exit $rc, expected 1 (went back)"; return 1; }
   ls /var/lib/paas-upgrades/*.failed.tgz
@@ -311,7 +330,7 @@ bridge_api() {         # one read of Bridge's API, which its broker answers; the
   local k; k=$(pctl console --role read 2>/dev/null | grep -o 'k=[A-Za-z0-9_-]*' | cut -c3-)
   curl -s -o /dev/null -m 30 -w '%{http_code}' -H "Authorization: Bearer $k" http://127.0.0.1:7070/api/overview
 }
-rollback_offline() {   # one command, with nothing to download from, while someone has Bridge open
+rollback_offline() {   # to $BACK: one command, with nothing to download from, while someone has Bridge open
   local n rc=0; cd "$REL"
   for n in iptables ip6tables; do "$n" -I OUTPUT ! -o lo -p tcp --dport 443 -j REJECT; done
   ( while [[ ! -e /root/poll.stop ]]; do bridge_api; echo; sleep 0.3; done ) > "$OUT/bridge-poll" 2>&1 & local pp=$!
@@ -319,7 +338,7 @@ rollback_offline() {   # one command, with nothing to download from, while someo
   sleep 3; touch /root/poll.stop; wait "$pp" || true; rm -f /root/poll.stop
   for n in iptables ip6tables; do "$n" -D OUTPUT ! -o lo -p tcp --dport 443 -j REJECT; done
   [[ $rc == 0 ]] || return 1
-  installed_from "$CUR"
+  installed_from "$BACK" || return 1
   [[ ! -e /etc/systemd/system/paas-nextonly.timer ]] || { echo "the later release's timer is still installed (UPG-17)"; return 1; }
   echo "Bridge while it went back: $(sort "$OUT/bridge-poll" | uniq -c | xargs)"
   [[ $(bridge_api) == 200 ]] || { echo "Bridge's API answers $(bridge_api)"; return 1; }
@@ -331,13 +350,17 @@ step "repository with the previous release ($PREV) and this one ($CUR), signed" 
 step "the previous release, installed and set up"                         install_previous
 step "apps in use: a web app and one with a database of 20,000 rows"     apps_in_use
 [[ $FAILS == 0 ]] || WITHOUT="there is no installation with its apps to upgrade (see the steps before)"
-step "how fast the previous release is on this server (measured)"             speed before
+if [[ $PART != path ]]; then
+  step "how fast the previous release is on this server (measured)"           speed before
+fi
 step "a failed upgrade goes back to the previous release: files, /etc/paas, apps, data" failed_upgrade_goes_back
 step "upgrade to this tree while visitors keep arriving: no failed request" upgrade_under_load
 step "nothing lost: data, apps, releases, services"                       nothing_lost
 step "timers run again; no platform unit failed during the upgrade"        timers_back
 step "doctor after the upgrade: nothing high or critical, nothing new"     doctor_after
 step "a deploy after the upgrade records the database"                    deploy_after
+step "what the upgrade asks of this server: a row for each app, done when it is" asks_and_done
+if [[ $PART != path ]]; then
 step "deploys and timers no slower than with the previous release"        as_fast_as_before
 step "a person's rollback holds until they end it"                         day2 rollback
 step "an image staging rejected never reaches production"                  day2 order
@@ -363,16 +386,22 @@ fi
 step "a Docker that does not answer: every command says so, the next run goes on"  crash silent
 step "an upgrade that was killed half way goes back by itself"            killed_goes_back
 step "an upgrade that was killed with the release in place ends by itself" killed_ends
+fi
+[[ $PART == path ]] && BACK=$PREV || BACK=$CUR
 step "back to the release before: one command, no network, Bridge in use"  rollback_offline
 
 # the platform's journal since the upgrade began, for whoever reads a failed step (gate r1 had none to read)
 journalctl --no-pager -o short-iso -u 'paas-*' --since "@$(cat "$OUT/upgrade.started" 2>/dev/null || echo 0)" 2>/dev/null \
   | tail -n 5000 > "$OUT/journal-paas.txt" || true
-python3 -I - "$OUT/result.json" "$PREV" "$CUR" "${STEPS[@]}" <<'PY'
-import json, sys
-out, prev, cur, *steps = sys.argv[1:]
+systemd-detect-virt -cq && WHERE="a container with systemd" || WHERE="a virtual machine"
+python3 -I - "$OUT/result.json" "$PREV" "$CUR" "$PART" "$(python3 -I "$P/tools/release/evidence.py" digest "$P")" "$WHERE" \
+  "$(. /etc/os-release; echo "$PRETTY_NAME")" "$(docker version -f '{{.Server.Version}}' 2>/dev/null)" "${STEPS[@]}" <<'PY'
+import json, platform, sys, time
+out, prev, cur, part, digest, where, system, docker, *steps = sys.argv[1:]
 steps = [json.loads(s) for s in steps]
-json.dump({"suite": "upgrade", "from": prev, "to": cur, "total": len(steps), "passed": sum(s["ok"] for s in steps),
+json.dump({"suite": "upgrade", "from": prev, "to": cur, "part": part, "digest": digest, "day": time.strftime("%Y-%m-%d", time.gmtime()), "where": where,
+           "os": system, "machine": platform.machine(), "kernel": platform.release(), "docker": docker,
+           "total": len(steps), "passed": sum(s["ok"] for s in steps),
            "ok": bool(steps) and all(s["ok"] for s in steps), "steps": steps}, open(out, "w"), indent=1)
 PY
 echo

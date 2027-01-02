@@ -3,6 +3,7 @@ notices a leak, a skip nobody announced and a test that runs nothing (tools/unit
 import json
 import os
 import re
+import stat
 import subprocess
 import sys
 import tempfile
@@ -12,6 +13,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path[:0] = [str(ROOT / "tools" / "mutation"), str(ROOT / "tools"), str(ROOT / "pctl")]
+import asroot  # noqa: E402
 import run  # noqa: E402
 import testrun  # noqa: E402
 import unittest_clean  # noqa: E402
@@ -29,6 +31,22 @@ class Mutants(unittest.TestCase):
                              ({"new": "if ("}, "does not compile"), ({"file": "pctl/gone.py"}, "no file")):
             with self.subTest(said), mock.patch.object(run, "M", [{**run.M[0], **change}]):
                 self.assertIn(said, run.check()[0])
+
+    def test_what_a_test_leaves_behind_does_not_end_the_run(self):
+        """A run of 1,107 ended at the 654th: an error had stopped a test before it removed its thousand directories in each other."""
+        with tempfile.TemporaryDirectory() as d:
+            (t := Path(d) / "tree" / "tests" / "unit").mkdir(parents=True)
+            (t / "test_deep.py").write_text("import os, tempfile, unittest\n\n\nclass T(unittest.TestCase):\n    def test_it(self):\n        os.chdir(tempfile.mkdtemp())\n"
+                                            "        for _ in range(1500):\n            os.mkdir('d')\n            os.chdir('d')\n        self.fail('here')\n", encoding="utf-8")
+            self.assertEqual(run.tests(Path(d) / "tree", "test_deep")["bad"], ["test_it (test_deep.T.test_it)"])
+            self.assertEqual(os.listdir(d), ["tree"])
+
+    def test_only_roots_run_opens_its_directories(self):
+        """Root's tests start programs as other accounts, which have to get in; an ordinary user's do not, and /tmp is everybody's."""
+        for me, want in ((1000, 0o700), (0, 0o1777)):
+            with tempfile.TemporaryDirectory() as d, mock.patch.object(run.os, "geteuid", lambda me=me: me):
+                one = Path(tempfile.mkdtemp(dir=d))
+                self.assertEqual((run.opened(one, 0o1777), stat.S_IMODE(one.stat().st_mode)), (one, want))
 
     def test_every_area_is_tested_by_modules_that_exist(self):
         """A module, or a class or single tests of a slow one (module.Class, module.Class.test_x): a name that is gone would run nothing."""
@@ -109,11 +127,12 @@ class Runner(unittest.TestCase):
                                       ("subprocess.Popen", ("systemctl", start, None, {"PATH": str(real)}), "systemctl enable --now x.timer"),
                                       ("subprocess.Popen", ("systemctl", start, None, {"PATH": str(fake)}), None),
                                       ("subprocess.Popen", ("systemctl", ["systemctl", "is-active", "x"], None, None), None),
+                                      ("subprocess.Popen", ("nft", ["nft", "-f", "-"], None, None), "nft -f -"), ("subprocess.Popen", ("nft", ["nft", "-j", "list", "ruleset"], None, None), None),
                                       ("subprocess.Popen", ("docker", ["docker", "rm", "--force", "paas-build"], None, None), "docker rm --force paas-build")):
                 with self.subTest(event=event, args=args[:2]):
                     self.assertEqual(testrun.changed(event, args), said)
 
-    @unittest.skipUnless(os.geteuid() == 0, "runs git as root in somebody else's checkout")
+    @asroot.needed("runs git in somebody else's checkout")
     def test_who_ran_sudo_is_nothing_to_a_test(self):
         """`pctl` has the role of the account behind sudo: under GitHub's `sudo python3 tools/unittest_clean.py` 57 tests saw none. Git needs that account
         too, to read a checkout that is not root's, and is told of the checkout instead (R14-366)."""
@@ -176,10 +195,41 @@ class Runner(unittest.TestCase):
             with self.subTest(what):
                 self.assertEqual(self.judge(fine, **{"expected": [skip], "text": ["t"], **kw}), 1)
         self.assertEqual(self.judge({**fine, "skipped": [["a", "no restic"], ["b", "no restic"]]}, expected=[skip], text=["t"]), 1)
+        self.assertEqual(self.judge({**fine, "did": ["t2"]}, expected=[skip], text=["t", "t2"]), 1, "a listed one that runs something now")
+        self.assertEqual(self.judge({**fine, "did": ["t3"]}, expected=[skip], text=["t", "t2"]), 0)
+        named = {"reason": "no restic", "tests": ["a"], "covered": "the gate"}
+        self.assertEqual(self.judge(fine, expected=[named], text=["t"]), 0)
+        for name, rc in (("a.test_one", 0), ("ab", 1), ("b", 1)):
+            self.assertEqual(self.judge({**fine, "skipped": [[name, "no restic"]]}, expected=[named], text=["t"]), rc, name)
+        for bad in ({**named, "most": 1}, {**named, "tests": []}, {**skip, "most": None}):
+            with self.assertRaises(SystemExit):
+                self.judge(fine, expected=[bad], text=["t"])
         changed = {**fine, "touched": [["t", "os.remove /etc/paas/standby.json"]]}
         self.assertEqual((self.judge(changed, expected=[skip], text=["t"]), self.judge(changed, env=False)), (1, 0), "a test that changed its server")
         self.assertEqual(self.judge(None, expected=[skip]), 1, "a suite that did not end by itself")
         self.assertEqual(self.judge(fine, env=False), 0, "without a named machine it is only said")
+
+    def test_what_a_text_test_stands_for_is_run_somewhere(self):
+        """140 tests read the platform's text, and some of them stood for what it does (T-03 of the review of 0.27.0): each of those names the step of the
+        gate that does it, and that step is one the evidence has to show."""
+        d = json.loads((ROOT / "release" / "text-tests.json").read_text())
+        suites = json.loads((ROOT / "release" / "gate-suites.json").read_text())["suites"]
+        self.assertGreater(len(d["run_elsewhere"]), 25)
+        for test, where in d["run_elsewhere"].items():
+            self.assertTrue(where, test)
+            for suite, _, step in (w.partition(": ") for w in where):
+                self.assertIn(step, suites[suite]["steps"], f"{test}: {suite}")
+        self.assertEqual(sorted(set(d["tests"]) & set(d["run_elsewhere"])), [])
+
+    def test_what_needs_root_is_named_and_run_as_root(self):
+        """82 failures of an ordinary user's run said nothing of what they were (T-02 of the review of 0.27.0). Now each such test says it is root's, the
+        list for an ordinary user names it, and the machines that run the suite as root have no such line: there it is run."""
+        envs = json.loads((ROOT / "release" / "expected-skips.json").read_text())["environments"]
+        self.assertEqual({e["reason"]: e.get("tests") for e in envs["user"] if e["reason"].startswith("needs root: ")}, asroot.named())
+        self.assertEqual([(k, e["reason"]) for k in ("ci", "guest") for e in envs[k] if "root" in e["reason"]], [])
+        jobs = (ROOT / ".github" / "workflows" / "tests.yml").read_text()
+        self.assertRegex(jobs, r"run: sudo env [^\n]*unittest_clean\.py --env ci ")
+        self.assertRegex(jobs, r"run: env [^\n]*unittest_clean\.py --env user ")
 
     def test_the_gate_finds_the_line_that_says_the_suite_came_to_its_end(self):
         """Debian 12 has Python 3.11, which cannot tell a test that only reads: the line was missing there, and the gate's step
@@ -287,7 +337,7 @@ class TheLists(unittest.TestCase):
 
     def test_no_name_in_the_list_of_text_tests_is_gone(self):
         names = unittest_clean.text_tests()
-        self.assertEqual(names, sorted(set(names)))
+        self.assertEqual(sorted(names), sorted(set(names)))
         for n in names:
             module, cls, fn = n.split(".")
             text = (ROOT / "tests" / "unit" / f"{module}.py").read_text()

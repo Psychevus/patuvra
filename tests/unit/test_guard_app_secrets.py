@@ -17,7 +17,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import dockerguard as g  # noqa: E402
-from test_dockerguard import FakeDocker  # noqa: E402
+from test_dockerguard import FakeDocker, not_here  # noqa: E402
 
 BROKER = 996
 APP = {"Id": "a" * 64, "Config": {"Labels": {"paas.app": "shop", "paas.env": "prod"},
@@ -33,6 +33,7 @@ def policy(uid):
     if not hasattr(p, "peer_uid"):
         raise AssertionError("the guard does not know who connects: the broker reaches into every app (R11-58)")
     p.peer_uid = uid
+    p.lstat = not_here
     return p
 
 

@@ -15,6 +15,7 @@ import secrets
 
 KNOWN: set[str] = set()             # exact values: every caller that reads a secret adds it (pctl.load_redactions, ...)
 _IDS: set[str] = set()              # what looks like a key inside ids that are public (see `ours`)
+NAMES: set[str] = set()             # the platform's own names: databases, their roles, the addresses of services (see `names`)
 
 _C = r"[A-Za-z0-9_-]"
 # "sk-" where a word begins, also after an escape of JSON or of a URL and after a terminal's colour (the letter before it is
@@ -30,19 +31,29 @@ SHAPES = [
     # at each later beginning: 1 MB of an app's log made of "eyJeyJeyJ" kept Bridge busy for four minutes (R14-310)
     re.compile(r"eyJ[A-Za-z0-9_-]{10,}+(?P<whole>\.[A-Za-z0-9_-]{10,}+\.[A-Za-z0-9_-]{10,}+)?"),
     re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:[\s\S]*?(?P<whole>-----END [A-Z ]*PRIVATE KEY-----)|[\s\S]*)"),
+    # and one whose end was cut off (the first 300 characters of what a program said): the lines of it that are there
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----(?:(?:\s|\\+[nr])*+[A-Za-z0-9+/=]{40,}+)++(?:(?:\s|\\+[nr])++[A-Za-z0-9+/=]{1,39}+(?=[\s\"\\]|\Z))?"),
     re.compile(r"(?i)(?P<before>postgres(?:ql)?://[^:\s]+:)[^@\s]++(?P<whole>@)?"),
     re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
     re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
     re.compile(rf"{_BEGIN}(?!{_NAME}(?!{_C})){_C}{{20,}}"),
     re.compile(rf"sk-(?!{_PART}(?:-{_PART}){{0,11}}(?!{_C})){_C}{{20,}}"),
     re.compile(r"AKIA[0-9A-Z]{16}"),
+    re.compile(r"pv[al]_[A-Za-z0-9_-]{40,}"),                   # our own, for the versioned API (apikeys.py, laptop.py)
     re.compile(r"AGE-SECRET-KEY-(?:PQ-)?1[0-9A-Z]+"),          # classical and post-quantum age identities
     re.compile(r"AGE-PLUGIN-[A-Z0-9-]{1,64}-1[0-9A-Z]+"),
 ]
 
 
+def names(*values) -> None:
+    """These are what the platform calls a database, a role or an address, and no secret, whoever sealed one of them too (DB_NAME for a program that asks for it).
+    Taken out, they were missing from the platform's own records: a release's history named the database "[REDACTED]", differed from root's copy for it, and every
+    return to an earlier release was refused with "someone changed the history"."""
+    NAMES.update(v for v in values if isinstance(v, str) and v)
+
+
 def redact(text: str) -> str:
-    for value in sorted(KNOWN, key=len, reverse=True):
+    for value in sorted(KNOWN - NAMES, key=len, reverse=True):
         # a bare word ("production", "database") sealed as a secret value is configuration, not a credential:
         # replacing it everywhere garbles logs and events ("shop/[REDACTED]") and protects nothing
         if len(value) >= 6 and not (value.isalpha() and len(value) <= 16):

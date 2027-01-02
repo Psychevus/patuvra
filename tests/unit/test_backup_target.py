@@ -6,7 +6,7 @@ readiness and recovery views, the doctor and the recovery kit read RESTIC_REPOSI
 directory on this host" there, and the kit a person opens after losing the host named that as the backup target.
 And "Backups cannot be deleted from this host" was shown as verified whenever the R2 connection of Bridge had seen a
 delete refused in lockprobe/ of its bucket: with the backups in a local directory, in another bucket, nowhere at all,
-or in a month whose rules had run out. Measured with /home/user/work/r1137/probe.py (evidence
+or in a month whose rules had run out. Measured (evidence
 release/evidence/apex3/backup_target-r11-37.txt).
 """
 import datetime as dt

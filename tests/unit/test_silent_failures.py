@@ -98,7 +98,7 @@ class RestoreCounts(unittest.TestCase):
         import pitr
         import succession
         t = standby._Promotion.__new__(standby._Promotion)
-        t.ctx, t.log, t.there = None, [], {}
+        t.ctx, t.log, t.there, t.j = None, [], {}, {}
         t.p = SimpleNamespace(boot=lambda ctx: {"started": ["shop/production"], "failed": []}, all_active=lambda ctx: [])
         t.svcmod = SimpleNamespace(all_services=lambda ctx: [{"name": n, "pitr": {"on": True}} for n in ("main", "side")])
 
@@ -118,7 +118,7 @@ class Ratchet(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
     # what deploys, switches, fences, restores or removes: a silent handler there needs its reason in the documentation
-    CRITICAL = {"backuprun", "canary", "desired", "epochs", "failures", "fencing", "healing", "holds", "hostboot", "hostrestore",
+    CRITICAL = {"backuprun", "canary", "desired", "epochs", "failures", "fencing", "handnote", "handover", "healing", "holds", "hostboot", "hostrestore",
                 "imagegc", "jobs", "pitr", "recovery", "releasespec", "removal", "rollout", "rootcall", "routing", "safefs", "seeding",
                 "services", "serving", "standby", "standbycare", "standbyrole", "succession", "svcrestore", "svcrevive", "svcupdate",
                 "transitions", "unpair"}

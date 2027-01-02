@@ -27,6 +27,7 @@ import hostfacts  # noqa: E402
 import autodeploy as ad  # noqa: E402
 import builder as bd  # noqa: E402
 import console  # noqa: E402
+import pgload  # noqa: E402
 import services as svc  # noqa: E402
 
 PAAS = {"name": "shop", "route_service": "web", "port": 3000, "health_path": "/",
@@ -403,16 +404,21 @@ class Database(unittest.TestCase):
             b"COMMENT ON EXTENSION pgcrypto IS 'x';", b"SET default_tablespace = '';",
             b"CREATE TABLE public.t (id integer);", b"COPY public.t (id) FROM stdin;", b"1", b"\\.",
             b"CREATE SCHEMA late;", b"SET x = 1;", b"\\unrestrict k3y"))
-        out = b"".join(svc.seed_lines(io.BytesIO(dump), "shop_pr_7")).decode().split("\n")
-        i = out.index('SET ROLE "shop_pr_7";')
-        self.assertEqual(out.count('SET ROLE "shop_pr_7";'), 1)
-        self.assertEqual(out[i + 1], "CREATE TABLE public.t (id integer);")
-        self.assertIn('CREATE SCHEMA IF NOT EXISTS extensions AUTHORIZATION "shop_pr_7";', out[:i])
-        self.assertIn('CREATE SCHEMA IF NOT EXISTS "cron" AUTHORIZATION "shop_pr_7";', out[:i])
-        self.assertIn("CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;", out[:i])
-        self.assertIn("\\restrict k3y", out[:i])
-        self.assertIn("CREATE SCHEMA late;", out[i:])               # after the switch: created by the role itself
-        self.assertNotIn("CREATE SCHEMA extensions;", out)
+        rest = io.BytesIO(dump)
+        first, settings, line = pgload.opening(rest)
+        self.assertEqual([b" ".join(ln.split()[:3]) for ln in first if ln.strip() and not ln.startswith(b"--")], [b"CREATE SCHEMA extensions;", b'CREATE SCHEMA "cron";', b"CREATE EXTENSION IF", b"COMMENT ON EXTENSION"])
+        self.assertEqual((line, settings[0]), (b"CREATE TABLE public.t (id integer);\n", b"\\restrict k3y\n"))
+        self.assertIn(b"SET default_tablespace = '';\n", settings)
+        self.assertIn(b"CREATE SCHEMA late;\n", rest.read(), "from there on the preview's role makes everything itself")
+
+    def test_the_superuser_says_only_what_the_dump_begins_with(self):
+        """An app's own words may look like anything: what comes after the first of them is not the superuser's to run."""
+        for evil in (b"CREATE EXTENSION IF NOT EXISTS plpgsql; ALTER ROLE shop SUPERUSER;\n", b"SET x = 1; ALTER ROLE shop SUPERUSER;\n", b"SELECT set_config('a', f(), false);\n",
+                     b"CREATE SCHEMA a CREATE TABLE b (c int);\n", b"COMMENT ON SCHEMA a IS 'x'; ALTER ROLE shop SUPERUSER;\n", b"COMMENT ON SCHEMA a IS 'x\n'; ALTER ROLE shop SUPERUSER;\n"):
+            with self.subTest(evil):
+                first, settings, line = pgload.opening(io.BytesIO(b"SET a = 0;\n" + evil + b"CREATE SCHEMA late;\n"))
+                self.assertEqual((first, settings), ([], [b"SET a = 0;\n"]))
+                self.assertTrue(line.startswith(evil), line)
 
     def test_copies_only_into_a_preview(self):
         with self.assertRaises(svc.ServiceError):

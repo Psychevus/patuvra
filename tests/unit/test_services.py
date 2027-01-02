@@ -59,7 +59,7 @@ class Bindings(unittest.TestCase):
         self.assertEqual(S.effective_bindings(paas, {"preview": False}), (paas["bindings"], []))
         out, bad = S.parse_bindings({"CACHE_URL": {"service": "main", "kind": "valkey"}}, "a", "pr-7", True)
         self.assertEqual(out, {})
-        self.assertIn("PostgreSQL only", bad[0])
+        self.assertIn('a preview binds a database or a bucket only (kind = "postgres", "mariadb" or "s3")', bad[0])
 
     def test_how_the_address_begins(self):
         """SQLAlchemy takes no `postgres://`; an app that turns that one into something else itself goes on doing so (R14-361)."""
@@ -72,7 +72,7 @@ class Bindings(unittest.TestCase):
         self.assertEqual((S.begins_with(url, plain), S.begins_with(url, {**plain, "scheme": "postgres"})), (url, url))
         self.assertEqual(S.begins_with(url, new), "postgresql://a_p:pw@10.0.0.10:5432/a_p?sslmode=disable")
         self.assertEqual(S.begins_with("redis://a:b@10.0.0.10:6379/0", {"scheme": "postgresql"}), "redis://a:b@10.0.0.10:6379/0")
-        for wrong in ({"scheme": "mysql"}, {"scheme": 1}, {"scheme": ["postgresql"]}, {"kind": "valkey", "scheme": "postgresql"}):
+        for wrong in ({"kind": "postgres", "scheme": "mysql"}, {"kind": "supabase", "scheme": "mysql"}, {"kind": "mariadb", "scheme": "postgresql"}, {"scheme": "mongodb"}, {"scheme": 1}, {"scheme": ["postgresql"]}, {"kind": "valkey", "scheme": "postgresql"}):
             self.assertIn("scheme is how the address", one(**wrong)[1][0], wrong)
 
     def test_a_release_gets_the_address_that_its_binding_asks_for(self):
@@ -170,6 +170,8 @@ class Resize(unittest.TestCase):
             def committed_memory(self, ctx):
                 return int(committed_gb * 2**30)
 
+            flocked = staticmethod(P_.flocked)
+
             def write_atomic(self, path, text, mode=0o600):
                 Path(path).write_text(text)
         S.container_peak = lambda p, c: None if peak_mb is None else peak_mb * 2**20
@@ -243,6 +245,8 @@ class StopStart(unittest.TestCase):
 
             def committed_memory(self, ctx):
                 return int(committed_gb * 2**30)
+
+            flocked = staticmethod(P_.flocked)
 
             def write_atomic(self, path, text, mode=0o600):
                 Path(path).write_text(text)
@@ -431,7 +435,7 @@ class PlaneOwnership(unittest.TestCase):
             S.save(P_, Ctx, full(svc))
 
             class P:
-                write_atomic = staticmethod(P_.write_atomic)
+                write_atomic, flocked = staticmethod(P_.write_atomic), staticmethod(P_.flocked)
                 iso = staticmethod(lambda: "t1")
                 all_active = staticmethod(lambda ctx: list(active_bindings))
                 read_json = staticmethod(lambda path: {"meta": {"bindings": {"DB": {
@@ -469,6 +473,8 @@ class PlaneOwnership(unittest.TestCase):
 
 
 class _PHelpers:
+    flocked = staticmethod(__import__("pctl").flocked)
+
     @staticmethod
     def write_atomic(path, text):
         Path(path).write_text(text)
@@ -539,11 +545,12 @@ class RecoveryProofs(unittest.TestCase):
         self.assertFalse(data["content_identical"])
 
     def test_app_checks_are_single_read_expressions(self):
-        ok = ["SELECT count(*) > 0 FROM orders", "with x as (select 1) select true from x"]
-        for c in ok:
-            self.assertTrue(S.CHECK_RE.match(c), c)
-        for c in ["DELETE FROM orders", "SELECT 1; DROP TABLE orders", "select " + "1" * 600, "", "UPDATE t SET a=1"]:
-            self.assertFalse(S.CHECK_RE.match(c), c)
+        def refused(check):
+            return any("checks must be" in b for b in S.parse_bindings({"DB": {"service": "main", "checks": [check]}}, "shop", "production", False)[1])
+        for c in ("SELECT count(*) > 0 FROM orders", "with x as (select 1) select true from x"):
+            self.assertFalse(refused(c), c)
+        for c in ("DELETE FROM orders", "SELECT 1; DROP TABLE orders", "select " + "1" * 600, "", "UPDATE t SET a=1", 7):
+            self.assertTrue(refused(c), c)
 
     def test_checks_in_bindings(self):
         b, bad = S.parse_bindings({"DATABASE_URL": {"service": "main", "checks": ["SELECT count(*) > 0 FROM users"]}},

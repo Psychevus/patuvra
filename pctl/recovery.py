@@ -93,13 +93,14 @@ def adopt(p, ctx, env: dict) -> int:
     return len(new)
 
 
-def taken_from(p, ctx, pt: dict, kit: bool) -> None:
+def taken_from(p, ctx, pt: dict | None, kit: bool) -> None:
     """Root's record of the backups after a restore from `pt`. The one that came back with it was written the night before:
-    it called the newest backup a day older than it is, or said there was none, and did not know of a kit made since."""
+    it called the newest backup a day older than it is, or said there was none, and did not know of a kit made since. None: it was an export,
+    and that is no backup."""
     import backuprun
     import recoverykit
     was = p.backup_ledger_data(ctx)
-    if str((was.get("run") or {}).get("ts") or "") < pt["ts"]:
+    if pt and str((was.get("run") or {}).get("ts") or "") < pt["ts"]:
         ok = pt.get("status") == "complete"
         p.backup_note(ctx, "run", ts=pt["ts"], ok=ok, status="ok" if ok else "partial", failed=pt.get("missing") or [],
                       services={n: {"ok": bool(s.get("ok"))} for n, s in (pt.get("services") or {}).items() if not s.get("stopped")},
@@ -135,7 +136,7 @@ def _named(paths: list[str]) -> list[str]:
     return [m.group(1) for x in paths if (m := re.search(r"/volumes/([A-Za-z0-9][A-Za-z0-9_.-]*)/_data$", x))]
 
 
-def _services(ctx, done: dict) -> dict:
+def _services(ctx, done: dict, dumps: dict | None = None) -> dict:
     import services
     import svcrestore
     out = {}
@@ -144,7 +145,7 @@ def _services(ctx, done: dict) -> dict:
         if s.get("stopped"):
             rec.update(stopped=True, volumes=svcrestore.data_volumes(s))
         else:
-            man = services.last_backup_manifest(ctx, s["name"])
+            man = services.last_backup_manifest(ctx, s["name"]) if dumps is None else dumps.get(s["name"])
             if man:
                 rec.update(backup=man["ts"], at=svcrestore.data_from(man), snapshots=svcrestore.snapshot_ids(man))
             rec["ok"] = bool((done.get(s["name"]) or {}).get("ok"))
@@ -152,7 +153,9 @@ def _services(ctx, done: dict) -> dict:
     return out
 
 
-def make_point(p, ctx, env: dict, res: dict, extra: dict, done: dict, failed: list[dict], images: dict) -> dict:
+def point(p, ctx, env: dict, res: dict, extra: dict, done: dict, failed: list[dict], images: dict, dumps: dict | None = None) -> dict:
+    """What belongs together of what was just stored. `dumps`: the records of the services' dumps, where this server's own do not have them: an export's
+    (export.py), which goes with them to a server that has never seen it."""
     now = dt.datetime.now(dt.timezone.utc)
     moving = extra.get("_moving") or []
     commit = p.git(ctx, "-C", str(ctx.repo), "rev-parse", "HEAD", check=False).stdout.strip() if ctx.repo.exists() else ""
@@ -160,7 +163,7 @@ def make_point(p, ctx, env: dict, res: dict, extra: dict, done: dict, failed: li
           "version": p.VERSION, "instance": p.instance_identity(ctx.p).get("id"),
           "status": "partial" if failed else "complete", "missing": failed[:20],
           "git": {"commit": commit or None, "origin": "local" if str(ctx.p.get("repo_url") or "").startswith("/") else "remote"},
-          "releases": _releases(p, ctx), "services": _services(ctx, done),
+          "releases": _releases(p, ctx), "services": _services(ctx, done, dumps), **({"dumps_here": dumps} if dumps is not None else {}),
           "files": {"snapshot": res["snapshot"], "paths": extra.get("_paths") or [], "volumes": succession.volume_labels(p, _named(extra.get("_paths") or [])),
                     "host_dirs": p.host_dir_paths(ctx), "sqlite": extra.get("_sqlite") or [],
                     "in_motion": moving[:MOTION_NAMED], **({"in_motion_total": len(moving)} if len(moving) > MOTION_NAMED else {}),
@@ -168,10 +171,19 @@ def make_point(p, ctx, env: dict, res: dict, extra: dict, done: dict, failed: li
           "images": images, "remap_base": succession.remap(ctx), "ids": succession.ids(),
           "units": succession.units(p), "keys": p.recovery_key_digests(ctx),
           **({"epoch": env["RESTIC_REPOSITORY"].rsplit("/", 1)[-1]} if env.get("RESTIC_EPOCH") == "monthly" else {})}
+    return pt
+
+
+def store_point(p, env: dict, pt: dict) -> str | None:
     r = p.run(["restic", "backup", "--stdin", "--stdin-filename", FILE, "--tag", TAG, "--tag", pt["id"], "--json"],
               input=json.dumps(pt, indent=1), env=env, timeout=900)
     import services
-    pt["_snapshot"] = services._snapshot_id(r.stdout)
+    return services._snapshot_id(r.stdout)
+
+
+def make_point(p, ctx, env: dict, res: dict, extra: dict, done: dict, failed: list[dict], images: dict) -> dict:
+    pt = point(p, ctx, env, res, extra, done, failed, images)
+    pt["_snapshot"] = store_point(p, env, pt)
     _keep(p, ctx, pt)
     return pt
 

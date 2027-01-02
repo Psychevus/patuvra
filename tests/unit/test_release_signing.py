@@ -1,10 +1,12 @@
 """Release files, signatures and key rotation (docs/release-keys.md): tools/release/attest.py, sbom.py, verify.sh.
 Run: python3 -m unittest discover -s tests/unit -v"""
+import base64
 import importlib.util
 import json
 import os
 import shutil
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -22,6 +24,7 @@ def load(name, rel):
 
 
 sbom = load("sbom", "tools/release/sbom.py")
+dsse = load("dsse", "tools/release/dsse.py")
 
 
 class Sbom(unittest.TestCase):
@@ -126,16 +129,142 @@ class Release(unittest.TestCase):
         self.assertEqual(prov["predicate"]["buildDefinition"]["resolvedDependencies"][0]["digest"]["gitCommit"],
                          self.git("rev-parse", "HEAD").stdout.strip())
 
+    def test_FIX_the_bill_of_materials_names_the_tree_whatever_the_files_modes_became(self):
+        """R-01 of the review of 0.27.0: made on Windows, where unpacked files have no executable bit, the published bill named the
+        digest of a tree that does not exist, and the provenance beside it the right one."""
+        tool = self.t / "windows.py"
+        tool.write_text(f"""import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("attest", {str(self.repo / "tools/release/attest.py")!r})
+at = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(at)
+unpack = at.extract
+def bare(tf, dest, **kw):
+    unpack(tf, dest, **kw)
+    for d, _, names in os.walk(dest):
+        for n in names:
+            if not os.path.islink(os.path.join(d, n)):
+                os.chmod(os.path.join(d, n), 0o644)
+if sys.argv[1] == "bare":
+    at.extract = bare
+os.umask(int(sys.argv[2], 8))
+at.attest(__import__("pathlib").Path({str(self.repo)!r}), {f"v{self.version}"!r}, __import__("pathlib").Path(sys.argv[3]), require_evidence=False)
+""")
+        made = {}
+        for how, umask in (("modes", "022"), ("modes", "077"), ("bare", "022")):
+            out = self.t / f"{how}{umask}"
+            r = subprocess.run([sys.executable, "-I", str(tool), how, umask, str(out)], capture_output=True, text=True, env=ENV)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            made[how, umask] = (out / "SHA256SUMS").read_text()
+        self.assertEqual(len(set(made.values())), 1, made)
+        digest = load("ev", "tools/release/evidence.py").digest(self.repo)
+        bill = (out / f"patuvra-{self.version}.sbom.cdx.json").read_text()
+        self.assertEqual(json.loads(bill)["metadata"]["component"]["hashes"], [{"alg": "SHA-256", "content": digest}])
+
+        there = self.t / "unpacked"                                          # sbom.py on its own, on what a person unpacked
+        there.mkdir()
+        subprocess.run(["tar", "-xzf", str(out / f"patuvra-{self.version}.tar.gz"), "-C", str(there)], check=True)
+        root = there / f"patuvra-{self.version}"
+        when = self.git("log", "-1", "--format=%ct").stdout.strip()
+        ask = lambda *a: subprocess.run([sys.executable, "-I", str(root / "tools/release/sbom.py"), *a], capture_output=True, text=True,
+                                        env={**ENV, "SOURCE_DATE_EPOCH": when})
+        self.assertEqual(ask(str(root)).stdout, bill)
+        self.assertEqual(ask(str(self.repo)).stdout, bill)
+        for f in root.rglob("*"):
+            if f.is_file() and not f.is_symlink():
+                f.chmod(0o644)
+        r = ask(str(root))
+        self.assertEqual((r.returncode, r.stdout), (1, ""))
+        self.assertIn("was unpacked without its files' modes", r.stderr)
+        self.assertEqual(ask("--digest", digest, str(root)).stdout, bill)
+        self.assertEqual(ask("--digest", "abc", str(root)).returncode, 2)
+
     def test_signed_files_verify_and_anything_else_does_not(self):
         out = self.t / "rel"
         self.assertEqual(self.attest(out, "--without-evidence").returncode, 0)
-        subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(self.t / "key"), "-n", "patuvra-release", str(out / "SHA256SUMS")],
-                       check=True, capture_output=True)
+        self.sign(out)
         self.assertEqual(self.verify(out, self.signers("key")).returncode, 0)
         self.assertNotEqual(self.verify(out, self.signers("other")).returncode, 0)        # someone else's key
         with open(out / f"patuvra-{self.version}.sbom.cdx.json", "a") as f:
             f.write(" ")
         self.assertNotEqual(self.verify(out, self.signers("key")).returncode, 0)          # a file changed on the way
+
+    def sign(self, out, key="key", envelope=True):
+        subprocess.run(["ssh-keygen", "-Y", "sign", "-f", str(self.t / key), "-n", "patuvra-release", str(out / "SHA256SUMS")], check=True, capture_output=True)
+        if envelope:
+            prov = out / f"patuvra-{self.version}.provenance.json"
+            r = subprocess.run([sys.executable, "-I", str(ROOT / "tools/release/dsse.py"), "sign", str(prov), "--key", str(self.t / key), "--out",
+                                str(out / f"patuvra-{self.version}.intoto.jsonl")], capture_output=True, text=True)
+            self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_the_provenance_has_a_signed_envelope_of_its_own(self):
+        """W-F-SUPPLY: up to 0.27 only SHA256SUMS was signed, so a provenance that somebody passed on alone said nothing about who vouches for it."""
+        out = self.t / "rel"
+        self.assertEqual(self.attest(out, "--without-evidence").returncode, 0)
+        self.sign(out)
+        prov, env = out / f"patuvra-{self.version}.provenance.json", out / f"patuvra-{self.version}.intoto.jsonl"
+        good, key, other = env.read_bytes(), self.signers("key"), self.signers("other")
+        r = self.verify(out, key)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("provenance: in a signed envelope, by patuvra-release", r.stdout)
+        # read by nothing of ours: the format's own encoding, the key's own signature
+        e = json.loads(good)
+        body = base64.b64decode(e["payload"])
+        self.assertEqual((e["payloadType"], body), ("application/vnd.in-toto+json", prov.read_bytes()))
+        pae = b"DSSEv1 " + b" ".join([str(len(e["payloadType"])).encode(), e["payloadType"].encode(), str(len(body)).encode(), body])
+        blob = base64.b64encode(base64.b64decode(e["signatures"][0]["sig"])).decode()
+        (self.t / "s.sig").write_text(f"-----BEGIN SSH SIGNATURE-----\n{blob}\n-----END SSH SIGNATURE-----\n")
+        for signers, rc in ((key, 0), (other, 255)):
+            r = subprocess.run(["ssh-keygen", "-Y", "verify", "-f", str(signers), "-I", "patuvra-release", "-n", "patuvra-release", "-s", str(self.t / "s.sig")],
+                               input=pae, capture_output=True)
+            self.assertEqual(r.returncode, rc, r.stderr)
+        said = subprocess.run(["ssh-keygen", "-l", "-f", str(self.t / "key.pub")], capture_output=True, text=True, check=True).stdout
+        self.assertEqual(e["signatures"][0]["keyid"], said.split()[1])
+
+        def changed(**k):
+            return json.dumps({**e, **k}).encode() + b"\n"
+        theirs = self.t / "theirs"
+        shutil.copytree(out, theirs)
+        self.sign(theirs, "other")
+        for what, now, words in (("another key", (theirs / env.name).read_bytes(), "no key in"),
+                                 ("another statement", changed(payload=base64.b64encode(body.replace(b"slsa", b"alsa")).decode()), "not the provenance beside it"),
+                                 ("another type", changed(payloadType="text/plain"), "not an in-toto statement"),
+                                 ("no signature", changed(signatures=[]), "no key in"), ("two lines", good + good, "not one envelope"), ("none", b"{}", "no DSSE envelope")):
+            with self.subTest(what):
+                env.write_bytes(now)
+                r = self.verify(out, key)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(words, r.stderr)
+        env.unlink()
+        r = self.verify(out, key)
+        self.assertEqual(r.returncode, 1, "one that is taken away is noticed: the provenance names it")
+        self.assertIn(env.name, r.stderr)
+
+    def test_a_release_from_before_it_verifies_as_it_is(self):
+        (self.repo / "tools/release/dsse.py").unlink()
+        self.git("rm", "-q", "--cached", "tools/release/dsse.py")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "commit", "-qm", "older")
+        self.git("-c", "user.name=t", "-c", "user.email=t@example.invalid", "tag", "-fa", f"v{self.version}", "-m", "r")
+        out = self.t / "rel"
+        r = subprocess.run([sys.executable, "-I", str(ROOT / "tools/release/attest.py"), "--repo", str(self.repo), "--tag", f"v{self.version}",
+                            "--out", str(out), "--without-evidence"], capture_output=True, text=True, env=ENV)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertNotIn("byproducts", (out / f"patuvra-{self.version}.provenance.json").read_text())
+        self.sign(out, envelope=False)
+        r = subprocess.run(["bash", str(ROOT / "tools/release/verify.sh"), str(out), str(self.signers("key"))], capture_output=True, text=True)
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_what_is_signed_is_what_the_format_says(self):
+        self.assertEqual(dsse.pae("http://example.com/HelloWorld", b"hello world"), b"DSSEv1 29 http://example.com/HelloWorld 11 hello world")     # its own example
+
+    def test_an_envelope_is_judged_at_the_time_of_the_release(self):
+        """A key that has ended since vouches for what it signed before, and for nothing later."""
+        signers = Path(self.signers("key", 'valid-before="20261201"'))
+        statement = b'{"_type": "https://in-toto.io/Statement/v1"}'
+        envelope = dsse.sign(statement, self.t / "key")
+        self.assertEqual(dsse.check(envelope, statement, signers, "20261120000000Z"), "patuvra-release")
+        for at in ("20261210000000Z", ""):                                                # after its end, and today
+            with self.subTest(at), self.assertRaisesRegex(ValueError, "no key in"):
+                dsse.check(envelope, statement, signers, at)
 
     def test_a_retired_key_no_longer_signs_releases_dated_after_its_end(self):
         signers = self.signers("key", 'valid-before="20261201"')

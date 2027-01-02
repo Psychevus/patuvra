@@ -52,7 +52,7 @@ class SignOfLife(unittest.TestCase):
         Elsewhere.calls, Elsewhere.answer, self.said = [], 200, []
 
     def notify(self, **a):
-        args = argparse.Namespace(**{k: None for k in ("set", "off", "test", "alive", "format")} | a)
+        args = argparse.Namespace(**{k: None for k in ("set", "second", "off", "test", "alive", "format")} | a)
         rc = cmd_platform.cmd_notify(self.ctx, args, lambda d, h=None: self.said.append((d, h)), "admin", "root") or 0
         return rc, self.said[-1][1]
 

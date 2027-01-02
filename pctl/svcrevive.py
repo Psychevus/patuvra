@@ -29,6 +29,18 @@ def apart(seen: dict | None, svc: dict, names) -> list[str]:
     return [n for n in names if (got := (seen or {}).get(n)) and got[0] == "running" and svc["network"] not in got[1]]
 
 
+def unfed(ctx, svc: dict, seen: dict | None, names) -> list[str]:
+    """Those that start and end again and again because the files they are given in memory are not there: Docker started before they were written, at a
+    start of the server under a release that did not know this service, or when writing them had failed (R15-87)."""
+    if svc["kind"] not in ("s3", "supabase"):
+        return []
+    import objectstore
+    import supabase
+    if (objectstore if svc["kind"] == "s3" else supabase).fed(ctx, svc):
+        return []
+    return [n for n in names if (seen or {}).get(n, ("",))[0] == "restarting"]
+
+
 def parts(S, svc: dict) -> dict[str, str]:
     """{container: its address}"""
     if svc["kind"] != "supabase":
@@ -92,21 +104,21 @@ def revive(p, ctx, tried: dict[str, list[float]]) -> list[str]:
     seen = look(p) if every else None                      # one for all of them; whoever needs something is looked at again
     for svc in every:
         name, its = svc["name"], parts(S, svc)
-        if not (gone(seen, its) or apart(seen, svc, its)) or _somebodys(p, ctx, name):
+        if not (gone(seen, its) or apart(seen, svc, its) or unfed(ctx, svc, seen, its)) or _somebodys(p, ctx, name):
             continue
         with contextlib.suppress(BlockingIOError), p.locked(ctx, "services", blocking=False), p.locked(ctx, f"service-{name}", blocking=False):
             svc = S.load(ctx, name)                       # whoever held the lock may have ended it meanwhile
             if not svc or svc.get("stopped"):
                 continue
             its, seen_now = parts(S, svc), look(p)
-            missing = gone(seen_now, its)
+            missing, hungry = gone(seen_now, its), unfed(ctx, svc, seen_now, its)
             for n in apart(seen_now, svc, its):
                 try:
                     S.ensure_network(p, ctx, svc)
                     out.append(cutoff.join(p, ctx, n, svc["network"], "--ip", parts(S, svc)[n], service=name) or f"{n}: its network {svc['network']} is gone")
                 except (S.ServiceError, p.PctlError) as e:
                     out.append(f"{n}: it is not in its network {svc['network']}: {p.redact(str(e))[:200]}")
-            if not missing:
+            if not missing and not hungry:
                 continue
             mine = tried[name] = [t for t in tried.get(name) or [] if clock.within(t, WINDOW, now)]
             if len(mine) >= TRIES:
@@ -114,8 +126,8 @@ def revive(p, ctx, tried: dict[str, list[float]]) -> list[str]:
             mine.append(now)
             try:
                 S.start(p, ctx, name, wait=WAIT_S)
-                out.append(f"service {name}: started again ({', '.join(missing)} did not run)")
+                out.append(f"service {name}: started again (" + (f"{', '.join(missing)} did not run" if missing else f"{', '.join(hungry)} had no keys") + ")")
             except Exception as e:  # noqa: BLE001 - one service must not keep the watchdog from the others and the apps
                 out.append(f"service {name}: did not start: {p.redact(str(e))[:160]}")
-            ctx.event("service.revived", service=name, missing=missing, ok=out[-1].endswith("run)"))
+            ctx.event("service.revived", service=name, missing=missing or hungry, ok=out[-1].startswith(f"service {name}: started again"))
     return out

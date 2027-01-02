@@ -1,0 +1,13 @@
+R15-121: the network line of the release gate's test VM (poc/vm/create.sh), tried with QEMU 8.2.2 (1:8.2.2+ds-0ubuntu1.20, the one the gate's host has)
+and a small guest (CirrOS 0.6.2, sha256 07e44a73e54c94d988028515403c1ed762055e01b83a767edf3c2b387f78ce00) that asks for an address by DHCP, 2027-01-01. SSH is
+asked at the forwarded port until it says its name.
+
+-netdev user,...                      what SSH answered
+ipv6=on                 (before)      nothing in 100 s; the guest had 169.254.62.131 and fec0::5054:ff:fe12:3456, no address of 10.0.2.0/24
+ipv4=on,ipv6=on         (both named)  SSH-2.0-dropbear_202 after 52 s
+ipv4=on,ipv6=off        (now)         SSH-2.0-dropbear_202 after 50 s
+
+How it was found: gate round 1 of 0.28.0 on a host that had got its IPv6 route the day before. The VM's console showed an address of IPv6 and none of IPv4, and
+the gate gave up after 13 minutes with "the VM did not come up", no step run. The rounds of 0.26 and 0.27 ran on the same host without that route.
+
+Chosen: IPv4 alone, on every host. That is what the VMs of those rounds had, and what one host proves another can repeat.

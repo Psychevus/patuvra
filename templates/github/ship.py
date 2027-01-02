@@ -35,6 +35,7 @@ UA = "paas-ship/1"
 GH = os.environ.get("GITHUB_API_URL", "https://api.github.com")
 REPO = os.environ.get("GITHUB_REPOSITORY", "")
 SHA = os.environ.get("GITHUB_SHA", "")
+PLATFORM = os.environ.get("PLATFORM") or "linux/amd64"      # the server's processor, as deploy.yml built for it
 RUN_URL = f"{os.environ.get('GITHUB_SERVER_URL', 'https://github.com')}/{REPO}/actions/runs/{os.environ.get('GITHUB_RUN_ID', '')}"
 
 
@@ -127,7 +128,7 @@ def call(method: str, path: str, body=None, *, raw: bytes | None = None, ok=(200
 
 # ----------------------------------------------------------------------------------------------- push
 def _image(tf: tarfile.TarFile) -> tuple[bytes, str]:
-    """The exact bytes and digest of the linux/amd64 image manifest in an OCI archive."""
+    """The exact bytes and digest of the image manifest for PLATFORM in an OCI archive."""
     def blob(digest: str) -> bytes:
         return tf.extractfile(f"blobs/{digest.replace(':', '/')}").read()
 
@@ -142,10 +143,10 @@ def _image(tf: tarfile.TarFile) -> tuple[bytes, str]:
         p = d.get("platform") or {}
         if (d.get("annotations") or {}).get("vnd.docker.reference.type") == "attestation-manifest":
             continue
-        if p and (p.get("os"), p.get("architecture")) != ("linux", "amd64"):
+        if p and f"{p.get('os')}/{p.get('architecture')}" != PLATFORM:
             continue
         return blob(d["digest"]), d["digest"]
-    fail("no linux/amd64 image in the archive (build with --platform linux/amd64)")
+    fail(f"no {PLATFORM} image in the archive (build with --platform {PLATFORM})")
     return b"", ""
 
 

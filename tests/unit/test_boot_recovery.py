@@ -101,7 +101,7 @@ class ABootWhoseEdgeFails(Base):
             raise pctl.PctlError("docker compose up failed (exit 1): paas-edge-caddy-1 is unhealthy")
         self.nets: list[tuple] = []
         self.patch(pctl, edge_up=edge_up, apply_routes=lambda ctx, routes: self.routes.append(routes),
-                   ensure_network=lambda ctx, name, labels, internal=False: self.nets.append((name, len(self.compose_ups()))))
+                   ensure_network=lambda ctx, name, labels, internal=False, link=None: self.nets.append((name, len(self.compose_ups()))))
 
     def test_starts_the_apps_anyway_and_fails_so_that_systemd_runs_it_again(self):
         with self.assertRaises(pctl.PctlError) as cm:

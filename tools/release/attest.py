@@ -11,8 +11,8 @@ writes into DIR:
   patuvra-1.2.3.provenance.json    an in-toto statement (SLSA provenance v1) naming the three files above
   SHA256SUMS                       their checksums
 
-and prints the one command the maintainer runs to sign SHA256SUMS with the release key (ssh-keygen -Y sign,
-namespace "patuvra-release"). Anyone checks a release with tools/release/verify.sh (docs/release-keys.md).
+and prints the two commands the maintainer runs to sign them with the release key (ssh-keygen -Y sign, namespace
+"patuvra-release"): SHA256SUMS, and the provenance in an envelope of its own (patuvra-1.2.3.intoto.jsonl, dsse.py). Anyone checks a release with tools/release/verify.sh (docs/release-keys.md).
 Nothing here needs the network, and nothing is signed here: the key never leaves the maintainer's machine.
 """
 from __future__ import annotations
@@ -22,6 +22,7 @@ import datetime as dt
 import gzip
 import hashlib
 import importlib.util
+import inspect
 import io
 import json
 import os
@@ -97,15 +98,24 @@ def attest(repo: Path, tag: str, out: Path, require_evidence: bool = True) -> di
         digest = ev_mod.digest(tree, modes)      # as the tag has them: files unpacked on Windows have none
         files: dict[str, bytes] = {f"patuvra-{version}.tar.gz": archive(repo, tag, version)}
         os.environ["SOURCE_DATE_EPOCH"] = str(when)
-        files[f"patuvra-{version}.sbom.cdx.json"] = (json.dumps(load("sbom", tree / "tools" / "release" / "sbom.py").sbom(tree),
-                                                                 indent=1) + "\n").encode()
-        evidence = ev_mod.load(version, tree)
+        make = load("sbom", tree / "tools" / "release" / "sbom.py").sbom
+        # one digest for everything that names the tree (R-01). A tag of before 0.28 has a sbom() that takes none: its
+        # files come out as they were published, bytes and mistake included (docs/release-keys.md, "Known errors")
+        bill = make(tree, digest) if "digest" in inspect.signature(make).parameters else make(tree)
+        files[f"patuvra-{version}.sbom.cdx.json"] = (json.dumps(bill, indent=1) + "\n").encode()
+        try:
+            evidence = ev_mod.load(version, tree)
+        except ValueError as e:
+            raise SystemExit(f"the evidence of {tag} cannot be read: {e}") from None
         bad = ev_mod.problems(evidence, version, tree, digest)
         if bad and require_evidence:
             raise SystemExit("the release gate has not proved this tag:\n  " + "\n  ".join(bad))
         if evidence is not None:
             files[f"patuvra-{version}.evidence.json"] = (json.dumps(evidence, indent=1) + "\n").encode()
         repo_url = load("product", tree / "pctl" / "product.py").PRODUCT.get("repository") or "unpublished"
+        # the provenance names the envelope that is made of it, so that one who takes it away is noticed; a tag of before 0.28 has none
+        envelope = {"byproducts": [{"name": f"patuvra-{version}.intoto.jsonl", "mediaType": "application/vnd.dsse.envelope.v1+json"}]} \
+            if (tree / "tools" / "release" / "dsse.py").is_file() else {}
     statement = {
         "_type": "https://in-toto.io/Statement/v1",
         "subject": [{"name": n, "digest": {"sha256": sha256(b)}} for n, b in sorted(files.items())],
@@ -119,7 +129,7 @@ def attest(repo: Path, tag: str, out: Path, require_evidence: bool = True) -> di
             },
             "runDetails": {"builder": {"id": f"{repo_url}/blob/{tag}/docs/release-keys.md"},
                            "metadata": {"invocationId": f"{tag}@{commit}",
-                                        "startedOn": dt.datetime.fromtimestamp(when, dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}},
+                                        "startedOn": dt.datetime.fromtimestamp(when, dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ")}, **envelope},
         },
     }
     files[f"patuvra-{version}.provenance.json"] = (json.dumps(statement, indent=1) + "\n").encode()
@@ -140,6 +150,8 @@ def main() -> int:
     r = attest(Path(a.repo), a.tag, Path(a.out), require_evidence=not a.without_evidence)
     print(f"{r['version']} ({r['commit'][:12]}): {', '.join(r['files'])} and SHA256SUMS in {a.out}")
     print(f"sign:   ssh-keygen -Y sign -f ~/.ssh/patuvra_release -n {NAMESPACE} {Path(a.out) / 'SHA256SUMS'}")
+    said = Path(a.out) / f"patuvra-{r['version']}.provenance.json"
+    print(f"        tools/release/dsse.py sign {said} --key ~/.ssh/patuvra_release --out {said.with_name(said.name.replace('.provenance.json', '.intoto.jsonl'))}")
     print(f"check:  tools/release/verify.sh {a.out}")
     return 0
 

@@ -29,6 +29,7 @@ import composefile
 import composesecrets
 import composevars
 import hostclaims
+import machine
 import ownimage
 import safefs
 from composesecrets import is_secret
@@ -83,7 +84,7 @@ HANDLED = {"restart": "restarts", "logging": "logs (journald)", "mem_limit": "li
            "mem_reservation": "limits", "cpus": "limits", "cpu_shares": "limits", "cpu_quota": "limits", "cpu_period": "limits", "cpu_percent": "limits",
            "cpu_count": "limits", "cpuset": "limits", "pids_limit": "limits", "blkio_config": "limits", "labels": "labels", "annotations": "labels",
            "label_file": "labels", "cap_drop": "capabilities (no part has any)", "oom_score_adj": "memory pressure", "oom_kill_disable": "memory pressure",
-           "pull_policy": "pulls (images come from this server's registry)", "platform": "the platform (linux/amd64)", "attach": None, "develop": None}
+           "pull_policy": "pulls (images come from this server's registry)", "platform": f"the platform ({machine.platform()})", "attach": None, "develop": None}
 # nothing here does the same, and most apps run without it: named with what it means
 LEFT_OUT = {"extra_hosts": "names of its own for addresses, or a way to this server: give the address in the app's settings",
             "dns": "DNS servers of its own", "dns_search": "DNS search names", "dns_opt": "DNS options", "domainname": "its domain name",
@@ -1073,7 +1074,7 @@ class _Import:
             self.note("info", f"serves the web: https://<host> goes to port {self.port} (the published host port is not used)", new)
             named = {k: p for k, p in named.items() if str(p.get("target")) != str(self.port) and p.get("target") not in (80, 443)}
         if named and new == self.route:
-            self.note("warn", f"publishes {_and([*named])} too: only the web is reached from outside here", new)
+            self.note("warn", f"publishes {_and([*named])} too: only the web is reached from outside here. For what does not speak HTTP, [env.production.ports.NAME] in paas.toml gives one a port of the server (docs/ports.md)", new)
         elif named:
             self.inside[new] = [*named]
 
@@ -1279,7 +1280,8 @@ def plan(pctl, ctx, data: dict, vars_: dict, opts: dict, images: dict | None = N
     im.parts_that_end()
     im.about_folders()
     if im.inside:
-        im.note("info", "published ports that only the app's own services reach here: " + "; ".join(f"{s} {', '.join(ps)}" for s, ps in im.inside.items()))
+        im.note("info", "published ports that only the app's own services reach here: " + "; ".join(f"{s} {', '.join(ps)}" for s, ps in im.inside.items())
+                + ". [env.production.ports.NAME] in paas.toml gives one a port of the server (docs/ports.md)")
     if im.hurried:
         im.note("info", f"a first start may take longer here than the file expects: what the health check of {_and(im.hurried)} says does not end the deploy within "
                         f"the first {PATIENCE // 60} minutes (start_period)")
@@ -1548,6 +1550,8 @@ def apply(pctl, ctx, text: str, opts: dict, who: str, start=True) -> dict:
 def copy_images(pctl, ctx, data: dict, name: str, rename: dict | None = None, on_progress=None, resolve=None, copy=None) -> dict:
     """Resolve and copy every service's image; answer {service: info + local + user}."""
     import images as img
+    import imagesign
+    import imagetrust
     import intake
     resolve, copy = resolve or img.resolve, copy or img.copy
     rename = rename or renamed(data["services"])
@@ -1560,17 +1564,19 @@ def copy_images(pctl, ctx, data: dict, name: str, rename: dict | None = None, on
             info = resolve(str(s.get("image") or ""))
             if on_progress:
                 on_progress(new, "copying", info)
+            origin = imagesign.look(ctx, info)
             mounts = [str(m["target"]) for m in s.get("volumes") or [] if isinstance(m, dict) and m.get("target")]
             got = copy(info, f"import/{name}/{new}", mounts=mounts,
                        progress=(lambda done, total, i, n, new=new: on_progress(new, f"copying {done * 100 // max(total, 1)}%", None))
                        if on_progress else None)
+            imagetrust.keep(ctx, origin, info["digest"])
             want = str(s.get("user") or "")
             cfg = dict(info["config"])
             if want and not want.split(":")[0].isdigit():       # the file names a user: look it up in the image
                 cfg["user"] = want
             user, why = img.run_as({**info, "config": cfg}, got.get("passwd") or {}, set(pctl.RESERVED_UIDS), 10001,
                                    got.get("owners") or ())
-        except (img.ImageError, intake.Refused) as e:
+        except (img.ImageError, imagetrust.SignError, intake.Refused) as e:
             raise ImportError_(f"{new}: {e}") from e
         out[new] = {**info, "local": got["image"], "user": user, "user_why": why, "probe": got.get("probe")}
         if on_progress:

@@ -241,6 +241,6 @@ class Regress(unittest.TestCase):
         self.assertEqual({n: ('--compare-with "$PREV"' in a, '--upgrade-from "$PREV"' in a) for n, a in groups if not n.startswith("lost")},
                          {"ubuntu": (True, False), "debian": (True, False), "upgrade": (False, True), "upgrade-debian": (False, True)})
         up = (ROOT / "poc" / "upgrade-test-guest.sh").read_text()
-        steps = re.findall(r'^step ".*"\s+(\S.*)$', up, re.M)
+        steps = re.findall(r'^ *step ".*"\s+(\S.*)$', up, re.M)      # some stand in an `if`: the way from an older release is a part of its own
         order = [steps.index(s) for s in ("apps_in_use", "speed before", "upgrade_under_load", "as_fast_as_before")]
         self.assertEqual(order, sorted(order))

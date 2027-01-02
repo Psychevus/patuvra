@@ -1,6 +1,7 @@
 """Onboarding engine: static analysis of a synthetic repository (no network, no code execution)."""
 import importlib.util
 import json
+import subprocess
 import os
 import re
 import shutil
@@ -145,6 +146,34 @@ class Progress(unittest.TestCase):
             with self.subTest(answer):
                 got = self.said({"result": "active", "release": "r" * 64}, probe=answer)
                 self.assertEqual((got["done"], got["stages"][-1]["state"]), (False, "active"))
+
+    def test_the_deploy_of_the_change_before_is_not_this_ones(self):
+        """Seen in the lab: two changes within a second. The second one failed, and the API said that it was active, by the record of the first."""
+        import types
+        with tempfile.TemporaryDirectory() as td:
+            repo = Path(td)
+            git = lambda *a: subprocess.run(["git", "-C", td, "-c", "user.name=t", "-c", "user.email=t@example.com", "-c", "commit.gpgsign=false", *a], capture_output=True, text=True, check=True).stdout.strip()  # noqa: E731
+            git("init", "-q")
+            shas = []
+            for n in "123":
+                git("commit", "-q", "--allow-empty", "-m", n)
+                shas.append(git("rev-parse", "HEAD"))
+            ctx = types.SimpleNamespace(repo=repo)
+            with mock.patch.object(pctl, "git", lambda ctx, *a, check=True: subprocess.run(["git", *a], capture_output=True, text=True, check=check)):
+                mine = lambda source: ob._of_this_change(pctl, ctx, {"source": source}, shas[1])  # noqa: E731
+                self.assertEqual([mine(f"git:{s[:12]}") for s in shas], [False, True, True], "the one before, this one, a later one that has it")
+                self.assertEqual([mine(x) for x in ("cli", "autodeploy:" + shas[0][:12], None, "git:" + "f" * 12)], [True, True, True, False])
+            at = "2026-12-25T00:00:00Z"
+            rows = [{"ts": at, "result": "active", "release": "a" * 64, "source": f"git:{shas[0][:12]}"}]
+            (repo / "last_commit").write_text(shas[0] + "\n")
+            ctx = types.SimpleNamespace(state=repo, repo=repo, env_dir=lambda a, e: repo, history=lambda a, e: rows)
+            with mock.patch.multiple(pctl, git=lambda ctx, *a, check=True: subprocess.run(["git", *a], capture_output=True, text=True, check=check), run=lambda *a, **k: mock.Mock(stdout="activating\n"),
+                                     load_paas=lambda *a: {}, status=lambda ctx: {"apps": []}, read_events=lambda *a: [], stored_spec=lambda *a: None), mock.patch("holds.pending", return_value=None):
+                got = ob.progress(pctl, ctx, "shop", "production", shas[1], "paas-launch-shop", at)
+                self.assertEqual((got["done"], got["result"]), (False, None))
+                rows.append({"ts": at, "result": "failed", "release": "b" * 64, "source": f"git:{shas[1][:12]}", "stage": "health", "error": "x"})
+                got = ob.progress(pctl, ctx, "shop", "production", shas[1], "paas-launch-shop", at)
+                self.assertEqual((got["done"], got["result"], got["release"]), (True, "failed", "b" * 64))
 
     def test_a_failed_one_is_explained_as_pctl_explain_does(self):
         """Up to 0.26 by the first pattern that matched the whole text, Compose's own lines included."""
@@ -657,14 +686,19 @@ class WhoRunsTheMigrations(unittest.TestCase):
         for bind in (None, [], "main", {}, {"DATABASE_URL": ""}):
             self.assertNotIn("bindings", tomllib.loads(self.whole(files, bind=bind)[1]["files"]["apps/shop/paas.toml"]), bind)
 
-    def test_this_server_runs_no_mysql(self):
+    def test_an_app_that_speaks_mysql_is_offered_mariadb(self):
         for more in ({"package.json": '{"scripts": {"start": "node index.js"}, "dependencies": {"mysql2": "3"}}'},
                      {**self.PRISMA, "prisma/schema.prisma": 'datasource db {\n  provider = "mysql"\n  url = env("DATABASE_URL")\n}\n'}):
             a, pr = self.whole({**self.app(), "db.js": "connect(process.env.DATABASE_URL)\n", **more}, without=["DATABASE_URL"])
             address = next(e for e in a["env"] if e["name"] == "DATABASE_URL")
-            self.assertEqual((address["service"], pr["can_run_here"]), (None, []), "nothing that it could be bound to")
-            self.assertTrue(address["hint"].startswith("a MySQL address: paste the one of a server that runs it"), address["hint"])
-            self.assertNotIn("[bindings", pr["files"]["apps/shop/paas.toml"])
+            self.assertEqual((address["service"], [(x["kind"], x["label"], x["services"]) for x in pr["can_run_here"]]), ("mariadb", [("mariadb", "MariaDB", [])]))
+            self.assertTrue(address["hint"].startswith("a MariaDB or MySQL address: this server can run the database"), address["hint"])
+            paas = pr["files"]["apps/shop/paas.toml"]
+            self.assertIn("# [bindings.DATABASE_URL]   # MariaDB on this server: `pctl service create mariadb shop-db`", paas)
+            self.assertNotIn("postgresql", paas)
+            with mock.patch.object(services, "all_services", lambda ctx: [{"name": "shop-db", "kind": "mariadb"}]):
+                bound = tomllib.loads(self.whole({**self.app(), "db.js": "connect(process.env.DATABASE_URL)\n", **more}, bind={"DATABASE_URL": "shop-db"})[1]["files"]["apps/shop/paas.toml"])
+            self.assertEqual(bound["bindings"]["DATABASE_URL"], {"service": "shop-db", "inject": "env"})
 
     def test_the_page_knows_which_secret_the_migrations_need(self):
         def needs(files, **opts):

@@ -1,0 +1,12 @@
+The way 0.24.0 -> 0.28.0 on Debian 12 was run twice on the tree 9be48001a90f. The first run was red in step 8 (10 of 11). 2027-01-01.
+
+It said the same as the first runs in way-from-0.24.0-first-run.txt and way-from-0.25.0-debian-first-run.txt:
+  [high] the Docker guard refused 1 request(s) in the last day  (docker_guard_refused): ? ?: incomplete or oversized request
+
+Whose line it is: 0.24.0's own.
+  13:12:56.821  0.24.0's guard starts for the first time, while 0.24.0 is being installed (step 2)
+  13:12:56.909  0.24.0's installer stops the route watcher, whose docker client had just connected
+  13:12:56.912  0.24.0's guard: "refused ? ?: incomplete or oversized request" (repaired in 0.26.0)
+  13:14:03      the upgrade to 0.28.0 begins. The doctor of 0.24.0, asked just before, has the same finding
+The journal has no other refusal. Nothing in 0.28.0 was changed for it and the step was not made milder; the way was run again from a fresh server, and that
+run is upgrade-from-0.24.0-debian.json.

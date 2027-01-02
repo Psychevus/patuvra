@@ -2,7 +2,7 @@
 """The software bill of materials of a release, as CycloneDX 1.6 JSON: everything an installation runs or
 fetches, with the exact version and digest the release pins.
 
-  tools/release/sbom.py [--out FILE] [ROOT]
+  tools/release/sbom.py [--out FILE] [--digest HEX] [ROOT]
 
 What is in it:
   - Patuvra itself: the tree's digest (tools/release/evidence.py), licence AGPL-3.0-only. It has no third-party
@@ -14,7 +14,10 @@ What is in it:
     Docker's apt repository, whose key fingerprint is pinned; Python 3, Git, Caddy is not among them), marked so.
 
 The output depends only on the tree: no clock, no host, so anyone can regenerate it from the release tag and
-compare (SOURCE_DATE_EPOCH, when set, adds a timestamp). tests/unit/test_release_evidence.py checks that every
+compare (SOURCE_DATE_EPOCH, when set, adds a timestamp). The tree's digest covers which files are executable, so it is
+worked out once, where that is known, and given to this (R-01 of the review of 0.27.0: attest.py knew the modes of the
+tag's archive, this looked at the files it had unpacked on Windows, and the published bill named a tree that is none).
+A tree that lost its modes is refused here: --digest takes the provenance's source_tree_digest. tests/unit/test_release_evidence.py checks that every
 digest pinned anywhere in the shipped code is in it.
 """
 from __future__ import annotations
@@ -89,6 +92,8 @@ def role_of(where: str, name: str) -> str:
         return "proxy"
     if name.endswith("/cloudflared"):
         return "tunnel"
+    if name.endswith("/trivy"):
+        return "image scanner"
     if name.endswith("/registry"):
         return "local registry"
     return "platform"
@@ -113,20 +118,23 @@ def components(root: Path) -> list[dict]:
     cat = root / "templates" / "catalog" / "apps.toml"
     if cat.exists():
         for _id, e in tomllib.loads(cat.read_text()).items():
-            if isinstance(e, dict) and e.get("image") and str(e.get("digest", "")).startswith("sha256:"):
-                add(e["image"], e.get("tag"), e["digest"].split(":", 1)[1], "templates/catalog/apps.toml")
+            for digest in (e.get("digest"), e.get("digest_arm64")) if isinstance(e, dict) and e.get("image") else ():
+                if str(digest or "").startswith("sha256:"):
+                    add(e["image"], e.get("tag"), digest.split(":", 1)[1], "templates/catalog/apps.toml")
     out = sorted(found.values(), key=lambda c: (c["properties"][0]["value"], c["name"], c["version"]))
     pins = root / "host" / "tools.sh"                         # up to 0.25: in host/bootstrap.sh
     boot = (pins if pins.exists() else root / "host" / "bootstrap.sh").read_text()
     for tool, url in (("RESTIC", "https://github.com/restic/restic/releases"), ("AGE", "https://github.com/FiloSottile/age/releases")):
         v = re.search(rf'^{tool}_VERSION="([^"]+)"', boot, re.M)
+        arm = re.search(rf'^{tool}_SHA256_ARM64="([0-9a-f]{{64}})"', boot, re.M)       # since 0.28
         h = re.search(rf'^{tool}_SHA256="([0-9a-f]{{64}})"', boot, re.M)
         if v and h:
             out.append({"type": "application", "name": tool.lower(), "version": v.group(1),
                         "hashes": [{"alg": "SHA-256", "content": h.group(1)}],
                         "externalReferences": [{"type": "distribution", "url": url}],
                         "properties": [{"name": "patuvra:role", "value": "downloaded and checked by the installer"},
-                                       {"name": "patuvra:pinned-in", "value": pins.relative_to(root).as_posix() if pins.exists() else "host/bootstrap.sh"}]})
+                                       {"name": "patuvra:pinned-in", "value": pins.relative_to(root).as_posix() if pins.exists() else "host/bootstrap.sh"},
+                                       *([{"name": "patuvra:sha256-arm64", "value": arm.group(1)}] if arm else [])]})
     for name, how in (("docker-ce, docker-ce-cli, containerd.io, docker-compose-plugin, docker-buildx-plugin",
                        "Docker's apt repository (download.docker.com), its signing key fingerprint pinned in host/bootstrap.sh; "
                        "the version follows the repository and the weekly maintenance window"),
@@ -143,9 +151,20 @@ def _constant(text: str, const: str) -> str:
     return m.group(1) if m else ""
 
 
-def sbom(root: Path = ROOT) -> dict:
+def modes_are_lost(root: Path) -> bool:
+    """Unpacked where files have no executable bit (a Windows drive, a tool that drops it), without a git checkout that
+    remembers them. install.sh is executable in every release."""
+    f = root / "install.sh"
+    return f.is_file() and not f.stat().st_mode & 0o100 and not (root / ".git").exists()
+
+
+def sbom(root: Path = ROOT, digest: str | None = None) -> dict:
+    """digest: the tree's, from who knows its files' modes (attest.py); worked out here only when the tree still has them."""
     ev = evidence_module(root)
-    version, digest = ev.tree_version(root), ev.digest(root)
+    if digest is None and modes_are_lost(root):
+        raise SystemExit(f"{root} was unpacked without its files' modes, so its digest cannot be known from here: use a git checkout of the "
+                         "tag, or --digest with the source_tree_digest of the release's provenance")
+    version, digest = ev.tree_version(root), digest or ev.digest(root)
     meta = {"component": {"type": "application", "bom-ref": "patuvra", "name": "patuvra", "version": version,
                           "hashes": [{"alg": "SHA-256", "content": digest}],
                           "licenses": [{"license": {"id": "AGPL-3.0-only"}}],
@@ -168,8 +187,11 @@ def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("root", nargs="?", default=str(ROOT))
     ap.add_argument("--out")
+    ap.add_argument("--digest", help="the tree's digest, for a tree that was unpacked without its files' modes")
     a = ap.parse_args()
-    text = json.dumps(sbom(Path(a.root)), indent=1) + "\n"
+    if a.digest is not None and not re.fullmatch(r"[0-9a-f]{64}", a.digest):
+        ap.error("--digest takes 64 hexadecimal digits")
+    text = json.dumps(sbom(Path(a.root), a.digest), indent=1) + "\n"
     if a.out:
         Path(a.out).write_bytes(text.encode())
     else:

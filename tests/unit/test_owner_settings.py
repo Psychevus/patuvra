@@ -67,8 +67,7 @@ class Lines(unittest.TestCase):
 
     def docker(self) -> str:
         first = part("own=/etc/apt/sources.list.d/docker.sources", "fi")
-        then = part("if [[ $DOCKER_SOURCE == docker ]]; then\n  if [[ -z $named", "else").rsplit("else", 1)[0].replace(
-            'install_file "$REPO_DIR/host/files/52paas-unattended-upgrades" /etc/apt/apt.conf.d/52paas-unattended-upgrades || true', ":") + "fi"
+        then = part("if [[ $DOCKER_SOURCE == docker ]]; then\n  if [[ -z $named", "fi")
         return self.runs(first, then)
 
     def test_what_the_owner_runs_in_docker_stops_it_first(self):

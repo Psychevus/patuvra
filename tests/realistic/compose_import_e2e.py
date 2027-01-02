@@ -215,6 +215,13 @@ def commit(ctx, said: str, edit) -> None:
         pctl.git(ctx, "-C", tmp, "push", "--quiet", "origin", f"HEAD:{ctx.p['repo_branch']}")
 
 
+def a_pass(job: str = "reconcile") -> int:
+    """One run of a timer's job that has read what is there now: a start while the timer's own run goes joins that one, and it may have read everything before."""
+    unit = f"paas-{job}.service"
+    return subprocess.run(["sh", "-c", f'until [ "$(systemctl show -p ActiveState --value {unit})" != activating ]; do sleep 1; done; systemctl start {unit}'],
+                          capture_output=True, text=True, timeout=1800).returncode
+
+
 def container(ctx, app: str, service: str) -> str:
     return subprocess.run(["docker", "ps", "-q", "--filter", f"label=com.docker.compose.project={ctx.active(app, 'production')['project']}",
                            "--filter", f"label=com.docker.compose.service={service}"], capture_output=True, text=True, timeout=30).stdout.split()[0]
@@ -228,7 +235,7 @@ def own_copy(repo: str, source: str) -> str:
     docker("pull", "-q", source)
     c = docker("create", "--label", "paas.scratch=true", source)
     docker("commit", "--change", f"LABEL e2e={os.getpid()}", c, f"{repo}:1")
-    docker("rm", c)
+    docker("rm", "-v", c)                                    # with the volumes Docker made for what the image declares
     docker("push", "-q", f"{repo}:1")
     digest = next(d for d in json.loads(docker("image", "inspect", "-f", "{{json .RepoDigests}}", f"{repo}:1")) if d.startswith(repo + "@"))
     subprocess.run(["docker", "rmi", f"{repo}:1"], capture_output=True, timeout=600)

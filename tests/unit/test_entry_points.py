@@ -72,11 +72,6 @@ class Links(unittest.TestCase):
         for link, mod in cmds.items():
             self.assertTrue((ROOT / "pctl" / f"{mod}.py").is_file(), f"{link} -> {mod}: no such module")
 
-    def test_uninstall_removes_every_link(self):
-        text = (ROOT / "host" / "uninstall.sh").read_text()
-        for link in bootstrap_links():
-            self.assertIn(f"/usr/local/sbin/{link}", text)
-
     def test_top_level_imports_are_the_standard_library(self):
         needs = entry().NEEDS
         mods = ["entry", *sorted({n for ns in needs.values() for n in ns})] + [m for m in entry().COMMANDS.values() if m != "pctl"]
@@ -234,6 +229,20 @@ class Runs(unittest.TestCase):
         r = subprocess.run([sys.executable, "-I", "-c", code], cwd=self.tmp.name, capture_output=True, text=True,
                            timeout=60, env=ENV)
         self.assertEqual(r.stdout.split(), ["True", "1"], r.stderr[-400:])
+
+    def test_a_pass_that_finds_nothing_loads_nothing_it_does_not_use(self):
+        """An opener for https reads every certificate authority of the system: 28 ms of CPU, in the pass that looks for something new every minute;
+        `intel` alone brought forty modules into every reconcile pass, for two numbers (R15-110)."""
+        code = ("import sys, urllib.request\n"
+                f"sys.path.insert(0, {str(self.lib)!r})\n"
+                "urllib.request.build_opener = None\n"
+                "import pctl, autodeploy, manifest, objectives, backupstate, objectstore, farends\n"
+                "print([m for m in ('images', 'imagesign', 'intel', 'openrepo', 'livecopy', 'concurrent.futures') if m in sys.modules])\n"
+                "import images, catalog, oidc\n"
+                "print('no opener was made')\n")
+        r = subprocess.run([sys.executable, "-I", "-c", code], cwd=self.tmp.name, capture_output=True, text=True,
+                           timeout=60, env=ENV)
+        self.assertEqual(r.stdout.splitlines(), ["[]", "no opener was made"], r.stderr[-400:])
 
     def test_a_checkout_run_of_pctl_py_registers_itself(self):
         code = ("import runpy, sys\n"

@@ -1,9 +1,15 @@
 overview transfer: / …, /app.css …, /flows.js …, /app.js …, /bridge-sans.woff2 … = … bytes, within its budget of 120000
 streams at each change: … | empty again after drawn: 0
 overview axe: none
-g a -> #/activity
-g d -> #/doctor
-g p -> #/platform
+g o (Overview) -> #/
+g f (Applications) -> #/apps
+g b (Deployments) -> #/deployments
+g w (Situation) -> #/situation
+g a (Activity) -> #/activity
+g d (Doctor) -> #/doctor
+g p (Platform) -> #/platform
+g i (Integrations) -> #/integrations
+g l (Launch an app) -> #/launch
 jobs: Reconcile, Watchdog, Metrics, Backup, Security audit, Maintenance window, Vault copy, Automatic deploys
 #/deployments: h1 "Deployments", … characters
 #/activity: h1 "Activity", … characters
@@ -12,6 +18,8 @@ jobs: Reconcile, Watchdog, Metrics, Backup, Security audit, Maintenance window, 
 #/authorize: h1 "Connect an AI client", … characters
 a release that waits: #/apps/shop/production | production needs approval / A volume is removed / Release abababab / Review approval | asked: {"app":"shop","env":"production","release":"abababababababababababababababababababababababababababababababab"}
 logs: shopfront, queue | a line of shopfront | then a line of queue | asked: shopfront, queue
+log search: 0 while typing in the last lines | 400,000 lines looked at, back to T. It stopped after many lines. The journal dropped 3 lines of all containers in that time. Look further back | then refused first, refused A, refused B, refused last | asked: since=24h&service=queue&q=refused ; since=24h&service=queue&q=refused&until=2026-12-30T10:00:00Z ; since=24h&service=queue&q=refused by
+back to the last lines: a line of queue | true
 Docker silent: "Overview" | not known: 4 | said to be down: 0
 a secret left empty: SENTRY_TOKEN: empty / The app starts without it. Set it later with pctl secrets set till production SENTRY_TOKEN. | button: Launch without SENTRY_TOKEN | sent before the second click: 0 | then: [[["SENTRY_TOKEN"],{"STRIPE_KEY":"sk_1"}]]
 a database of this server: [null,null,"main-db"] | chosen by itself: nothing | axe: nothing | sent: [[{"DATABASE_URL":"main-db"},[],{"STRIPE_KEY":"sk_1"}]]
@@ -21,9 +29,29 @@ archive: Any second recoverable / on · what it reaches is not known now · pctl
 archive: Any second recoverable / on, but no base backup is finished yet · pctl service pitr no-base base
 archive: Any second recoverable / on · what it reaches is not known now · pctl service pitr stopped
 archive: Any second recoverable / off: nightly backups only · pctl service pitr off on (restarts the engine once)
+buckets: B / files / S3 buckets 1.12.0 · 256 MB · durable / healthy / Running / 1.12.0 · 172.30.255.10 / Backed up / … ago · 4.8 MB · 1,204 files / Back up now / Restore proven / … ago · 1,204 files identical in 3.0 s / Prove restore / Restored / Bytes / Files / App login / Memory / 60 MB of 128 MB / Buckets / 2 / Files at the last backup / 1,204 / Public name / files.example.org / Used by / shop/production
 a standby, waits: overview says it, apps says it, deployments says it, data says it, recovery says it, launch says it | New app: 0
 a standby, its pair has ended: overview says it, apps says it, deployments says it, data says it, recovery says it, launch says it | New app: 0
 no backup: nothing unknown is named
+laptops: thinkpad (Linux) / Reads, rolls back and approves · let in by ada@example.com / Used 1 h ago / ends in … / End || old mac / Reads only · let in by bob@example.com · stopped: that account may not sign in now / Not used yet / ends in … / End | on the laptop: curl -fsSO http://bridge.test/pctl.py && python3 pctl.py login http://bridge.test | axe: nothing
+a laptop asks: there is no such code now | It asks from 203.0.113.9, and this browser is somewhere else. That is so for a laptop in another network or behind a VPN, and for a stranger. Is it yours? | thinkpad (Linux) is signed in. Go on in its terminal. | sent: [["/api/laptop/end",{"id":"b2"}],["/api/laptop/decide",{"code":"WDJB-MJHT","allow":true,"role":"read","days":7}]] | axe: nothing nothing
+from the same place: asked less than a minute ago from 203.0.113.9, where this browser is too. | Declined. It got nothing. | sent: ["/api/laptop/decide",{"code":"WDJB-MJHT","allow":false,"role":"deploy","days":30}]
+organizations, admin: Organizations / 2 organizations / New organization / Acme GmbH / shop / status / 2 people · billed as cus_1 / Person Role here Last sign-in / Action / Mia / mia@example.com / Manager 1 h ago ChangeTake out / lee@example.com / Read-only shop: deploy status: hidden never ChangeTake out / Waiting for an answer / new@example.com / Read-only · link ends in 2 d / Withdraw / Invite someone / Add an account / Name and apps / Remove / Zeta / no apps yet / 0 people | axe: nothing
+usage: App Organization CPU hours Memory GiB-h Storage GiB-h Requests Sent GB Hours seen / shop production Acme GmbH 12.5 1,234.5 not measured 1,234,567 81 717 | Your billing has not taken it since Dec 30, 2026, 12:00: 503 no. Nothing is lost: it is sent until it is taken.
+usage, another month: Nothing was counted in that month. | still chosen: 1
+a new one: uber-cafe-24 | shop belongs to Acme GmbH | sent: ["make",{"org":"cafe","name":"Über Café 24","customer":"","apps":["FREE"]}] | axe: nothing
+a role: deploy | sent: ["person",{"org":"acme","id":"u2","role":"deploy","apps":{"shop":"deploy","status":"read"}}]
+an account: Until now they see every app of this server. From then on they see this organization's only. | single apps for a manager: 0 | sent: ["person",{"org":"acme","id":"u3","role":"manager","apps":{}}]
+out and withdrawn: [["leave",{"org":"acme","id":"u2"}],["withdraw",{"org":"acme","id":"i1"}]]
+organizations, manager: Your organization | can press: Change, Take out, Withdraw, Invite someone | axe: nothing
+an invitation: ["invite",{"org":"acme","email":"x@example.com","role":"read","apps":{}}] | https://panel.example.com/#/invite/abc | on a phone: 375 px wide
+servers: eu / answers / eu.example.org · 0.28.0 / as of 2 min ago / Its own Bridge / Environments / 1 / Memory in use / 2 GB of 8 GB / Disk in use / 75 GB of 100 GB / Doctor / critical The disk is full / Asked for in its Git, and not serving / blog/production is not live: <b>its image is missing</b> pctl plan / Environment Release Containers / Action / shop/production / waits for a yes services added/removed / aaaaaaaa / live 3 h ago / 1 of 2 healthy / 3 restarts / ApproveDeployGo backRestart | axe: nothing
+one that is silent: looked-at / does not answer / 10.0.0.9 · 0.28.0 / as of 2 h ago / Its own Bridge / No answer since 1 h ago / looked-at does not answer: Connection refused / Below is what it said last. How it is now is not known here. / Environments / 1 / Memory in use / 2 GB of 8 GB / Disk in use / 75 GB of 100 GB / Doctor / critical The disk is full / Environment Release Containers / shop/production / aaaaaaaa / live 3 h ago / 1 of 2 healthy / 3 restarts / That server lets this one look and not change anything. | buttons: 0 | new-one / not asked yet / h.example.org
+approved there: true | sent: {"server":"eu","app":"shop","env":"production","action":"approve","confirm":"eu/shop/production","release":"RB"} | Approved / eu/shop/production: it is live | axe: nothing
+back over a changed database: The database changed since that release ran / users: a new column / The older release works with the database as it is now | true | sent: {"server":"eu","app":"shop","env":"production","action":"rollback","confirm":"eu/shop/production","release":"RC","schema_changed_ok":true}
+refused there: Restart: it did not / eu: it is not healthy. look there
+asked again: {"action":"look"} | on a phone: 375 px wide
+none yet: This Bridge shows one server. To add another one, run this here, as root, and do what it says: / sudo pctl servers add NAME ADDRESS | in the navigation: 0
 sign-in, unreadable: Nobody can sign in here now: the list of accounts on the server cannot be read. Over SSH, sudo pctl doctor says what to do. | fields: 0
 sign-in, none yet: Nobody can sign in here yet: no account has a passkey or a password. Over SSH: sudo pctl access web setup | fields: 0
 sign-in, a password: Use the way you set up when you were invited. | fields: 3

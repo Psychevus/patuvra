@@ -8,7 +8,8 @@
   gate's version: nested-interactive, serious, on .fl-svg in "getting started" and "overview-dark").
 * The platform page listed the scheduled jobs' timer by its id ("jobs"): it had no name in the job table.
 
-These read console/app.js; the browser test checks the same on a real server. All three fail on 3b14e82.
+tests/browser/ui_regressions.js presses every key the sheet names, lets axe read the page and counts the streams, in CI on every
+push; what stays here is that a new job gets a name. All three fail on 3b14e82.
 
 And two that its fourth round found (both fail on 13415b9):
 
@@ -29,37 +30,6 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
 APP = (ROOT / "console" / "app.js").read_text()
-
-
-class Keys(unittest.TestCase):
-    def test_the_second_key_of_g_comes_before_every_single_key(self):
-        start = APP.index('document.addEventListener("keydown", (e) => {\n  const typing')
-        body = APP[start:start + 4000]
-        g = body.index('if (pending === "g")')
-        for single in ('if (e.key === "a")', 'if (e.key === "t")', 'if (e.key === "?")', 'if (e.key === "/")'):
-            self.assertLess(g, body.index(single), single)
-
-    def test_every_g_target_in_the_sheet_is_mapped(self):
-        sheet = dict(re.findall(r'\["g (\w)", "([^"]+)"\]', APP))
-        mapped = re.search(r'if \(pending === "g"\) \{[^{]*\{([^}]*)\}', APP).group(1)
-        keys = set(re.findall(r"(\w): \"#/", mapped))
-        self.assertTrue(sheet and set(sheet) <= keys, (sheet, keys))
-
-
-class TrafficMap(unittest.TestCase):
-    def test_the_map_that_holds_links_is_not_an_image(self):
-        line = next(l for l in APP.splitlines() if 'class: "fl-svg"' in l)
-        self.assertNotIn('role: "img"', line)
-        self.assertIn('"aria-label"', APP[APP.index('class: "fl-svg"'):APP.index('class: "fl-svg"') + 400])
-
-
-class TrafficRedraw(unittest.TestCase):
-    def test_a_panel_drawn_again_starts_with_its_streams(self):
-        panel = APP[APP.index("function trafficPanel("):APP.index("function drawFlow(")]
-        observe = panel.index("flowRO.observe(box)")
-        self.assertRegex(panel[:observe], r"if \(flowWidth\) drawFlow\(box, flowWidth\)")
-        draw = APP[APP.index("function drawFlow("):APP.index("function drawFlow(") + 600]
-        self.assertIn("flowWidth = W", draw)                 # the measured width is kept for the next panel
 
 
 OVERVIEW_BUDGET = 120_000          # bytes on the wire for the overview's first load (CHANGELOG 0.13)

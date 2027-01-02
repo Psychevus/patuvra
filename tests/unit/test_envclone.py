@@ -177,13 +177,14 @@ class Seed(unittest.TestCase):
             docker = Path(t) / "docker"
             docker.write_text(f'#!/bin/sh\ncase "$*" in *" -i "*) {load};; *) {dump};; esac\n')
             docker.chmod(0o755)
-            with mock.patch.object(svc, "_exec", side_effect=["0", "1", ""]), mock.patch.dict(os.environ, {"PATH": f"{t}:/usr/bin:/bin"}):
-                got = svc.seed_copy(None, {"name": "db", "container": "db"}, "shop_production", "shop_pr_7", "shop_pr_7")
+            with mock.patch.object(svc, "_exec", side_effect=["0", "1", ""]) as self.su, mock.patch.dict(os.environ, {"PATH": f"{t}:/usr/bin:/bin"}):
+                got = svc.seed_copy(pctl, {"name": "db", "container": "db"}, "shop_production", "shop_pr_7", "shop_pr_7")
             return got, (Path(t) / "docker.in").read_text()
 
     def test_a_copy_belongs_to_the_role_it_is_made_for(self):
         got, given = self.copied("printf 'SET x = 1;\\nCREATE SCHEMA app;\\nCREATE TABLE app.t ();\\n'", 'cat > "$0.in"')
-        self.assertEqual(given, 'SET x = 1;\nCREATE SCHEMA IF NOT EXISTS app AUTHORIZATION "shop_pr_7";\nSET ROLE "shop_pr_7";\nCREATE TABLE app.t ();\n')
+        self.assertEqual(given, "SET x = 1;\nCREATE TABLE app.t ();\n" + svc.JOBS_OFF, "a session of the role's own, and no other's before it")
+        self.assertEqual(self.su.call_args.args[2], 'SET x = 1;\nCREATE SCHEMA IF NOT EXISTS app AUTHORIZATION "shop_pr_7";\n', "the superuser makes the schema and nothing else")
         self.assertEqual(got["bytes"], len(given))
 
     def test_a_copy_that_fails_says_which_side_and_ends(self):

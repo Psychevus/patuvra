@@ -1,9 +1,10 @@
 """Log lines nobody can read any more: what the journal did not take, and what went long before its time (docs/runbooks/troubleshooting.md).
 
-Every container writes into this server's journal through Docker, so journald sees one sender. It takes so many lines of a sender in half a minute
-(RateLimitBurst, more while the journal has room; stdout and stderr counted apart) and drops what comes after them, whoever wrote it: one app in
-debug mode took the lines of all others with it. `pctl logs` showed the rest as if nothing was missing, and nobody was told (R14-343). What is taken
-stays until the journal has its size: beside one app that writes much that is hours, not a month.
+Each container that stays has a share of its own (logshare.py, logrelay.py; R15-35): what it writes past it is missing for it alone, and the relay says
+so in its log. What writes into the journal through Docker itself, runs of jobs and all that was started by 0.27 or earlier, is one sender for journald.
+It takes so many lines of a sender in half a minute (RateLimitBurst, more while the journal has room; stdout and stderr counted apart) and drops what
+comes after them, whoever wrote it. `pctl logs` showed the rest as if nothing was missing, and nobody was told (R14-343). What is taken stays until the
+journal has its size: beside one app that writes much that is hours, not a month.
 
     record(p, ctx)          root, every minute (samples.py): what was dropped since the last look, and who had written most just then
     marked(p, ctx, lines)   an app's lines, with one of ours where others may be missing
@@ -19,12 +20,15 @@ from pathlib import Path
 
 import clock
 import issues
+import logshare
 
 RECORD = "logs-lost.json"
 DAY, HOUR, KEPT = 86400, 3600, 3000                             # what the record speaks of, with a time for each half minute of it
 DROPPED = "MESSAGE_ID=a596d6fe7bfa4994828e72309e95d61e"         # journald: "Suppressed 4711 messages from docker.service"
+PAST = f"MESSAGE_ID={logshare.MARK}"                            # the relay: one container wrote more than its own share
 SAMPLE = 2000                                                   # so many lines say who writes most
 PLACES = (Path("/var/log/journal"), Path("/run/log/journal"))
+UNITS = Path("/etc/systemd/system")
 FILE = "in /etc/systemd/journald.conf.d/zz-own.conf first"       # the last file counts, and the next upgrade leaves the setting out of ours
 
 
@@ -50,7 +54,9 @@ def _journal(p, fields: str, *asked: str) -> list[dict]:
 
 
 def _dropped(rec: dict) -> int:
-    """How many lines of containers journald says it dropped."""
+    """How many lines of containers journald, or the relay for one of them, says are missing."""
+    if rec.get("PAAS_DROPPED"):
+        return int(rec["PAAS_DROPPED"]) if str(rec["PAAS_DROPPED"]).isdecimal() and rec.get("_SYSTEMD_UNIT") == logshare.UNIT else 0
     words = str(rec.get("MESSAGE") or "").split()
     return int(words[1]) if len(words) > 2 and words[0] == "Suppressed" and words[1].isdecimal() and words[-1].endswith("docker.service") else 0
 
@@ -96,10 +102,12 @@ def record(p, ctx) -> None:
     """Written when there is something new, and once an hour."""
     now, rec = p.now(), _record(p, ctx)
     since = max([now - HOUR, *(d["ts"] for d in rec["drops"])])
-    new = [{"ts": round(x["at"], 3), "n": n} for x in _journal(p, "MESSAGE", DROPPED, f"--since=@{int(since)}", "-n", str(KEPT))
+    new = [{"ts": round(x["at"], 3), "n": n, **({"own": _writer(x)} if x.get("PAAS_DROPPED") else {})}
+           for x in _journal(p, "MESSAGE,PAAS_DROPPED,CONTAINER_TAG,_SYSTEMD_UNIT", DROPPED, PAST, f"--since=@{int(since)}", "-n", str(KEPT))
            if x["at"] > since + .001 and (n := _dropped(x))]
+    if all_ := next((d for d in new if "own" not in d), None):
+        all_.update(_loudest(p, [all_["ts"]], "_SYSTEMD_UNIT=docker.service"))
     if new:
-        new[0].update(_loudest(p, [new[0]["ts"]], "_SYSTEMD_UNIT=docker.service"))
         rec["drops"] = [*rec["drops"], *reversed(new)][-KEPT:]
     if again := not clock.within(rec.get("looked"), HOUR, now):
         was, begins = rec.get("begins"), _oldest()
@@ -112,7 +120,7 @@ def record(p, ctx) -> None:
 
 def marked(p, ctx, lines: list[str]) -> list[str]:
     """`lines` begin with their time (journalctl -o short-iso). Who wrote too much is not said here: an account of one app reads these."""
-    out, drops = [], _record(p, ctx)["drops"]
+    out, drops = [], [d for d in _record(p, ctx)["drops"] if "own" not in d]          # those stand in its own log
     at = clock.epoch(lines[0].split(" ", 1)[0]) if lines and drops else None
     if at is None:
         return lines
@@ -128,6 +136,11 @@ def marked(p, ctx, lines: list[str]) -> list[str]:
     return out
 
 
+def between(p, ctx, since: float | None, until: float | None) -> int:
+    """How many lines of all containers the journal dropped in that time, as far as it is known (the last day)."""
+    return sum(d["n"] for d in _record(p, ctx)["drops"] if "own" not in d and (since is None or d["ts"] >= since) and (until is None or d["ts"] <= until))
+
+
 def _most(rec: dict, share: float) -> tuple[str, dict]:
     """Its name, when it wrote so much of what was looked at; and the command that shows what it writes."""
     writer = str(rec.get("who") or "") if (rec.get("share") or 0) >= share else ""
@@ -139,16 +152,36 @@ def _most(rec: dict, share: float) -> tuple[str, dict]:
 
 def findings(p, ctx) -> list[dict]:
     rec, out = _record(p, ctx), []
-    if drops := rec["drops"]:
+    if (UNITS / logshare.UNIT).exists() and \
+            p.cached(ctx, "log_relay", 60, lambda: p.run(["systemctl", "is-active", logshare.UNIT], check=False).stdout.strip()) in ("inactive", "failed"):
+        out.append(issues.finding(
+            "medium", "The apps' log lines do not reach this server's journal",
+            [f"{logshare.UNIT} does not run: `pctl logs` ends where it stopped. Each container goes on writing into a file of its own, up to 30 MB",
+             "nothing is lost while they stay: started again it goes on where the journal ends"], [],
+            [issues.act(f"systemctl start {logshare.UNIT}", "changes-state", f"why it ended: journalctl -u {logshare.UNIT} -n 50")], subject="host:logs-relay"))
+    own = [d for d in rec["drops"] if d.get("own")]
+    if own:
+        n = Counter()
+        for d in own:
+            n[d["own"]] += d["n"]
+        who, look = _most({"who": n.most_common(1)[0][0], "share": 1}, 1)
+        out.append(issues.finding(
+            "low", f"{who} writes more log lines than are kept",
+            [f"{', '.join(f'{_name(w)}: {k:,} lines' for w, k in n.most_common(5))} in the last day, the last time at {p.iso(own[-1]['ts'])}",
+             f"{logshare.BURST:,} lines in {logshare.WINDOW} seconds is what each container may write to each of its two streams. No other app lost any"],
+            [{"text": "it writes a line for each thing it does, in a debug mode for one", "confidence": "medium"}], [look], subject="host:logs-own"))
+    if drops := [d for d in rec["drops"] if not d.get("own")]:
         last = next((d for d in reversed(drops) if d.get("who")), {})
         who, look = _most(last, .5)
         out.append(issues.finding(
             "medium", "Log lines of the apps were dropped" + (f": {who} writes too many" if who else ""),
             [f"{sum(d['n'] for d in drops):,} lines of all containers together in the last day, the last time at {p.iso(drops[-1]['ts'])}",
-             "the journal has one limit for all of them in each half minute (one for what they write to stdout, one for stderr): what comes after it is lost, whoever wrote it",
+             "the journal has one limit in each half minute for all that write into it through Docker itself: runs of jobs, and every container that was started "
+             "before 0.28. What comes after it is lost, whoever wrote it",
              *([f"{last['share']:.0%} of the lines right before were from {who}"] if who else [])],
             [{"text": f"{who or 'One of them'} writes a line for each thing it does, in a debug mode for one", "confidence": "medium"}],
-            [look, issues.act("systemctl restart systemd-journald", "changes-state", f"where every line is worth its room: a larger RateLimitBurst {FILE}")],
+            [look, issues.act("pctl deploy APP", "changes-state", "an app started before 0.28 has a share of its own from its next deploy on"),
+             issues.act("systemctl restart systemd-journald", "changes-state", f"where every line is worth its room: a larger RateLimitBurst {FILE}")],
             subject="host:logs"))
     short, begins = rec.get("short"), rec.get("begins")
     if isinstance(short, dict) and isinstance(begins, (int, float)) and clock.within(short.get("ts"), DAY, p.now()):

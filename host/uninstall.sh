@@ -148,7 +148,7 @@ say "stopping its timers, sockets and units"
 units() { systemctl list-unit-files --no-legend "paas-*.$1" 2>/dev/null | awk '{print $1}'; }
 ingress=0; if systemctl is-enabled -q paas-ingress.service 2>/dev/null || systemctl is-active -q paas-ingress.service 2>/dev/null; then ingress=1; fi
 # by name: `disable` takes no glob. What starts a unit goes first (timers, paths, sockets), so nothing comes back while
-# the rest stops. paas-registry-fence leaves its table loaded until the next boot (no open registry meanwhile)
+# the rest stops. paas-registry-fence leaves its table loaded (no open registry meanwhile): it goes after the containers
 for kind in timer path socket service; do
   mapfile -t found < <(units "$kind")
   ((${#found[@]} == 0)) || systemctl disable --now "${found[@]}" >/dev/null 2>&1 || true
@@ -172,6 +172,13 @@ if [[ $DOCKER == running ]]; then
   fi
   for n in "${networks[@]}"; do docker network rm "$n" >/dev/null || LEFT+=("network $n"); done
   nft delete table bridge paas_services 2>/dev/null || true        # kept their apps apart: another network may get those addresses now
+  nft delete table inet paas_egress 2>/dev/null || true             # where some apps could go (docs/egress.md)
+  ip address del 169.254.53.53/32 dev lo 2>/dev/null || true       # and the address of the names they asked
+  [[ -n $(docker ps -q --filter publish=5000 2>&1) ]] || nft delete table inet paas_registry 2>/dev/null || true    # port 5000 is anybody's again
+  ! command -v ufw >/dev/null || ufw delete allow in from 172.30.0.0/16 to 169.254.53.53 port 15353 >/dev/null 2>&1 || true
+  if command -v ufw >/dev/null; then             # the ports that apps could have (docs/ports.md)
+    for port in $(ufw show added 2>/dev/null | sed -n "s/^ufw allow \([0-9:]*\/tcp\) comment 'paas app port'$/\1/p"); do ufw delete allow "$port" >/dev/null 2>&1 || true; done
+  fi
   if ((PURGE_DATA && SHARED)); then              # Docker stays for the others: only what is the platform's goes
     for v in "${volumes[@]}"; do docker volume rm "$v" >/dev/null || LEFT+=("volume $v"); done
     mapfile -t -O "${#images[@]}" images < <(docker image ls --no-trunc --format '{{.Repository}}|{{.ID}}' \
@@ -205,10 +212,16 @@ rm -f "$R"/etc/systemd/system/docker.service.d/paas-secrets.conf "$R"/etc/system
   "$R/etc/sudoers.d/$PRODUCT_ID" "$R"/etc/sudoers.d/paas "$R"/etc/needrestart/conf.d/paas.conf
 rmdir "$R"/etc/needrestart/conf.d "$R"/etc/needrestart 2>/dev/null || true      # where needrestart is not installed they were made for that file
 for link in /usr/local/sbin/pctl /usr/local/sbin/paas-console-front /usr/local/sbin/paas-routewatch \
-            /usr/local/sbin/paas-intake /usr/local/sbin/paas-metrics-export; do rm -f "$R$link"; done
+            /usr/local/sbin/paas-intake /usr/local/sbin/paas-metrics-export /usr/local/sbin/paas-logrelay /usr/local/sbin/paas-names \
+            /usr/local/sbin/paas-ports; do rm -f "$R$link"; done
 rm -rf "$R/usr/local/lib/$PRODUCT_ID" "$R/usr/local/share/$PRODUCT_ID" "$R"/usr/local/lib/paas     # the last: programs out of images
 if [[ -f $R/etc/apparmor.d/paas-build ]]; then   # container builds (pctl build setup)
   apparmor_parser -R "$R/etc/apparmor.d/paas-build" 2>/dev/null || true; rm -f "$R/etc/apparmor.d/paas-build"
+fi
+# the keys of other servers that may start something here (`pctl standby accept`, `pctl build accept`, `pctl servers accept`): their lines, and no other
+AK=$R/root/.ssh/authorized_keys THEIRS='^restrict,.* paas-(standby|standby-told|build-for|servers)[[:space:]]*$'
+if [[ -f $AK ]] && grep -qE "$THEIRS" "$AK"; then
+  keep=$(grep -vE "$THEIRS" "$AK" || true); printf '%s' "${keep:+$keep$'\n'}" > "$AK"
 fi
 systemctl daemon-reload; systemctl reset-failed 'paas-*' >/dev/null 2>&1 || true; systemctl restart systemd-journald
 [[ $DOCKER == stopped ]] || rm -rf "$R"/run/paas "$R"/run/paas-*     # opened secrets and sockets, on tmpfs

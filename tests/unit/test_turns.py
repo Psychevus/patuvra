@@ -14,6 +14,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 sys.path.insert(0, str(ROOT / "tests" / "unit"))
+import asroot  # noqa: E402
 
 import pctl  # noqa: E402
 import turns  # noqa: E402
@@ -197,6 +198,7 @@ class Between:
         return bool(got)
 
 
+@asroot.asks
 class Passes(Server):
     MAN = MANIFEST + DELIVERY.replace('envs = ["staging", "production"]', 'envs = ["staging"]')
 

@@ -67,7 +67,7 @@ IMAGES = {
     "node:22 full": "docker.io/library/node:22-trixie@sha256:797b650165d4bcb42a5b09cf1322cd75269a46d9aa4c7dcfae4442f30b0380ea",
     "node:24 full": "docker.io/library/node:24-trixie@sha256:d1ad65ef0c4244223de9fb5fb5752cf756231585484fd1de67e1d66e156ca4c5",
     "node:26 full": "docker.io/library/node:26-trixie@sha256:92161bd46fb90ae229ff170d73c37f231bb152f52d2264b72b8ac5d00c760f21",
-    "rust:1": "docker.io/library/rust:1-slim-trixie@sha256:ad7ede69a91f2774ba938f9beeb7971568f056854f269b7be7b27cfb4d72062e",
+    "rust:1": "docker.io/library/rust:1-slim-trixie@sha256:80ef3a39857119e38e07dec5b547e64e0834a0454a94786fd3b4addf82d18f97",
     "static": "gcr.io/distroless/static-debian13:nonroot@sha256:8ce6dd87e9823c5b48dcfb2c8604714ccb351ce59607327bcc4957448da279b5",
     "cc": "gcr.io/distroless/cc-debian13:nonroot@sha256:147226966a55b5d45e282d5c504872f2b0abcc2ef2a3a7eba44f8e175f872bdd",
     # the edge proxy's own image (edge/compose.yaml): one Caddy, one supply chain
@@ -79,12 +79,14 @@ PYTHON = pywheels.LINES        # 3.x
 PYTHON_DEFAULT = 13
 GO = (25, 26, 27)              # 1.x
 # Tools installed at a fixed version where a project does not bring its own.
-PINS = {"gunicorn": "27.0.1", "uvicorn": "0.58.0", "poetry": "2.5.3", "poetry-plugin-export": "1.10.2",
+PINS = {"gunicorn": "27.0.1", "uvicorn": "0.58.0", "poetry": "2.5.4", "poetry-plugin-export": "1.10.2",
         "corepack": "0.37.0",          # Node 25 and later no longer bundle corepack
         # pnpm for a project that does not name its own, by the version its lockfile is written in (nodeapp.pnpm_for)
-        "pnpm-lock 5": "7.33.7", "pnpm-lock 6": "8.15.9", "pnpm-lock 9": "10.34.10", "pnpm-lock 9, newest": "12.31.0"}
-# uv for projects with uv.lock: the wheel from PyPI, checked against its hash (linux/amd64, the platform builds target)
-UV = ("0.14.0", "db600d1278ae358b79cad74f956e1e147a9d234303dbf67c2749bb9f0446bb66")
+        "pnpm-lock 5": "7.33.7", "pnpm-lock 6": "8.15.9", "pnpm-lock 9": "10.34.11", "pnpm-lock 9, newest": "12.31.0"}
+# uv for projects with uv.lock: the wheel from PyPI, checked against its hash: one for each processor, so that a recipe taken into a repository
+# (--eject) builds on both
+UV = ("0.14.0", "db600d1278ae358b79cad74f956e1e147a9d234303dbf67c2749bb9f0446bb66",      # amd64
+      "48006965143d897c13ea391911db5611305bddbfb87cd3703ee5ffe72515a471")                # arm64
 
 RECIPE = "recipe"               # the named build context that holds the generated files, beside the app's own
 EJECT_DIR = f".{PRODUCT['id']}"  # where `pctl build recipe --eject` puts those files in a repository
@@ -452,7 +454,7 @@ def _py_install(tree: Tree, project: dict, req: str, given: bool, ev: list[str])
     """(the steps that install the app's dependencies and bring its files, the command that installs one package more)"""
     if tree.has("uv.lock"):
         ev.append("uv.lock")
-        return (f"RUN python -m venv /opt/uv && echo 'uv=={UV[0]} --hash=sha256:{UV[1]}' > /tmp/uv.txt && "
+        return (f"RUN python -m venv /opt/uv && echo 'uv=={UV[0]} {' '.join(f'--hash=sha256:{h}' for h in UV[1:])}' > /tmp/uv.txt && "
                 "/opt/uv/bin/pip install --no-cache-dir --require-hashes -r /tmp/uv.txt && "
                 "ln -s /opt/uv/bin/uv /usr/local/bin/uv\n"
                 "ENV UV_PROJECT_ENVIRONMENT=/opt/venv UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never\n"

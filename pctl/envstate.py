@@ -13,6 +13,8 @@ own words first), and gone when it is no longer what stands between Git and the 
 """
 from __future__ import annotations
 
+import desired
+
 STATES = {
     "serving": "runs what Git asks for",
     "deploying": "the next reconcile deploys what Git asks for",
@@ -123,7 +125,7 @@ def absent(p, ctx, decisions: dict) -> list[tuple[str, str, dict | None]]:
     for h in sorted(base.glob("*/*/history.jsonl")) if base.is_dir() else []:
         app, env = h.parent.parent.name, h.parent.name
         if (app, env) in out or not p.NAME_RE.match(app) or ctx.active(app, env) or \
-                not (ctx.repo / "apps" / app / "paas.toml").is_file():
+                not desired.there(p, ctx, app):
             continue
         hist = ctx.history(app, env)[-1:]
         if hist and hist[0].get("result") in _BAD:
@@ -146,7 +148,7 @@ def now(p, ctx, app: str, env: str) -> dict:
             if isinstance(last, dict) and last.get("release") == spec["release"] and last.get("kind") in ("blocked", "error", "fenced", *fetching.WAITS):
                 dec = last
     except p.PctlError as e:
-        in_git = (ctx.repo / "apps" / app / "paas.toml").is_file()
+        in_git = desired.there(p, ctx, app)
         if not in_git and not ctx.active(app, env) and not ctx.history(app, env):
             raise
         dec = {"kind": "unreadable" if in_git else "gone", "action": "wait", "release": None,

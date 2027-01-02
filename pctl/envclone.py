@@ -21,6 +21,7 @@ import tomllib
 
 import appsecrets
 import appsettings as _as
+import desired
 import hostclaims
 from knownkeys import variables_of
 from product import PRODUCT
@@ -94,6 +95,8 @@ def clone_text(text: str, src: str, dst: str, hosts: list[str], private: bool, s
     new = []
     for s, e in blocks:
         head = _as._header(lines[s])
+        if head.strip("[]").startswith(f"env.{src}.ports"):      # a port of this server has one owner, and the clone is not it
+            continue
         dbl = head.startswith("[[")
         name = head.strip("[]")
         name = f"env.{dst}" + name[len(f"env.{src}"):]
@@ -115,6 +118,7 @@ def clone_text(text: str, src: str, dst: str, hosts: list[str], private: bool, s
     expect = json.loads(json.dumps(old))
     want = json.loads(json.dumps(envs[src]))
     want["hosts"] = list(hosts)
+    want.pop("ports", None)
     want.pop("private", None)
     if private:
         want["private"] = True
@@ -140,7 +144,7 @@ def clone_text(text: str, src: str, dst: str, hosts: list[str], private: bool, s
 
 
 def _sizes(pctl, ctx, app: str, src: str, spec: dict | None) -> dict:
-    """What a data copy would move: each volume of the source and each PostgreSQL database it binds (best effort)."""
+    """What a data copy would move: each volume of the source and each PostgreSQL or MariaDB database it binds (best effort)."""
     out = {"volumes": {}, "databases": {}}
     if not spec:
         return out
@@ -152,9 +156,8 @@ def _sizes(pctl, ctx, app: str, src: str, spec: dict | None) -> dict:
     for name, b in (spec["meta"].get("bindings") or {}).items():
         with contextlib.suppress(Exception):
             svc = _svc.load(ctx, b["service"])
-            if svc and svc.get("kind") == "postgres":
-                n = _svc._exec(pctl, svc, f"SELECT pg_database_size('{b['database']}')").strip()
-                out["databases"][name] = int(n)
+            if svc and svc.get("kind") in _svc.DATABASES:
+                out["databases"][name] = _svc.database_bytes(pctl, svc, b["database"])
     return out
 
 
@@ -213,11 +216,13 @@ def propose(pctl, ctx, app: str, src: str, dst: str, hosts: list[str] | None = N
         raise CloneError("--drop-secret goes with --secrets copy")
     if secrets == "copy" and src_secret:
         sp = ctx.repo / "apps" / app / src_secret
-        if sp.is_symlink() or not sp.is_file():
-            raise CloneError(f"{src_secret} is missing in the state repository")
-        if (ctx.repo / "apps" / app / f"secrets.{dst}.env.age").exists():
-            raise CloneError(f"secrets.{dst}.env.age already exists in the state repository")
-        sealed = reseal(pctl, ctx, safefs.read_bytes(sp), app, src, dst, tuple(drop or ()))
+        with desired.reading(pctl, ctx.repo):
+            if sp.is_symlink() or not sp.is_file():
+                raise CloneError(f"{src_secret} is missing in the state repository")
+            if (ctx.repo / "apps" / app / f"secrets.{dst}.env.age").exists():
+                raise CloneError(f"secrets.{dst}.env.age already exists in the state repository")
+            was = safefs.read_bytes(sp)
+        sealed = reseal(pctl, ctx, was, app, src, dst, tuple(drop or ()))
         files[f"apps/{app}/secrets.{dst}.env.age"] = sealed["ciphertext"]
     new = files[f"apps/{app}/paas.toml"] = clone_text(text, src, dst, hs, bool(private), secrets, bool(data), sealed["keys"] if sealed else None)
     valid = {"ok": True, "errors": []}
@@ -279,27 +284,18 @@ def propose(pctl, ctx, app: str, src: str, dst: str, hosts: list[str] | None = N
 
 def _spec_with(pctl, ctx, app: str, env: str, paas_text: str, files: dict) -> dict:
     """The clone's first release, from a scratch copy of the app's directory with the new files in it."""
-    import shutil
     import tempfile
     from pathlib import Path
     with tempfile.TemporaryDirectory(prefix="paas-clone-") as tmp:
         repo = Path(tmp)
-        src, dst = ctx.repo / "apps" / app, repo / "apps" / app
-        dst.mkdir(parents=True)
-        for fl in src.iterdir():
-            if fl.is_symlink():
-                continue
-            if fl.is_file():
-                shutil.copyfile(fl, dst / fl.name)
-            elif fl.is_dir() and fl.name == "previews":
-                shutil.copytree(fl, dst / fl.name, symlinks=True)
+        desired.copied(pctl, ctx, app, repo)
         for rel, content in files.items():
             p = repo / rel
             if isinstance(content, bytes):
                 p.write_bytes(content)
             else:
                 p.write_text(content)
-        (dst / "paas.toml").write_text(paas_text)
+        (repo / "apps" / app / "paas.toml").write_text(paas_text)
         return pctl.build_spec(ctx, app, env, repo=repo)
 
 

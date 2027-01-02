@@ -43,8 +43,8 @@ RUNTIME = "weblogin-limits.json"         # under <run>/console: failures, blocks
 HOST_RE = re.compile(r"^(?=.{1,253}$)(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$")
 SCRYPT = {"n": 2 ** 15, "r": 8, "p": 1}
 SCRYPT_MAXMEM = 64 * 1024 * 1024
-MIN_PASSWORD = 12
-MAX_PASSWORD = 1024
+MIN_LENGTH = 12
+MAX_LENGTH = 1024
 PERIOD, DIGITS, SKEW = 30, 6, 1
 PER_CLIENT = (5, 900, 3600)              # failures, within seconds, blocked for seconds
 OVERALL = (20, 3600, 3600)               # of what can be guessed (a password with its code), from everywhere together
@@ -125,10 +125,11 @@ def status(st: dict) -> dict:
 
 
 # ------------------------------------------------------------------ password
-def check_password_strength(pw: str) -> str | None:
-    if len(pw) < MIN_PASSWORD:
-        return f"use at least {MIN_PASSWORD} characters"
-    if len(pw) > MAX_PASSWORD:
+def too_weak(pw: str) -> str | None:
+    """Why it is refused, in words that hold nothing of it; None when it is good."""
+    if len(pw) < MIN_LENGTH:
+        return f"use at least {MIN_LENGTH} characters"
+    if len(pw) > MAX_LENGTH:
         return "too long"
     if len(set(pw)) < 5:
         return "use more different characters"
@@ -144,7 +145,7 @@ def hash_password(pw: str) -> dict:
 def verify_password(rec: dict, pw: str) -> bool:
     try:
         want = _unb64(rec["hash"])
-        if rec.get("alg") != "scrypt" or len(pw) > MAX_PASSWORD:
+        if rec.get("alg") != "scrypt" or len(pw) > MAX_LENGTH:
             return False
         got = hashlib.scrypt(pw.encode(), salt=_unb64(rec["salt"]), n=int(rec["n"]), r=int(rec["r"]),
                              p=int(rec["p"]), maxmem=SCRYPT_MAXMEM, dklen=len(want))

@@ -160,8 +160,10 @@ def build_command(args, ctx, role: str, mod, server: dict, emit) -> None:
         if args.eject:
             r["written"] = bd.write_eject(r, Path(args.eject))
         emit(r, bd.human_recipe(r) + (f"\nWritten: {', '.join(r['written'])}" if args.eject else ""))
-    elif args.action == "setup" and pctl.ROLES[role] < pctl.ROLES["admin"]:
-        raise pctl.PctlError("preparing builds on this server (the build VM, or containers) needs the admin role")
+    elif args.action in ("setup", "remote", "accept", "serve") and pctl.ROLES[role] < pctl.ROLES["admin"]:
+        raise pctl.PctlError("preparing builds (on this server or another, or for another) needs the admin role")
+    elif args.action in ("remote", "accept", "serve"):
+        elsewhere_command(args, ctx, mod, emit)
     elif pctl.ROLES[role] < pctl.ROLES["deploy"]:
         raise pctl.PctlError(f"pctl build {args.action} needs the deploy role")
     elif args.action == "setup":
@@ -188,6 +190,38 @@ def build_command(args, ctx, role: str, mod, server: dict, emit) -> None:
         emit(rec)
         if rec.get("state") != "ok":                # a failed try is a failed command, for scripts and CI alike
             raise SystemExit(1)
+
+
+def elsewhere_command(args, ctx, mod, emit) -> None:
+    """pctl build remote | accept | serve: the two ends of builds on another machine (buildserve.py)."""
+    import buildserve
+    if args.action == "serve":                       # what sshd starts here for another server: its answers go over stdout, and nothing else does
+        raise SystemExit(buildserve.serve(mod, ctx, args.app or ""))
+    if args.action == "accept":
+        if args.off:
+            r = buildserve.refuse(mod, ctx)
+            emit(r, f"no other server can have its builds made here any more ({r['removed']} removed)")
+            return
+        r = buildserve.accept(mod, ctx, args.key or "", args.from_addr or "", log=lambda s: print(s, file=sys.stderr))
+        emit(r, f"This machine builds for the server at {r['from']} now (isolation: {r['isolation']}).\n"
+                f"This machine's SSH host key is {r['host_key_fingerprint']}: give it to `pctl build remote` there as --fingerprint")
+        return
+    if args.off:
+        r = buildserve.off(ctx)
+        emit(r, "builds run on this server" + (f" again. The key for the other machine stays in {r['keys']}; "
+                                               "`pctl build accept --off` there ends what it may do" if r["was"] else ""))
+        return
+    if not args.app:
+        r = buildserve.look(ctx)
+        emit(r, f"builds run on {r['host']} (port {r['port']}, host key {r['fingerprint']}): {r['state']}" if r else
+             "builds run on this server; pctl build remote HOST gives them to another machine (docs/remote-builds.md)")
+        return
+    r = buildserve.remote(mod, ctx, args.app, args.port, args.fingerprint)
+    if r["state"] == "used":
+        emit(r, f"builds run on {r['host']} now ({r['isolation']}, {r['memory_mb']} MiB for a build); pctl build remote --off brings them back")
+    else:
+        emit(r, f"Not used yet. On {r['host']}, with the same version of {pctl.PRODUCT['name']} installed:\n  {r['on_the_other']}\n"
+                f"Then here:\n  {r['then']}\nIts host key as this server sees it: {r['fingerprint']}")
 
 
 def repo_command(args, ctx, role: str, emit) -> None:
@@ -273,9 +307,11 @@ def cmd_validate(ctx, args, emit, role: str, who: str) -> int | None:
     envs = [e for e in paas["env"] if e != "preview"] + list(pctl.list_previews(repo, args.app))
     import hostclaims
     import knownkeys
+    import ports
     for e in envs:
         spec = pctl.build_spec(ctx, args.app, e, repo=repo)
-        spec["violations"] = [*spec["violations"], *hostclaims.refusals(pctl, ctx, args.app, e, (spec.get("env_config") or {}).get("hosts"), repo, bool(args.repo))]
+        spec["violations"] = [*spec["violations"], *hostclaims.refusals(pctl, ctx, args.app, e, (spec.get("env_config") or {}).get("hosts"), repo, bool(args.repo)),
+                              *ports.refusals(pctl, ctx, args.app, e, spec.get("env_config") or {}, repo, bool(args.repo))]
         warned = knownkeys.of_env(paas, "preview" if pctl.PREVIEW_RE.match(e) else e)
         res[e] = {"release": spec["release"], "violations": spec["violations"], **({"warnings": warned} if warned else {})}
     emit(res, plainwords.validate)                   # one key per environment: a commit that was not read is said beside it
@@ -440,6 +476,10 @@ def cmd_signals(ctx, args, emit, role: str, who: str) -> int | None:
 
 
 def cmd_events(ctx, args, emit, role: str, who: str) -> int | None:
+    if args.action in ("verify", "key") or args.sign:
+        return _signed_events(ctx, args, emit, who)
+    if args.files or args.key or args.org:
+        raise pctl.PctlError("files and --key are for `pctl events verify`, --org is for a signed export: pctl events export --sign --org ID --since last --out FILE")
     if args.action == "export":
         import auditlog
         if not args.since:
@@ -460,6 +500,32 @@ def cmd_events(ctx, args, emit, role: str, who: str) -> int | None:
         emit(d, _human("events", d))
 
 
+def _signed_events(ctx, args, emit, who: str) -> int | None:
+    import auditsign
+    import users
+    try:
+        if args.action == "key":
+            line = auditsign.public(pctl)
+            emit({"public_key": line, "fingerprint": auditsign.fingerprint(line), "namespace": auditsign.NAMESPACE}, f"{line} {auditsign.NAMESPACE}")
+        elif args.action == "verify":
+            if not args.files:
+                raise pctl.PctlError("pctl events verify FILE ... [--key FILE]")
+            line = safefs.read_text(Path(args.key)).strip() if args.key else auditsign.public(pctl)
+            if not auditsign.fingerprint(line):
+                raise pctl.PctlError(f"{args.key} holds no public key: it is one line that begins with ssh-ed25519")
+            r = auditsign.verify(args.files, " ".join(line.splitlines()[0].split()[:2]))
+            emit(r, auditsign.human(r))
+            return 0 if r["ok"] else 1
+        elif args.action != "export" or not args.since or not args.out:
+            raise pctl.PctlError("a signed export: pctl events export --sign --since last|TIME --out FILE [--until TIME] [--org ID]")
+        else:
+            r = auditsign.export(pctl, ctx, args.since, args.until, args.out, args.org, who)
+            emit(r, lambda r: f"{r['file']} and {r['signature']}: number {r['number']} of the {r['scope']}, {r['events']} events from {r['since']} to {r['until']}\n"
+                              f"whoever checks it needs this server's public key, given to them another way: {pctl.PRODUCT['cli']} events key ({r['key']})")
+    except (auditsign.AuditError, users.UserError, RuntimeError, ValueError, OSError) as e:
+        raise pctl.PctlError(str(e)) from e
+
+
 def cmd_situation(ctx, args, emit, role: str, who: str) -> int | None:
     d = pctl.situation_brief(ctx)
     emit(d, _human("situation", d))
@@ -471,7 +537,20 @@ def cmd_doctor(ctx, args, emit, role: str, who: str) -> int | None:
     return 1 if any(f["severity"] in ("critical", "high") for f in d) else 0
 
 
+def _search_logs(ctx, args, emit) -> int:
+    import logsearch
+    if args.release:
+        raise pctl.PctlError("--release shows the end of the log that a failed release left; it cannot be searched")
+    got = logsearch.search(pctl, ctx, args.app, args.env, args.service, text=args.grep, since=args.since, until=args.until, n=args.n)
+    print(f"pctl: {logsearch.words(got)}", file=sys.stderr)
+    if got["lines"] or args.json:
+        emit(got, "\n".join(got["lines"]))
+    return 0 if got["lines"] else 1
+
+
 def cmd_logs(ctx, args, emit, role: str, who: str) -> int | None:
+    if args.grep or args.since or args.until:
+        return _search_logs(ctx, args, emit)
     lines, kept = [] if args.release else pctl.read_logs(ctx, args.app, args.env, args.service, args.n), None
     if not lines:                     # a release that failed is gone; the end of its log is in the history
         want = pctl.resolve_rid(ctx, args.app, args.env, args.release) if args.release else None
@@ -555,6 +634,9 @@ def cmd_audit(ctx, args, emit, role: str, who: str) -> int | None:
                 newrelease.look(pctl, ctx)
             except Exception as e:                  # noqa: BLE001 - the audit is what this run is for
                 pctl.log("warn", "could not look for a newer release", error=str(e)[:200])
+            with aside.part(pctl, ctx, "the list of what the upgrade asks"):
+                import upgradelist
+                upgradelist.tick(pctl, ctx)
     if role == "admin":              # first: with Docker down the audit itself cannot be made, and that is what to tell
         try:                                     # serious findings reach the owner (pctl notify), once a day each
             found = pctl.doctor_findings(ctx)
@@ -592,6 +674,11 @@ def cmd_canary(ctx, args, emit, role: str, who: str) -> int | None:
         if args.action == "status":
             rows = canary.status(pctl, ctx, w[0] if w else None)
             emit(rows, canary.human(rows))
+        elif args.action == "history":
+            if len(w) not in (1, 2):
+                raise pctl.PctlError("pctl canary history APP [ENV]")
+            rows = canary.past(pctl, ctx, *w)
+            emit(rows, canary.told(rows))
         else:
             if len(w) != 2:
                 raise pctl.PctlError(f"pctl canary {args.action} APP ENV")
@@ -692,9 +779,12 @@ def cmd_jobs(ctx, args, emit, role: str, who: str) -> int | None:
             import lostdata
             fence, away = pctl.fenced_now(ctx), lostdata.known(pctl, ctx)              # its jobs run on the server that took over
             emit({"skipped": f"this server is fenced: {fence.get('why')}" if fence else lostdata.said(away)} if fence or away else jobs.tick(pctl, ctx))
+        elif args.action == "copied":
+            jobs.from_a_copy(pctl, ctx)
+            emit({"copied": True}, "noted: no slot from before the next minute is started by itself; pctl jobs history says which were due")
         else:
-            if len(w) != 3:
-                raise pctl.PctlError(f"pctl jobs {args.action} APP ENV JOB")
+            if len(w) != 3 + (args.action == "resolve"):
+                raise pctl.PctlError(f"pctl jobs {args.action} APP ENV JOB" + (" RUN" if args.action == "resolve" else ""))
             pctl.validate_target(w[0], w[1])
             if args.action == "history":
                 rows = jobs.history(pctl, ctx, w[0], w[1], w[2], args.n)
@@ -702,6 +792,9 @@ def cmd_jobs(ctx, args, emit, role: str, who: str) -> int | None:
                     raise pctl.PctlError(f"{w[0]}/{w[1]} has no job {w[2]!r}, and none of that name ever ran there",
                                          hint=f"pctl jobs list {w[0]}")
                 emit(rows, plainwords.runs)
+            elif args.action == "resolve":
+                rec = jobs.resolve_run(pctl, ctx, w[0], w[1], w[2], w[3], ctx.actor or "cli")
+                emit(rec, f"{w[0]}/{w[1]}/{w[2]}: run {w[3]} is closed as {rec['result']}; the next one may start")
             else:
                 if fence := pctl.fenced_now(ctx):
                     raise pctl.Fenced(f"this server is fenced ({fence.get('why')}): it runs no jobs", hint="pctl standby status")
@@ -782,7 +875,7 @@ def cmd_build(ctx, args, emit, role: str, who: str) -> int | None:
     import builder as bd
     mod = pctl
     server = {a: cfg for a, cfg in ad.configs(mod, ctx) if cfg.get("source") == "server"}
-    if args.app and not pctl.NAME_RE.match(args.app):
+    if args.app and args.action not in ("remote", "serve") and not pctl.NAME_RE.match(args.app):          # those two name a machine, and a key
         raise pctl.PctlError(f"invalid app name {args.app!r}")
     if args.action in ("log", "run", "recipe", "reset-cache") and not args.app:
         raise pctl.PctlError(f"pctl build {args.action} APP")
@@ -805,6 +898,41 @@ def cmd_release_integrity(ctx, args, emit, role: str, who: str) -> int | None:
         emit(r, f"release-integrity: {r['releases']} stored release(s), none refused" if not r["refused"] else
              "\n".join(f"{x['app']}/{x['env']} {x['release'][:12]}: " + "; ".join(x["why"]) for x in r["refused"]))
         return 1 if r["refused"] else 0
+
+
+def cmd_scale(ctx, args, emit, role: str, who: str) -> int | None:
+    import scaling
+    if args.app:
+        pctl.validate_target(args.app, "production")
+    d = scaling.status(pctl, ctx, args.app)
+    emit(d, scaling.human(d))
+
+
+def cmd_ports(ctx, args, emit, role: str, who: str) -> int | None:
+    import ports
+    if args.apply:
+        emit(done := ports.apply(pctl, ctx, who), ports.told(done))
+        return 0
+    if args.app and not args.env:
+        pctl.validate_target(args.app, "production")
+    emit(rows := ports.status(pctl, ctx, args.app, args.env), ports.human(rows))
+    return 0 if all(r["state"] == "open" for r in rows) else 1
+
+
+def cmd_egress(ctx, args, emit, role: str, who: str) -> int | None:
+    import egress
+    if args.app and not args.env:
+        pctl.validate_target(args.app, "production")
+    emit(rows := egress.status(pctl, ctx, args.app, args.env), egress.human(rows))
+    return 0 if all(r["enforced"] and r["names_answered"] for r in rows) else 1
+
+
+def cmd_objectives(ctx, args, emit, role: str, who: str) -> int | None:
+    import objectives
+    if args.app:
+        pctl.validate_target(args.app, "production")
+    d = objectives.status(pctl, ctx, args.app)
+    emit(d, objectives.human(d))
 
 
 def cmd_capacity(ctx, args, emit, role: str, who: str) -> int | None:

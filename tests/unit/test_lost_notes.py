@@ -158,7 +158,7 @@ class ReleaseCommandWitness(unittest.TestCase):
                     else:
                         with mock.patch("canary.all_running", return_value=[]):
                             rpctl.gc(self.ctx)
-                self.assertNotIn(["docker", "rm", "-f", "cid-j1"], calls)
+                self.assertEqual([c for c in calls if c[1] == "rm"], [])
 
 
     def test_FIX_no_ledger_entry_and_unreadable_witnesses_keep_the_container(self):
@@ -167,7 +167,7 @@ class ReleaseCommandWitness(unittest.TestCase):
         with mock.patch.object(jobs, "step_state", return_value=None), \
                 mock.patch.object(jobs, "witness_summary", side_effect=jobs.WitnessUnreadable("not available")):
             calls = self.retire({"Running": False, "ExitCode": 0})
-        self.assertNotIn(["docker", "rm", "-f", "cid-r9"], calls)
+        self.assertEqual([c for c in calls if c[1] == "rm"], [])
         self.assertIn("teardown.evidence_kept", [k for k, _ in self.events])
 
     def test_its_own_recorded_outcome_lets_it_go_even_without_witnesses(self):
@@ -175,7 +175,7 @@ class ReleaseCommandWitness(unittest.TestCase):
         with mock.patch.object(jobs, "step_state", return_value=st), \
                 mock.patch.object(jobs, "witness_summary", side_effect=jobs.WitnessUnreadable("not available")):
             calls = self.retire({"Running": False, "ExitCode": 0})
-        self.assertIn(["docker", "rm", "-f", "cid-r9"], calls)
+        self.assertIn(["docker", "rm", "-f", "-v", "cid-r9"], calls)
 
     def test_settle_before_removal_says_keep_for_every_unreadable_witness(self):
         c = {"Name": "/paas-release-shop-production-r9", "State": {"Running": False, "ExitCode": 0}}

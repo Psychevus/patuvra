@@ -53,12 +53,12 @@ PRELUDE = textwrap.dedent('''
 
     def measure(fn):
         before = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
-        t0 = time.monotonic()
+        t0 = time.process_time()               # its own work: what else the machine does is not in it
         try:
             r, err = fn(), None
         except Exception as e:                 # what the reader raised is part of the answer
             r, err = None, type(e).__name__
-        print(json.dumps({"seconds": round(time.monotonic() - t0, 2), "error": err,
+        print(json.dumps({"seconds": round(time.process_time() - t0, 2), "error": err,
                           "added_mb": (resource.getrusage(resource.RUSAGE_SELF).ru_maxrss - before) // 1024,
                           "result": r}))
 ''')
@@ -194,11 +194,15 @@ class NoUnbudgetedParse(unittest.TestCase):
         "dockerconf.py": {"Path(argv[1]).read_text(encoding='utf-8-sig')": "Docker's own settings, root's file, in the installer",
                           "f.read_text(encoding='utf-8')": "what Docker keeps of a container, in a directory that only root enters, in the installer",
                           "(f.parent / 'hostconfig.json').read_text(encoding='utf-8')": "the same"},
+        "doors.py": {"r.read(4096)": "the connector's answer on loopback, cut at 4 KiB",
+                     "r.read(65536)": "the same connector's list of its connections, cut at 64 KiB"},
         "images.py": {"r.read(1 << 20)": "a registry's answer cut at 1 MiB"},
         "intake.py": {"r.read(1024 * 1024)": "a registry's answer cut at 1 MiB, as paas-intake",
                       "path.read_text()": "the intake's own files, as paas-intake",
                       "self.rfile.read(length) or b'{}'": "a request to the intake, its length checked first, as paas-intake"},
         "intel.py": {"safefs.read_text(root / 'package.json') or '{}'": "a repository under analysis, in the broker's sandbox"},
+        "logrelay.py": {"_ask(self.docker, f'/containers/{cid}/json').read(MOST)": "the engine's answer cut at 32 MiB, in a unit that may have 128",
+                        "_ask(self.docker, '/containers/json', filters=json.dumps({'label': [LABEL]})).read(MOST)": "the same"},
         "netintel.py": {"_read('/etc/docker/daemon.json') or '{}'": "Docker's own settings, root's file"},
         "onboarding.py": {"_read(path) or '{}'": "a repository under analysis, at most MAX_BYTES, in the broker's sandbox"},
         "recipes.py": {"tree.read(path) or '{}'": "an app's repository file, at most MAX_READ (512 KiB)"},

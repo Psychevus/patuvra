@@ -16,6 +16,7 @@ import lifecycle  # noqa: E402
 import manifest  # noqa: E402
 import pctl  # noqa: E402
 import relfix  # noqa: E402
+import routing  # noqa: E402
 import transitions  # noqa: E402
 
 OLD, NEW = "a" * 64, "b" * 64
@@ -64,9 +65,25 @@ class Replicas(unittest.TestCase):
             self.assertNotIn("scale", pctl.render_override(ctx, spec())["services"]["web"])
 
     def test_live_files(self):
-        self.assertEqual(pctl.live_values({"release": OLD, "upstream": "10.0.0.2:3000"}), [("rel", OLD), ("up", "10.0.0.2:3000")])
+        self.assertEqual(pctl.live_values({"release": OLD, "upstream": "10.0.0.2:3000"}), [("rel", OLD), ("up1", "10.0.0.2:3000"), ("up", "10.0.0.2:3000")])
         self.assertEqual(pctl.live_values({"release": OLD, "upstream": "10.0.0.2:3000,10.0.0.3:3000"}),
                          [("rel", OLD), ("up1", "10.0.0.2:3000"), ("up2", "10.0.0.3:3000"), ("up", "10.0.0.2:3000,10.0.0.3:3000")])
+
+    def test_the_files_serve_the_configuration_from_before_too(self):
+        """They change first, and a refresh of the addresses may come between a new number of copies and its configuration: for a second and a half the
+        one copy's file held two addresses in a load test, which nothing can dial, and nobody reached the app."""
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(routing, "LIVE_MOUNT", f"{t}/s/caddy/live"):
+            conf = Path(t) / "platform.toml"
+            conf.write_text(f'[platform]\nstate_dir = "{t}/s"\nrun_dir = "{t}/r"\ndomain = "example.com"\n')
+            ctx = pctl.Ctx(conf)
+            (ctx.state / "caddy" / "live").mkdir(parents=True, exist_ok=True)
+            for was, now in ((1, 2), (2, 1), (1, 4), (4, 2)):
+                a, b = ({"shop/production": {"hosts": ["shop.example.com"], "release": OLD, "upstream": ",".join(f"10.0.0.{i}:3000" for i in range(2, 2 + n))}} for n in (was, now))
+                routing.write_live(pctl, ctx, a)
+                loaded = json.dumps(pctl.render_caddy(ctx, a, live=True))
+                routing.write_live(pctl, ctx, b)
+                read = [Path(f).read_text() for f in re.findall(r'"dial": "\{file\.([^}]+)\}"', loaded)]
+                self.assertEqual(read, [f"10.0.0.{i}:3000" for i in range(2, 2 + was)] * 2, f"{was} to {now}: each of its files is one address, for both parts of the way")
 
     def test_edge_routes(self):
         with tempfile.TemporaryDirectory() as t:
@@ -87,7 +104,7 @@ class Replicas(unittest.TestCase):
                 for shop, blog in zip(proxy_for("shop.example.com"), proxy_for("blog.example.com")):
                     self.assertEqual(shop["load_balancing"]["selection_policy"], {"policy": "least_conn"})
                     self.assertIn("passive", shop["health_checks"])
-                    self.assertEqual(len(blog["upstreams"]), 1)
+                    self.assertEqual(blog["upstreams"], [{"dial": "{file./srv/live/blog.production.up1}" if live else "10.0.0.9:8080"}])
                     self.assertNotIn("health_checks", blog)
                     self.assertEqual([u["dial"] for u in shop["upstreams"]],
                                      [f"{{file./srv/live/shop.production.up{i}}}" for i in (1, 2, 3)] if live else
@@ -124,7 +141,7 @@ class Replicas(unittest.TestCase):
                           "upstream": "10.0.0.8:8080", "release": NEW, "weight": 10, "secret": "s"}}}
             cfg = pctl.render_caddy(pctl.Ctx(conf), routes, live=True)
         ways = [h for r in cfg["apps"]["http"]["servers"]["edge"]["routes"] for h in r["handle"] if h["handler"] == "subroute"]
-        self.assertEqual((len(ways), json.dumps(cfg).count('"reverse_proxy"')), (4, 8), "no way to an app but this one")
+        self.assertEqual((len(ways), json.dumps(cfg).count('"reverse_proxy"')), (4, 8 + 1), "no way to an app but this one, and the one to a new configuration")
         seconds = lambda v: float(v.removesuffix("ms")) / 1000 if v.endswith("ms") else float(v.removesuffix("s"))      # noqa: E731
         for h in ways:
             first, waits = relfix.ways(h)

@@ -1,9 +1,11 @@
 """What `pctl` says about itself (clihelp.py): ten commands of every day, the others by subject, none twice and none left out."""
+import argparse
 import contextlib
 import io
 import sys
 import unittest
 from pathlib import Path
+from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
@@ -17,12 +19,49 @@ COMMANDS = set(next(a for a in cli.build_parser()._actions if a.dest == "cmd").c
 
 
 def said(*argv: str) -> tuple[int, str, str]:
-    with contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
+    """Without a server's state: `pctl version` looks for it, and as root it would make /run/paas on the machine that runs the tests."""
+    with mock.patch.object(pctl, "Ctx", side_effect=OSError("no server here")), contextlib.redirect_stdout(io.StringIO()) as out, contextlib.redirect_stderr(io.StringIO()) as err:
         try:
             rc = pctl.main(list(argv))
         except SystemExit as e:
             rc = e.code
     return rc, out.getvalue(), err.getvalue()
+
+
+def whole(ap: argparse.ArgumentParser, name: tuple = ()) -> dict[tuple, str]:
+    """{words: the help of what they name} of a parser and everything below it."""
+    out = {name: ap.format_help()} if name else {}
+    for a in ap._actions:
+        if isinstance(a, argparse._SubParsersAction):
+            for n, below in a.choices.items():
+                out.update(whole(below, (*name, n)))
+    return out
+
+
+class OneCommand(unittest.TestCase):
+    """A run makes the command that was typed and not the ninety others: each timer paid for them every minute (R15-110)."""
+
+    def test_it_is_the_same_as_in_the_whole_list(self):
+        every = whole(cli.build_parser())
+        for name in sorted(COMMANDS):
+            with self.subTest(name):
+                self.assertEqual(whole(cli.build_parser(name)), {k: v for k, v in every.items() if k[0] == name})
+
+    def test_a_run_makes_no_more_than_that(self):
+        made = []
+        real = cli.build_parser
+        with mock.patch.object(cli, "build_parser", lambda only=None: made.append(only) or real(only)):
+            for argv, only in ((["--json", "version"], "version"), (["version", "--json"], "version"), (["help", "all"], None), (["staus"], None), (["help", "deploy"], None)):
+                with self.subTest(argv):
+                    said(*argv)
+                    self.assertEqual(made.pop(), only)
+
+    def test_a_mistake_is_answered_as_before(self):
+        for argv, words in ((["version", "--colour"], "unrecognized arguments: --colour"), (["--json"], "required: command"), (["staus"], "status")):
+            with self.subTest(argv):
+                rc, _, err = said(*argv)
+                self.assertEqual(rc, 2)
+                self.assertIn(words, err)
 
 
 class Pages(unittest.TestCase):

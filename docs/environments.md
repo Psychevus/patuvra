@@ -49,16 +49,17 @@ What a clone is:
 seed = "production"
 ```
 
-When a release of `staging` creates a PostgreSQL database for one of its bindings, or one of its volumes, for the
+When a release of `staging` creates a PostgreSQL or MariaDB database for one of its bindings, or one of its volumes, for the
 first time, it starts as a copy of the same database or volume of `production`, before the release command runs and
 before anything starts. That happens once: a database or volume that already exists is never touched, and a seed never
 writes into one that holds tables or files (the copy is refused instead). The source is always the same app's: a database another app's role owns is refused as a seed, whatever `database` the binding names. Leaving `seed` in place afterwards does
 nothing; removing it is a new release id (a redeploy).
 
-* **Databases** (PostgreSQL bindings): copied with the same path previews use (`pg_dump` from the source, one
-  transaction into the new database), owned entirely by the new environment's role, without the source's owners or
-  grants. Copied `cron.job` rows are switched off, so the copy never sends what the source schedules. A failed copy
-  drops the half-filled database; the next deploy starts again. Valkey and Supabase bindings are not copied.
+* **Databases** (PostgreSQL and MariaDB bindings): copied with the same path previews use (a dump of the source,
+  loaded into the new database by its own login), owned entirely by the new environment's role, without the source's owners or
+  grants. Copied `cron.job` rows are switched off and MariaDB's events are left out, so the copy never sends what the source schedules. A view in
+  MariaDB that shows what the new environment's login may not read (one an administrator made over another app's tables) is left out, and the deploy's log names it. A failed copy
+  drops the half-filled database; the next deploy starts again. Valkey, S3 and Supabase bindings are not copied.
 * **Volumes**: copied on the host (`cp -a`, one file system, symlinks kept as links and never followed), only into a
   volume created in this deploy, only from a volume labelled for the same app and the source environment. The copy
   needs the space: it is refused when the source takes more than 80 % of the free space. The source goes on running: a

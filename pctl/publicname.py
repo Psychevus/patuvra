@@ -398,8 +398,8 @@ def _access_web_setup(pctl, ctx, st: dict, args, who: str, end_sessions, reload_
                         "ssh -t root@<host> pctl access web setup")
     st = wl.configure(st, args.host or st.get("host"), args.role)
     for _ in range(3):
-        pw = getpass.getpass(f"New password for web sign-in to {st['host']} (at least {wl.MIN_PASSWORD} characters): ")
-        why = wl.check_password_strength(pw)
+        pw = getpass.getpass(f"New password for web sign-in to {st['host']} (at least {wl.MIN_LENGTH} characters): ")
+        why = wl.too_weak(pw)
         if why:
             print(f"  {why}", file=sys.stderr)
             continue

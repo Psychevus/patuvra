@@ -29,9 +29,9 @@ describes the platform as it is; [CHANGELOG.md](../CHANGELOG.md) says when each 
 | Scheduling | systemd timers | reconcile and autodeploy every 60 s, watchdog every 30 s, metrics and apps' scheduled jobs every minute ([jobs.md](jobs.md)), audit hourly, backup daily at 03:15, Docker maintenance Sundays 04:30 UTC |
 | Docker access | Docker guard (policy proxy) | every container request of the platform is checked against a fixed floor before dockerd sees it; the Bridge broker reaches systemd only through `paas-hostctl` ([docker-guard.md](docker-guard.md)) |
 | Secrets | age (encrypted in Git) -> tmpfs files | No plaintext on disk, in the environment or in `docker inspect`; the host key is never in a backup |
-| Databases | `pctl service`: PostgreSQL, Valkey, Supabase, on this server | Per-app roles and databases, isolated networks, consistent backups, restore drills ([services.md](services.md)) |
+| Databases | `pctl service`: PostgreSQL, MariaDB, Valkey, S3 buckets, Supabase, on this server | Per-app roles, databases and buckets, isolated networks, consistent backups, restore drills ([services.md](services.md)) |
 | Backup | restic 0.20.0 (upstream binary, hash-pinned) -> any restic target (R2, B2, S3, SFTP, REST) | Encrypted, deduplicated, restore-tested |
-| Logs | journald (Docker `journald` driver) | One bounded log store with app, env and release fields |
+| Logs | journald, filled by `paas-logs.service` from each container's own file ([ADR-0010](adr/0010-each-container-its-own-log-share.md)) | One bounded log store with app, env and release fields, and a share of it for each container |
 | Metrics | cgroup v2 + SQLite (`pctl metrics`) | Enough for capacity forecasts without a time-series stack |
 | Console | Bridge: `paas-console.service` (unprivileged front) + `paas-console-broker` (the broker, as its own user `paas-broker` with no capability) | The web console, its API and the remote MCP endpoint ([console runbook](runbooks/console.md)) |
 
@@ -59,7 +59,12 @@ and starts a daemon that hangs again after five minutes (`docker_restart_after`,
 name until it has one. Caddy joins the app networks only to dial upstreams and listens on none of them.
 
 Each app environment has its own bridge network `paas-<app>-<env>`; only Caddy joins all of them. Containers are
-blocked from host services (`deny from 172.30.0.0/16`) and keep internet egress.
+blocked from host services (`deny from 172.30.0.0/16`) and keep internet egress, unless `egress` in the app's paas.toml says
+"none" or gives a list ([egress.md](egress.md)): the list is an nftables table (`inet paas_egress`) by the interfaces of the environment's
+networks, and `paas-names.service` answers for its names.
+
+What does not speak HTTP comes in through `paas-ports.service` ([ports.md](ports.md)): a port of the server that `[env.<env>.ports.<name>]` names, for the
+addresses in its `from`. Root writes down where each port leads whenever a release goes live or a container's address changes, and the relay reads that before each connection.
 
 ## Deployment model
 
@@ -80,7 +85,7 @@ app repo --CI or a build on this server--> image@sha256 --signed commit--> state
   previous release restored if the new one fails.
 * **Rollback** uses the stored release spec, not Git, so it works while the Git host or registry is down; root
   takes a stored release only if it matches its own id (the digest of what it is: R11-18). It
-  compares the schema and migration ledgers of every bound PostgreSQL database with what the target release ran
+  compares the schema and migration ledgers of every bound PostgreSQL or MariaDB database with what the target release ran
   on and waits for a person when they differ ([rollback.md](rollback.md)).
 * **Previews**: `apps/<app>/previews/pr-<n>.toml` (image override, expiry), written by autodeploy for open pull
   requests; served only to a browser holding its pass cookie; destroyed with their volumes and databases. Previews
@@ -129,25 +134,28 @@ journal or other release is left (Review #10 R10-6: on 0.22.0 the first two fail
 
 ```
 /var/lib/paas/caddy/live/       (owned by the proxy's uid, 0700; mounted read-only at /srv/live)
-  hello.production.up    -> "172.30.1.4:8080"        the container's address
+  hello.production.up1   -> "172.30.1.4:8080"        the container's address (.up2 and so on with more copies; .up has all of them, for pctl)
   hello.production.rel   -> "3b7147c5991f27d4..."     the release id
 Caddy route:  vars paas_rel={file./srv/live/hello.production.rel}
-              reverse_proxy dial={file./srv/live/hello.production.up}; response header X-Paas-Release={http.vars.paas_rel}
+              reverse_proxy dial={file./srv/live/hello.production.up1}; response header X-Paas-Release={http.vars.paas_rel}
               nobody there: the same again for up to 5 seconds, with the address and the release id read anew
 ```
 
-A switch writes `.rel`, then `.up`, each atomically. The loaded Caddy configuration does not change, so live
+A switch writes `.rel`, then `.up1`, each atomically. The loaded Caddy configuration does not change, so live
 connections, WebSockets and in-flight requests are never disturbed; a request finishes on the release that took it, and
 the answer carries that release's id. Caddy reloads only when its configuration changes: an app, environment, preview or host added
-or removed, and the start, a step and the end of a canary. `pctl drift` checks every live file against the active
+or removed, another number of copies, and the start, a step and the end of a canary. A request that waits for its app at that moment is handed to the
+new configuration and waits there (Caddy itself ends its patience, and it would get 502). `pctl drift` checks every live file against the active
 release (acceptance test T34: two switches under load, zero reloads, zero failed requests).
 
 A reload is not quite free. Caddy starts the new configuration beside the old one and hands it the socket, but Go's
 HTTP server closes, without an answer, a connection it had accepted and whose first request it reads after its own stop
 began. Measured with 200 reloads in a row: 10 of 4,963 requests at about 200 a second, each on a new connection, so one
 request in twenty reloads at that load, and less with less. A client that keeps its connections, as cloudflared does,
-sends most of these again by itself (acceptance test T25). Nothing in Caddy's settings avoids it, so what can be done
-with a file is not done with a reload.
+sends most of these again by itself (acceptance test T25). An upgrade has one or two such reloads; its test counts these
+connections and takes none that is not at a reload's own moment (`poc/upgrade-load.py`). Nothing in Caddy's settings avoids it, so what can be done
+with a file is not done with a reload. A visitor who waits for an app that is starting is handed to the new configuration at
+that very instant: a page that meets the closing server is asked for once more, a form gets a 502 with the release's name.
 
 ## App contract (portable manifest)
 
@@ -162,7 +170,7 @@ host namespaces, devices, extra capabilities, bind mounts, the Docker socket, `e
 networks and volumes. The one exception is rendered by the platform, never written in Compose: a host directory
 granted to an app environment in the host's own `/etc/paas/platform.toml` (`[host_dirs.NAME]`, [host-directories.md](host-directories.md)), under /srv, /data
 or /mnt. pctl adds `cap_drop: ALL`, `no-new-privileges`, a read-only root filesystem, memory = swap limit, CPU and
-PID limits, journald logging with app, env and release tags, `unless-stopped` and the app network. A named volume that is
+PID limits, a log file of its own that is read into the journal with app, env and release tags, `unless-stopped` and the app network. A named volume that is
 new gets the files the image has in its folder, as with Docker, and then belongs to the service's own numeric user
 (`pctl/newvolumes.py`).
 
@@ -194,6 +202,7 @@ sends the requests to this release.
 | A command loses its terminal (SSH breaks) | what has begun to change the server, which is whoever holds one of the platform's locks, goes on to its end without it (`terminal`); what reads or still waits for its turn ends |
 | A restore of a data service is killed or loses its power | the watchdog does the rest when the data was whole, else puts back what the service held before (`service.restore_undone`) |
 | Container renumbered | `paas-routes` re-addresses the live route within a second |
+| Log relay stopped | containers write on into their own files (30 MB each); started again it goes on where the journal ends; the doctor says that it is down |
 | Docker daemon restarted or stopped | containers keep running (`live-restore`) and `paas-routes` reconnects by itself. While the daemon is stopped, an app that writes to stdout blocks once its 64 KB log pipe is full and resumes when the daemon is back ([Docker's live-restore limits](https://docs.docker.com/engine/daemon/live-restore/)) |
 | Host reboot | `docker.service` runs `pctl secrets-restore` before containers come back; `paas-boot` starts the data services and every active release, re-applies routes and tells the story of the boot. An upgrade leaves the running proxy alone: where its file changed, the first boot after it makes the proxy anew, in the networks of every app before it starts. A boot whose edge proxy does not start still starts the apps, then fails, and systemd runs it again (every minute, five times in two hours); a container whose secret files are missing (a restore that failed) is started again by the watchdog with its files written anew, never by `docker restart`, which cannot start it |
 | Drift (manual changes) | `pctl drift`; reconcile and the watchdog converge back; `pctl audit` flags unmanaged containers |
@@ -275,8 +284,9 @@ with its umask 0077; safefs gives a new file's group bits, which an ACL turns in
 there; the proxy's keys and admin socket, the apps' secret values and the services' runtime files are kept out.
 Step 3b runs the unit as that user with an empty capability bounding set (0.22.0: root with five capabilities). Host
 control and the Docker guard listen for its group (`root:paas-broker 0660`), and host control accepts root and that
-user only. An app's logs come through host control, which runs one journalctl shape and has root redact the running
-release's secret values before they leave (the broker cannot read those values any more). The repository parser
+user only. An app's logs come through host control, which knows two questions, the last lines with what follows them and a search,
+writes the journalctl call itself, and has root take the running release's secret values and every line of a private key
+out before they leave (the broker cannot read those values any more). The repository parser
 always runs in a transient unit as nobody; drift, the offsite copy's status, the count of encrypted files and
 WireGuard's peers are records root writes; the proxy's access log is 0640 so the broker's ACL entry reads it; the
 doctor shows what root's hourly `pctl broker-access check` finds.
@@ -293,12 +303,15 @@ should not.
 
 ## Observability and intelligence
 
-journald is the only log store (`pctl logs` redacts known secrets and token patterns; Bridge gets an app's logs from host control, redacted by root). It has one
-limit for all containers: where it did not take every line, both say so between the lines, and the doctor names who wrote most (`loglost`). `pctl status`, `capacity`
+journald is the only log store (`pctl logs` redacts known secrets and token patterns; Bridge gets an app's logs from host control, redacted by root). A search
+([logs.md](logs.md), `logsearch`) reads it backwards and compares only what is redacted already. Each
+container has its own share of it (`logshare`, `logrelay`): what one writes past it is missing for that one alone, with the number in its log
+(`loglost`). `pctl status`, `capacity`
 (7-day forecast of memory and disk), `signals` (per-release requests, 5xx rate and latency percentiles folded
 incrementally from the proxy's access log), `doctor` (findings with causes and next steps), `explain` (classifies a
 failed deploy), `situation` and the events in `/var/lib/paas/events.jsonl`, with notifications to ntfy, Slack, Mattermost, Discord or any webhook
-([notifications.md](notifications.md)). None of this uses a language model. A host cannot report its own
+([notifications.md](notifications.md)). Requests, deploys and events can go to a collector of the owner's as well
+([telemetry.md](telemetry.md), `telemetry`; the form is made in `otlp`). None of this uses a language model. A host cannot report its own
 outage: `pctl notify --alive` calls a service elsewhere every five minutes, which raises the alarm when the calls stop.
 
 ## AI-native operations
@@ -344,7 +357,7 @@ and `tests/unit/test_architecture.py` checks them:
 | the server over time | `hostboot` (its start), `healing` (the watchdog's pass), `edgekeep`, `registrykeep`, `svcrevive` | act through `p`, a few times an hour and never for ever |
 | what is told | `overview` (`pctl status`), `readmodels` (what Bridge, the API and the doctor share), `exposure` (audit and drift), `backupstate`, `hostfacts`, `signers` | read only |
 | the circle that is left | `services` with `pitr`, `recovery`, `supabase`, … (6, `KNOT`; 0.25.0 had 24, 0.26.0 12) | cut where a change touches it |
-| entry points | `pctl` (the platform as `p`: settings, files, commands, Docker, and a name for each thing it does), `cli`, `console`, `intake`, `routewatch`, `hostctl`, `dockerguard` | nothing imports them back when it loads |
+| entry points | `pctl` (the platform as `p`: settings, files, commands, Docker, and a name for each thing it does), `cli`, `console`, `intake`, `routewatch`, `logrelay`, `hostctl`, `dockerguard` | nothing imports them back when it loads |
 
 The rest of this section is the history of the cuts. Assessed for 0.25 (§13 of the review after 0.24.0):
 

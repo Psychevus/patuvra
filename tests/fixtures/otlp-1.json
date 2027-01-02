@@ -1,0 +1,90 @@
+{
+ "_from": "field names and types of opentelemetry-proto v1.10.0 (trace, logs, common, resource), as its JSON form has them",
+ "Span": {
+  "traceId": "id16",
+  "spanId": "id8",
+  "traceState": "string",
+  "parentSpanId": "id8",
+  "flags": "enum",
+  "name": "string",
+  "kind": "enum",
+  "startTimeUnixNano": "int64",
+  "endTimeUnixNano": "int64",
+  "attributes": "KeyValue[]",
+  "droppedAttributesCount": "enum",
+  "events": "Event[]",
+  "droppedEventsCount": "enum",
+  "links": "Link[]",
+  "droppedLinksCount": "enum",
+  "status": "Status"
+ },
+ "ResourceSpans": {
+  "resource": "Resource",
+  "scopeSpans": "ScopeSpans[]",
+  "schemaUrl": "string"
+ },
+ "ScopeSpans": {
+  "scope": "InstrumentationScope",
+  "spans": "Span[]",
+  "schemaUrl": "string"
+ },
+ "Status": {
+  "message": "string",
+  "code": "enum"
+ },
+ "LogRecord": {
+  "timeUnixNano": "int64",
+  "observedTimeUnixNano": "int64",
+  "severityNumber": "enum",
+  "severityText": "string",
+  "body": "AnyValue",
+  "attributes": "KeyValue[]",
+  "droppedAttributesCount": "enum",
+  "flags": "enum",
+  "traceId": "id16",
+  "spanId": "id8",
+  "eventName": "string"
+ },
+ "ResourceLogs": {
+  "resource": "Resource",
+  "scopeLogs": "ScopeLogs[]",
+  "schemaUrl": "string"
+ },
+ "ScopeLogs": {
+  "scope": "InstrumentationScope",
+  "logRecords": "LogRecord[]",
+  "schemaUrl": "string"
+ },
+ "AnyValue": {
+  "stringValue": "string",
+  "boolValue": "bool",
+  "intValue": "int64",
+  "doubleValue": "double",
+  "arrayValue": "ArrayValue",
+  "kvlistValue": "KeyValueList",
+  "bytesValue": "bytes",
+  "stringValueStrindex": "enum"
+ },
+ "KeyValue": {
+  "key": "string",
+  "value": "AnyValue",
+  "keyStrindex": "enum"
+ },
+ "InstrumentationScope": {
+  "name": "string",
+  "version": "string",
+  "attributes": "KeyValue[]",
+  "droppedAttributesCount": "enum"
+ },
+ "Resource": {
+  "attributes": "KeyValue[]",
+  "droppedAttributesCount": "enum",
+  "entityRefs": "EntityRef[]"
+ },
+ "Traces": {
+  "resourceSpans": "ResourceSpans[]"
+ },
+ "Logs": {
+  "resourceLogs": "ResourceLogs[]"
+ }
+}

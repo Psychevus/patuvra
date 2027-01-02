@@ -17,6 +17,7 @@ from product import PRODUCT
 from product import instance as instance_identity
 import mcptools
 import plainwords
+import redaction
 import safefs
 
 pctl = None   # the pctl module, set by cli.main() before a command runs
@@ -232,7 +233,8 @@ def cmd_context(ctx, args, emit, role: str, who: str) -> int | None:
 
 def cmd_crypto(ctx, args, emit, role: str, who: str) -> int | None:
     import cryptoposture
-    d = pctl.crypto_posture(ctx)
+    import farends
+    d = pctl.crypto_posture(ctx, farends.measure(pctl, ctx, pctl.backup_facts(ctx).get("target")))
     emit(d, cryptoposture.human(d))
 
 
@@ -257,6 +259,7 @@ def cmd_docker_guard(ctx, args, emit, role: str, who: str) -> int | None:
 
 
 def cmd_registry_fence(ctx, args, emit, role: str, who: str) -> int | None:
+    import egress
     import regfence
     import svcfence
     try:
@@ -265,9 +268,10 @@ def cmd_registry_fence(ctx, args, emit, role: str, who: str) -> int | None:
             ctx.event("registry.fenced", uids=res["uids"], bridge=res["bridge"])
             # and the one between the apps of a data service. At the start of the server Docker waits for this command, and is not asked
             up = pctl.run(["systemctl", "show", "-p", "ActiveState", "--value", "docker.service"], check=False).stdout.strip() == "active"
-            res["services"] = svcfence.keep(pctl, ctx, docker=up, again=True)
+            res["services"], res["egress"] = svcfence.keep(pctl, ctx, docker=up, again=True), egress.keep(pctl, ctx, docker=up, again=True)
             emit(res, f"registry fence loaded: port {regfence.PORT} answers uid {', '.join(map(str, res['uids']))} "
-                      f"only (bridge {res['bridge']}); the one between the apps of a data service: {'loaded' if res['services'] else 'NOT loaded (pctl audit)'}")
+                      f"only (bridge {res['bridge']}); the one between the apps of a data service: {'loaded' if res['services'] else 'NOT loaded (pctl audit)'}"
+                      + ("" if res["egress"] else "; the places that some apps may go to: NOT loaded (pctl audit)"))
             return 0
         if args.action == "remove":
             gone = regfence.remove()
@@ -285,7 +289,9 @@ def cmd_registry_fence(ctx, args, emit, role: str, who: str) -> int | None:
 
 def cmd_hostctl(ctx, args, emit, role: str, who: str) -> int | None:
     import hostctl          # root: an app's logs leave it redacted with the values only root may read
-    return hostctl.serve(idle=args.idle, redact=pctl.journal_redactor(ctx))
+    import logfollow
+    import logsearch
+    return hostctl.serve(idle=args.idle, find=logsearch.finder(pctl, ctx), follow=logfollow.follower(pctl, ctx))
 
 
 def cmd_bridge(ctx, args, emit, role: str, who: str) -> int | None:
@@ -348,46 +354,81 @@ def cmd_notify(ctx, args, emit, role: str, who: str) -> int | None:
     import notify
     import unsent
     try:
-        if (args.set or args.off or args.test or args.alive) and pctl.ROLES[role] < pctl.ROLES["admin"]:
+        if (args.set or args.second or args.off or args.test or args.alive) and pctl.ROLES[role] < pctl.ROLES["admin"]:
             raise pctl.PctlError("changing or testing notifications needs the admin role")
-        if args.format and not args.set:
-            raise pctl.PctlError("--format goes with --set")
-        if args.set or args.off or args.alive:
-            url = None if args.alive else "" if args.off else notify.check_url(args.set)
-            fmt = None if args.alive else "" if args.off or args.format in (None, "auto") else args.format
-            calls = None if not args.alive else "" if args.alive == "off" else notify.check_url(args.alive)
-            if url:
-                notify.format_for(url, fmt or None)
-            with pctl.locked(ctx):
-                text, changed = notify.edit_conf(safefs.read_text(pctl.CONF_PATH), url, fmt, calls)
-                if changed:
-                    pctl.write_atomic(pctl.CONF_PATH, text, mode=pctl.CONF_PATH.stat().st_mode & 0o777)
-                    ctx.p.update(tomllib.loads(text)["platform"])
-                    ctx.event("notify.configured", address=notify.shown(url or calls or "") or "off", by=who, **({"what": "sign of life"} if args.alive else {}))
-            if args.alive:
-                alive.ping(ctx, pctl.redact, pctl.log, force=True)            # the first one, and whether it arrives
-            r = {**notify.status(ctx.notify_conf()), "changed": changed}
+        if args.format and not (args.set or args.second):
+            raise pctl.PctlError("--format goes with --set or --second")
+        name = instance_identity(ctx.p).get("name")
+        if args.set or args.second or args.off or args.alive:
+            r = _notify_set(ctx, args, who, alive, notify)
         elif args.test:
-            st = notify.status(ctx.notify_conf())
-            if not st["configured"]:
+            conf = ctx.notify_conf()
+            r = notify.status(conf)
+            if not r["configured"] and not r["second"]["configured"]:
                 raise pctl.PctlError("no notify_url is set: pctl notify --set URL")
-            try:
-                code = notify.send(ctx.notify_conf(), {"ts": pctl.iso(), "event": "notify.test", "by": who},
-                                   instance_identity(ctx.p).get("name"), pctl.redact, timeout=10)
-                r = {**st, "sent": code, "ok": 200 <= code < 300}
-            except Exception as e:      # the answer of the address is the result
-                r = {**st, "sent": 0, "ok": False, "error": str(e)[:200]}
-            ctx.event("notify.tested", ok=r["ok"], by=who)
+            for n, to in notify.addresses(conf):
+                said = notify.test(to, {"ts": pctl.iso(), "event": "notify.test", "by": who}, name, pctl.redact)
+                (r["second"] if n else r).update(said)
+                ctx.event("notify.tested", ok=said["ok"], by=who, **({"address": "second"} if n else {}))
         else:
             r = notify.status(ctx.notify_conf())
-        if args.set or args.off or r.get("ok"):          # to the new address, or now that this one answers
-            r["delivered_late"] = unsent.again(ctx, instance_identity(ctx.p).get("name"), pctl.redact, pctl.log, force=True)
-        r["waiting"], r["alive"] = unsent.waiting(ctx), alive.status(ctx)
+        works = [x for x in (r, r["second"]) if x.get("sent") is not None]
+        if args.set or args.second or args.off or any(x["ok"] for x in works):          # to the new address, or now that one answers
+            r["delivered_late"] = unsent.again(ctx, name, pctl.redact, pctl.log, force=True)
+        r["waiting"], r["second"]["waiting"], r["alive"] = unsent.waiting(ctx), unsent.waiting(ctx, 1), alive.status(ctx)
     except notify.NotifyError as e:
         raise pctl.PctlError(str(e)) from e
     emit(r, notify.human(r) + ("" if args.test else "\n" + alive.human(r["alive"])))
-    if r.get("sent") is not None and not r["ok"] or args.alive and (r["alive"].get("last") or {"ok": True})["ok"] is False:
+    if not all(x["ok"] for x in works) or args.alive and (r["alive"].get("last") or {"ok": True})["ok"] is False:
         return 1
+
+
+def cmd_telemetry(ctx, args, emit, role: str, who: str) -> int | None:
+    import telemetry
+    change = args.set or args.off or args.requests or args.events or args.traceparent or args.headers
+    if (change or args.test) and pctl.ROLES[role] < pctl.ROLES["admin"]:
+        raise pctl.PctlError("changing or testing this needs the admin role")
+    try:
+        if change:
+            telemetry.configure(pctl, ctx, args, who)
+        r = telemetry.status(pctl, ctx)
+        if args.test or args.set:
+            if not r["configured"]:
+                raise telemetry.TelemetryError("no address is set: pctl telemetry --set URL")
+            r["test"] = telemetry.test(pctl, ctx)
+    except telemetry.TelemetryError as e:
+        raise pctl.PctlError(str(e)) from e
+    emit(r, telemetry.human(r))
+    return 0 if all(x["ok"] for x in r.get("test", {}).values()) else 1
+
+
+def _notify_set(ctx, args, who: str, alive, notify) -> dict:
+    fmt = "" if args.format in (None, "auto") else args.format
+    new = {"url": None, "fmt": None, "alive": None, "second": None}
+    if args.off:
+        new.update(url="", fmt="", second=("", ""))
+    elif args.set:
+        new.update(url=notify.check_url(args.set), fmt=fmt)
+        notify.format_for(new["url"], fmt or None)
+    elif args.second:
+        new["second"] = ("", "") if args.second == "off" else (notify.check_url(args.second), fmt)
+        first = ctx.notify_conf().get("notify_url")
+        if args.second != "off" and not first:
+            raise pctl.PctlError("there is no first address yet: pctl notify --set URL")
+        if new["second"][0] and new["second"][0] == first:
+            raise pctl.PctlError("that is the first address: the second is for what the first does not take")
+    else:
+        new["alive"] = "" if args.alive == "off" else notify.check_url(args.alive)
+    with pctl.locked(ctx):
+        text, changed = notify.edit_conf(safefs.read_text(pctl.CONF_PATH), **new)
+        if changed:
+            pctl.write_atomic(pctl.CONF_PATH, text, mode=pctl.CONF_PATH.stat().st_mode & 0o777)
+            ctx.p.update(tomllib.loads(text)["platform"])
+            what = {"what": "sign of life"} if args.alive else {"what": "the second address"} if args.second else {}
+            ctx.event("notify.configured", address=notify.shown(new["url"] or new["alive"] or (new["second"] or ("",))[0] or "") or "off", by=who, **what)
+    if args.alive:
+        alive.ping(ctx, pctl.redact, pctl.log, force=True)            # the first one, and whether it arrives
+    return {**notify.status(ctx.notify_conf()), "changed": changed}
 
 
 def cmd_ask(ctx, args, emit, role: str, who: str) -> int | None:
@@ -497,6 +538,22 @@ def cmd_import(ctx, args, emit, role: str, who: str) -> int | None:
         raise pctl.PctlError(str(e)) from e
 
 
+def _hand_over(ctx, args, emit) -> int | None:
+    import handover
+    import terminal
+    if args.undo:
+        with pctl.locked(ctx), pctl.locked(ctx, "standby-ship"):
+            r = handover.undo(pctl, ctx, args.confirm or "", gone=args.standby_is_gone)
+    elif args.plan:
+        r = handover.plan(pctl, ctx)
+        r["note"] = "\n".join([f"  - {x}" for x in r["steps"]] + [f"  {v}  (of {whose})" for v, whose in r["volumes"].items()] + [f"BLOCKED: {x}" for x in r["blockers"]])
+    else:
+        r = handover.run(pctl, ctx, args.confirm or "", force=args.force, say=terminal.say)
+    handover.standby.standbycare.tell_bridge(pctl, ctx)
+    emit(r, r["note"])
+    return 1 if not args.undo and not args.plan and not r["taken"] else 0
+
+
 def cmd_standby(ctx, args, emit, role: str, who: str) -> int | None:
     import services as _svc
     import standby as sb
@@ -561,7 +618,8 @@ def cmd_standby(ctx, args, emit, role: str, who: str) -> int | None:
                 elif a == "fence-command":
                     run_ = [] if (args.run or []) == ["off"] else list(args.run or [])
                     r = fencing.set_fence_command(pctl, ctx, run_, args.check)
-                    emit(r, "fence command: " + (" ".join(r["fence"]["command"]) if r["fence"] else "none"))
+                    emit(r, "fence command: " + (" ".join(r["fence"]["command"]) if r["fence"] else "none")
+                         + (f"\nNOTE: {r['note']}" if r.get("note") else ""))
                 else:
                     with pctl.locked(ctx, "standby-ship"):
                         r = fencing.unfence(pctl, ctx, args.confirm or "", gone=args.standby_is_gone)
@@ -569,6 +627,8 @@ def cmd_standby(ctx, args, emit, role: str, who: str) -> int | None:
                     emit(r, r["note"])
             except fencing.FenceError as e:
                 raise pctl.PctlError(str(e)) from e
+        elif a == "hand-over":
+            return _hand_over(ctx, args, emit)
         elif a == "unpair":
             import unpair
             with pctl.locked(ctx, "standby-ship"), pctl.locked(ctx, "standby-warm"):          # no copy and no replay meanwhile
@@ -590,13 +650,21 @@ def cmd_standby(ctx, args, emit, role: str, who: str) -> int | None:
                               for k, v in r.items()) or "nothing to keep warm yet")
             return 1 if any(v["state"] in ("failed", "not in recovery") for v in r.values()) else 0
         else:
+            import standbystores
+            if args.reason and not args.force:
+                raise pctl.PctlError("--reason says why --force is right: give both, or neither")
             if args.plan:
                 r = sb.plan_promote(_svc, pctl, ctx, force=args.force)
                 emit(r, "\n".join([f"heartbeat {r['heartbeat_age']} s ago; {r['outside']}"] + [f"  - {x}" for x in r["steps"]] +
+                                  ["what comes, and how old it is:"] + [f"  {standbystores.line(x)}" for x in r["stores"]] +
                                   [f"BLOCKED: {x}" for x in r["blockers"]] + [f"not covered: {x}" for x in r["not_covered"]]))
             else:
+                if args.when_handed_over:
+                    import terminal
+                    terminal.say(f"waiting for the other server's word: there, sudo {pctl.PRODUCT['cli']} standby hand-over --confirm HAND-OVER")
+                    sb.wait_for_word(_svc, pctl, ctx, args.confirm or "")
                 with pctl.locked(ctx), pctl.locked(ctx, "standby-warm"):   # no replay while it moves
-                    r = sb.promote(_svc, pctl, ctx, args.confirm or "", force=args.force, who=who)
+                    r = sb.promote(_svc, pctl, ctx, args.confirm or "", force=args.force, who=who, reason=args.reason)
                 sb.standbycare.tell_bridge(pctl, ctx)
                 rd = r["ready"]
                 emit(r, "\n".join([f"generation {r['generation']}" + (" (resumed)" if r["resumed"] else "") +
@@ -604,7 +672,9 @@ def cmd_standby(ctx, args, emit, role: str, who: str) -> int | None:
                                    f"  data {'ok' if rd['data'] else 'NO'}, infrastructure "
                                    f"{'ok' if rd['infrastructure'] else 'NO'}, applications "
                                    f"{'ok' if rd['applications'] else 'NO'}, outside: {rd['external']}"]
-                                  + r["steps"] + ["next:"] + [f"  {x}" for x in r["next"]]))
+                                  + ([f"  went past, for {r['override'].get('reason') or 'a reason that was not given'}: {x}" for x in
+                                      r["override"]["risks"]] if r.get("override") else [])
+                                  + r["steps"] + ["what came, and how old it is:"] + [f"  {standbystores.line(x)}" for x in r["stores"]] + ["next:"] + [f"  {x}" for x in r["next"]]))
                 if not r["complete"]:
                     raise pctl.PctlError("the promotion is not complete (see above): run promote again once "
                                          "what failed is fixed")
@@ -614,6 +684,40 @@ def cmd_standby(ctx, args, emit, role: str, who: str) -> int | None:
 
 def cmd_users(ctx, args, emit, role: str, who: str) -> int | None:
     users_command(args, ctx, role, emit, pctl.caller()[1])
+
+
+def cmd_api_doc(ctx, args, emit, role: str, who: str) -> int | None:
+    import apiv1
+    print(json.dumps(apiv1.document(), indent=1, ensure_ascii=False))
+
+
+def cmd_api_key(ctx, args, emit, role: str, who: str) -> int | None:
+    import apikeys
+    import console
+    import laptop
+    try:
+        laptops = console.Broker(pctl, None, set()).laptops if args.action != "add" else None          # it knows what each person may do now
+        if args.action == "list":
+            rows, own = apikeys.listed(ctx), laptops.listed()
+            day = lambda t: pctl.iso(t)[:10] if t else "never"  # noqa: E731
+            emit({"keys": rows, "laptops": own}, "\n".join(f"{k['id']}  {k['name']:<24} {k['role']:<7} {'ended' if k['ended'] else 'until'} {day(k['exp'])}  last used {day(k['last_used'])}"
+                                           + (f"  only {', '.join(sorted(k['apps']))}" if k["apps"] else "") for k in rows)
+                 + (f"\n\nlaptops that people let in (docs/laptop.md):\n{laptop.in_words(own, day)}" if own else "")
+                 or f"no keys. Make one: sudo {pctl.PRODUCT['cli']} api-key add NAME --role read")
+        elif not args.name:
+            raise pctl.PctlError(f"pctl api-key {args.action} {'NAME' if args.action == 'add' else 'ID|all'}")
+        elif args.action == "add":
+            k = apikeys.add(pctl, ctx, args.name, args.role, args.app, args.days, who)
+            redaction.ours(k["key"])                                   # said this once: everywhere else it is taken out
+            emit(k, f"{k['key']}\n\nthis key is shown once. {k['name']}: {k['role']}{' on ' + ', '.join(sorted(k['apps'])) if k['apps'] else ''}, until {pctl.iso(k['expires'])[:10]}\n"
+                    f"take it back: sudo {pctl.PRODUCT['cli']} api-key revoke {k['id']}")
+        else:
+            n = apikeys.revoke(pctl, ctx, args.name, who) + laptops.end(args.name, who)
+            if not n:
+                raise pctl.PctlError(f"no key {args.name!r} (pctl api-key list)")
+            emit({"revoked": n}, f"{n} key{'s' if n > 1 else ''} revoked: counts no more from now on")
+    except apikeys.BadKey as e:
+        raise pctl.PctlError(str(e)) from e
 
 
 def cmd_catalog(ctx, args, emit, role: str, who: str) -> int | None:
@@ -713,6 +817,39 @@ def cmd_image_gc(ctx, args, emit, role: str, who: str) -> int | None:
     emit(r, imagegc.said(r, "settle" if args.settle else "apply" if args.apply else "plan", caches))
 
 
+def cmd_scan(ctx, args, emit, role: str, who: str) -> int | None:
+    # known faults in the images that run here (docs/image-scan.md)
+    import imagescan
+    if args.accept:
+        d = imagescan.accept(pctl, ctx, args.accept, args.reason, args.days, who)
+    elif args.now or args.timer:
+        if args.timer and not imagescan.due(pctl, ctx):
+            return 0
+        try:
+            d = imagescan.run(pctl, ctx, args.app)
+        except BlockingIOError:
+            raise pctl.PctlError("a scan is running already") from None
+    else:
+        d = imagescan.load(pctl, ctx)
+    if not args.timer:                      # its event says it in the journal
+        emit(d, imagescan.words(d, args.app, ctx.p.get("image_scan") is True))
+    return 1 if d.get("error") or imagescan.failed(d) else 0
+
+
+def cmd_image_signatures(ctx, args, emit, role: str, who: str) -> int | None:
+    # whose signature an image from outside needs (docs/image-signatures.md)
+    import imagecheck
+    import imagetrust
+    if args.from_ and not args.fetch:
+        raise pctl.PctlError("--from says where an app's image is from: pctl image-signatures --fetch APP --from REFERENCE")
+    try:
+        d = imagecheck.again(pctl, ctx, args.fetch, args.from_) if args.fetch else imagecheck.table(pctl, ctx)
+    except imagetrust.SignError as e:
+        raise pctl.PctlError(f"image-signatures: {e}") from e
+    emit(d, imagecheck.words(d))
+    return 0 if d["ok"] else 1
+
+
 def cmd_integrations(ctx, args, emit, role: str, who: str) -> int | None:
     import integrations as ig
     if args.action == "list":
@@ -759,9 +896,30 @@ def cmd_integrations(ctx, args, emit, role: str, who: str) -> int | None:
 def cmd_export(ctx, args, emit, role: str, who: str) -> int | None:
     import export as _export
     try:
-        emit(_export.export(pctl, ctx, args.to, volumes=not args.no_volumes))
+        if args.check:
+            info = _export.check(Path(args.check), Path(ctx.p["age_identity"]))
+            emit({"path": args.check, "ok": True, "host": info["host"], "created": info["created"], "files": len(info["files"]), "failed": info.get("failed") or [],
+                  "skipped": info.get("skipped") or []}, _export.checked)
+            return 0
+        res = _export.export(pctl, ctx, args.to, volumes=not args.no_volumes, pause_s=max(0, args.pause))
+        emit(res, _export.words)
+        return 0 if res["ok"] else 1
     except _export.ExportError as e:
         raise pctl.PctlError(str(e)) from e
+
+
+def cmd_upgrade_list(ctx, args, emit, role: str, who: str) -> int | None:
+    import upgradelist
+    import upgradepoints
+    if args.back_to:
+        import wayback
+        d = wayback.look(pctl, ctx, args.back_to)
+        emit(d, wayback.words(d) if args.look else wayback.words)        # the installer reads it out where there is no terminal
+        return 1 if d["rows"] else 0
+    d = upgradelist.done(pctl, ctx, args.done, args.where, who) if args.done else \
+        upgradelist.make(pctl, ctx, args.from_, keep=role == "admin" and not args.look and not pctl.in_broker())
+    emit(d, upgradelist.words(d) if args.look else upgradelist.words)        # the installer reads it out where there is no terminal
+    return 1 if upgradepoints.waiting(d["rows"]) else 0
 
 
 def cmd_recovery_kit(ctx, args, emit, role: str, who: str) -> int | None:
@@ -879,6 +1037,21 @@ def cmd_metrics(ctx, args, emit, role: str, who: str) -> int | None:
         with aside.part(pctl, ctx, "the metrics for Prometheus"):       # openmetrics.py: /run/paas-metrics/paas.prom
             import openmetrics
             openmetrics.write(pctl, ctx)
+        with aside.part(pctl, ctx, "the apps' objectives"):              # what they promise their visitors, and whether they keep it
+            import objectives
+            objectives.look(pctl, ctx)
+        with aside.part(pctl, ctx, "the channels' key exchange"):        # asked on the wire once a day, for Bridge
+            import farends
+            farends.record(pctl, ctx)
+        if ctx.p.get("usage") is True:
+            with aside.part(pctl, ctx, "what each app used"):
+                import usage
+                usage.tick(pctl, ctx)
+                usage.send(pctl, ctx)
+        if ctx.p.get("otlp_url"):
+            with aside.part(pctl, ctx, "what is sent to your collector"):
+                import telemetry
+                telemetry.run(pctl, ctx)
         with aside.part(pctl, ctx, "the look from outside"):             # every 10 min
             pctl.external_watch(ctx)
         with aside.part(pctl, ctx, "the network check"):                 # firewall, exposure, egress
@@ -889,6 +1062,9 @@ def cmd_metrics(ctx, args, emit, role: str, who: str) -> int | None:
             pctl.audit_cached(ctx, 600)
         with aside.part(pctl, ctx, "the situation briefing"):            # the one the console serves (5 min)
             pctl.situation_brief(ctx, refresh_after=270)
+        with aside.part(pctl, ctx, "how the other servers are"):             # those of this Bridge, every 5 min (docs/servers.md)
+            import servers
+            servers.look_when_due(pctl, ctx)
         emit({"rows": rows})
 
 

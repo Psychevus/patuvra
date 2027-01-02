@@ -49,7 +49,7 @@ class Waits(unittest.TestCase):
             raise bd.BuildError(self.broken)
         P.ctr_meta.write_text("{}")
 
-    def build_(self, pctl_, ctx, job, log_print=None):
+    def build_(self, pctl_, ctx, job, log_print=None, away=None):
         self.built.append(job["app"])
         self.assertFalse((ctx.state / bd.HELD).exists())                                          # nothing is said to wait while one runs
         return {"state": "ok", "sha": job["commit"]}

@@ -3,6 +3,8 @@ of a canary judged on the edge's own per-release signals (real intel.fold_reques
 the proxy are replaced by recorders."""
 import importlib.util
 import json
+import os
+import re
 import sys
 import tempfile
 import types
@@ -84,7 +86,7 @@ class EdgeRoutes(unittest.TestCase):
         self.assertEqual({x["input"]: x["outputs"][0] for x in m["mappings"]}, {"10.0.0.2:3000": OLD, "10.0.0.3:3000": NEW})
         lb = proxy["load_balancing"]["selection_policy"]
         self.assertEqual((lb["policy"], lb["name"]), ("cookie", "paas_rel"))
-        self.assertEqual(lb["fallback"], {"policy": "weighted_round_robin", "weights": [90, 10]})
+        self.assertEqual(lb["fallback"], {"policy": "weighted_round_robin", "weights": [9, 1]})
         self.assertEqual(proxy["headers"]["response"]["set"]["X-Paas-Release"], ["{paas_served}"])
         self.assertEqual(split["match"], [{"host": [HOST]}])
 
@@ -102,11 +104,15 @@ class Ctx:
     def active(self, app, env):
         return pctl.read_json(self.env_dir(app, env) / "active.json")
 
+    def history(self, app, env, strict=False):
+        f = self.env_dir(app, env) / "history.jsonl"
+        return [json.loads(x) for x in f.read_text().splitlines()] if f.exists() else []
+
     def event(self, kind, **kv):
         self.events.append((kind, kv))
 
 
-class Life(unittest.TestCase):
+class Home(unittest.TestCase):
     def restore_routes(self, ctx):
         """pctl.restore_routes: put the edge back, and say what went wrong instead of raising."""
         try:
@@ -117,6 +123,7 @@ class Life(unittest.TestCase):
 
     def setUp(self):
         relfix.trust(self, pctl)
+        keeps = mock.patch.object(canary, "_keeps_copy", lambda: True); keeps.start(); self.addCleanup(keeps.stop)      # as root's pctl does, whoever runs this
         self.tmp = tempfile.TemporaryDirectory()
         self.ctx = Ctx(Path(self.tmp.name))
         self.t = 1_800_000_000.0
@@ -168,6 +175,8 @@ class Life(unittest.TestCase):
     def state(self):
         return canary.load(self.p, self.ctx, "shop", "prod")
 
+
+class Life(Home):
     def test_a_damaged_record_is_read_from_the_copy_and_written_again(self):
         """R14-63: it was "no canary": the previous release came back at once, on a database it may not read."""
         self.start()
@@ -183,8 +192,30 @@ class Life(unittest.TestCase):
         canary.abort(self.p, self.ctx, "shop", "prod", "enough", by="a person")
         self.assertEqual([x for x in Path(self.tmp.name).rglob("*canary*") if x.is_file()], [], "nothing stays that a later one would take for its own")
 
-    def test_with_both_damaged_the_canary_is_over_and_that_is_said(self):
+    def test_the_panel_does_not_ask_for_the_copy_that_only_root_may_read(self):
+        """R15-112: every look at an environment was an access the kernel refused; what the panel says of a canary is the same without it."""
         self.start()
+        was, asked, reading = self.state(), [], canary._reading
+        with mock.patch.object(canary, "_reading", lambda f: asked.append(f) or reading(f)), mock.patch.dict(os.environ, {"PAAS_SANDBOXED": "1"}):
+            self.assertEqual(self.state(), was)
+            canary.path(self.ctx, "shop", "prod").write_text("{")
+            self.assertEqual(self.state()["release"], NEW)                   # what the front door and the history say
+        self.assertEqual(set(asked), {canary.path(self.ctx, "shop", "prod")})
+        self.assertEqual(self.state(), was)                                   # root reads its own
+        led, listed, glob = canary._copy(self.ctx, "shop", "prod").parent.parent, [], Path.glob       # nor lists it, for every app at once
+        with mock.patch.object(Path, "glob", lambda d, *a, **kw: listed.append(d) or glob(d, *a, **kw)):
+            with mock.patch.dict(os.environ, {"PAAS_SANDBOXED": "1"}):
+                self.assertEqual([x[:2] for x in canary.all_running(self.p, self.ctx)], [("shop", "prod")])
+            self.assertTrue(listed)
+            self.assertNotIn(led, listed)
+            canary.all_running(self.p, self.ctx)
+            self.assertIn(led, listed)
+
+    def test_with_both_damaged_and_no_word_of_it_the_canary_is_over_and_that_is_said(self):
+        """Neither the front door nor the history knows of one. When either does, it goes on, held (test_canary_record, C-02)."""
+        self.start()
+        (self.ctx.env_dir("shop", "prod") / "history.jsonl").unlink()
+        self.ctx.state.joinpath("routes.json").write_text(json.dumps({"shop/prod": {"hosts": [HOST], "upstream": "u-old", "release": OLD}}))
         f = canary.path(self.ctx, "shop", "prod")
         for x in [x for x in Path(self.tmp.name).rglob("*canary.json")]:
             x.write_bytes(b"")
@@ -416,7 +447,9 @@ class Life(unittest.TestCase):
         self.assertEqual([k for k, _ in self.ctx.events].count("deploy.canary_held"), 1)
         self.healthy = False                                              # a held canary is not judged again
         self.assertIsNone(canary.judge(self.p, self.ctx, "shop", "prod", self.state()))
-        self.assertEqual(self.calls, [])
+        self.assertEqual([c[0] for c in self.calls], ["routes"])          # told again, as every half minute: the same split
+        split = json.loads(self.calls[0][1])["shop/prod"]["canary"]
+        self.assertEqual((split["release"], split["weight"], split["held"]), (NEW, 10, True))
 
     def test_the_watchdog_tick_reports_a_hold(self):
         self.changed_database()
@@ -469,6 +502,126 @@ class Life(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class Progressive(Home):
+    """D-PROGRESSIVE (R15-51): an objective for each step, a segment that always gets the canary, and a record of what each decision was made on."""
+    BETA = {"header": "X-Beta", "value": "yes"}
+
+    def told(self):
+        return [json.loads(x) for x in (self.ctx.env_dir("shop", "prod") / "history.jsonl").read_text().splitlines()]
+
+    def step(self, errors=0, seconds=301, n=200, ms=40):
+        self.reqs.clear()
+        self.t += seconds
+        self.traffic(OLD, n, errors, ms)
+        self.traffic(NEW, n, errors, ms)
+        return " ".join(canary.tick(self.p, self.ctx))
+
+    def test_each_step_has_an_objective_of_its_own(self):
+        rules = [{"slo_error_rate": 0.1}, {"slo_error_rate": 0.01}]
+        self.start(canary_slo_error_rate=0.05, canary_step_rules=rules)
+        self.assertIn("now at 50%", self.step(errors=14))                           # 7 %: more than the release's own 5 %, less than this step's 10 %
+        self.assertRegex(self.step(errors=14), "objective broken: 5xx rate 7.0% .* above the objective 1.00%.*retreated")
+        self.assertIsNone(self.state())
+        self.t += 5
+        self.start(canary_slo_error_rate=0.01, canary_step_rules=[{}, {"slo_error_rate": 0.1}])
+        self.assertIn("above the objective 1.00%", self.step(errors=14))             # a step without its own keeps the release's
+
+    def test_each_step_has_a_length_and_an_amount_of_its_own(self):
+        self.start(canary_step_rules=[{"seconds": 60, "min_requests": 500, "require_traffic": True}, {"seconds": 3600}])
+        self.assertEqual(self.step(seconds=100), "")                                 # 200 requests are not 500
+        self.assertEqual(self.step(seconds=9000), "", "and it keeps waiting")
+        row = canary.status(self.p, self.ctx)[0]
+        self.assertEqual((row["step_seconds"], row["now"]["verdict"]), (60, "insufficient-data"))
+        self.assertIn("now at 50%", self.step(seconds=1, n=500))
+        self.assertEqual(self.step(seconds=3000), "")
+        self.assertIn("promoted", self.step(seconds=700))
+
+    def test_a_segment_gets_the_canary_first_and_alone(self):
+        self.start(canary_steps=[0, 50], canary_segment=self.BETA)
+        self.assertEqual((self.state()["weight"], self.state()["segment"]), (0, self.BETA))
+        routes = json.loads(next(r for k, r in reversed(self.calls) if k == "routes"))
+        self.assertEqual(routes["shop/prod"]["canary"]["segment"], self.BETA)
+        row = canary.status(self.p, self.ctx)
+        self.assertIn("always the canary: the header X-Beta: yes", canary.human(row))
+        self.assertIn("now at 50%", self.step())
+        self.assertIn("promoted", self.step())
+        self.assertEqual([s["weight"] for s in self.told()[-1]["canary"]], [0, 50])
+
+    def test_the_front_door_sends_the_segment_there_and_at_a_step_of_nothing_nobody_else(self):
+        for seg, match in ((self.BETA, {"header": {"X-Beta": ["yes"]}}),
+                           ({"cookie": "beta", "value": "a.b"}, {"header_regexp": {"Cookie": {"pattern": r"(?:^|;)\s*beta=a\.b\s*(?:;|$)"}}})):
+            r = {"hosts": [HOST], "upstream": "10.0.0.2:3000,10.0.0.4:3000", "release": OLD,
+                 "canary": {"upstream": "10.0.0.3:3000", "release": NEW, "weight": 0, "secret": "s", "segment": seg}}
+            forced, named, split = canary.caddy_routes(r, [HOST], {"response": {"set": {"X-Paas-Release": [OLD]}}})
+            self.assertEqual(named["match"], [{"host": [HOST], **match}])
+            self.assertEqual((named["handle"], named["terminal"]), (forced["handle"], True))
+            for part in relfix.ways(split["handle"][-1]):
+                self.assertNotIn("10.0.0.3:3000", json.dumps(part["upstreams"]))
+            self.assertEqual(relfix.ways(split["handle"][-1])[0]["load_balancing"]["selection_policy"]["fallback"]["weights"], [1, 1])
+        pattern = match["header_regexp"]["Cookie"]["pattern"]
+        for cookies, is_one in (("beta=a.b", True), ("x=1; beta=a.b; y=2", True), ("beta=a.bc", False), ("xbeta=a.b", False), ("beta=aXb", False), ("x=beta=a.b", False)):
+            self.assertEqual(bool(re.search(pattern, cookies)), is_one, cookies)
+
+    def test_a_canary_whose_records_are_lost_keeps_its_segment(self):
+        self.start(canary_steps=[0, 50], canary_segment=self.BETA, canary_step_rules=[{}, {"slo_p95_ms": 300}])
+        self.ctx.state.joinpath("routes.json").write_text(next(r for k, r in reversed(self.calls) if k == "routes"))
+        for f in [*Path(self.tmp.name).rglob("*canary.json")]:
+            f.unlink()
+        st = self.state()
+        self.assertTrue(st["held"])
+        self.assertEqual((st["weight"], st["segment"], len(st["steps"])), (0, self.BETA, 2), "nobody new gets it, and those who had it still do")
+
+    def test_every_decision_says_what_it_was_made_on(self):
+        self.start(canary_slo_error_rate=0.02, canary_slo_p95_ms=300)
+        self.step(errors=2)
+        self.step(errors=30)
+        a, b = self.told()[-1]["canary"]
+        self.assertEqual((a["decision"], a["by"], a["step"], a["seconds"]), ("on to 50%", "watchdog", 1, 301))
+        self.assertEqual((b["decision"], b["by"], b["step"], b["verdict"]), ("taken back", "watchdog", 2, "regression"))
+        t = b["test"]
+        self.assertEqual((t["requests"], t["errors"]["new"], t["errors"]["old"], t["errors"]["fails_below"]), ({"new": 200, "old": 200, "least": 50}, 30, 30, 0.01))
+        self.assertEqual((t["objective_errors"]["new"], t["objective_errors"]["of"], t["objective_errors"]["allowed_rate"]), (30, 200, 0.02))
+        self.assertLess(t["objective_errors"]["p"], 0.001)
+        self.assertEqual((t["objective_p95_ms"]["slower"], t["objective_p95_ms"]["than_ms"]), (0, 300))
+        self.assertEqual(a["at"], "2027-01-15T08:05:01Z")
+        rows = canary.past(self.p, self.ctx, "shop")
+        self.assertEqual([(r["env"], r["result"], len(r["steps"])) for r in rows], [("prod", "taken back", 2)])
+        self.assertIn("5xx against the objective: 30 of 200, allowed 2.00%", canary.told(rows))
+
+    def test_a_promotion_by_hand_and_a_canary_that_is_held_say_so(self):
+        self.start()
+        self.t += 10
+        st = self.state()
+        canary.advance(self.p, self.ctx, "shop", "prod", st, canary.evidence(self.p, self.ctx, "shop", "prod", st), by="anna", forced=True)
+        s = self.told()[-1]["canary"][-1]
+        self.assertEqual((s["decision"], s["by"], s["verdict"], s["test"]["requests"]["new"]), ("promoted", "anna", "promoted by hand", 0))
+        (self.ctx.env_dir("shop", "prod") / "active.json").write_text(json.dumps({"release": OLD, "project": "p-old"}))
+        self.start()
+        with mock.patch.object(canary, "schema_vs_previous", lambda *a: {"state": "changed", "changes": ["orders"]}):
+            self.assertIn("HELD", self._bad())
+        self.assertEqual([(s["decision"], s["verdict"]) for s in self.state()["evidence"]], [("held", "regression")])
+
+    def _bad(self):
+        self.reqs.clear()
+        self.t += 30
+        self.traffic(OLD, 200)
+        self.traffic(NEW, 200, errors=60)
+        return " ".join(canary.tick(self.p, self.ctx))
+
+    def test_settings_that_cannot_be_meant_are_refused(self):
+        good = {"strategy": "canary", "hosts": [HOST], "canary_steps": [0, 50], "canary_segment": self.BETA, "canary_step_rules": [{}, {"slo_p95_ms": 300, "seconds": 90}]}
+        self.assertEqual(canary.violations(good), [])
+        for more, say in (({"canary_segment": None}, "canary_steps"), ({"canary_steps": [0, 0]}, "canary_steps"), ({"canary_step_rules": [{}]}, "one table for each"),
+                          ({"canary_step_rules": [{}, 7]}, "one table for each"), ({"canary_step_rules": {}}, "one table for each"), ({"canary_step_rules": [{"slo": 1}, {}]}, "step 1: unknown setting slo"),
+                          ({"canary_step_rules": [{}, {"seconds": 5}]}, "step 2: canary_step_seconds"), ({"canary_step_rules": [{}, {"slo_error_rate": 1}]}, "step 2: canary_slo_error_rate"),
+                          ({"canary_segment": {"header": "X-Beta"}}, "names one header"), ({"canary_segment": {"header": "X-Beta", "cookie": "b", "value": "1"}}, "names one header"),
+                          ({"canary_segment": {"header": "X-Beta", "value": "*"}}, "a value of letters"), ({"canary_segment": {"header": "X-Beta", "value": "{env.HOME}"}}, "a value of letters"),
+                          ({"canary_segment": {"header": "Host", "value": "x"}}, "has a meaning"), ({"canary_segment": {"header": "X-Paas-User", "value": "x"}}, "has a meaning"),
+                          ({"canary_segment": {"cookie": "paas_canary", "value": "always"}}, "the platform's"), ({"canary_segment": {"cookie": "a b", "value": "1"}}, "takes a name")):
+            with self.subTest(more):
+                self.assertIn(say, " ".join(canary.violations({**good, **more})))
 
 
 class Statistics(unittest.TestCase):

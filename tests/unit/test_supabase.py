@@ -69,6 +69,24 @@ class Addresses(unittest.TestCase):
                                  "paas-svc-p-gw": {"paas-svc-p": SB.component_ip(svc, "gw"), "paas-svc-p-pub": SB.public_gw_ip(svc)}}, "one that runs is left alone")
 
 
+class DockersDirectories(unittest.TestCase):
+    def test_they_go_before_the_first_file_is_written(self):
+        """R15-87: Docker had started before the files were there, and what it makes in their place belongs to the root of its containers."""
+        order = []
+        with tempfile.TemporaryDirectory() as t, mock.patch.object(SB.safefs, "not_dockers", lambda x, uid: order.append((x.name, uid))), \
+                mock.patch.object(SB, "write_engine_certs", lambda *a: order.append("written")), mock.patch.object(SB, "role_password", lambda *a: "pw"), \
+                mock.patch.object(SB, "keys_of", lambda *a: dict.fromkeys(("jwt_secret", "jwt_keys", "jwks", "anon_key", "service_role_key"), "k")), \
+                mock.patch.object(SB, "render_lds", lambda *a: ""), mock.patch.object(SB, "render_cds", lambda *a: ""), mock.patch.object(SB, "render_caddyfile", lambda *a: ""):
+            ctx = types.SimpleNamespace(run=Path(t), host_uid=lambda u: 100_000 + u)
+            svc = {"name": "p", "ip": "172.30.9.10", "subnet": "172.30.9.0/24", "memory": "1536m", "network": "paas-svc-p", "container": "paas-svc-p", "components": []}
+            self.assertFalse(SB.fed(ctx, svc))
+            SB.materialize(S, types.SimpleNamespace(ensure_dir=lambda *a, **k: None), ctx, svc)
+            (Path(t) / "svc" / "p" / "rest").mkdir(parents=True)
+            (Path(t) / "svc" / "p" / "rest" / "postgrest.conf").write_text("x")
+            self.assertTrue(SB.fed(ctx, svc))
+        self.assertEqual(order, [(n, 100_000) for n in ("auth", "rest", "gw", "tls", "engine-certs", "p", "svc")] + ["written"])
+
+
 class AnotherAuthority(unittest.TestCase):
     def test_apps_that_trust_the_one_before_are_noted(self):
         """R14-242: an app reads the certificate of the authority when it starts."""
@@ -457,6 +475,12 @@ class Restore(unittest.TestCase):
         self.assertIn("cron.jobid_seq", SB.DUMP_CRON_SH)
         self.assertIn("SET TRANSACTION SNAPSHOT", SB.DUMP_CRON_SH)
         self.assertIn("SNAPSHOT=0000-1", SB._dump_cmd("cron", ["docker", "exec", "c1"], "0000-1"))
+
+    def test_the_secrets_of_the_vault_are_encrypted_where_nothing_else_is(self):
+        """`pctl export` writes for whoever reads it without this platform; the Vault's dump is `vault.create_secret('the secret', ...)`."""
+        kinds = [k for k, _ in SB.DUMPS]
+        self.assertEqual([k for k in kinds if "sealed" in SB._store_cmd("plane", k, {"RESTIC_REPOSITORY": "export:/out"})], ["vault"])
+        self.assertEqual([k for k in kinds if "sealed" in SB._store_cmd("plane", k, {"RESTIC_REPOSITORY": "s3:https://x/y"})], [], "restic encrypts all of it")
         a = {"cron_jobs": [{"name": "j", "command_md5": "1"}]}
         b = {"cron_jobs": [{"name": "j", "command_md5": "2"}]}
         self.assertFalse(SB.inventory_checks(a, b)["cron_jobs_equal"])  # same name, different command: not equal
@@ -554,6 +578,39 @@ class StorageEgressPublic(unittest.TestCase):
             with self.assertRaises(SB.SupabaseError, msg=name):
                 SB.object_relpath({"bucket": "docs", "name": name, "version": "v"})
 
+    def test_a_link_in_the_volume_takes_no_object_and_no_rights_outside(self):
+        """Storage runs while an import fills its volume, and the volume is its own. Root looked for links first and wrote by name then: what was put in the
+        place of its file meanwhile got 0644 and the container's account, whatever it pointed at on the host (R15-130)."""
+        import io
+        import os
+        with tempfile.TemporaryDirectory() as d:
+            root, outside, victim = Path(d, "volume"), Path(d, "etc"), Path(d, "etc", "host.key")
+            outside.mkdir()
+            (root / "stub/stub").mkdir(parents=True)
+            victim.write_text("closed")
+            os.chmod(victim, 0o600)
+
+            class Swap(io.BytesIO):                                    # the component, at the moment the object arrives
+                def read(self, n=-1):
+                    for f in (root / "stub/stub/b").glob(".paas-*"):
+                        if not f.is_symlink():
+                            f.unlink()
+                            f.symlink_to(victim)
+                    return super().read(n)
+
+            with contextlib.suppress(OSError):
+                SB.write_object(root, "stub/stub/b/n.pdf", Swap(b"%PDF-1"), os.getuid(), {"mimetype": "application/pdf"})
+            self.assertEqual((victim.read_text(), victim.stat().st_mode & 0o777, os.listxattr(victim)), ("closed", 0o600, []))
+            (root / "stub/stub/c").symlink_to(outside)
+            (root / "stub/stub/f").write_text("a file")
+            for at in ("c", "c/below", "f"):
+                with self.assertRaises(SB.SupabaseError, msg=at):
+                    SB.write_object(root, f"stub/stub/{at}/n.pdf", io.BytesIO(b"x"), os.getuid(), {})
+            for rel in ("../etc/x", "stub/../../etc/x", "/etc/x", "stub//x", "a\x00b"):
+                with self.assertRaises(SB.SupabaseError, msg=rel):
+                    SB.write_object(root, rel, io.BytesIO(b"x"), os.getuid(), {})
+            self.assertEqual([x.name for x in outside.iterdir()], ["host.key"])
+
     def test_written_object_carries_storage_metadata(self):
         import io
         import os
@@ -573,6 +630,45 @@ class StorageEgressPublic(unittest.TestCase):
                                         {"bucket": "b", "name": "gone.pdf", "version": "v1", "size": 1}])
             self.assertFalse(bad["complete"])
             self.assertEqual(len(bad["problems"]), 2)
+
+    def test_the_key_of_a_project_on_this_server_does_not_leave_through_a_proxy(self):
+        """With http_proxy in root's environment the import asked both planes' Storage through that proxy: no file came, and the proxy read the service key of
+        each (R15-132). A hosted project is asked as the environment says."""
+        import os
+        asked = {"here": [], "proxy": []}
+
+        def server(name, code, body):
+            class H(http.server.BaseHTTPRequestHandler):
+                def do_GET(self):
+                    asked[name].append((self.path, self.headers.get("apikey") or self.headers.get("Authorization")))
+                    self.send_response(code)
+                    self.send_header("Content-Type", "application/pdf")
+                    self.send_header("Content-Length", str(len(body)))
+                    self.end_headers()
+                    self.wfile.write(body)
+
+                def log_message(self, *a):
+                    pass
+            s = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
+            t = threading.Thread(target=s.serve_forever, kwargs={"poll_interval": .02}, daemon=True)
+            t.start()
+            self.addCleanup(t.join)
+            self.addCleanup(s.server_close)
+            self.addCleanup(s.shutdown)
+            return s.server_address[1]
+        here, proxy = server("here", 200, b"%PDF-1"), f"http://127.0.0.1:{server('proxy', 405, b'')}"
+        ctx, obj = types.SimpleNamespace(host_uid=lambda u: os.getuid()), {"bucket": "b", "name": "n.pdf", "version": "v1", "size": 6, "mimetype": "application/pdf"}
+        env = {**{k: proxy for k in ("http_proxy", "HTTP_PROXY", "all_proxy")}, "no_proxy": "", "NO_PROXY": ""}
+        with tempfile.TemporaryDirectory() as d, mock.patch.dict(os.environ, env), mock.patch.object(SB, "storage_root", lambda p, svc: Path(d)), \
+                mock.patch.object(SB, "component_ip", lambda svc, comp: "127.0.0.1"), mock.patch.object(SB, "keys_of", lambda *a: {"service_role_key": "of-the-new"}), \
+                mock.patch.dict(SB.COMPONENTS, {"storage": {**SB.COMPONENTS["storage"], "port": here}}):
+            for at in ("127.0.0.1", "localhost"):
+                got = SB.copy_objects(None, ctx, self.svc, {"url": f"http://{at}:{here}", "key": "of-the-old"}, [obj])
+                self.assertEqual((got["copied"], got["problems"]), (1, []), at)
+            self.assertTrue(SB.prove_objects(None, None, ctx, self.svc, [obj], got["_sha256"])["identical"])
+            self.assertEqual((asked["proxy"], [k for _, k in asked["here"]]), ([], ["of-the-old"] * 2 + ["Bearer of-the-new"]))
+            SB.copy_objects(None, ctx, self.svc, {"url": "http://abc.supabase.example", "key": "of-the-old"}, [obj])
+            self.assertEqual(asked["proxy"], [("http://abc.supabase.example/storage/v1/object/authenticated/b/n.pdf", "of-the-old")])
 
     def test_egress_allows_only_the_list_and_refuses_the_rest(self):
         cfg = json.loads(SB.render_egress(self.svc))
@@ -974,7 +1070,7 @@ class ConfigureMailRelay(unittest.TestCase):
             def event(kind, **kv):
                 events.append((kind, kv))
         self.ctx = Ctx
-        self.p = type("P", (), {"run": lambda self, a, check=True, **k: None,
+        self.p = type("P", (), {"run": lambda self, a, check=True, **k: None, "flocked": staticmethod(__import__("pctl").flocked),
                                 "write_atomic": lambda self, path, text, mode=0o600, **k: Path(path).write_text(text)})()
         self.sealed = root / "etc" / "services" / "x" / SB.SMTP_PASSWORD_FILE
         seal = lambda p, ctx, path, value: (path.parent.mkdir(parents=True, exist_ok=True), path.write_text("sealed:" + value))  # noqa: E731

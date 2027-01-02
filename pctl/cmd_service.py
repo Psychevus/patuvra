@@ -59,9 +59,15 @@ def do_functions(ctx, args, emit, _svc, me, rest, need) -> int | None:
 
 
 def do_pitr(ctx, args, emit, _svc, me, rest, need) -> int | None:
-    import pitr as _pitr
+    import moments
     sub = rest[1] if len(rest) > 1 else "status"
     by = ctx.actor or "cli"
+    _pitr = _svc.archive_of(svc := _svc.load(ctx, need(0)) or {})
+    if not svc:
+        raise pctl.PctlError(f"no service {rest[0]!r}")
+    if not _pitr:
+        raise pctl.PctlError(f"{rest[0]}: point-in-time recovery is for a PostgreSQL, MariaDB or Valkey service; a store of buckets and a Supabase plane are "
+                             "restored from their backups (pctl service restore)")
     try:
         if sub == "status":
             st = _pitr.status(_svc, me, ctx, need(0))
@@ -70,8 +76,9 @@ def do_pitr(ctx, args, emit, _svc, me, rest, need) -> int | None:
                 f"off (pctl service pitr {rest[0]} on)" if not st["on"] else
                 f"on, keeps {st['keep_days']} days; what a restore reaches is not known" if st.get("unread") else
                 f"on, keeps {st['keep_days']} days; restore reaches {w.get('from')} .. {w.get('to')} "
-                f"({w.get('bases')} base backups, {w.get('segments')} WAL segments, {pctl.fmt_bytes(w.get('bytes') or 0)})" +
-                "".join(f"\nand {x['from']} .. {x['to']}, from before a restore of the service" for x in (w.get("before") or [])[-5:]))
+                f"({w.get('bases')} base backups, {w.get('segments')} parts of its log, {pctl.fmt_bytes(w.get('bytes') or 0)})" +
+                "".join(f"\nand {x['from']} .. {x['to']}, from before a restore of the service{'' if svc['kind'] == 'postgres' else ' or a time when this was off'}"
+                        for x in (w.get("before") or [])[-5:]))
                  + "".join(f"\n[{x['severity']}] {x['title']}: {x['observations'][0]}" for x in st.get("findings") or []))
         elif sub in ("on", "off", "base", "restore", "drop", "resume"):
             with pctl.locked(ctx, f"service-{need(0)}"):
@@ -96,12 +103,15 @@ def do_pitr(ctx, args, emit, _svc, me, rest, need) -> int | None:
                                       schema_changed_ok=bool(getattr(args, "schema_changed_ok", False)))
                     emit(r, f"recovered {rest[0]} as of {r['target']} (base {r['base']}, last transaction "
                             f"{r.get('replayed_until')}, {r['seconds_to_recover']} s): " +
-                         ", ".join(f"{d} {v['tables']} tables/{v['rows']} rows" for d, v in r["databases"].items()) +
-                         (f"\n{r['copy']['note']}" if r.get("copy") else
-                          "\nnothing in the live service changed; add --database DB to copy one back"))
+                         ", ".join(f"{d} {v['keys']} keys" if "keys" in v else f"{d}: {v['error']}" if "error" in v else f"{d} {v['tables']} tables/{v['rows']} rows"
+                                   for d, v in r["databases"].items()) +
+                         "".join(f"\nnot brought back, look whether it is needed: {x}" for x in r.get("left_out") or []) +
+                         (f"\n{r['copy']['note']}" if r.get("copy") else "\nnothing in the live service changed" + (
+                             "" if svc["kind"] == "valkey" else "; add --database DB to copy one back")) +
+                         (f"\nthe engine stays, reached by nobody: docker exec {r['kept']['container']} ..." if r.get("kept") else ""))
         else:
             raise pctl.PctlError("pctl service pitr NAME [status|on|off|base|restore|drop COPY|resume]")
-    except _pitr.PitrError as e:
+    except moments.PitrError as e:
         raise pctl.PctlError(str(e)) from e
 
 
@@ -323,7 +333,7 @@ ACTIONS = {
 
 # what stands behind an action that needs more than the service's name
 USAGE = {
-    "create": "postgres|valkey|supabase NAME [--memory 512m]",
+    "create": "postgres|mariadb|valkey|s3|supabase NAME [--memory 512m]",
     "delete": "NAME --confirm NAME [--purge]",
     "import": "NAME --source-url-file FILE (or - for stdin)",
     "catch-up": "NAME --source-url-file FILE [--apply [--apply-deletes]] [--exclude T]",

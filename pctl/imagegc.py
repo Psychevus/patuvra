@@ -45,6 +45,7 @@ import time
 from pathlib import Path
 
 import clock as clockmod
+import imagetrust
 from words import plural
 
 LOCAL = "127.0.0.1:5000"
@@ -533,7 +534,7 @@ def _settle(p, ctx, reg) -> dict:
     standalone.recreate_registry(p, c)
     if not wait_ready(reg):
         raise GcError(f"{c} did not answer after it was created again")
-    ctx.event("registry.settled", container=c, settings=list(standalone.REGISTRY_ENV))
+    ctx.event("registry.settled", container=c, settings=[*standalone.REGISTRY_ENV, standalone.REGISTRY_LOG])
     return {"recreated": True}
 
 
@@ -617,6 +618,7 @@ def collect(p, ctx, apply: bool = False, reg=None, clock=None, only: set[str] | 
                     res["local_removed"].append(v["id"])
                     freed += v["bytes"]
             res["local"]["freed_bytes"] = freed
+            imagetrust.forget(ctx, res["removed"], list(pl["kept"]))
             res["ok"] = True
             rec["last"] = {**{k: v for k, v in res.items() if k != "kept"}, "removed": res["removed"][:50],
                            "local_removed": res["local_removed"][:50], "seconds": round(time.time() - t0, 1)}
@@ -672,7 +674,7 @@ def said(r: dict, what: str, caches: dict | None = None) -> str:
     """`pctl image-gc` at a terminal: what was done, or what would go and why each image that stays does."""
     reg, mib = r.get("registry") or {}, lambda n: f"{n / 1048576:.1f} MiB"
     if what == "settle":
-        return "image-gc: the registry " + ("was created again: it refuses deletes now" if r.get("recreated") else "refuses deletes" if r.get("current") else
+        return "image-gc: the registry " + ("was created again with this release's settings: it refuses deletes, and logs requests only" if r.get("recreated") else "refuses deletes" if r.get("current") else
                                             f"is left as it is ({r.get('skipped')})")
     if what == "apply":
         if r.get("skipped"):

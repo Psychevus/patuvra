@@ -83,7 +83,7 @@ The gate runs the same tool on each OS's own Python (`startup-<os>.json` in the 
 ## The budget
 
 `release/footprint-budget.json` sets a limit for each figure the gate judges: the platform and the total without
-the engine at rest, the Docker guard and the route watcher at rest, `bridge_mb` with Bridge open, and the last peak
+the engine at rest, the Docker guard, the route watcher and the log relay at rest, `bridge_mb` with Bridge open, and the last peak
 of the reconcile, watchdog, metrics, jobs and autodeploy timers. Each limit is written beside the measurement it was
 derived from (`basis`). A figure over its limit fails the gate step; a figure that could not be measured (a timer
 that has not run yet) is listed under `unmeasured`, never counted as within budget. Raising a limit is a change to
@@ -96,6 +96,9 @@ or not anything changed. `tools/bench/routine.py` measures what each run costs i
 meanwhile, and adds them up to a share of one core. It reads the commands and their intervals from the units, so a new
 timer is in the figure by itself; one without a limit fails. `release/routine-budget.json` holds the limits, and the gate judges
 them on a fresh install with one app.
+
+A run makes only the command that was typed (`build_parser(only)` in `pctl/cli.py`), not the ninety others with their options, and loads
+a module where it is used when most passes do not use it: an opener for https alone reads every certificate authority of the system, 28 ms.
 
 Two things keep the figure small whatever the number of apps: what Compose made of a file is kept until the file changes
 (`pctl/composecache.py`), and the platform asks Docker its routine questions over the socket, through the Docker guard

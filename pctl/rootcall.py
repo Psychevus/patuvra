@@ -38,6 +38,8 @@ import shutil
 import sys
 from pathlib import Path
 
+import safefs
+
 NAME = r"[a-z0-9][a-z0-9-]{0,62}"
 WHO = r"(?:console|user):[A-Za-z0-9_.@+-]{1,120}"
 RID = r"[0-9a-f]{4,64}"
@@ -67,6 +69,14 @@ SHAPES = {
     "import-apply": ((), ()),
     "onboard-propose": ((), ()),
     "onboard-apply": ((), ()),
+    "app-review": ((NAME,), ()),              # both files of an app, for the API (appfiles.py)
+    "app-apply": ((NAME,), ()),
+    "app-remove": ((NAME,), ()),
+    "server-look": ((), ()),                    # the other servers of this Bridge (servers.py): only root has the key for them
+    "server-deploy": ((SVC, NAME, NAME), ()),
+    "server-approve": ((SVC, NAME, NAME, RID), ()),
+    "server-rollback": ((SVC, NAME, NAME), (("--to", RID), ("--schema-changed-ok", None))),
+    "server-restart": ((SVC, NAME, NAME), ()),
 }
 # The actions whose request is a JSON object on standard input: its keys (all of them, no other) and their types.
 # Each value is checked again where it is used (appsettings.clean, envclone.propose, composeimport.parse and plan,
@@ -82,9 +92,12 @@ PAYLOADS = {
     "import-apply": {"text": str, "options": dict},
     "onboard-propose": {"analysis": dict, "options": dict},
     "onboard-apply": {"analysis": dict, "options": dict, "secrets": dict},
+    "app-review": {"files": dict},
+    "app-apply": {"files": dict, "base": str, "end": list, "key": str},      # an admin's API key: root looks at it itself
+    "app-remove": {"confirm": str, "key": str},
 }
 # The reviews change nothing: no lock (two people may look at once), and a shorter time limit.
-REVIEWS = frozenset({"settings-propose", "clone-propose", "import-propose", "onboard-propose"})
+REVIEWS = frozenset({"settings-propose", "clone-propose", "import-propose", "onboard-propose", "app-review"})
 REVIEW_TIMEOUT = 300
 PAYLOAD_MAX = 1 << 20   # an analysis or a 64 KB Compose file, with their options and secrets
 TIMEOUT = 1200          # a rollback health-checks the release it starts; the unit ends at RuntimeMaxSec either way
@@ -105,7 +118,7 @@ def lock_name(action: str, words: list[str]) -> str | None:
         return f"service-{words[0]}"
     if action == "vault-push":
         return "vault"
-    if action in REVIEWS or action == "approve":        # a person's answer waits for no deploy; the CLI's takes no lock either
+    if action in REVIEWS or action == "approve" or action.startswith("server-"):        # a person's answer waits for no deploy, and another server has its own lock
         return None
     if action in PAYLOADS:
         return "state-commit"           # one of Bridge's commits at a time (each also checks its base, and never forces)
@@ -300,7 +313,7 @@ def record(ctx, rec: dict) -> None:
     d = jobs.mirror_dir(ctx)
     jobs._own_dir(d)
     path = d / RECORD
-    fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
+    fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_CLOEXEC, 0o600)
     try:
         st = os.fstat(fd)
         import stat as _stat
@@ -309,22 +322,21 @@ def record(ctx, rec: dict) -> None:
         if st.st_size > RECORD_MAX:                  # kept, not cut: moved aside whole, a new file begins
             os.rename(path, path.with_name(f"{RECORD}.{time.strftime('%Y%m%dT%H%M%SZ', time.gmtime())}"))
             os.close(fd)
-            fd = os.open(path, os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+            fd = os.open(path, os.O_RDWR | os.O_APPEND | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
         line = json.dumps({"ts": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()), **rec}, sort_keys=True)
-        os.write(fd, (line + "\n").encode())
-        os.fsync(fd)
+        safefs.append_whole(fd, (line + "\n").encode())
     finally:
         os.close(fd)
 
 
-def audit(ctx, action: str, words: list[str], who: str, out: dict) -> None:
+def audit(ctx, action: str, words: list[str], who: str, out: dict, via: str = "paas-broker") -> None:
     """One record per root action, whatever it did (0.24, P0 audit correlation). ``who`` is what the broker says:
     root has no way to check it (the broker authenticated the person), so the record calls it ``asserted_by`` and
     names the unit that ran (systemd's INVOCATION_ID, which the broker does not choose), so that a broker that lies
     about the person is still tied to the root unit it started and the time it ran."""
     try:
         ctx.event("bridge.root_action", action=action, words=list(words)[:4], asserted_by=who,
-                  via="paas-broker", unit=os.environ.get("INVOCATION_ID", "")[:32] or None,
+                  via=via, unit=os.environ.get("INVOCATION_ID", "")[:32] or None,
                   ok=bool(out.get("ok")), busy=bool(out.get("busy")), held=bool(out.get("schema")),
                   error=(str(out.get("error"))[:200] if not out.get("ok") else None))
     except Exception as e:  # noqa: BLE001 - the record must never change the answer, but its loss is said
@@ -336,6 +348,13 @@ def audit(ctx, action: str, words: list[str], who: str, out: dict) -> None:
 def _do(p, ctx, action: str, words: list[str], who: str, flags: dict, payload: dict | None = None):
     if action in PAYLOADS:
         return _state(p, ctx, action, words, who, payload)
+    if action.startswith("server-"):
+        import servers
+        do = action.removeprefix("server-")
+        if do == "look":
+            return {"servers": len(servers.look(p, ctx))}
+        return servers.act(p, ctx, words[0], do, words[1], words[2], who, release=words[3] if do == "approve" else flags.get("to") or None,
+                           schema_changed_ok=bool(flags.get("schema_changed_ok")))
     if action.startswith(("backup-", "service-", "vault-")):
         return _data(p, ctx, action, words, who, flags)
     if action == "rollback":
@@ -392,6 +411,8 @@ def _state(p, ctx, action: str, words: list[str], who: str, q: dict):
     review would refuse, then commits and starts reconcile: the request names a change, root writes the files. The
     review is the same proposal without the commit: it runs here too, because it reads what the broker should not
     (an environment's secrets, to show what a clone copies) and runs the validator the apply relies on."""
+    import apikeys
+    import appfiles
     import appsettings
     import composeimport as ci
     import envclone
@@ -416,6 +437,12 @@ def _state(p, ctx, action: str, words: list[str], who: str, q: dict):
             return ob.propose(p, ctx, q["analysis"], q["options"])
         if action == "onboard-apply":
             return ob.apply(p, ctx, q["analysis"], q["options"], q["secrets"], who)
+        if action == "app-review":
+            return appfiles.propose(p, ctx, words[0], q["files"])
+        if action == "app-apply":
+            return appfiles.apply(p, ctx, words[0], q["files"], q["base"], q["end"], apikeys.admin(ctx, q["key"]))
+        if action == "app-remove":
+            return appfiles.remove(p, ctx, words[0], q["confirm"], apikeys.admin(ctx, q["key"]))
     except (appsettings.SettingsError, envclone.CloneError, ci.ImportError_) as e:
         raise p.PctlError(str(e)) from None
     raise Refused(f"no root action {action[:40]!r}")

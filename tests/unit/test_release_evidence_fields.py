@@ -21,6 +21,7 @@ import evidence  # noqa: E402
 E024 = json.loads((ROOT / "release" / "evidence" / "0.24.0.json").read_text())
 # steps the gate has had since: evidence is judged by the lists of its own release, so 0.24.0's by these lists without them
 SINCE_024 = {
+    "what the upgrade asks of this server: a row for each app, done when it is",
     "notify: what could not be delivered arrives later", "image registry: stopped, removed or hung, it comes back",    # 0.27
     "checkpoint: the versions and files a way back needs",                                                           # 0.27
     "everything stopped and removed by hand: one pass of the watchdog makes it again",                               # 0.27
@@ -30,6 +31,7 @@ SINCE_024 = {
     "what it loses later comes back from its backups: an app's volume, the images of its registry",       # 0.27
     "a firewall that lets nobody through to the apps is told, and the end of it",                                        # 0.27
     "pctl restart: the release that serves, in new containers",                                                          # 0.27
+    "realistic: log_share_e2e.py", "realistic: image_scan_e2e.py", "realistic: egress_e2e.py", "realistic: ports_e2e.py", "realistic: mariadb_e2e.py", "realistic: mariadb_rights_e2e.py", "realistic: pg_rights_e2e.py", "realistic: key_exchange_e2e.py", "realistic: valkey_pitr_e2e.py", "realistic: s3_e2e.py", "realistic: api_e2e.py", "realistic: laptop_e2e.py", "realistic: org_e2e.py", "realistic: autoscale_e2e.py",                                                                                 # 0.28
     "realistic: ci_upload_e2e.py", "realistic: accounts_e2e.py",                                                    # 0.26
     "realistic: hostile_units_e2e.py", "realistic: hostile_install_e2e.py",                                          # 0.27
     "realistic: compose_import_e2e.py", "realistic: sso_e2e.py", "realistic: forge_e2e.py", "realistic: host_dirs_e2e.py",   # 0.27

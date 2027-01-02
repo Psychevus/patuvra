@@ -12,6 +12,7 @@ from pathlib import Path
 from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "pctl"))
+import asroot  # noqa: E402
 import notify
 import pctl
 import unsent
@@ -60,7 +61,7 @@ class Base(unittest.TestCase):
             self.ctx.event(kind, app=f"app{i}", env="production", reason="health check failed")
 
 
-@unittest.skipUnless(os.geteuid() == 0, "root's runs keep them")
+@asroot.needed("what waits is written by root alone")
 class Waits(Base):
     def test_what_did_not_arrive_is_sent_when_the_address_answers_with_the_time_it_is_from(self):
         self.failing(2)
@@ -139,6 +140,7 @@ class Waits(Base):
         self.assertIsNone(unsent.waiting(self.ctx))
 
     def test_the_doctor_says_that_nothing_gets_through_and_does_not_send_that(self):
+        self.ctx.p["alive_url"] = "https://hc.example/x"                # the address here is this machine: said elsewhere
         self.failing(1)
         self.assertEqual(unsent.findings(pctl, self.ctx), [])           # a receiver that starts again
         self.again(force=True)
@@ -171,7 +173,7 @@ class Waits(Base):
         self.assertEqual(again.call_count, 1)
 
 
-@unittest.skipUnless(os.geteuid() == 0, "root sends them")
+@asroot.needed("what waits is written by root alone")
 class FromBridge(Base):
     """What Bridge itself has to say goes through a directory; only root sends it, and never a word of Bridge's own making."""
 

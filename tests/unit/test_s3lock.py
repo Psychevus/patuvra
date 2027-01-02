@@ -26,16 +26,19 @@ class Server:
     """A bucket as S3 answers for it. refusal: what the delete of a locked version is answered with."""
 
     def __init__(self, mode="COMPLIANCE", days=45.0, versions=True, refusal=(403, "AccessDenied"), may_bypass=False, config="kept",
-                 readable=True, **answers):
+                 readable=True, rule=(403, "AccessDenied"), **answers):
         self.mode, self.days, self.versions, self.refusal = mode, days, versions, refusal
         self.may_bypass, self.config, self.readable, self.answers = may_bypass, config, readable, answers
-        self.objects, self.asked = {}, []
+        self.objects, self.asked, self.rule = {}, [], rule
 
     def ask(self, method, key, query="", body=b"", extra=None):
         self.asked.append((method, key, query, bool(extra)))
         if method in self.answers:
             return self.answers[method]
         err = lambda code, name: (code, {}, f"<Error><Code>{name}</Code></Error>")           # noqa: E731
+        if method == "PUT" and query == "object-lock=":
+            assert b"<" not in body, "nothing that could be taken for a configuration"
+            return err(*self.rule)
         if method == "PUT":
             self.objects["v1"] = key
             return 200, {"x-amz-version-id": "v1"} if self.versions else {}, ""
@@ -98,6 +101,20 @@ class Proof(unittest.TestCase):
                 self.assertEqual(r["state"], "missing")
                 self.assertIn("next month's repository is protected", r["detail"])
         self.assertEqual(verify(config="absent")[0]["state"], "granted")          # no backup in it yet
+
+    def test_a_key_that_may_change_the_buckets_rule_protects_no_next_month(self):
+        """Up to 0.27 such a key had the highest level, "nobody can shorten": what is there is kept, and the next month's repository would have no
+        retention at all (R15-38). AWS and MinIO say what is wrong with the text only to a key that may."""
+        for code, name in ((400, "MalformedXML"), (400, "InvalidArgument"), (200, "")):
+            with self.subTest(name):
+                r, _ = verify(rule=(code, name))
+                self.assertEqual((r["state"], r.get("immutable")), ("missing", None))
+                self.assertIn("s3:PutBucketObjectLockConfiguration", r["detail"])
+        for code, name in ((501, "NotImplemented"), (400, "ExpiredToken"), (404, "NoSuchKey"), (503, "SlowDown")):
+            with self.subTest(name):
+                r, _ = verify(rule=(code, name))
+                self.assertEqual((r["state"], r["immutable"]), ("granted", False), "not known is not proven")
+                self.assertIn("was not answered", r["detail"])
 
     def test_a_bucket_without_versions_is_judged_like_r2(self):
         self.assertEqual(verify(versions=False)[0]["state"], "granted")

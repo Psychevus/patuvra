@@ -2,6 +2,7 @@
 
 Until 0.25 a backup read an app's SQLite file while the app wrote it: the database, its write-ahead log and its index
 were taken at three different moments, and the copy was damaged or missed committed rows (DR-10)."""
+import contextlib
 import json
 import os
 import shutil
@@ -15,6 +16,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 import pctl  # noqa: E402
 import livecopy  # noqa: E402
 import sqlitecopy  # noqa: E402
@@ -65,7 +67,7 @@ class Copies(unittest.TestCase):
         return f
 
     def copy(self) -> dict:
-        return sqlitecopy.copy_all(pctl, [str(self.vol)], self.stage)
+        return livecopy.copy_all(pctl, [str(self.vol)], self.stage)
 
     def test_a_file_that_is_written_all_the_time_is_copied_whole(self):
         for mode in ("WAL", "DELETE"):
@@ -100,6 +102,31 @@ class Copies(unittest.TestCase):
         self.addCleanup(c2.close)
         self.assertEqual(c2.execute("SELECT count(*) FROM t WHERE a = 7777").fetchone(), (1,))
 
+    def test_one_that_was_in_the_middle_of_a_transaction_is_brought_to_its_end(self):
+        """The files of one moment (standstill.py): a journal beside a half-written database, as after a power cut. Who only reads cannot roll it back."""
+        app = self.vol / "app"
+        app.mkdir()
+        con = sqlite3.connect(app / "a.db", isolation_level=None)
+        self.addCleanup(con.close)
+        con.execute("PRAGMA cache_size=1")
+        con.execute("CREATE TABLE t(x)")
+        con.executemany("INSERT INTO t VALUES(?)", [("was" * 500,)] * 50)
+        con.execute("BEGIN IMMEDIATE")
+        con.execute("UPDATE t SET x = 'half'")                              # more pages than the cache holds: some are in the file already
+        still = self.vol / "still"
+        shutil.copytree(app, still)
+        con.execute("ROLLBACK")
+        self.assertGreater((still / "a.db-journal").stat().st_size, 512)
+        for p in (still, *still.iterdir()):
+            if not os.geteuid():
+                os.chown(p, 12345, 12345)
+        res = livecopy.copy_all(pctl, [str(still)], self.stage)
+        self.assertEqual((res["copies"], len(res["failed"])), ([], 1))
+        res = livecopy.copy_all(pctl, [str(still)], self.stage, still=True)
+        self.assertEqual(res["failed"], [])
+        with contextlib.closing(sqlite3.connect(res["copies"][0]["copy"])) as got:
+            self.assertEqual(got.execute("SELECT count(*), min(x), max(x) FROM t").fetchone(), (50, "was" * 500, "was" * 500))
+
     def test_found_by_what_they_are_and_never_through_a_link(self):
         self.db("a/deep.bin")
         (self.vol / "notes.db").write_text("no database, whatever its name says" * 40)
@@ -107,7 +134,7 @@ class Copies(unittest.TestCase):
         os.rename(self.db("moved.db"), outside)
         (self.vol / "link.db").symlink_to(outside)
         os.mkfifo(self.vol / "pipe.db")                         # opening it must not wait for a writer
-        self.assertEqual([r for _b, r, _s in sqlitecopy.find([str(self.vol)])], ["a/deep.bin"])
+        self.assertEqual([r for _b, r, _s in livecopy.find([str(self.vol)])], ["a/deep.bin"])
 
     def test_a_damaged_file_is_said_and_the_others_are_copied(self):
         self.db("good.db")
@@ -193,7 +220,8 @@ class Copies(unittest.TestCase):
         with self.assertRaisesRegex(OSError, "the consistent copy of gone/app.db is missing") as e:
             sqlitecopy.put_back(copy, self.vol, "gone/app.db")
         self.assertNotIsInstance(e.exception, FileNotFoundError)
-        self.assertEqual(sqlite3.connect(self.vol / "gone/app.db").execute("SELECT count(*) FROM t").fetchone(), (50,))
+        with contextlib.closing(sqlite3.connect(self.vol / "gone/app.db")) as db:
+            self.assertEqual(db.execute("SELECT count(*) FROM t").fetchone(), (50,))
 
     def old(self, name: str, days: int) -> Path:
         f = self.db(name, rows=1)
@@ -208,7 +236,7 @@ class Copies(unittest.TestCase):
             self.old(n, days)
         os.rename(self.old("d.db", 7), other / "d.db")
         with mock.patch.object(sqlitecopy, "MAX_FILES", 2):
-            got = sqlitecopy.copy_all(pctl, [str(self.vol), str(other)], self.stage)
+            got = livecopy.copy_all(pctl, [str(self.vol), str(other)], self.stage)
         self.assertEqual([Path(c["path"]).name for c in got["copies"]], ["b.db", "c.db", "d.db"], "those written last, of each")
         self.assertEqual([(Path(f["path"]).name, f["error"][:19]) for f in got["failed"]], [("a.db", "more than 2 databas")])
 
@@ -223,7 +251,7 @@ class Copies(unittest.TestCase):
             con.execute("INSERT INTO t(a, b) VALUES(1, -1)")
         os.utime(f, (at, at))
         self.assertNotEqual(livecopy.state(str(f))[1], was[1])
-        self.assertEqual([r for _b, r, _s in sqlitecopy.find([str(self.vol)])], ["busy.db", "quiet.db"])
+        self.assertEqual([r for _b, r, _s in livecopy.find([str(self.vol)])], ["busy.db", "quiet.db"])
 
     def test_the_same_file_has_the_same_folder_every_time(self):
         """The standby is told which folder is which file, and a transfer can end between the two."""
@@ -258,7 +286,7 @@ class Copies(unittest.TestCase):
         self.assertEqual(got, {"copies": [], "failed": [{"path": str(f), "error": "OperationalError: database is locked"}]})
         self.assertEqual(list(self.stage.iterdir()), [], "no half copy stays")
 
-    @unittest.skipUnless(os.geteuid() == 0, "the jail needs root")
+    @asroot.needed("a jail of its own")
     def test_the_library_reads_an_apps_file_without_any_power(self):
         """A crafted file that took over the SQLite library would be the app's user, in a directory of its own."""
         self.db()

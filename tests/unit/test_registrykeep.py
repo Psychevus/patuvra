@@ -16,6 +16,7 @@ from unittest import mock
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
 import intel  # noqa: E402
+import loopport  # noqa: E402
 import notify  # noqa: E402
 import pctl  # noqa: E402
 import registrykeep as rk  # noqa: E402
@@ -29,9 +30,10 @@ class Kept(unittest.TestCase):
         self.t, self.events, self.cmds, self.seen = 1_800_000_000.0, [], [], {}
         self.name, self.label, self.volumes = "paas-registry", "true", {"paas-registry"}
         self.box, self.helps, self.refuses, self.server = "running", True, "", None
+        self.nets = {"bridge": {}}
         self.ctx = types.SimpleNamespace(state=Path(t.name), p={}, policy={"allowed_registries": ["127.0.0.1:5000/"]},
                                          event=lambda kind, **kw: self.events.append((kind, kw)))
-        for where, name, fake in ((pctl, "run", self.docker), (pctl, "now", lambda: self.t), (rk, "answers", lambda: self.box == "running"),
+        for where, name, fake in ((pctl, "run", self.docker), (pctl, "now", lambda: self.t), (rk, "answers", lambda: self.box == "running" and bool(self.nets)),
                                   (__import__("regfence"), "apply", lambda *a, **k: None)):
             m = mock.patch.object(where, name, fake)
             m.start()
@@ -43,7 +45,8 @@ class Kept(unittest.TestCase):
         if cmd[:2] == ["docker", "inspect"]:
             if name == self.name and self.box:
                 state = {"Running": self.box != "exited", "Paused": self.box == "paused"}
-                out = json.dumps([{"Id": "r", "Name": "/" + name, "State": state, "Config": {"Labels": {"paas.platform": self.label}, "Env": list(standalone.REGISTRY_ENV)},
+                out = json.dumps([{"Id": "r", "Name": "/" + name, "State": state, "Config": {"Labels": {"paas.platform": self.label}, "Env": [*standalone.REGISTRY_ENV, standalone.REGISTRY_LOG]},
+                                   "NetworkSettings": {"Networks": self.nets},
                                    "Mounts": [{"Type": "volume", "Name": name, "Destination": "/var/lib/registry"}]}])
             elif name in self.volumes and "--type" not in cmd:
                 out = json.dumps([{"Name": name, "Mountpoint": f"/var/lib/docker/volumes/{name}/_data"}])
@@ -51,10 +54,17 @@ class Kept(unittest.TestCase):
                 code, out, err = 1, "[]", f"Error: No such object: {name}"
         elif cmd[1] in ("start", "restart", "run"):
             self.assertLessEqual(timeout or 9999, 120, "it holds the platform's lock")
+            if cmd[1] == "run":
+                self.assertIsNone(self.box, "the name is taken")
+                self.nets = {"bridge": {}}
             if self.refuses:
                 code, err = 1, self.refuses
+                if "port" in self.refuses:                 # Docker 29.1, seen on a server: it stays, and its network does not
+                    self.box, self.nets = "exited", {}
             elif self.helps:
                 self.box = "running"
+        elif cmd[1:3] == ["rm", "-f"]:
+            self.box = None
         else:
             self.fail(cmd)
         if code and check:
@@ -129,8 +139,25 @@ class Kept(unittest.TestCase):
         self.assertIn("another program listens there", kw["error"])
         self.assertIn("docker start paas-registry", kw["next"])
         self.refuses = ""
-        self.assertEqual((self.keep(), self.said()), (["registry: started paas-registry: it did not run"], ["registry.started"]))
+        self.assertEqual((self.keep(), self.said()), (["registry: started paas-registry: Docker had forgotten its network"], ["registry.started"]))
         self.assertEqual((self.keep(), self.said()), ([], ["registry.up"]))
+
+    def test_one_whose_network_docker_forgot_is_made_again(self):
+        """Another program had the port for a moment while the server started. Every start afterwards went well, and nothing listened: until 0.27 the
+        watchdog restarted it three times an hour, and nothing new could be deployed until somebody removed the container by hand (R15-117)."""
+        self.box, self.refuses = "exited", "failed to bind host port 127.0.0.1:5000/tcp: address already in use"
+        self.keep()
+        self.assertEqual((self.did(), self.nets), (["start"], {}))
+        self.assertEqual((self.keep(), self.did())[1], ["rm", "run"], "and the one that takes its place is refused the port as well")
+        self.refuses = ""
+        self.assertEqual((self.keep(), self.did()), (["registry: started paas-registry: Docker had forgotten its network"], ["rm", "run"]))
+        self.assertEqual([c for c in self.cmds if c[1] == "run"], [standalone.registry_argv("paas-registry")])
+        self.assertEqual((self.keep(), self.did()), ([], []))
+        self.box, self.nets = "running", {}                    # as an older version left it, which had restarted it three times in this hour
+        self.seen["tries"] = [self.t] * 3
+        self.server = types.SimpleNamespace(spares=lambda c: True)
+        self.assertEqual((self.keep(), self.did()), (["registry: started paas-registry: Docker had forgotten its network"], ["rm", "run"]))
+        self.assertEqual((self.keep(), self.did()), ([], []))
 
     def test_what_is_not_the_platforms_is_left_alone(self):
         self.box, self.label = "exited", ""
@@ -227,9 +254,7 @@ class Asked(unittest.TestCase):
 
     def test_none_and_nobody_there(self):
         self.assertFalse(rk.answers(self.serve(None), wait=0.2))
-        with socket.create_server(("127.0.0.1", 0)) as s:
-            at = f"127.0.0.1:{s.getsockname()[1]}"
-        self.assertFalse(rk.answers(at))
+        self.assertFalse(rk.answers(f"127.0.0.1:{loopport.kept(self.addCleanup)}"))
 
 
 if __name__ == "__main__":

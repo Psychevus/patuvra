@@ -353,7 +353,7 @@ class FenceCommand(unittest.TestCase):
         bad = self.script("still-on.sh", "echo 'still running' >&2; exit 3")
         fencing.set_fence_command(self.p, self.ctx, [ok, "vps-1"], [bad])
         self.assertEqual(fencing.level(self.ctx, {}), "stonith")
-        with self.assertRaisesRegex(fencing.FenceError, "check exited 3"):
+        with mock.patch.object(fencing, "CHECK_FOR", 0), self.assertRaisesRegex(fencing.FenceError, "check exited 3"):
             fencing.fence_other(self.p, self.ctx)
         fencing.set_fence_command(self.p, self.ctx, [ok, "vps-1"], [ok])
         self.assertEqual(fencing.fence_other(self.p, self.ctx)["outcome"], "confirmed")

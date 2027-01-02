@@ -1,0 +1,53 @@
+[Unit]
+Description=Names for the apps that may go to some places only (docs/egress.md)
+# after what it answers for is in the kernel; that one runs before Docker, so the names are there when the apps come up
+After=paas-registry-fence.service network-online.target nss-lookup.target
+Wants=network-online.target
+ConditionPathExists=/run/paas-egress/rules.json
+
+[Service]
+# Switched on by the first release whose paas.toml has a list in `egress`, and off again after the last one (pctl/egress.py).
+# It reads what containers ask and what the internet's name servers answer, so it is nobody: its one power is the network's, to
+# tell the kernel an address before it tells the app. When it stops, these apps find no new name, and nothing opens.
+# READY=1 once names are answered: a deploy waits for that, and does not go on without it
+Type=notify
+NotifyAccess=main
+TimeoutStartSec=30
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/paas-names
+User=paas-names
+Group=paas-names
+RuntimeDirectory=paas-names
+RuntimeDirectoryMode=0750
+RuntimeDirectoryPreserve=restart
+AmbientCapabilities=CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+ProtectProc=invisible
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX AF_NETLINK
+InaccessiblePaths=-/etc/paas -/var/lib/paas -/var/lib/paas-ledger -/run/paas
+UMask=0077
+MemoryMax=128M
+TasksMax=512
+Restart=always
+RestartSec=2
+
+[Install]
+WantedBy=multi-user.target

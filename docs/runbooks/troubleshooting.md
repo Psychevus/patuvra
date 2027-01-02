@@ -71,8 +71,11 @@ Some mend themselves, and the event log says so:
   names the service; put the file back as above.
 - Root's record of the backups: put aside as `/var/lib/paas-ledger/backup-status.json.damaged`; the next run starts a new
   one, and the doctor names it until you remove it.
-- The canary of an environment (`apps/APP/ENV/canary.json`): root keeps a second copy and the watchdog writes it again. With
-  both damaged the canary is over: the release before it serves alone, and the doctor says so.
+- The canary of an environment (`apps/APP/ENV/canary.json`): root keeps a second copy
+  (`/var/lib/paas-ledger/APP/ENV.canary.json`) and the watchdog writes it again. When neither can be read, or the one that is
+  left may be from before the last decision, the canary keeps the share it had and is held for you (`deploy.canary_record_lost`; `pctl canary
+  status`, then `pctl canary promote` or `abort`). Only when the front door knows of no canary either does the release before it
+  serve alone; the doctor names the damaged file then.
 - The minutely samples: put aside as `/var/lib/paas-metrics/metrics.db.damaged`; charts and forecasts start again.
 
 Four are what a person set up, and nothing can make them again: the accounts of the web sign-in
@@ -250,13 +253,19 @@ own table, begin it with `table inet mine` and `delete table inet mine`.
 
 ## Log lines are missing
 
-All containers write into one journal. In each half minute it takes 20,000 to 70,000 lines of them together (the fewer, the fuller it is; what they
-write to stdout and to stderr is counted apart), and what comes after that is lost, whoever wrote it: beside an app in debug mode another one kept
-every fifth of its lines. `pctl logs` and Bridge say so between the lines ("lines may be missing here"), and `pctl doctor` names who wrote most just
-before (`Log lines of the apps were dropped`).
+Each container may write 20,000 lines in half a minute to stdout, and as many to stderr. What comes after that is not in the journal, for this one
+only. Its log says how many (`[180,000 lines of this container are not in the journal: ...]`), and `pctl doctor` names it (`... writes more log
+lines than are kept`). The newest of them are in the container's own file for a while: `docker logs NAME --tail 500`. Let the app say less: its log
+level, an access log that nobody reads, an error in a loop.
 
-- Let that one say less: its log level, an access log that nobody reads, an error in a loop.
-- Where every line is worth its room, let the journal take more: `RateLimitBurst=200000` below `[Journal]` in
+**All lines stop at one moment**, and `pctl doctor` says `The apps' log lines do not reach this server's journal`: `paas-logs.service` does not run.
+`sudo systemctl start paas-logs`; it goes on where the journal ends. `journalctl -t paas-logrelay` has its own words.
+
+**`lines may be missing here`**, and `Log lines of the apps were dropped` in the doctor: runs of scheduled jobs, and containers that were started
+before 0.28, write into the journal through Docker and have one limit together.
+
+- A container gets its own share with its next deploy: `pctl deploy APP` (a data service when it is next updated or resized).
+- Where every line of a job is worth its room, let the journal take more: `RateLimitBurst=200000` below `[Journal]` in
   `/etc/systemd/journald.conf.d/zz-own.conf`, then `sudo systemctl restart systemd-journald`. An upgrade leaves it as it is.
 
 The journal holds 1 GB and at most 30 days. Beside an app that writes much this is hours, and the oldest lines go first, those of every other app

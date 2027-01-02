@@ -21,6 +21,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 import brokeraccess as ba  # noqa: E402
 import weblogin  # noqa: E402
 import wgaccess  # noqa: E402
@@ -37,7 +38,8 @@ def as_other(*cmd: str) -> bool:
                           capture_output=True).returncode == 0
 
 
-@unittest.skipUnless(os.geteuid() == 0 and shutil.which("setpriv"), "needs root and setpriv")
+@asroot.needed("it becomes another user")
+@unittest.skipUnless(shutil.which("setpriv"), "needs setpriv")
 class RewrittenAfterBootstrap(unittest.TestCase):
     def setUp(self):
         self.old_umask = os.umask(0o077)                  # pctl's own (cli.py)

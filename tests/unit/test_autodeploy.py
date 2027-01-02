@@ -169,7 +169,7 @@ class Registry(unittest.TestCase):
 class BringIn(unittest.TestCase):
     def setUp(self):
         self.t = Path(tempfile.mkdtemp())
-        self.ctx = types.SimpleNamespace(run=self.t)
+        self.ctx = types.SimpleNamespace(run=self.t, policy={})
         self.cfg = ad.validate("shop", GOOD, PAAS)
         self.calls = []
 
@@ -258,7 +258,7 @@ class Git(unittest.TestCase):
                     ad.branch_head(ctx, cfg)
             with self.assertRaisesRegex(ad.AutodeployError, "git.example.com does not answer"):
                 ad.remote_refs(ctx, cfg)
-            self.assertLess(time.monotonic() - began, 2.5)
+            self.assertLess(time.monotonic() - began, 4.5, "one second for the first, and nothing for the four after it")
             with self.assertRaisesRegex(ad.AutodeployError, "git ls-remote did not end within 1 seconds"):
                 ad.branch_head(ctx, {**cfg, "git": {"transport": "https", "host": ""}})            # another server is asked
 

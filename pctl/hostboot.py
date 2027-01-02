@@ -16,6 +16,7 @@ import clock
 import comeup
 import desired
 import edgekeep
+import egress
 import fetching
 import overload
 import safefs
@@ -62,10 +63,10 @@ def edge_up(p, ctx, server=None) -> None:
     if up.returncode and not (server and edgekeep.heard() and server.late(p.inspect([ctx.p["proxy_container"]]), 1)):
         raise p.PctlError(f"the proxy did not start ({up.returncode}): {p.tail_text(p.redact(up.stderr or ''), 800)}")
     for app, env in p.all_active(ctx):
-        egress = "open"
+        spec = {"app": app, "env": env, "env_config": {}}
         with contextlib.suppress(Exception):
-            egress = p.load_release(ctx, app, env, ctx.active(app, env)["release"])["env_config"].get("egress", "open")
-        p.ensure_network(ctx, p.net_name(app, env, egress), {"paas.app": app, "paas.env": env}, internal=egress == "none")
+            spec = p.load_release(ctx, app, env, ctx.active(app, env)["release"])
+        egress.network(p, ctx, spec)
     # proxy may have been recreated: push current routes (and reach the exposed data planes again)
     for _ in range(20):
         if (ctx.run / "caddy-admin" / "admin.sock").exists():
@@ -96,9 +97,8 @@ def tunnel_binary(p, ctx) -> dict:
     `docker run` connector and dropped every public connection). Its binary comes out of the
     digest-pinned image, so the supply chain is still that image; it is re-verified before each start
     and re-extracted only when the pinned image changes or the file was altered."""
-    TUNNEL_BIN.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    os.chmod(TUNNEL_BIN.parent, 0o755)   # mkdir's mode is masked by pctl's umask (0077), and an existing directory keeps
-                                         # its mode: the connector's dynamic user must reach the binary (203/EXEC otherwise)
+    safefs.ensure_dir(TUNNEL_BIN.parent, 0o755)       # mkdir's mode is masked by pctl's umask (0077), and an existing directory keeps
+                                                      # its mode: the connector's dynamic user must reach the binary (203/EXEC otherwise)
     meta_path = TUNNEL_BIN.parent / "cloudflared.json"
     meta = p.read_json(meta_path, {}) or {}
     if TUNNEL_BIN.exists() and meta.get("image") == TUNNEL_IMAGE and meta.get("sha256") == _sha256(p, TUNNEL_BIN):
@@ -111,8 +111,7 @@ def tunnel_binary(p, ctx) -> dict:
         p.run(["docker", "cp", f"{cid}:/usr/local/bin/cloudflared", str(tmp)], timeout=300)
     finally:
         p.run(["docker", "rm", "-f", cid], check=False)
-    os.chown(tmp, 0, 0)
-    os.chmod(tmp, 0o755)
+    safefs.set_file(tmp, 0o755, 0, 0)                 # `docker cp` brings a link out as a link: refused, its target stays as it is
     version = p.run([str(tmp), "--version"], timeout=30).stdout.strip()
     os.replace(tmp, TUNNEL_BIN)
     meta = {"image": TUNNEL_IMAGE, "sha256": _sha256(p, TUNNEL_BIN), "version": version[:120], "extracted": p.iso()}
@@ -136,8 +135,7 @@ def ingress_binary(p, ctx) -> dict:
     or the file was altered."""
     import ingress
     image, dest = proxy_image(p, safefs.read_text(Path(ctx.p["edge_compose"]))), ingress.BIN
-    dest.parent.mkdir(mode=0o755, parents=True, exist_ok=True)
-    os.chmod(dest.parent, 0o755)
+    safefs.ensure_dir(dest.parent, 0o755)
     meta_path = dest.parent / "caddy.json"
     meta = p.read_json(meta_path, {}) or {}
     if dest.exists() and meta.get("image") == image and meta.get("sha256") == _sha256(p, dest):
@@ -150,8 +148,7 @@ def ingress_binary(p, ctx) -> dict:
         p.run(["docker", "cp", f"{cid}:/usr/bin/caddy", str(tmp)], timeout=300)
     finally:
         p.run(["docker", "rm", "-f", cid], check=False)
-    os.chown(tmp, 0, 0)
-    os.chmod(tmp, 0o755)
+    safefs.set_file(tmp, 0o755, 0, 0)
     version = p.run([str(tmp), "version"], timeout=30).stdout.strip()
     os.replace(tmp, dest)
     meta = {"image": image, "sha256": _sha256(p, dest), "version": version[:120], "extracted": p.iso()}
@@ -226,6 +223,7 @@ def boot(p, ctx) -> dict:
     fence = p.fenced_now(ctx, renew)
     p.fence_registry(ctx)
     svcfence.keep(p, ctx, again=True)                       # the apps of one data service, from each other
+    egress.keep(p, ctx, again=True)                         # and those that may go to some places only
     # after a restart of the provider's machine all of its servers start at once, and none has its time: what runs then, and whose check does not
     # end in time, has come up. Up to 0.26 the owner got "Deploy failed" for each app, while they answered (R14-342)
     server, edge_error = overload.Look(p, ctx), None
@@ -273,8 +271,7 @@ def boot(p, ctx) -> dict:
                 raise p.PctlError("refused by current policy: " + "; ".join(spec["violations"][:3]))
             p.materialize_secrets(ctx, spec)
             if edge_error:                  # edge_up had not come to them yet (a new machine has none of them)
-                eg = spec["env_config"].get("egress", "open")
-                p.ensure_network(ctx, p.net_name(app, env, eg), {"paas.app": app, "paas.env": env}, internal=eg == "none")
+                egress.network(p, ctx, spec)
             override = p.render_override(ctx, spec)
             rdir = ctx.release_dir(app, env, act["release"])
             p.write_atomic(rdir / "override.json", json.dumps(override, indent=2))

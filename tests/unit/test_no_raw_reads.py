@@ -22,8 +22,16 @@ METRICS = "the metrics export's own account, serving its own textfile directory;
 KIT = "vault_restore.py runs on the owner's machine from the recovery kit, with no pctl beside it"
 
 SETUP = "run by the installer and the upgrade before pctl is there (standard library alone): root's own files in /etc, and what the installer wrote"
+RELAY = "the account of its own that this service has (paas-names, paas-ports): it writes in its own runtime directory, and reads what root wrote in one that is root's"
 
 REVIEWED = {
+    ("openrepo.py", "_member"): "O_NOFOLLOW; a copy that root's sqlitecopy made in the export's own directory (0700)",
+    ("openrepo.py", "store_images"): "O_NOFOLLOW; the registry's own files, whose contents are compared with the digest they are called after",
+    ("egressdns.py", "resolvers"): RELAY + "; /etc/resolv.conf",
+    ("egressdns.py", "held"): RELAY,
+    ("egressdns.py", "__init__"): RELAY,
+    ("egressdns.py", "look"): RELAY,
+    ("portrelay.py", "read"): RELAY,
     ("console.py", "_analysis"): BROKER,
     ("console.py", "_http_handler"): FRONT + "; its own packaged assets",
     ("console.py", "asset_version"): FRONT + "; its own packaged assets",
@@ -41,6 +49,8 @@ REVIEWED = {
     ("dockerconf.py", "_remapped"): SETUP,
     ("dockerconf.py", "holds"): SETUP + "; Docker's own directory, which only root enters",
     ("dockerconf.py", "main"): SETUP,
+    ("buildaway.py", "stop"): "the kernel's own text about a process",
+    ("builder.py", "_said"): "the log that is open already, by its descriptor",
     ("dockerguard.py", "outdated"): "the kernel's own list of what this process has mapped",
     ("intake.py", "__init__"): INTAKE,
     ("intake.py", "_published"): INTAKE + "; root's feed, which only root writes",

@@ -82,10 +82,12 @@ def back(p, ctx) -> list[str]:
 
 def _ours(p, ctx) -> None:
     """What took Docker's rules out took this platform's own tables out as well, and nothing loads those before the next start."""
+    import egress
     import svcfence
     import wgaccess
     p.fence_registry(ctx)
     svcfence.keep(p, ctx, again=True)
+    egress.keep(p, ctx, again=True)
     wgaccess.fence_again(p)
 
 

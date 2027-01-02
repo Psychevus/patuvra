@@ -13,6 +13,8 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import asroot  # noqa: E402
 
 import builder  # noqa: E402
 import canary  # noqa: E402
@@ -77,6 +79,18 @@ class AgainstTheSources(unittest.TestCase):
         named = "\n".join(v for k, v in SOURCES.items() if k != "knownkeys.py")
         self.assertEqual([k for k in sorted(K.PLATFORM) if f'"{k}"' not in named], [], "no module asks for it any more")
 
+    def test_every_table_of_the_server_that_is_read_is_known(self):
+        """[docker_guard] with its bind_roots was read by the guard's service alone, and the doctor told an owner who had set it that it does nothing."""
+        guard = re.findall(r'\bconf\.get\("(\w+)"', SOURCES["dockerguard.py"])
+        asked = {**self.asked(r'\bctx\.conf(?:\.get\(|\[)"(\w+)"'), **dict.fromkeys(guard, "dockerguard.py"), **dict.fromkeys(pctl.DEFAULT_CONF, "DEFAULT_CONF")}
+        self.assertGreater(len(asked), 3)
+        self.assertEqual({k: v for k, v in asked.items() if k not in K.SERVER}, {}, "add it to knownkeys.SERVER")
+        keys = {m for m in re.findall(r'"docker_guard", \{\}\) or \{\}\)\.get\("(\w+)"', SOURCES["dockerguard.py"])}
+        self.assertEqual(keys, K.DOCKER_GUARD)
+        self.assertEqual(K.server({"docker_guard": {"bind_roots": ["/srv/photos"]}}), [])
+        self.assertEqual(K.server({"docker_guard": {"bind_root": ["/srv/photos"]}}), [
+            "[docker_guard] bind_root is not a setting this release knows, so it does nothing; did you mean bind_roots?"])
+
     def test_every_setting_of_an_environment_that_is_read_is_known(self):
         asked = {**self.asked(r'\benvc(?:\.get\(|\[|\.pop\()"(\w+)"'), **self.asked(r'env_config"\]?\)?(?: or \{\}\))?(?:\.get\(|\[)"(\w+)"'),
                  **dict.fromkeys(pctl.ENV_DEFAULTS, "ENV_DEFAULTS"), **dict.fromkeys(canary.DEFAULTS, "canary.DEFAULTS")}
@@ -108,6 +122,7 @@ class AgainstTheSources(unittest.TestCase):
         self.assertEqual(bad, [])
 
 
+@asroot.asks
 class WhereItIsSaid(unittest.TestCase):
     def setUp(self):
         self.t = Path(tempfile.mkdtemp(prefix="keys-"))

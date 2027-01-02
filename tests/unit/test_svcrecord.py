@@ -25,7 +25,7 @@ import svcrevive  # noqa: E402
 TORN = (b"", b'{"name": "ma', b"[]", b"{}", b"\xff\xfe", b"[" * 20000, None)
 REC = {"name": "main", "kind": "postgres", "container": "paas-svc-main", "volume": "paas-svc-main-data", "network": "paas-svc-main",
        "image": "docker.io/library/postgres:17.2-alpine@sha256:" + "a" * 64, "subnet": f"{services.SUBNET_BASE}.7.0/24",
-       "ip": f"{services.SUBNET_BASE}.7.10", "cpus": 1, "memory": "256m", "version": "17.2", "major": 17}
+       "ip": f"{services.SUBNET_BASE}.7.10", "cpus": 1, "memory": "256m", "version": "17.2", "major": 17, "databases": {}}
 
 
 class Base(unittest.TestCase):
@@ -62,10 +62,81 @@ class Base(unittest.TestCase):
         if torn is not None:
             self.f.write_bytes(torn)
 
+    def meanwhile(self, change) -> None:
+        """Somebody else changes the record: a deploy, a resize."""
+        svc = services.load(self.ctx, "main")
+        change(svc)
+        services.save(pctl, self.ctx, svc)
+
     def said(self, check) -> list[tuple[str, str]]:
         r = doctor.Run(pctl, self.ctx, True)
         check(r, {}, {})
         return [(f["severity"], f["title"]) for f in r.out]
+
+
+class TwoWriters(Base):
+    """R15-95: a backup reads the record, dumps for an hour and writes the record. What a deploy or a person had changed in the meantime was gone."""
+    def backed_up(self, change, ok=True):
+        def dump(p, ctx, name, svc, env):
+            self.meanwhile(change)
+            return {"ts": "2026-12-31T03:10:00Z", "ok": ok, "seconds": 600.0, "items": [{"database": "app", "bytes": 5}], **({} if ok else {"failed": {"b": "full"}})}
+        with mock.patch.object(services, "dump", dump), mock.patch.object(services.resticcmd, "ensure_repository"), \
+                mock.patch.object(pctl, "backup_env", lambda ctx: {}, create=True), contextlib.suppress(services.ServiceError):
+            services.backup(pctl, self.ctx, "main")
+        return services.load(self.ctx, "main")
+
+    def test_what_changes_while_a_backup_runs_stays(self):
+        self.meanwhile(lambda s: s.update(databases={"a": {"role": "a_production"}, "old_pr_3": {"role": "a_pr_3"}}, stopped={"at": "x"}))
+
+        def change(s):                                  # a deploy binds a database, a preview goes, somebody makes the service larger and starts it
+            s["databases"]["b"] = {"role": "b_production", "made": "2026-12-31T03:05:00Z"}
+            del s["databases"]["old_pr_3"]
+            s["memory"] = "1g"
+            s.pop("stopped")
+            s["pitr"] = {"on": True, "keep_days": 7}
+        got = self.backed_up(change)
+        self.assertEqual(got["databases"], {"a": {"role": "a_production"}, "b": {"role": "b_production", "made": "2026-12-31T03:05:00Z"}})
+        self.assertEqual((got["memory"], got["pitr"], "stopped" in got), ("1g", {"on": True, "keep_days": 7}, False))
+        self.assertEqual(got["last_backup"], {"ts": "2026-12-31T03:10:00Z", "ok": True, "seconds": 600.0, "databases": 1, "bytes": 5})
+        self.assertEqual(json.loads(self.copy.read_text()), got)
+
+    def test_two_deploys_that_bind_at_once_both_have_their_database(self):
+        one, two = (services.load(self.ctx, "main") for _ in range(2))
+        for svc, app in ((one, "a"), (two, "b")):
+            svc.setdefault("databases", {})[app] = {"role": f"{app}_production"}
+            services.save(pctl, self.ctx, svc)
+        self.assertEqual(sorted(services.load(self.ctx, "main")["databases"]), ["a", "b"])
+
+    def test_whose_a_supabase_plane_is_stays(self):
+        """Its owner holds the key to all of it: without this line the next app that asked for it would have got it too."""
+        got = self.backed_up(lambda s: s.update(bound_to={"scope": "shop_production", "since": "2026-12-31T03:05:00Z"}))
+        self.assertEqual(got["bound_to"]["scope"], "shop_production")
+
+    def test_a_service_that_was_deleted_meanwhile_does_not_come_back(self):
+        svc = services.load(self.ctx, "main")
+        self.f.parent.rename(self.f.parent.with_name(".retired-main-1"))
+        svc["last_backup"] = {"ok": True}
+        services.save(pctl, self.ctx, svc)
+        self.assertFalse(self.f.parent.exists())
+        services.save(pctl, self.ctx, dict(REC))        # one that is made anew is no such thing
+        self.assertTrue(self.f.exists())
+
+    def test_the_last_word_on_one_field_wins_and_a_damaged_record_is_written_whole(self):
+        mine = services.load(self.ctx, "main")
+        self.meanwhile(lambda s: s.update(memory="1g", version="17.3"))
+        mine["memory"] = "512m"
+        services.save(pctl, self.ctx, mine)
+        got = services.load(self.ctx, "main")
+        self.assertEqual((got["memory"], got["version"]), ("512m", "17.3"))
+        mine["cpus"] = 2                                # the same writer once more: what it did not touch is not its own
+        self.meanwhile(lambda s: s.update(memory="2g"))
+        services.save(pctl, self.ctx, mine)
+        got = services.load(self.ctx, "main")
+        self.assertEqual((got["memory"], got["cpus"], got["version"]), ("2g", 2, "17.3"))
+        self.damage(b"{")
+        got["cpus"] = 3
+        services.save(pctl, self.ctx, got)
+        self.assertEqual(json.loads(self.f.read_text())["cpus"], 3)
 
 
 class Copy(Base):

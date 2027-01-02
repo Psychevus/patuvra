@@ -128,7 +128,7 @@ class Shapes(unittest.TestCase):
             f = Path(t) / "platform.toml"
             f.write_text('[platform]\ndomain = "example.com\n')
             code = ("import sys; from pathlib import Path; sys.path.insert(0, sys.argv[1]); import pctl; "
-                    "pctl.Ctx.__init__.__defaults__ = (Path(sys.argv[2]),); sys.exit(pctl.main(['status']))")
+                    "pctl.caller = lambda: ('admin', 'root'); pctl.Ctx.__init__.__defaults__ = (Path(sys.argv[2]),); sys.exit(pctl.main(['status']))")
             r = subprocess.run([sys.executable, "-B", "-c", code, str(Path(pctl.__file__).parent), str(f)], capture_output=True, text=True)
         self.assertEqual(r.returncode, 1, r.stderr[-300:])
         self.assertNotIn("Traceback", r.stderr)

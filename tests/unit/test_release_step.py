@@ -274,8 +274,9 @@ class Deploy(unittest.TestCase):
     def test_recovery_ends_a_command_whose_time_is_over(self):
         """One that hangs keeps its environment for as long as its time limit says (60 s here), not for ever."""
         with self.pctl_is_gone() as (journal, _):
+            began = pctl.parse_iso(jobs.step_state(pctl, self.ctx, "shop", "production", self.spec["release"])["ts"])       # in whole seconds, and this one may be over by now
             for later, said in ((59, 0), (61, 1)):
-                with mock.patch.object(pctl, "now", return_value=pctl.now() + later):
+                with mock.patch.object(pctl, "now", return_value=began + later):
                     self.assertEqual(len(pctl.recover(self.ctx)), said)
         self.assertEqual((self.order, journal.exists()), (["teardown"], False))
 
@@ -342,7 +343,7 @@ class Deploy(unittest.TestCase):
         container anyway: the exit code (the only evidence of what a migration did) was gone, and the run looked as
         if it never reported back. The container is kept until its outcome is written."""
         calls = self.retire({"Running": False, "ExitCode": 0}, fail_mark=True)
-        self.assertNotIn(["docker", "rm", "-f", "cid-r9"], calls)
+        self.assertEqual([c for c in calls if c[1] == "rm"], [])
         self.assertIn("teardown.evidence_kept", [k for k, _ in self.events])
         self.assertIn("release_step.evidence_kept", [k for k, _ in self.events])
         st = jobs.step_state(pctl, self.ctx, "shop", "production", self.spec["release"])
@@ -350,7 +351,7 @@ class Deploy(unittest.TestCase):
 
     def test_teardown_removes_it_once_its_outcome_is_written(self):
         calls = self.retire({"Running": False, "ExitCode": 0})
-        self.assertIn(["docker", "rm", "-f", "cid-r9"], calls)
+        self.assertIn(["docker", "rm", "-f", "-v", "cid-r9"], calls)
         st = jobs.step_state(pctl, self.ctx, "shop", "production", self.spec["release"])
         self.assertEqual((st["phase"], st["exit"]), ("done", 0))
 

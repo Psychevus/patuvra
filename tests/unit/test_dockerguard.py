@@ -21,6 +21,13 @@ def create(**hc):
     return {"Image": "x", "HostConfig": hc}
 
 
+def not_here(path):
+    """Whether this machine has the platform's own directories is nothing to these tests: an ordinary user may not look into them."""
+    if path.startswith("/run/paas"):
+        raise FileNotFoundError(path)
+    return os.lstat(path)
+
+
 class Floor(unittest.TestCase):
     def setUp(self):
         self.peers = {"plain": {"HostConfig": {"NetworkMode": "bridge"}},
@@ -33,6 +40,7 @@ class Floor(unittest.TestCase):
                      "nfs": {"Driver": "local", "Options": {"type": "nfs", "o": "addr=192.0.2.4", "device": ":/x"}}}
         self.p = g.Policy(["/run/paas/secrets", "/srv/media"],
                           lambda kind, name: (self.peers if kind == "container" else self.vols).get(name))
+        self.p.lstat = not_here
 
     def ok(self, method, path, body=None, query=None):
         self.p.check(method, path, query or {}, body)
@@ -163,6 +171,7 @@ class Floor(unittest.TestCase):
         p = g.Policy.for_host({"platform": {"run_dir": "/run/paas"},
                                "host_dirs": {"media": {"path": "/srv/media", "grants": ["a/prod:rw"]},
                                              "bad": {"path": "/"}}})
+        p.lstat = not_here
         self.assertIn("/run/paas/secrets", p.bind_roots)
         self.assertIn("/run/paas/svc", p.bind_roots)      # managed services' rendered files (Supabase stacks)
         self.assertTrue(p.allowed_path("/run/paas/svc/main/gw"))
@@ -177,7 +186,7 @@ class FakeDocker:
 
     def __init__(self, path):
         self.path, self.seen = path, []
-        self.answer = {"Id": "a" * 64}
+        self.answer, self.status = {"Id": "a" * 64}, b"200 OK"
         self.srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
         self.srv.bind(path)
         self.srv.listen(16)
@@ -230,7 +239,7 @@ class FakeDocker:
         self.seen.append(data)
         body = json.dumps(self.answer).encode()
         try:
-            c.sendall(b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " +
+            c.sendall(b"HTTP/1.1 " + self.status + b"\r\nContent-Type: application/json\r\nContent-Length: " +
                       str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
         except OSError:
             pass
@@ -316,6 +325,29 @@ class Relay(unittest.TestCase):
         self.assertEqual(g.findings(self.state, True), [])
         self.assertIn(b"403", self.post("/v1.47/plugins/pull", {}))     # anything else is still an alarm
         self.assertEqual(g.stats(self.state)["refused_total"], 1)
+
+    def test_a_container_that_has_just_gone_is_no_alarm_and_is_answered(self):
+        """`docker start` of a copy that a deploy had just taken away: no answer at all ("EOF"), and the doctor said "high:
+        something asked Docker for more than the platform's policy allows" for a day (seen after an upgrade from 0.25.0)."""
+        self.up.status = b"404 Not Found"
+        for path, body in (("start", None), ("exec", {"Cmd": ["true"]}), ("attach", None)):
+            with self.subTest(path):
+                out = self.post(f"/v1.47/containers/gone/{path}", body)
+                self.assertIn(b"404 Not Found\r\n", out)
+                self.assertIn(b"no such container: gone", json.loads(out.partition(b"\r\n\r\n")[2])["message"].encode())
+        self.up.status = b"500 Internal Server Error"              # dockerd is there and cannot say
+        self.assertIn(b"503 Service Unavailable\r\n", self.post("/v1.47/containers/web/start", None))
+        self.assertIn(b"503 Service Unavailable\r\n", self.post("/v1.47/containers/create", create(Binds=["data:/d"])))
+        self.assertFalse([x for x in self.up.seen if not x.startswith(b"GET /containers/") and not x.startswith(b"GET /volumes/")])
+        self.assertEqual((g.stats(self.state)["refused_total"], g.findings(self.state, True)), (0, []))
+
+    def test_what_an_older_guard_wrote_down_of_a_container_that_was_gone_is_no_alarm(self):
+        rec = g.recorder(self.state)
+        rec("POST", "/containers/x/start", "POST /containers/x/start: no container 'x'")
+        rec("POST", "/containers/x/exec", "POST /containers/x/exec: container 'x' could not be checked")
+        self.assertEqual(g.findings(self.state, True), [])
+        rec("POST", "/containers/x/exec", "privileged exec is refused")
+        self.assertIn("1 request", g.findings(self.state, True)[0]["title"])
 
     def test_a_client_that_was_killed_is_no_alarm(self):
         """A `docker` command that was killed or timed out: the doctor said "high: something asked Docker for more than the
@@ -530,6 +562,14 @@ class Audit019(unittest.TestCase):
             return g.UNCHECKED
         return (self.containers if kind == "container" else self.vols).get(name)
 
+    def test_the_network_of_a_container_whose_cgroup_namespace_is_dockerds_own_default(self):
+        """On cgroup v1 dockerd gives every container the host's. The base backup of MariaDB, beside the engine in its network, was refused there."""
+        self.containers["pid"] = {"Id": "e" * 64, "HostConfig": {"PidMode": "host"}, "Mounts": []}
+        self.p.check("POST", "/containers/create", {}, {"Image": "x", "HostConfig": {"NetworkMode": "container:app"}})
+        for name in ("outside", "pid", "gone"):
+            with self.assertRaises(g.Denied, msg=name):
+                self.p.check("POST", "/containers/create", {}, {"Image": "x", "HostConfig": {"NetworkMode": f"container:{name}"}})
+
     def test_keys_are_read_the_way_dockerd_reads_them(self):
         for hc in ({"privileged": True}, {"PRIVILEGED": True}, {"binds": ["/:/h"]}, {"usernsmode": "host"},
                    {"Mounts": [{"type": "bind", "source": "/"}]}, {"capadd": ["SYS_ADMIN"]}):
@@ -554,7 +594,7 @@ class Audit019(unittest.TestCase):
         self.p.check("POST", "/containers/app/start", {}, None)
         self.p.check("POST", "/containers/app/exec", {}, {"Cmd": ["true"]})
         self.p.check("GET", "/containers/app/archive", {}, None)
-        with self.assertRaisesRegex(g.Denied, "no container"):          # not forwarded by name (R8-3)
+        with self.assertRaisesRegex(g.Denied, "no such container"):          # not forwarded by name (R8-3)
             self.p.check("POST", "/containers/missing/start", {}, None)
         for name in ("outside", "sock", "evilvol", "unconfined", "flaky"):
             for method, path in (("POST", f"/containers/{name}/start"), ("POST", f"/containers/{name}/exec"),

@@ -66,16 +66,19 @@ def current(host: str, repo: str, tag: str) -> str:
     return digest
 
 
-def newest_uv() -> tuple[str, str]:
-    """The newest uv on PyPI and the sha256 of its manylinux x86_64 wheel (the platform builds target)."""
+def newest_uv() -> tuple[str, str, str]:
+    """The newest uv on PyPI and the sha256 of its manylinux wheels for x86_64 and for ARM64."""
     _, body = _get("https://pypi.org/pypi/uv/json")
     data = json.loads(body)
     version = data["info"]["version"]
-    for f in data["urls"]:
-        if f["packagetype"] == "bdist_wheel" and "manylinux" in f["filename"] and "x86_64" in f["filename"] \
-                and "musl" not in f["filename"]:
-            return version, f["digests"]["sha256"]
-    raise RuntimeError(f"uv {version}: no manylinux x86_64 wheel")
+    found = []
+    for cpu in ("x86_64", "aarch64"):
+        ours = [f["digests"]["sha256"] for f in data["urls"] if f["packagetype"] == "bdist_wheel" and "manylinux" in f["filename"]
+                and cpu in f["filename"] and "musl" not in f["filename"]]
+        if not ours:
+            raise RuntimeError(f"uv {version}: no manylinux {cpu} wheel")
+        found.append(ours[0])
+    return version, found[0], found[1]
 
 
 def tools(text: str) -> list[re.Match]:
@@ -115,12 +118,12 @@ def main() -> int:
         print(f"!  {m['key']:<12} {m['ref']}: pinned {m['digest'][:19]}, the tag is now {now[:19]}")
         new = new.replace(f"{m['ref']}@{m['digest']}", f"{m['ref']}@{now}")
     try:
-        version, sha = newest_uv()
-        pinned = re.search(r'UV = \("([^"]+)", "([0-9a-f]{64})"\)', text)
+        version, sha, arm = newest_uv()
+        pinned = re.search(r'UV = \("([^"]+)", "([0-9a-f]{64})",.*?"([0-9a-f]{64})"\)', text, re.S)
         if pinned and pinned.group(1) != version:
             behind += 1
-            print(f"!  uv           pinned {pinned.group(1)}, newest {version} (sha256 {sha})")
-            new = new.replace(pinned.group(0), f'UV = ("{version}", "{sha}")')
+            print(f"!  uv           pinned {pinned.group(1)}, newest {version} (sha256 {sha}, for ARM64 {arm})")
+            new = new.replace(pinned.group(0), pinned.group(0).replace(pinned.group(1), version).replace(pinned.group(2), sha).replace(pinned.group(3), arm))
         else:
             print(f"ok uv           {version}")
     except (urllib.error.URLError, RuntimeError, ValueError, KeyError, OSError) as e:

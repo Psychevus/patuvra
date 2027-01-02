@@ -26,6 +26,9 @@ NONE = "reads no configuration of its own: its arguments, the files they name an
 SYS = "its configuration is below /etc or /var/lib of the host (root's; the broker's unit cannot write there)"
 
 REVIEWED = {
+    "log-follow": "no program: a question to host control (hostctl.check_follow)",
+    "log-search": "no program: a question to host control (hostctl.check_search)",
+    "prlimit": NONE,
     "age": NONE + " (identities and recipients are given on the command line or as files root keeps)",
     "age-keygen": NONE,
     "apparmor_parser": SYS + " (/etc/apparmor/parser.conf); the profile is written by root in /etc/apparmor.d",
@@ -33,7 +36,6 @@ REVIEWED = {
     "apt-get": SYS + " (/etc/apt; APT_CONFIG is not among the units' variables)",
     "certbot": SYS + " (/etc/letsencrypt/cli.ini) and ~/.config/letsencrypt/cli.ini: " + HOME,
     "cloud-localds": NONE + " (the build VM's seed, from files root wrote in its own fresh directory, builder._fresh)",
-    "cloudflared": "--version only (crypto posture): prints and exits before reading a configuration",
     "cp": NONE,
     "curl": "~/.curlrc is never read: every call starts with -q (R11-14, checked below); proxy variables are not among "
             "the units' variables",
@@ -46,6 +48,7 @@ REVIEWED = {
     "git": "~/.gitconfig and ~/.config/git: root's git runs with its own home beside the state tree (gittrust, R8-11) "
            "and never in a repository the broker writes; /etc/gitconfig is root's",
     "gpgv": "--keyring names root's keyring for the cloud image's checksums; ~/.gnupg: " + HOME,
+    "ionice": NONE,
     "ip": NONE,
     "ip6tables": NONE,
     "iptables": NONE + " (-S alone: it prints a chain)",
@@ -126,10 +129,9 @@ class RootPrograms(unittest.TestCase):
         for where, items in literal_lists("curl"):
             self.assertEqual(items[1:2], ["-q"], f"{where}: curl without -q first reads ~/.curlrc (R11-14)")
 
-    def test_cloudflared_and_sshd_are_only_asked_for_their_version_and_configuration(self):
-        for prog, allowed in (("cloudflared", (["--version"],)), ("sshd", (["-T"],))):
-            for where, items in literal_lists(prog):
-                self.assertIn(items[1:], [list(a) for a in allowed], f"{where}: {prog} {items[1:]}")
+    def test_sshd_is_only_asked_for_its_configuration(self):
+        for where, items in literal_lists("sshd"):
+            self.assertEqual(items[1:], ["-T"], f"{where}: sshd {items[1:]}")
 
 
 if __name__ == "__main__":

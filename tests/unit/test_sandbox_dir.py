@@ -19,6 +19,7 @@ from unittest import mock
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "pctl"))
+import asroot  # noqa: E402
 spec = importlib.util.spec_from_file_location("pctl", ROOT / "pctl" / "pctl.py")
 pctl = importlib.util.module_from_spec(spec)
 sys.modules["pctl"] = pctl
@@ -50,7 +51,7 @@ def fake_run(cmd, **kw):
     return type("R", (), {"stdout": "{}", "returncode": 0})()
 
 
-@unittest.skipUnless(os.geteuid() == 0, "root parses below /run; as another user pctl uses a private temporary dir")
+@asroot.needed("root's parsers run below /run")
 class RootsParseDirectory(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()

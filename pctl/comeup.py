@@ -22,6 +22,7 @@ import time
 from pathlib import Path
 
 import clock
+import making
 import reach
 import safefs
 
@@ -41,10 +42,14 @@ _NOT_THERE = re.compile(r": (?:(?:command )?not found|Permission denied|No such 
 def up(p, project: str, xdir, wait: float, *how: str, parts: list[str] | None = None, say=None) -> subprocess.CompletedProcess:
     """`docker compose up` of these files, and how it ended: 0 when all of them came up, else `stderr` says which did not and why. `how`: more
     words for Compose. `parts`: the services it is about, when not all. `say(text)`: for who is waiting."""
-    end, look, told = time.monotonic() + wait, _Look(p, project, parts), False
+    began = time.monotonic()
+    end, look, told = began + wait, _Look(p, project, parts), False
     while True:
         left = max(1, math.ceil(end - time.monotonic()))
         r = p.run(p.compose_cmd(project, xdir, "up", "-d", "--wait", "--wait-timeout", str(left), "--pull", "never", *how), check=False, timeout=left + 120)
+        if r.returncode and making.TAKEN.search(r.stderr or "") and time.monotonic() < min(end, began + making.STILL):
+            time.sleep(EVERY)                                       # Docker is still at work on one that a killed run asked for; then Compose finds it
+            continue
         over = time.monotonic() >= end and "application not healthy after" in (r.stderr or "")         # Compose's word for the end of the time: it names nobody
         if r.returncode == 0 or not over and (time.monotonic() >= end or not look.may_come()):
             return r

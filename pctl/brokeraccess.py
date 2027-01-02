@@ -143,8 +143,8 @@ def default_acl(g: int, perm: int = 7) -> bytes:
 
 # ------------------------------------------------------------------------------------------------- the plan
 # below the state tree, what Bridge writes itself: requests a person confirms or a timer takes, the catalog's and an
-# import's progress, what an integration last said, the remote MCP's clients, what its owner is to hear (unsent.py), the vault's proof of deletion
-WRITES = ("actions", "autodeploy/retry", "catalog", "imports", "integrations", "mcp", "notices", "vault")
+# import's progress, what an integration last said, when an API key was used last, the laptops that signed in, the remote MCP's clients, what its owner is to hear (unsent.py), the vault's proof of deletion
+WRITES = ("actions", "api-used", "autodeploy/retry", "catalog", "imports", "integrations", "laptops", "mcp", "notices", "vault")
 EVENTS = "events.jsonl"          # appended by both; the journal keeps a copy the broker cannot change (docs/audit.md)
 EVENTS_MAX = 5 << 20
 
@@ -464,6 +464,20 @@ def apply(ctx, g: int | None = None) -> dict:
     for sock in (*SOCKETS, GUARD_SOCKET):
         changed += open_socket_dir(sock)
     return {"applied": True, "changed": changed, "unsupported": sorted(set(unsupported)), "left_alone": deep[:20]}
+
+
+def repositories(ctx, g: int | None = None) -> int:
+    """The entries on the state repository and root's clone of it, once more: how many were given. While both had the same files (desired.own_files)
+    each file had two names, which every other pass leaves alone; made each one's own, those of the state repository had no entry, and Bridge
+    could not read an app's history until somebody ran `pctl broker-access apply` (R15-39, seen after an upgrade from 0.25)."""
+    g = gid() if g is None else g
+    if g is None:
+        return 0
+    n, excl, trees, entries = 0, frozenset(excluded(ctx)), _roots(ctx), repo_plan(ctx)
+    for root, how, below in entries:
+        for _path, fd, st in _walk(root, excl | _inner(root, entries), trees, None, below):
+            n += _set(fd, st, g, how, inherit=below)
+    return n
 
 
 def forget(ctx, g: int) -> int:

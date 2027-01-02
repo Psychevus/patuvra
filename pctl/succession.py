@@ -7,6 +7,7 @@ standby, every 15 minutes (standbycare.facts): {"ids", "units", "remap_base", "f
 from __future__ import annotations
 
 import contextlib
+import errno
 import grp
 import json
 import os
@@ -14,7 +15,9 @@ import pwd
 import re
 import stat
 
-USERS = ("paas-broker", "paas-intake", "paas-console", "paas-build", "paas-edge", "paas-tunnel", "paas-ops", "paas-deploy", "paas-admin")
+import deepwalk
+
+USERS = ("paas-broker", "paas-intake", "paas-names", "paas-ports", "paas-console", "paas-build", "paas-edge", "paas-tunnel", "paas-ops", "paas-deploy", "paas-admin")
 REMAP_SPAN = 65536                  # the ids Docker's userns-remap gives the containers (dockremap's one range)
 # what brings visitors here: a person turns it on when the old server is off, never the program
 DOORS = {"paas-tunnel.service": "the tunnel: systemctl enable --now paas-tunnel.service   (its token is here)",
@@ -83,8 +86,9 @@ def numbers(there: dict) -> tuple[dict, dict]:
 
 
 def renumber(root: str, users: dict, groups: dict, shift: tuple[int, int] | None, span: int = REMAP_SPAN) -> int:
-    """Each entry below `root`, and itself, that belongs to one of these ids gets this machine's. On descriptors, no
-    link followed; set-id bits, which a change of owner clears, are put back. Returns how many entries changed."""
+    """Each entry below `root`, and itself, that belongs to one of these ids gets this machine's, and so does whoever its access list names. On
+    descriptors, no link followed; set-id bits, which a change of owner clears, are put back. Returns how many entries changed."""
+    import brokeraccess as acl
     if not users and not groups and not shift:
         return 0
 
@@ -93,11 +97,24 @@ def renumber(root: str, users: dict, groups: dict, shift: tuple[int, int] | None
             return i - shift[0] + shift[1]
         return table.get(i, i)
 
+    def named(at: str, kind: str) -> bool:
+        try:
+            was = acl.decode(os.getxattr(at, kind, follow_symlinks=False))
+        except OSError as e:
+            if e.errno in (errno.ENODATA, errno.EOPNOTSUPP):
+                return False
+            raise
+        now = [(t, perm, new(i, users if t == acl.NAMED_USER else groups) if t in (acl.NAMED_USER, acl.NAMED_GROUP) else i) for t, perm, i in was]
+        if now != was:
+            os.setxattr(at, kind, acl.encode(now), follow_symlinks=False)
+        return now != was
+
     def one(name: str, dfd: int) -> int:
         st = os.stat(name, dir_fd=dfd, follow_symlinks=False)
+        listed = not stat.S_ISLNK(st.st_mode) and any([named(f"/proc/self/fd/{dfd}/{name}", k) for k in (acl.ACCESS, acl.DEFAULT)])
         u, g = new(st.st_uid, users), new(st.st_gid, groups)
         if (u, g) == (st.st_uid, st.st_gid):
-            return 0
+            return int(listed)
         os.chown(name, u, g, dir_fd=dfd, follow_symlinks=False)
         if not stat.S_ISLNK(st.st_mode) and st.st_mode & (stat.S_ISUID | stat.S_ISGID):
             os.chmod(name, stat.S_IMODE(st.st_mode), dir_fd=dfd)
@@ -108,7 +125,7 @@ def renumber(root: str, users: dict, groups: dict, shift: tuple[int, int] | None
         n += one(".", top)
     finally:
         os.close(top)
-    for _base, dirs, files, dfd in os.fwalk(root, follow_symlinks=False):
+    for _base, dirs, files, dfd in deepwalk.walk(root):
         for name in dirs + files:
             n += one(name, dfd)
     return n
@@ -205,9 +222,24 @@ def automation(there: dict) -> list[str]:
             and "standby" not in u and u != "paas-wg.socket"]
 
 
+def open_tunnel(p, doors: list[str], log: list[str]) -> list[str]:
+    """The other server says that it closed its own end of the tunnel: this one opens it, and visitors come here with no DNS changed.
+    The doors that are still to be opened."""
+    unit = "paas-tunnel.service"
+    if DOORS[unit] not in doors:
+        return doors
+    p.run(["systemctl", "enable", "--now", unit], check=False, timeout=120)
+    if p.run(["systemctl", "is-active", "--quiet", unit], check=False, timeout=15).returncode != 0:
+        log.append("the tunnel did not start here: journalctl -u " + unit)
+        return doors
+    log.append("the tunnel is open here: visitors come to this server now")
+    return [d for d in doors if d != DOORS[unit]]
+
+
 def switch_on(p, there: dict) -> list[str]:
     """What the other server had switched on and this one has not: its automation, so that nobody has to remember
     `install.sh --finish`. Returns the doors it leaves to a person."""
     for u in automation(there):
         p.run(["systemctl", "enable", "--now", u], check=False, timeout=300)
+    p.run(["systemctl", "start", "--no-block", "paas-audit.service"], check=False, timeout=60)      # Bridge shows this server's facts now, not in an hour
     return [DOORS[u] for u in there.get("units") or [] if u in DOORS]

@@ -42,6 +42,9 @@ is started by its socket when somebody opens Bridge, and ends about ten minutes 
 | the broker (`paas-console-broker`) | `paas-broker`, no capabilities | reads the state and writes the part of it Bridge may change |
 | the Docker guard (`paas-docker-guard`) | root | passes on only those Docker requests that fit a fixed list; nobody else has the socket |
 | host control (`paas-hostctl`) | root | starts the units on a fixed list for the broker, and nothing else |
+| the name server for apps with an [egress list](egress.md) (`paas-names`), only where there is one | an account of its own; power over the network (CAP_NET_ADMIN), no other | answers those apps, and tells the kernel the addresses of the names in their lists |
+| the relay for apps with a [TCP port](ports.md) (`paas-ports`), only where there is one | an account of its own; power over ports below 1024, no other | takes the connections of those who may connect, and hands their bytes on to the app |
+| the log relay (`paas-logs`) | root, no capabilities, no network | reads what containers write out of their files and puts it into the journal, as text of the container it is from |
 
 What Bridge asks for that needs root (a deploy, a rollback, a backup) becomes a unit of its own that checks the request
 again. [architecture.md](architecture.md) has the picture, [threat-model.md](threat-model.md) what each of them is trusted with.

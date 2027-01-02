@@ -70,7 +70,8 @@ floor below cannot be lowered by platform.toml, by signed state, or by any Bridg
 * host paths may be mounted only from directories the platform renders itself and from directories that
   platform.toml grants (`[host_dirs]`, or `[docker_guard] bind_roots`). The rendered directories are materialised
   secrets, the files of managed services (`/run/paas/svc`: a Supabase-compatible stack's gateway, auth and TLS
-  configuration) and the edge proxy's files and sockets. No component of the path may be a symbolic link: the
+  configuration) and the edge proxy's files and sockets. Root's own `pctl scan` may also mount what lies in
+  `/var/lib/paas-scan`, read-only; no other client may. No component of the path may be a symbolic link: the
   broker can write under `/run/paas` and `/var/lib/paas`, and the kernel would follow a link there to `/`;
 * a build may not fetch a remote context, and an image import may not fetch a URL; builds use the default, bridge
   or no network;

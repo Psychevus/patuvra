@@ -25,6 +25,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 import pctl  # noqa: E402
 import export  # noqa: E402
 import livecopy  # noqa: E402
+import openrepo  # noqa: E402
 import sqlitecopy  # noqa: E402
 import standby as sb  # noqa: E402
 import standbysqlite  # noqa: E402
@@ -92,8 +93,9 @@ class Live(unittest.TestCase):
         """The app writes while the files are copied: what arrived is neither the database before nor the one after."""
         def write(dst: Path):
             torn = dst / name
-            b = torn.read_bytes()
+            b, was = torn.read_bytes(), torn.stat()
             torn.write_bytes(b[:4096] + os.urandom(4096 * 3) + b[4096 * 4:])
+            os.utime(torn, ns=(was.st_atime_ns, was.st_mtime_ns))             # what copied it gave it that time: with one of now it may have the source's own
             Path(f"{torn}-journal").write_bytes(b"half a journal")
             self.db(name, 1)
         self.meanwhile = write
@@ -143,8 +145,7 @@ class OnThisServer(Live):
 
 class IntoATar(Live):
     def tar(self) -> dict[str, tarfile.TarInfo]:
-        self.p.run = lambda argv, **kw: done(json.dumps([{"Mountpoint": str(self.vol)}]))
-        self.odd = export._volume_tar(self.p, "v", self.t / "v.tar")
+        self.odd = export._live_tar(self.p, str(self.vol), self.t / "v.tar")
         (self.t / "x").mkdir(exist_ok=True)
         with tarfile.open(self.t / "v.tar") as t:
             t.extractall(self.t / "x", **({"filter": "fully_trusted"} if hasattr(tarfile, "fully_trusted_filter") else {}))   # Debian 12 has 3.11.2
@@ -181,19 +182,19 @@ class IntoATar(Live):
         (self.vol / "tmp").write_bytes(b"t")
         outside = self.t / "shadow"
         outside.write_text("root only")
-        real = export._member
+        real = openrepo._member
 
         def member(tar, at, n, *a):
             if n == "app.db":                                      # the first of them, once the names are read
                 (self.vol / "tmp").unlink()
             if n == "log":
-                size = tar.gettarinfo
+                size = openrepo._entry
 
-                def shorter(*x, **kw):
-                    ti = size(*x, **kw)
+                def shorter(*x):
+                    ti = size(*x)
                     os.truncate(self.vol / "log", 100_000)
                     return ti
-                with mock.patch.object(tar, "gettarinfo", shorter):
+                with mock.patch.object(openrepo, "_entry", shorter):
                     return real(tar, at, n, *a)
             if n == "secret":
                 look = os.stat
@@ -204,10 +205,10 @@ class IntoATar(Live):
                         (self.vol / "secret").unlink()
                         (self.vol / "secret").symlink_to(outside)
                     return st
-                with mock.patch.object(export.os, "stat", swapped):
+                with mock.patch.object(openrepo.os, "stat", swapped):
                     return real(tar, at, n, *a)
             return real(tar, at, n, *a)
-        with mock.patch.object(export, "_member", member):
+        with mock.patch.object(openrepo, "_member", member):
             got = self.tar()
         self.assertEqual(sorted(got), [".", "./app.db", "./log", "./up", "./up/photo", "./up/still.db"])
         self.assertEqual((self.t / "x/log").read_bytes(), b"l" * 100_000 + bytes(100_000))
@@ -215,18 +216,18 @@ class IntoATar(Live):
         self.assertIn("became shorter", self.odd[0])
 
     def test_a_database_without_a_whole_copy_is_named_when_it_was_written(self):
-        real = export._member
+        real = openrepo._member
 
         def member(tar, at, n, *a):
             if n == "app.db":
                 self.db("app.db", 1)
             return real(tar, at, n, *a)
-        with mock.patch.object(sqlitecopy, "_child", side_effect=ValueError("database is locked")), mock.patch.object(export, "_member", member):
+        with mock.patch.object(sqlitecopy, "_child", side_effect=ValueError("database is locked")), mock.patch.object(openrepo, "_member", member):
             self.tar()
         self.assertEqual(self.odd, ["app.db: written while it was read, and SQLite could not copy it: database is locked"])
 
     def test_more_bytes_than_its_entry_says_are_not_written(self):
-        f = export._Sized(io.BytesIO(b"abcdef"), 4)
+        f = openrepo.Sized(io.BytesIO(b"abcdef"), 4)
         self.assertEqual((f.read(3), f.read(3), f.read(3), f.short), (b"abc", b"d", b"", False))
 
 

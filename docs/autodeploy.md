@@ -36,7 +36,8 @@ ship.py watch: each environment shown as a GitHub deployment, the run's summary 
   build finishes later. A revert or release commit whose content was built before deploys with no build.
 - **The image must say where it came from.** Its labels must name the commit the token names
   (`org.opencontainers.image.revision`), the repository (`org.opencontainers.image.source`) and the tree
-  (`paas.tree`). It must be linux/amd64. Every blob is checked against its digest. Before deploying, root checks the
+  (`paas.tree`). It must be for this server's processor: linux/amd64, or
+  linux/arm64 with `PLATFORM: linux/arm64` in the `env:` of `deploy.yml`. Every blob is checked against its digest. Before deploying, root checks the
   signature, the digest and the labels again.
 - **GitHub signs which image it is.** For the image it delivers, and for the CI run that passed, the job asks GitHub for
   a token whose audience says so (`<this host>/says/sha256:…`, `<this host>/says/ci-success`). Root checks it with
@@ -87,7 +88,7 @@ ship.py watch: each environment shown as a GitHub deployment, the run's summary 
 ```
 push ─► host reads the branch head (read-only deploy key, every minute) ─► no image for this commit or tree: queue it
    ─► paas-build.service: git archive of that commit ─► fresh VM (system disk thrown away after the build,
-      the app's own cache disk) ─► BuildKit, linux/amd64, labels: tree, repository, commit
+      the app's own cache disk) ─► BuildKit, for this server's processor, labels: tree, repository, commit
    ─► OCI archive back over SSH ─► each blob against its digest ─► loopback registry
    ─► autodeploy checks the manifest digest, platform and labels again ─► signed state commit ─► normal deploy
 ```
@@ -146,6 +147,10 @@ are `pctl build log APP [SHA]`, `pctl build recipe APP [--ref BRANCH] [--eject D
 `build_vm_ssh_port`, `build_cache_gb` (how large one app's cache disk may grow during a build), `build_cache_keep_gb`,
 `build_cache_total_gb`, `build_cache_max_days`, `build_disk_reserve_gb`, `build_memory_reserve_mb`, `build_base_max_days` and
 `build_timeout_min`.
+
+### Builds on another machine
+A server that has too little memory for builds, or should not share its processors with them, gives them to a second one with
+`pctl build remote HOST`: see [builds on another machine](remote-builds.md).
 
 ### Servers without KVM: builds in a container (opt-in)
 Many cloud servers have no hardware virtualization for guests (no `/dev/kvm`), so the build VM cannot run there.

@@ -57,6 +57,7 @@ from __future__ import annotations
 
 import base64
 import contextlib
+import desired
 import fcntl
 import hashlib
 import json
@@ -71,6 +72,7 @@ import urllib.request
 from pathlib import Path
 import fetching
 import lostdata
+import machine
 import safefs  # noqa: E402 - pctl's own modules: safefs reads below the broker's trees
 import unittime
 
@@ -492,6 +494,22 @@ def _docker(args: list[str], env: dict | None = None, timeout: int = 1800) -> st
     return p.stdout
 
 
+def signed_by(ctx, cfg: dict, digest: str, creds: dict | None) -> dict | None:
+    """Where the image comes from, with its signatures, when this server has rules for them (imagetrust.py)."""
+    if not ctx.policy.get("image_signatures"):
+        return None
+    import images          # not above: the timer that looks for something new every minute has no image to ask about on most servers
+    import imagesign
+    import imagetrust
+    host, _, path = cfg["image"].partition("/")
+    try:
+        up = images.Upstream(host, path)
+        up.token = ghcr_token(creds, path)                 # a private one is asked with the same right it is pulled with
+        return imagesign.look(ctx, {"host": host, "repo": path, "ref": f"{cfg['image']}@{digest}", "digest": digest}, up)
+    except (imagetrust.SignError, images.ImageError) as e:
+        raise AutodeployError(str(e)) from e
+
+
 def bring_in(ctx, app: str, cfg: dict, digest: str, tree: str, creds: dict | None, docker=_docker) -> tuple[str, str]:
     """Pull image@digest from GHCR, check platform and labels, copy it into the local registry.
     Returns (local reference pinned by digest, commit the image names)."""
@@ -506,10 +524,12 @@ def bring_in(ctx, app: str, cfg: dict, digest: str, tree: str, creds: dict | Non
             with os.fdopen(fd, "w") as f:
                 json.dump({"auths": {"ghcr.io": {"auth": auth}}}, f)
         env = {"DOCKER_CONFIG": str(tmp)}
-        docker(["pull", "--quiet", "--platform", "linux/amd64", remote], env=env)
+        origin = signed_by(ctx, cfg, digest, creds)
+        docker(["pull", "--quiet", "--platform", machine.platform(), remote], env=env)
         info = json.loads(docker(["image", "inspect", remote], env=env))[0]
-        if info.get("Os") != "linux" or info.get("Architecture") != "amd64":
-            raise AutodeployError(f"image is {info.get('Os')}/{info.get('Architecture')}, this host runs linux/amd64")
+        got = {"os": info.get("Os"), "architecture": info.get("Architecture")}
+        if not machine.is_ours(got):
+            raise AutodeployError(f"image is {machine.named(got)}, this host runs {machine.platform()}")
         commit = check_labels((info.get("Config") or {}).get("Labels") or {}, tree, cfg)
         local_tag = f"{LOCAL_REGISTRY}/{app}:tree-{tree[:12]}"
         docker(["tag", remote, local_tag], env=env)
@@ -517,6 +537,9 @@ def bring_in(ctx, app: str, cfg: dict, digest: str, tree: str, creds: dict | Non
         m = re.search(r"digest: (sha256:[0-9a-f]{64})", out)
         if not m:
             raise AutodeployError("the local registry returned no digest")
+        if origin:
+            import imagetrust
+            imagetrust.keep(ctx, origin, m.group(1))
         return f"{LOCAL_REGISTRY}/{app}@{m.group(1)}", commit
     finally:
         shutil.rmtree(tmp, ignore_errors=True)
@@ -530,7 +553,7 @@ def _builder():
 
 def bring_in_server(ctx, app: str, cfg: dict, entry: dict, tree: str, registry=None) -> tuple[str, str]:
     """Check a build of this server before it is deployed: the registry's manifest is the recorded digest, the image
-    is linux/amd64, and its labels name this tree, this repository and the commit that was built."""
+    is for this server's processor, and its labels name this tree, this repository and the commit that was built."""
     it = _intake()
     digest = str(entry.get("digest", ""))
     if not DIGEST_RE.match(digest):
@@ -547,8 +570,8 @@ def bring_in_server(ctx, app: str, cfg: dict, entry: dict, tree: str, registry=N
         conf = json.loads(raw)
     except it.Refused as e:
         raise AutodeployError(f"build of {str(entry.get('sha'))[:12]} not usable: {e}") from e
-    if (conf.get("os"), conf.get("architecture")) != ("linux", "amd64"):
-        raise AutodeployError(f"image is {conf.get('os')}/{conf.get('architecture')}, this host runs linux/amd64")
+    if not machine.is_ours(conf):
+        raise AutodeployError(f"image is {machine.named(conf)}, this host runs {machine.platform()}")
     named = check_labels((conf.get("config") or {}).get("Labels") or {}, tree, cfg)
     if named != entry.get("sha"):
         raise AutodeployError(f"image names commit {named[:12] or '?'}, its build {str(entry.get('sha'))[:12]}")
@@ -609,7 +632,7 @@ def intake_lookup(ctx, app: str, cfg: dict, commit: str, tree: str,
 def bring_in_intake(ctx, app: str, cfg: dict, entry: dict, mark: dict | None, tree: str, registry=None,
                     keys=None) -> tuple[str, str]:
     """Check an upload again as root before it is deployed: what GitHub signed (uploads.py: the repository, the branch, the
-    commit and the image itself), the manifest digest, linux/amd64, and labels that name this tree, this repository and
+    commit and the image itself), the manifest digest, this server's processor, and labels that name this tree, this repository and
     that commit. Then it goes into the registry, which only root reaches (outbox.py)."""
     import outbox
     import uploads
@@ -659,15 +682,15 @@ def _gone(app: str, image: str) -> bool:
 
 
 def check_image(raw: bytes, tree: str, cfg: dict) -> str:
-    """linux/amd64, and labels that name this tree and this repository; the commit they name."""
+    """For this server's processor, and labels that name this tree and this repository; the commit they name."""
     try:
         conf = safefs.loads(raw, "the image's config")
-        has = (conf.get("os"), conf.get("architecture"))
+        has = {k: conf.get(k) for k in ("os", "architecture")}
         labels = (conf.get("config") or {}).get("Labels") or {}
     except (ValueError, AttributeError) as e:
         raise AutodeployError(f"the image's config is not one: {str(e)[:200]}") from e
-    if has != ("linux", "amd64"):
-        raise AutodeployError(f"image is {has[0]}/{has[1]}, this host runs linux/amd64")
+    if not machine.is_ours(has):
+        raise AutodeployError(f"image is {machine.named(has)}, this host runs {machine.platform()}")
     return check_labels(labels, tree, cfg)
 
 
@@ -811,9 +834,10 @@ def _begins_again(pctl, ctx, app: str, cfg: dict) -> bool:
     """Do the app's files wait for their first image, though its record says that one was brought in? It is the record of an app of that name that was
     removed a moment ago (`forget`)."""
     try:
-        if pctl.UNBUILT not in safefs.read_text(ctx.repo / "apps" / app / "compose.yaml"):
-            return False
-        services = pctl.normalize_compose(ctx.repo / "apps" / app).get("services") or {}
+        with desired.reading(pctl, ctx.repo):
+            if pctl.UNBUILT not in safefs.read_text(ctx.repo / "apps" / app / "compose.yaml"):
+                return False
+            services = pctl.normalize_compose(ctx.repo / "apps" / app).get("services") or {}
     except (pctl.PctlError, OSError):
         return False
     return str((services.get(cfg.get("service")) or {}).get("image")).endswith("@" + pctl.UNBUILT)
@@ -1417,9 +1441,11 @@ def status(pctl, ctx) -> dict:
             with contextlib.suppress(Exception):
                 b = build_behind(rec, _builder().records(ctx, app) or [])
                 if b:
-                    row["last_build"] = {k: b.get(k) for k in ("id", "sha", "state", "at", "seconds", "detail", "size", "isolation")}
+                    row["last_build"] = {k: b.get(k) for k in ("id", "sha", "state", "at", "seconds", "detail", "size", "isolation", "on")}
                 row["build_queued"] = _builder().queued(ctx, app)
                 row["build_isolation"] = _builder().isolation(ctx)
+                with contextlib.suppress(_builder().BuildError):                 # `pctl build status` and the doctor say what is wrong with it
+                    row["build_on"] = (_builder().elsewhere(ctx) or {}).get("host")
         if cfg.get("previews") or _previews_file(ctx, app).exists():
             row["previews_on"] = bool(cfg.get("previews"))
             row["previews"] = sorted(({"env": e, **{k: r.get(k) for k in
@@ -1462,7 +1488,7 @@ def human(st: dict) -> str:
             lines.append(f"  {'':<12} {r['detail']}")
         if r.get("last_build"):
             b = r["last_build"]
-            lines.append(f"  {'':<12} built on this server from {str(b.get('sha'))[:12]}: {b.get('state')} at {b.get('at')} "
+            lines.append(f"  {'':<12} built on {b.get('on') or 'this server'} from {str(b.get('sha'))[:12]}: {b.get('state')} at {b.get('at')} "
                          f"({b.get('seconds')}s); log: pctl build log {r['app']} {str(b.get('sha'))[:12]}")
         if r.get("last_upload"):
             u = r["last_upload"]

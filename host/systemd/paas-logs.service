@@ -1,0 +1,46 @@
+[Unit]
+Description=Log relay (each container's own log file into the journal, with a share for each)
+# Wants, not Requires: as paas-routes, a stop of docker would stop it and a start would not bring it back
+Wants=docker.service
+After=docker.service systemd-journald.socket
+
+[Service]
+# One Python process that reads the engine's log streams and writes to the journal's socket. No container waits for it
+# and none stops without it: it goes on where the journal ends (docs/adr/0010-each-container-its-own-log-share.md).
+ExecStart=/usr/bin/python3 -I /usr/local/sbin/paas-logrelay
+Restart=always
+RestartSec=2
+# the share is each container's own and counted here; journald's is for a unit as a whole, and that is all of them again
+LogRateLimitIntervalSec=0
+# its own words, apart from those it passes on: journalctl -t paas-logrelay
+SyslogIdentifier=paas-logrelay
+UMask=0077
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+PrivateNetwork=yes
+RestrictAddressFamilies=AF_UNIX
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallErrorNumber=EPERM
+MemoryMax=128M
+TasksMax=1024
+CPUWeight=20
+
+[Install]
+WantedBy=multi-user.target

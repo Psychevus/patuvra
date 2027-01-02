@@ -19,38 +19,43 @@ can still reach the promoted server is told, and stops by itself (fencing.py).""
 from __future__ import annotations
 
 import contextlib
-import ipaddress
 import json
 import os
 import re
 import shutil
-import socket
 import subprocess
 import threading
 import time
 from pathlib import Path
+import backupstate
 import gittrust
+import handnote
+import imagetrust
 import livecopy
 import lostdata
+import machine
 import newrelease
 import safefs  # noqa: E402 - pctl's own module: reads below the broker's trees
+import sshpair
 import standbycare
+import standbyrole
 import standbysqlite
+import standbystores
 import succession
 import unittime
 from clock import epoch as when
-from standbyrole import INCOMING, journal_path, promotion, waiting   # noqa: F401 - `standby.waiting` is asked for elsewhere
+from standbyrole import INCOMING, begun, journal_path, promotion, waiting   # noqa: F401 - `standby.waiting` is asked for elsewhere
 from words import tail_text
 
 LEGACY = "legacy-releases.json"            # pctl.legacy_releases_path: which older releases root took as it wrote them
 MUNGED = "/rsyncd-munged/"
-HOST_RE = re.compile(r"^(?=.{1,253}$)([A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)(\.[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?)*$")
-KEY_RE = re.compile(r"^ssh-ed25519 [A-Za-z0-9+/]{68}(={0,2})( [A-Za-z0-9@._-]{1,64})?$")
+HOST_RE, KEY_RE = sshpair.HOST_RE, sshpair.KEY_RE
 WAL_EVERY, BULK_EVERY, BEAT_EVERY = 60, 900, 60
 SLACK = 20                          # the timer comes every minute, a few seconds early or late: a copy 59 s old is due
 STALE_HEARTBEAT = 180               # promote refuses while the primary was heard from more recently than this
 CONFIRM = "PROMOTE"
 ENGINE_WAIT = 120                   # promote waits this long for a recovering engine it started again
+ENGINE_REPLAYS = 1800               # and this long for one to reach where the old server stopped, after a hand-over
 
 
 class StandbyError(Exception):
@@ -76,17 +81,13 @@ def load_conf(ctx) -> dict | None:
 
 
 def _ip_or_host(v: str) -> str:
-    v = str(v or "").strip()
-    with contextlib.suppress(ValueError):
-        import ipaddress
-        return str(ipaddress.ip_address(v))
-    if not HOST_RE.match(v):
-        raise StandbyError(f"not a host name or address: {v!r}")
-    return v.lower()
+    try:
+        return sshpair.host(v)
+    except sshpair.Wrong as e:
+        raise StandbyError(str(e)) from e
 
 
 # ------------------------------------------------------------------------------------------ primary: pairing
-NAT = "<this server's public address>"
 NO_RSYNC = "rsync is missing on this server: apt install rsync"        # a small Debian; "paired", it sent nothing and nobody said so (R14-328)
 
 
@@ -121,7 +122,7 @@ def pair(p, ctx, host: str, port: int = 22) -> dict:
     p.run(["systemctl", "enable", "--now", "paas-standby-ship.timer"], check=False, timeout=60)      # off on a server without its automation
     ctx.event("standby.paired", host=host, port=port, fingerprint=fp)
     return {**conf, "public_key": pub,
-            "on_the_standby": f"sudo pctl standby accept --primary-key '{pub}' --from {_seen_as(conf) or NAT}",
+            "on_the_standby": f"sudo pctl standby accept --primary-key '{pub}' --from {sshpair.seen_as(conf) or sshpair.NAT}",
             **({"note": f"the lease of {lease} s is off until you set it again, once the new standby answers: pctl standby lease {lease}"} if lease else {}),
             "compare": "on the standby: ssh-keygen -lf /etc/ssh/ssh_host_ed25519_key.pub must print " + fp}
 
@@ -159,8 +160,8 @@ def streams(p, ctx) -> list[dict]:
     for s in svc.all_services(ctx):
         if pitr.on(s):
             add(f"wal/{s['name']}", WAL_EVERY, lambda s=s: pitr._mount(p, s), hide=[f"/{pitr.ASIDE}*"])
-        elif s["kind"] == "valkey":
-            add(f"volumes/{s['volume']}", BULK_EVERY, lambda s=s: volume(s["volume"]), store=True)
+        elif s["kind"] in ("valkey", "s3"):
+            add(f"volumes/{s['volume']}", BULK_EVERY, lambda s=s: volume(s["volume"]), store=s["kind"] == "valkey")
     import backuprun
     for v in backuprun.volumes(p, ctx):
         add(f"volumes/{v}", BULK_EVERY, lambda v=v: volume(v), app=True)
@@ -183,9 +184,10 @@ def streams(p, ctx) -> list[dict]:
     out.append({"name": "facts", "src": str(said), "every": BULK_EVERY, "delete": True,
                 "make": lambda: standbycare.write_facts(p, ctx, said, vols)})
     import jobs
-    if (jobs.mirror_dir(ctx) / LEGACY).is_file():      # root's record of older releases (pctl release-integrity)
-        out.append({"name": "ledger", "src": str(jobs.mirror_dir(ctx)), "every": BULK_EVERY, "delete": True,
-                    "include": ["/" + LEGACY], "exclude": ["*"]})
+    mine = jobs.mirror_dir(ctx)                         # root's record of older releases (pctl release-integrity), and of where images come from
+    if (mine / LEGACY).is_file() or (mine / imagetrust.ORIGINS).is_dir():
+        out.append({"name": "ledger", "src": str(mine), "every": BULK_EVERY, "delete": True,
+                    "include": ["/" + LEGACY, f"/{imagetrust.ORIGINS}/", f"/{imagetrust.ORIGINS}/*.json"], "exclude": ["*"]})
     # with a new release these go at once, its image first. Every write reaches the standby within two minutes: with the release of
     # a quarter of an hour ago, it would serve them with the code before the last migration
     at = standbycare.last_release(p, ctx)
@@ -203,6 +205,8 @@ def rsync_argv(stream: dict, dest: str, ssh: list[str] | None) -> list[str]:
     # started in, and deletes there what the source does not have
     a = ["rsync", "-a", "--numeric-ids", "-M--modify-window=-1" if ssh else "--modify-window=-1", "--partial", "--delay-updates",
          "--mkpath", "--sparse"]
+    if stream["name"].startswith(("volumes/", "hostdirs/", handnote.FOLDER + "/")):          # as a backup has them: a store of buckets says in these what each object is
+        a.append("-AX")
     if stream.get("delete"):
         a.append("--delete-after")
     for x in stream.get("include") or []:              # before the excludes: rsync takes the first rule that matches
@@ -248,25 +252,6 @@ def _paired(ctx) -> tuple[dict, str, list[str] | None]:
     return conf, (_dest(conf).rstrip("/") if local else _dest(conf)), (None if local else ssh_command(ctx, conf))
 
 
-def _from(conf: dict) -> str | None:
-    """The address of this server on its way to the standby, which takes the key from that address only."""
-    with contextlib.suppress(OSError, KeyError, ValueError), \
-            socket.socket(socket.AF_INET6 if ":" in conf["host"] else socket.AF_INET, socket.SOCK_DGRAM) as s:
-        s.connect((conf["host"], int(conf.get("port") or 22)))                 # a datagram socket: nothing is sent
-        return s.getsockname()[0]
-    return None
-
-
-def _seen_as(conf: dict) -> str | None:
-    """The same, when the standby sees it too: a private address on the way to a public one is translated somewhere."""
-    with contextlib.suppress(ValueError, TypeError, OSError):
-        here = _from(conf)
-        there = socket.getaddrinfo(conf["host"], None)[0][4][0]
-        if ipaddress.ip_address(here).is_global or not ipaddress.ip_address(there).is_global:
-            return here
-    return None
-
-
 def beat(p, ctx, st: dict | None = None, now: float | None = None, timeout: int = 120, ended: bool = False) -> dict:
     """One heartbeat (the last one says that the pair is `ended`: unpair.py): {"heartbeat": taken, "took_over": the standby says it was promoted, "fenced": the record}. Taken,
     it renews the lease; the answer of a promoted standby fences this server, whether it has a lease or not. No
@@ -276,10 +261,11 @@ def beat(p, ctx, st: dict | None = None, now: float | None = None, timeout: int 
     sfile = ctx.state / "standby" / "ship.json"
     st = (p.read_json(sfile, {}) or {}) if st is None else st
     now = time.time() if now is None else now
-    said = {"primary_time": p.iso(), "epoch": now, "version": getattr(p, "VERSION", None),
-            "streams": {k: {x: v.get(x) for x in ("ok", "ts")} for k, v in st.items()},
+    said = {"primary_time": p.iso(), "epoch": now, "version": getattr(p, "VERSION", None), "arch": machine.ARCH,
+            "name": os.uname().nodename,                # after a takeover: whose records and backups these were
+            "streams": {k: {**{x: v.get(x) for x in ("ok", "ts")}, "good": standbystores.stamp(v.get("epoch"))} for k, v in st.items()},
             "hosts": _public_hosts(p, ctx), "lease_seconds": fencing.lease_seconds(conf), "remap_base": succession.remap(ctx),
-            **({"ended": True} if ended else {})}
+            **({"ended": True} if ended else {}), **({"handed_over": word} if (word := handnote.word(Path(f"{ctx.state}-standby"))) else {})}
     hb = ctx.state / "standby" / "heartbeat"
     hb.mkdir(parents=True, exist_ok=True)
     p.write_atomic(hb / "heartbeat.json", json.dumps(said))
@@ -290,7 +276,7 @@ def beat(p, ctx, st: dict | None = None, now: float | None = None, timeout: int 
     except subprocess.TimeoutExpired:
         ok, err = False, f"no answer within {timeout} s"
     took_over = not ok and fencing.TOOK_OVER in err
-    last, here = st.get("heartbeat") or {}, _from(conf)
+    last, here = st.get("heartbeat") or {}, sshpair.address_towards(conf)
     st["heartbeat"] = {"ok": ok, "epoch": now if ok else last.get("epoch"), "ts": p.iso(), "from": here if ok else last.get("from"), "here": here,
                        **({} if ok else {"error": tail_text(err, 300)}), **({"took_over": True} if took_over else {})}
     p.write_atomic(sfile, json.dumps(st, indent=1))
@@ -298,21 +284,21 @@ def beat(p, ctx, st: dict | None = None, now: float | None = None, timeout: int 
     if took_over:
         fence = fencing.taken_over(p, ctx)
     elif fencing.lease_seconds(conf):
-        if ok and not fencing.fenced(ctx):
-            fencing.renewed(p, ctx, sent=sent)      # the standby took the heartbeat: this server may go on writing
+        if ok and (fencing.fenced(ctx) or {"cause": "hand-over"}).get("cause") == "hand-over":
+            fencing.renewed(p, ctx, sent=sent)      # the standby took the heartbeat: this server may go on writing, or write again when the move stops
         fence = fencing.check(p, ctx)               # a lease not renewed in time stops this server's writes
     return {"heartbeat": ok, **({"took_over": True} if took_over else {}), **({"fenced": fence} if fence else {})}
 
 
 @contextlib.contextmanager
-def beating(send):
-    """A heartbeat a minute while the copies run (`send` serialises itself). Yields the list of those that broke."""
+def beating(say):
+    """A heartbeat a minute while the copies run (`say` serialises itself). Yields the list of those that broke."""
     done, failed = threading.Event(), []
 
     def loop():
         while not done.wait(BEAT_EVERY):
             try:
-                send()
+                say()
             except Exception as e:  # noqa: BLE001 - the copy goes on; the heartbeat after it decides, and says why
                 failed.append(f"{type(e).__name__}: {str(e)[:200]}")
     t = threading.Thread(target=loop, name="standby-heartbeat", daemon=True)
@@ -324,14 +310,23 @@ def beating(send):
         t.join()
 
 
-def ship(p, ctx, force: bool = False, now: float | None = None) -> dict:
+def send(p, ctx, stream: dict) -> None:
+    """One folder more, by itself (handover.py)."""
+    _conf, dest, ssh = _paired(ctx)
+    if err := _sent(p, stream, dest, ssh):
+        raise StandbyError(f"{stream['name']}: {err}")
+
+
+def ship(p, ctx, force: bool = False, now: float | None = None, also: list[dict] | None = None) -> dict:
+    """`also`: what a hand-over brings and no takeover after a crash uses ("once": no status speaks of it, handover.py). Then all of it has to
+    arrive, so the first that does not is the end: this server may be serving nobody meanwhile."""
     _conf, dest, ssh = _paired(ctx)
     st = p.read_json(ctx.state / "standby" / "ship.json", {}) or {}
     clock = time.time if now is None else (lambda: now)
     one, wal, done = threading.Lock(), threading.Lock(), {}
     bad_before = {k for k, v in st.items() if not v.get("ok")}
 
-    def send() -> dict:
+    def say() -> dict:
         with one:
             return beat(p, ctx, st, clock())
 
@@ -354,14 +349,19 @@ def ship(p, ctx, force: bool = False, now: float | None = None) -> dict:
             err = f"{type(e).__name__}: {str(e)[:200]}"
         ok = not err
         with one:
+            done[s["name"]] = ok
+            if s.get("once"):
+                if err:
+                    p.log("warn", "a copy for the hand-over failed", stream=s["name"], error=err)
+                return
             st[s["name"]] = {"ok": ok, "epoch": at if ok else last.get("epoch"), "ts": p.iso(), "seconds": round(time.time() - t0, 1),
                              **({} if ok else {"error": err, "failed_ts": p.iso()}), **({"sqlite": lite} if lite else {})}
-            done[s["name"]] = ok
     # first: a standby that waits for a sign of life gets it before a base backup of hours, and one that took over says so
     # before anything is copied
-    hb = send()
-    if not hb.get("took_over"):
-        every = sorted(streams(p, ctx), key=lambda s: s["every"])
+    hb = say()
+    need = also is not None
+    if not hb.get("took_over") and (hb["heartbeat"] or not need) and not handnote.word(Path(f"{ctx.state}-standby")):      # handed over: what is there is whole, and is being used
+        every = sorted([*streams(p, ctx), *(also or [])], key=lambda s: s["every"])
         quick = [s for s in every if s["every"] <= WAL_EVERY]
 
         def again() -> None:
@@ -370,14 +370,14 @@ def ship(p, ctx, force: bool = False, now: float | None = None) -> dict:
             for s in quick:
                 with wal:
                     copy(s)
-        with beating(send) as broken, beating(again):    # two threads: a base backup of hours holds no heartbeat back
-            for s in quick:
-                with wal:
+        with beating(say) as broken, beating(again):    # two threads: a base backup of hours holds no heartbeat back
+            for s in every:
+                with wal if s in quick else contextlib.nullcontext():
                     copy(s, force)
-            for s in every[len(quick):]:
-                copy(s, force)
+                if need and not done.get(s["name"], True):
+                    break
         if done:
-            hb = send()                             # what this run copied
+            hb = say()                              # what this run copied
         if broken:
             p.log("warn", "a heartbeat beside the copies broke", n=len(broken), error=broken[-1])
     shipped, failed = [n for n, ok in done.items() if ok], [n for n, ok in done.items() if not ok]
@@ -447,6 +447,14 @@ def ship_findings(rows: dict, fence: dict | None = None, pub: str = "…") -> li
                  "observations": [f"it answered the heartbeat of {rows['heartbeat'].get('ts')} with that"],
                  "why": "It was promoted, and it serves and writes now. This server's data is the older copy. " + stopped,
                  "action": "keep it off, or make it the new standby (docs/standby.md, \"After a takeover\")"}]
+    if (fence or {}).get("cause") == "hand-over":
+        if fence.get("state") == "requested":
+            return [{"severity": "low", "title": "This server is being handed over to its standby", "observations": [f"since {fence.get('at')}"],
+                     "why": "Its apps and databases stop in order, and what was written last is copied.", "action": "pctl standby status"}]
+        return [{"severity": "critical", "title": "This server was handed over to its standby, which has not taken over yet",
+                 "observations": [f"since {fence.get('at')} it serves nobody"],
+                 "why": "The standby has everything and was told so. Until it takes over, or this one is taken back, nothing answers. " + stopped,
+                 "action": "sudo pctl standby promote --confirm PROMOTE there; or here, to go back: sudo pctl standby hand-over --undo --confirm TAKE-BACK"}]
     if fence:
         return [{"severity": "critical", "title": "This server is fenced: its apps and databases are stopped",
                  "observations": [f"since {fence.get('at')}: {fence.get('why')}"],
@@ -723,6 +731,9 @@ def warm(svcmod, p, ctx, incoming: Path = INCOMING, rebuild: str | None = None) 
     """Keep one recovering engine per shipped PostgreSQL service, replaying the WAL that keeps arriving. `rebuild`: throw
     that one's copy away first and build it from the newest base backup."""
     j = promotion(incoming)
+    if j is not None and not begun(j):              # cut off while it asked the provider: nothing was moved, so this goes on
+        nothing_moved(p, ctx, incoming, j, "it was cut off before anything was moved")
+        j = None
     if j is not None:                               # a promoted engine must never be opened a second time
         return {"_promotion": {"state": "refused", "why": f"a promotion is {j['status']} here: nothing is kept warm "
                                "any more (the data volumes belong to the services now)"}}
@@ -882,6 +893,7 @@ def exclusive(p, volume: str, allow: str) -> None:
 def start_recovering_engine(svcmod, p, rec: dict) -> str:
     """The one recovering engine of a shipped PostgreSQL service (warm keeps it; promote starts it again when it is
     gone before its promotion was confirmed). No network, read-only root, its data volume and the shipped archive."""
+    import making
     import pitr
     name = rec["name"]
     data, arch, cname = f"paas-svc-{name}-data", f"paas-standby-{name}-archive", warm_name(name)
@@ -891,12 +903,12 @@ def start_recovering_engine(svcmod, p, rec: dict) -> str:
     settings = {**svcmod.pg_settings(svcmod.mb(p, rec["memory"]), rec.get("planner")), "archive_mode": "off", "max_connections": "100",
                 "listen_addresses": "", "hot_standby": "on", "restore_command": pitr.restore_command("/archive")}
     mem = str(p.parse_size(rec["memory"]))
-    p.run(["docker", "run", "-d", "--name", cname, "--network", "none", "--user", "70:70", "--read-only",
-           "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", mem, "--memory-swap", mem,
-           "--pids-limit", "256", "--restart", "unless-stopped", *_labels(name),
-           "--tmpfs", "/var/run/postgresql:uid=70,gid=70,mode=0700", "--tmpfs", "/tmp", "--shm-size", "64m",
-           "-v", f"{data}:/var/lib/postgresql/data", "-v", f"{arch}:/archive:ro", rec["image"], "postgres",
-           *[x for k, v in settings.items() for x in ("-c", f"{k}={v}")]])
+    making.named(p, ["docker", "run", "-d", "--name", cname, "--network", "none", "--user", "70:70", "--read-only",
+                    "--cap-drop", "ALL", "--security-opt", "no-new-privileges:true", "--memory", mem, "--memory-swap", mem,
+                    "--pids-limit", "256", "--restart", "unless-stopped", *_labels(name),
+                    "--tmpfs", "/var/run/postgresql:uid=70,gid=70,mode=0700", "--tmpfs", "/tmp", "--shm-size", "64m",
+                    "-v", f"{data}:/var/lib/postgresql/data", "-v", f"{arch}:/archive:ro", rec["image"], "postgres",
+                    *[x for k, v in settings.items() for x in ("-c", f"{k}={v}")]])
     return cname
 
 
@@ -945,8 +957,9 @@ def _waiting(p, name: str, lsn: str | None) -> int:
 
 def from_backup(incoming: Path) -> list[str]:
     """The databases no engine here follows: only the primary's nightly backup has them."""
-    return [r["name"] for r in shipped_services(incoming) if r.get("kind") == "supabase" or
-            r.get("kind") == "postgres" and not (r.get("pitr") or {}).get("on")]
+    moved = handnote.owners(handnote.given(heartbeat(incoming)))
+    return [r["name"] for r in shipped_services(incoming) if r["name"] not in moved and (r.get("kind") in ("supabase", "mariadb") or
+            r.get("kind") == "postgres" and not (r.get("pitr") or {}).get("on"))]
 
 
 def standby_status(svcmod, p, ctx, incoming: Path = INCOMING, now: float | None = None) -> dict:
@@ -956,7 +969,8 @@ def standby_status(svcmod, p, ctx, incoming: Path = INCOMING, now: float | None 
                                                           "age": round(heartbeat_age(incoming, now)),
                                                           "by_primary_clock": round(now - float(hb.get("epoch") or 0)),
                                                           "version": hb.get("version"), "ended": bool(hb.get("ended"))},
-           "services": {}, "not_covered": [], "volumes": [], "promotion": promotion(incoming)}
+           "services": {}, "not_covered": [], "volumes": [], "promotion": promotion(incoming), "handed_over": (word := handnote.given(hb))}
+    moved = handnote.owners(word)                       # what a hand-over brought whole: no backup is needed for it
     book = standbycare.Engines(p, incoming.parent, _own_clock())
     for rec in shipped_services(incoming):
         if rec.get("kind") == "postgres" and (rec.get("pitr") or {}).get("on"):
@@ -967,27 +981,52 @@ def standby_status(svcmod, p, ctx, incoming: Path = INCOMING, now: float | None 
             strays = standbycare.strays(r, incoming / "wal" / rec["name"])
             out["services"][rec["name"]] = {**r, "waiting": _waiting(p, rec["name"], r.get("lsn")), "stands": book.stands(rec["name"]),
                                             **({"strays": strays, "why": strays} if strays else {})}
+        elif rec["name"] in moved:
+            continue
         elif rec.get("kind") == "postgres":
             out["not_covered"].append(f"{rec['name']}: point-in-time recovery is off on the primary, so only its nightly "
                                       f"backup can bring it here (pctl service pitr {rec['name']} on, there)")
         elif rec.get("kind") == "supabase":
             out["not_covered"].append(f"{rec['name']}: a Supabase plane is restored from its nightly backup")
+        elif rec.get("kind") == "mariadb":
+            out["not_covered"].append(f"{rec['name']}: a MariaDB service is restored from its nightly backup")
     with contextlib.suppress(FileNotFoundError):
         out["volumes"] = sorted(d.name for d in (incoming / "volumes").iterdir() if d.is_dir())
     with contextlib.suppress(FileNotFoundError):
         out["volumes"] += sorted(standbycare.dir_of(d.name) for d in (incoming / "hostdirs").iterdir() if d.is_dir())
-    out["not_covered"] += [str(x) for x in standbycare.shipped_facts(incoming).get("not_copied") or []]
+    left = [str(x) for x in standbycare.shipped_facts(incoming).get("not_copied") or []]
+    if word:
+        left = [x for x in left if not (m := standbystores.LEFT.match(x)) or p.vol_name(*m[1].split("/", 1), m[2]) not in word["volumes"]]
+    out["not_covered"] += left
+    out["stores"] = standbystores.rows(out["services"], out["volumes"], hb, {r["name"]: (r.get("last_backup") or {}).get("ts")
+                                       for r in shipped_services(incoming) if r["name"] in from_backup(incoming)}, left,
+                                       lambda v: standbycare.dir_stream(v) if v.startswith("/") else f"volumes/{v}", now, word)
     out["images_missing"] = standbycare.images_missing(p, incoming.parent)
     out["timer"] = standbycare.timer_on(p) if out["promotion"] is None else None
     here, there = getattr(p, "VERSION", None), (hb or {}).get("version")
     out["older"] = f"{here} runs here, {there} on the primary" if newrelease.older(here, there) else None
+    arch = (hb or {}).get("arch") or machine.ARCH            # up to 0.27 a primary does not say it
+    out["other_processor"] = f"this server is {machine.ARCH}, its primary {arch}" if arch != machine.ARCH else None
+    import fencing
+    out["fence_proves_nothing"] = fencing.proves_nothing(ctx)
+    out["stopped"] = standbycare.stopped(p, incoming, hb and now - out["heartbeat"]["age"]) if out["promotion"] is None else None
     out["findings"] = standbycare.findings(out)
     return out
 
 
 # ------------------------------------------------------------------------------------------ standby: promote
+def nothing_moved(p, ctx, incoming: Path, j: dict, why: str) -> None:
+    """A takeover that stopped at its first step: no promotion stands here, this server goes on following the primary, and what was
+    asked for stays readable. Up to 0.27 its journal stayed, so nothing was kept warm any more although nothing had moved, and
+    the next try went on without asking again whether the primary is up."""
+    said = {"at": p.iso(), "epoch": time.time(), "by": j.get("by"), "why": why[:400], "fence": j.get("fence"), "forced": bool(j.get("forced"))}
+    p.write_atomic(standbyrole.stopped_path(incoming), json.dumps(said, indent=1), mode=0o600)
+    journal_path(incoming).unlink(missing_ok=True)
+    ctx.event("standby.promotion_stopped", by=said["by"], why=said["why"], fence=(said["fence"] or {}).get("outcome"))
+
+
 def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False, now: float | None = None,
-                 probe=None) -> dict:
+                 probe=None, etc: Path | None = None) -> dict:
     now = time.time() if now is None else now
     hb = heartbeat(incoming)
     if not hb:
@@ -995,7 +1034,8 @@ def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False,
     age = heartbeat_age(incoming, now)
     steps, blockers = [], []
     import fencing
-    need = fencing.required_silence(hb, STALE_HEARTBEAT)
+    word = handnote.given(hb)            # the old server says itself that it stopped: no silence has to prove it
+    need = 0 if word else fencing.required_silence(hb, STALE_HEARTBEAT)
     overridden = []                     # what --force goes past: recorded in the journal and the event, never silent
     if age < need and force:
         overridden.append(f"promoted {round(age)} s after the primary was last heard, before the {need} s "
@@ -1006,7 +1046,10 @@ def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False,
                         + (f": its lease is {hb.get('lease_seconds')} s" if need > STALE_HEARTBEAT else "") +
                         "): it is probably still serving. Two servers serving "
                         "the same names split the data. Stop it first, or --force when you know it is down for good")
-    lvl = fencing.level(ctx, hb)
+    lvl = "handed-over" if word else fencing.level(ctx, hb, etc)
+    if (no := fencing.proves_nothing(ctx, etc)) and not force and not word:
+        blockers.append(f"{no}, and two servers that write split the data. Give it one that reads whether the old primary is off (pctl standby "
+                        "fence-command --run … --check …), or see for yourself that it is off and say so: --force --reason \"how you know\"")
     # a probe that is handed in stands for the internet; False: this is no fresh decision (a promotion goes on)
     seen = outside(hb.get("hosts") or [], probe, probe and (lambda: True)) if probe is not False else {}
     alive = seen.get("serving") or []
@@ -1021,6 +1064,8 @@ def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False,
             ", and the primary was taken for down on its silence alone" if force else
             ", and the primary may be serving. Look at the primary from another network; --force when you know it is down"))
     st = standby_status(svcmod, p, ctx, incoming, now)
+    if word:
+        blockers += [f"{n}: the old server handed it over, and nothing of it is here" for n in sorted(set(word["databases"]) - set(st["services"])) + handnote.missing(word, incoming)]
     for name, r in st["services"].items():
         if r.get("in_recovery") is not True:
             blockers.append(f"{name}: no recovering engine (pctl standby warm)")
@@ -1031,6 +1076,9 @@ def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False,
                      + (f"; {r['waiting']} segments are here that it has not replayed" if r.get("waiting", 0) > 1 else "") + ")")
     if st["older"]:
         steps.insert(0, f"read with the older release what the newer one wrote ({st['older']}): upgrade this server first, if there is time")
+    if st["other_processor"]:
+        (overridden if force else blockers).append(f"{st['other_processor']}: the primary's images do not start here, and PostgreSQL's files are not made "
+                                                   "to move to another processor" + ("" if force else ". Take a server like the primary as its standby"))
     if not st["services"] and not st["volumes"] and not (incoming / "state").is_dir():
         blockers.append("no state, volume or database has been received yet")
     remap = succession.owner_shift(hb, ctx)
@@ -1044,8 +1092,9 @@ def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False,
                   f"both servers (here: {remap['here']})"]
     steps += [f"put {incoming}/etc in place of /etc/paas (this server's own copy kept)",
               f"put {incoming}/state in place of the platform state",
-              *[f"restore the directory {v}" if v.startswith("/") else f"restore volume {v}" for v in st["volumes"]], *owners,
+              *[f"restore the directory {v}" if v.startswith("/") else f"restore volume {v}" for v in [*st["volumes"], *(word or {}).get("volumes", {})]], *owners,
               "start the services and the apps (boot), then reconcile",
+              "open the tunnel here, which the old server has closed" if word and word.get("tunnel") else
               "point DNS or the tunnel here; keep the old primary off for good (it would serve old data)"]
     steps.append("revoke the primary's shipping key here: a primary that comes back cannot write into this server, and is "
                  "told that it was replaced, on which it stops its apps and databases by itself")
@@ -1053,8 +1102,11 @@ def plan_promote(svcmod, p, ctx, incoming: Path = INCOMING, force: bool = False,
         steps.insert(0, "fence the old primary with the stored fence command (and its check), before anything moves")
     return {"heartbeat_age": round(age), "steps": steps, "blockers": blockers, "not_covered": st["not_covered"],
             "served_elsewhere": alive, "outside": seen.get("words"), "fencing": lvl, "required_silence": need,
-            "overridden": overridden,
-            "fencing_means": {"stonith": "the old primary is stopped by the stored provider command before anything moves",
+            "overridden": overridden, "stores": st["stores"],
+            "handed_over": word and {k: word[k] for k in ("id", "at", "tunnel") if k in word},
+            "fencing_means": {"handed-over": "the old server stopped its apps and databases, saw that nothing runs there any more, sent the last of "
+                                             "its data and said so; it starts nothing by itself",
+                              "stonith": "the old primary is stopped by the stored provider command before anything moves",
                               "lease": f"the old primary stopped its own writes within about {fencing.LEASE_MARGIN} s "
                                        "past its lease, if its timers ran (not a proof of exclusive writes)",
                               "none": "witness only: the old primary stops by itself only once it reaches this server "
@@ -1080,7 +1132,7 @@ def unmunge_links(root: str) -> int:
 def _copy_tree(p, src: str, dst: str) -> None:
     # --ignore-times: rsync leaves a file alone that has the same size and the same second. Two servers installed together have
     # such keys: the promoted one kept its own, and could open none of the primary's secrets
-    p.run(["rsync", "-a", "--numeric-ids", "--ignore-times", "--delete", src.rstrip("/") + "/", dst.rstrip("/") + "/"], timeout=6 * 3600)
+    p.run(["rsync", "-aAX", "--numeric-ids", "--ignore-times", "--delete", src.rstrip("/") + "/", dst.rstrip("/") + "/"], timeout=6 * 3600)
     unmunge_links(dst)
 
 
@@ -1105,16 +1157,33 @@ def revoke_primary(p, authorized: Path) -> bool:
     return True
 
 
+def wait_for_word(svcmod, p, ctx, confirm: str, incoming: Path = INCOMING, limit: float = 7200, wait=handnote.wait) -> dict:
+    """Until the old server says that it handed over, so that nobody is unserved while a person changes from one terminal to the other.
+    What a takeover would stop at is said before the wait: the old server stops for this one."""
+    if confirm != CONFIRM:
+        raise StandbyError(f"type {CONFIRM} to confirm (--confirm {CONFIRM})")
+    st = standby_status(svcmod, p, ctx, incoming)
+    if not st["heartbeat"]:
+        raise StandbyError("nothing has been received from a primary here")
+    if lag := sorted(n for n, r in st["services"].items() if r.get("in_recovery") is not True or r.get("strays")):
+        raise StandbyError(f"{', '.join(lag)}: no recovering engine that follows (pctl standby warm). First that, then the move")
+    if st["other_processor"]:
+        raise StandbyError(f"{st['other_processor']}: neither the images nor the database files of the other one run here")
+    if not (word := wait(lambda: heartbeat(incoming), limit)):
+        raise StandbyError(f"the other server did not hand over within {round(limit / 60)} minutes: nothing was changed here")
+    return word
+
+
 def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = INCOMING, etc: Path | None = None,
             who: str = "cli", start: bool = True, probe=None,
-            authorized: Path = Path("/root/.ssh/authorized_keys")) -> dict:
+            authorized: Path = Path("/root/.ssh/authorized_keys"), reason: str = "") -> dict:
     """Each step is recorded in the promotion journal when it has been done and checked; an interrupted promotion is
     resumed by running promote again (it skips what is done, never bumps the generation twice, never takes the
     shipped configuration for this server's own). A database step counts as done only once the engine answers that
     it has left recovery."""
     if confirm != CONFIRM:
         raise StandbyError(f"type {CONFIRM} to confirm (--confirm {CONFIRM})")
-    one = _Promotion(svcmod, p, ctx, force, incoming, etc, who, probe)
+    one = _Promotion(svcmod, p, ctx, force, incoming, etc, who, probe, reason)
     one.begin()
     one.fence()
     one.takeover(authorized)
@@ -1127,8 +1196,9 @@ def promote(svcmod, p, ctx, confirm: str, force: bool = False, incoming: Path = 
 class _Promotion:
     """One promotion: its journal, and the steps that are written there one by one (promote)."""
 
-    def __init__(self, svcmod, p, ctx, force: bool, incoming: Path, etc: Path | None, who: str, probe) -> None:
+    def __init__(self, svcmod, p, ctx, force: bool, incoming: Path, etc: Path | None, who: str, probe, reason: str = "") -> None:
         self.svcmod, self.p, self.ctx, self.incoming, self.etc, self.who = svcmod, p, ctx, incoming, etc, who
+        self.reason = " ".join(reason.split())[:300]
         self.t0 = time.time()
         self.jf = journal_path(incoming)
         self.there = standbycare.shipped_facts(incoming)
@@ -1139,6 +1209,8 @@ class _Promotion:
         if j and j["status"] == "done":
             raise StandbyError(f"this server was promoted at {j.get('finished')} (generation {j.get('generation')}): it is "
                                f"the primary now")
+        if not begun(j):
+            j = None                                         # cut off before anything moved: all is asked again
         self.resuming = j is not None
         self.services = list(j.get("services") or []) if j else list(standby_status(svcmod, p, ctx, incoming)["services"])
         self.force = force or bool(j and j.get("forced"))
@@ -1153,12 +1225,12 @@ class _Promotion:
 
     def planned(self, probe) -> dict:
         if self.resuming:
-            plan = plan_promote(self.svcmod, self.p, self.ctx, self.incoming, True, probe=False)
+            plan = plan_promote(self.svcmod, self.p, self.ctx, self.incoming, True, probe=False, etc=self.etc)
             # the heartbeat can only age once the key is gone; the engines already promoted have left recovery on purpose
             plan["blockers"] = [b for b in plan["blockers"] if not any(b.startswith(f"{n}: ") for n in self.services)
                                 and "heard from" not in b and "still served" not in b]
         else:
-            plan = plan_promote(self.svcmod, self.p, self.ctx, self.incoming, self.force, probe=probe)
+            plan = plan_promote(self.svcmod, self.p, self.ctx, self.incoming, self.force, probe=probe, etc=self.etc)
         if plan["blockers"]:
             raise StandbyError("; ".join(plan["blockers"]))
         return plan
@@ -1168,7 +1240,14 @@ class _Promotion:
         return {"status": "running", "generation": int(prev.get("generation") or 0) + 1, "started": self.p.iso(), "by": self.who,
                 "forced": bool(self.force), "heartbeat_age": self.plan["heartbeat_age"], "outside": self.plan["outside"],
                 "primary_last_heard": (heartbeat(self.incoming) or {}).get("primary_time"),
-                "services": self.services, "done": [], "keep": None}
+                "services": self.services, "done": [], "keep": None, "stores": self.plan["stores"], "handed_over": self.plan["handed_over"],
+                "primary": (heartbeat(self.incoming) or {}).get("name")}
+
+    def store(self, name: str, **seen) -> None:
+        """What was found when it was put in place, beside what the plan said of it."""
+        for r in self.j.get("stores") or []:
+            if r["store"] == name:
+                r.update(seen)
 
     def save(self) -> None:
         self.j["done"] = self.done
@@ -1191,14 +1270,13 @@ class _Promotion:
             self.log.append(say(r) if callable(say) else say)      # from what the step recorded, never fixed in advance
 
     def override(self, risks: list[str]) -> None:
-        self.j.setdefault("override", {"by": self.who, "at": self.p.iso(), "risks": []})["risks"] += risks
+        """Who took which risk, when, and why: for the journal, the event and the doctor."""
+        self.j.setdefault("override", {"by": self.who, "at": self.p.iso(), "reason": self.reason or None, "risks": []})["risks"] += risks
 
     # ---- before anything moves
 
     def begin(self) -> None:
         self.save()                                          # the journal exists before anything moves
-        # never again a recovering engine here, whatever the timer thinks: it would open the promoted data a second time
-        self.p.run(["systemctl", "disable", "--now", "paas-standby-warm.timer"], check=False)
         if not self.resuming and self.plan.get("overridden"):
             self.override(self.plan["overridden"])
 
@@ -1213,13 +1291,18 @@ class _Promotion:
             except fencing.FenceError as e:
                 j["fence"] = {"outcome": "failed", "error": str(e)[:200], "at": self.p.iso()}
                 if not self.force:
-                    raise StandbyError(f"{e}; nothing was moved (--force only when you know the old primary is off)") from e
+                    raise StandbyError(f"{e}; nothing was moved, and this server goes on following the primary "
+                                       "(--force --reason \"how you know\" only when you know the old primary is off)") from e
                 j["fence_skipped"] = str(e)[:200]
                 self.override([f"the fence command failed and the promotion was forced past it ({str(e)[:120]}): nothing "
                                "stopped the old primary"])
-                return None
+                return
             j["fence"] = {"outcome": r["outcome"], "at": self.p.iso()}
-            return r
+            if r["outcome"] == "confirmed":
+                return
+            if not self.force:                               # exit 0 is an answer about the request, not about the server
+                raise StandbyError(f"{fencing.NO_CHECK}; nothing was moved")
+            self.override([f"{fencing.NO_CHECK}: nothing confirmed that the old primary stopped"])
 
         def said(_r):
             # R11-63 (independent review of 0.24.0): a forced promotion recorded stonith-failed and still said "the old
@@ -1232,24 +1315,51 @@ class _Promotion:
                         "stopped (pctl standby fence-command -- ARGV --check ...): NOT confirmed")
             return ("the stored fence command FAILED and the promotion was forced past it: nothing is known to have "
                     "stopped the old primary")
-        if conf:
-            self.step("fence", fence, said)
+        if conf and "fence" not in self.done and not j.get("handed_over"):      # it stopped itself, and can still be asked to go on
+            try:
+                fence()
+            except StandbyError as e:
+                nothing_moved(self.p, self.ctx, self.incoming, j, str(e))
+                raise
+            self.step("fence", lambda: None, said)
         j["fencing"] = fencing.outcome_level((j.get("fence") or {}).get("outcome"),
-                                             fencing.level(self.ctx, heartbeat(self.incoming), self.etc))
+                                             self.plan["fencing"])
         if j.get("override") and not j["override"].get("reported"):
             # a forced promotion says what it went past: once, as its own (critical) event, and in the journal
-            self.ctx.event("standby.unsafe_override", by=self.who, risks=j["override"]["risks"][:5], fencing=j["fencing"])
+            self.ctx.event("standby.unsafe_override", by=self.who, reason=j["override"].get("reason") or "none was given",
+                           risks=j["override"]["risks"][:5], fencing=j["fencing"])
             j["override"]["reported"] = True
             self.save()
 
     def takeover(self, authorized: Path) -> None:
         """First, before any data moves: the old primary can no longer write here (its next ship fails and says why)."""
         j = self.j
+        # never again a recovering engine here, whatever the timer thinks: it would open the promoted data a second time
+        self.p.run(["systemctl", "disable", "--now", standbycare.TIMER], check=False)
+        standbyrole.stopped_path(self.incoming).unlink(missing_ok=True)
+        if j.get("handed_over") and "revoke" not in self.done:
+            j["keys_before"] = safefs.read_text(authorized) if authorized.exists() else None
         self.step("revoke", lambda: revoke_primary(self.p, authorized),
                   "the primary's shipping key is revoked here: all it still gets is the answer that this server took over")
+        if j.get("handed_over") and "word" not in self.done:
+            self.word_stands(authorized)
         self.step("generation", lambda: self.p.write_atomic(self.incoming.parent / "promoted.json", json.dumps(
             {"generation": j["generation"], "at": j["started"], "by": self.who, "primary_last_heard": j.get("primary_last_heard"),
              "forced": bool(j.get("forced")), "heartbeat_age": j.get("heartbeat_age")})))
+
+    def word_stands(self, authorized: Path) -> None:
+        """The old server may have taken its word back while this one looked (`hand-over --undo`): it serves again when two heartbeats
+        without the word were taken, one after the other. The door is closed now, so the first of them is here, or it never will be."""
+        j = self.j
+        if (handnote.given(heartbeat(self.incoming)) or {}).get("id") != j["handed_over"]["id"]:
+            if j.get("keys_before") is not None:
+                self.p.write_atomic(authorized, j["keys_before"], mode=0o600)
+            self.p.run(["systemctl", "enable", "--now", standbycare.TIMER], check=False)
+            why = "the old server took its word back a moment ago, and serves again"
+            nothing_moved(self.p, self.ctx, self.incoming, j, why)
+            raise StandbyError(f"{why}; nothing was moved, and this server goes on following it")
+        j.pop("keys_before", None)
+        self.step("word", lambda: None)
 
     # ---- the databases
 
@@ -1266,17 +1376,29 @@ class _Promotion:
                 r = self.engine_again(name)
             if r["in_recovery"]:
                 caught += catch_up(p, self.ctx, name, self.incoming)    # a shipment that finished while the engine came back
+                self.all_of_it(name)
                 self.svcmod._exec(p, {"container": warm_name(name), "kind": "postgres"},
                                   "SELECT pg_promote(wait => true, wait_seconds => 300);", timeout=330)
                 if replay(self.svcmod, p, name)["in_recovery"] is not False:
                     raise StandbyError(f"{name}: pg_promote returned but the engine still says it is in recovery")
             self.j.setdefault("wal_caught_up", {})[name] = caught
+            if r.get("replayed_until"):
+                self.store(name, last_write=r["replayed_until"])
             self.done.append(f"db:{name}:left-recovery")
             self.save()
         p.run(["docker", "stop", "-t", "120", warm_name(name)], check=False)
         p.run(["docker", "rm", "-f", warm_name(name)], check=False)
         if p.run(["docker", "inspect", "--type", "container", warm_name(name)], check=False).returncode == 0:
             raise StandbyError(f"{name}: {warm_name(name)} could not be removed")
+
+    def all_of_it(self, name: str) -> None:
+        """After a hand-over it is known how far the old server wrote, and nothing less is promoted."""
+        want = ((handnote.given(heartbeat(self.incoming)) or {}).get("databases") or {}).get(name) if self.j.get("handed_over") else None
+        end = time.time() + ENGINE_REPLAYS
+        while want and (short := handnote.short_of(want, replay(self.svcmod, self.p, name))):
+            if time.time() >= end:
+                raise StandbyError(f"{name}: {short}. Nothing of it was promoted")
+            time.sleep(0.5)
 
     def engine_again(self, name: str) -> dict:
         """R8-7: 0.20 said "start it with `pctl standby warm`", which refuses once a promotion exists. Promote
@@ -1325,6 +1447,10 @@ class _Promotion:
             # rsync brought the primary's numbers and no access lists: the platform's users have others here, and Bridge
             # could read none of it
             succession.own_trees(ctx, self.there, [str(etc), str(ctx.state)])
+            import jobs
+            jobs.from_a_copy(p, ctx)                    # what the primary ran since its last copy is not known here
+            last = backupstate.from_a_copy(p, ctx, j.get("primary") or "the server it took over from")
+            j["backups"] = {"last_of_the_old_primary": (last or {}).get("ts"), "own": None}
         self.step("state", state, f"configuration and state in place (this server's own configuration kept in {j.get('keep')})")
 
         def ledger():
@@ -1334,6 +1460,7 @@ class _Promotion:
             rec = p.read_json(incoming / "ledger" / LEGACY)
             if isinstance(rec, dict) and isinstance(rec.get("releases"), dict):
                 p.write_atomic(jobs.make_ledger(ctx) / LEGACY, json.dumps(rec, indent=1, sort_keys=True), mode=0o600)
+            imagetrust.from_a_copy(ctx, incoming / "ledger" / imagetrust.ORIGINS)
         self.step("ledger", ledger)
         remap = succession.owner_shift(heartbeat(incoming), ctx)
         j["remap"] = {k: remap[k] for k in ("primary", "here", "known")}
@@ -1341,6 +1468,9 @@ class _Promotion:
             for d in sorted((incoming / "volumes").iterdir()):
                 if d.is_dir():
                     self.step(f"vol:{d.name}", lambda d=d: self.restore_volume(d, remap["move"]), f"volume {d.name}")
+        for name, labels in ((handnote.given(heartbeat(incoming)) or {}).get("volumes") or {}).items() if j.get("handed_over") else ():
+            self.step(f"handed:{name}", lambda name=name, labels=labels: self.restore_volume(incoming / handnote.FOLDER / "volumes" / name, remap["move"], labels),
+                      f"volume {name}, as it was when the old server had stopped")
         with contextlib.suppress(FileNotFoundError):
             for d in sorted((incoming / "hostdirs").iterdir()):
                 path = standbycare.dir_of(d.name)
@@ -1350,9 +1480,10 @@ class _Promotion:
     def restore_dir(self, d: Path, path: str, move) -> None:
         """A granted directory, back at its own place. What this server has there beside it stays: it is not the platform's."""
         os.makedirs(path, exist_ok=True)
-        self.p.run(["rsync", "-a", "--numeric-ids", "--ignore-times", f"{d}/", f"{path}/"], timeout=6 * 3600)
+        self.p.run(["rsync", "-aAX", "--numeric-ids", "--ignore-times", f"{d}/", f"{path}/"], timeout=6 * 3600)
         unmunge_links(path)
         self.whole(standbycare.dir_stream(path), path)
+        self.store(path, files=sum(len(f) for _, _, f in os.walk(str(d))))
         succession.renumber(path, {}, {}, move)
 
     def whole(self, stream: str, base: str) -> None:
@@ -1361,14 +1492,15 @@ class _Promotion:
         if got["taken"] or got["as_read"]:
             self.j.setdefault("sqlite", {})[stream] = got
 
-    def restore_volume(self, d: Path, move) -> None:
+    def restore_volume(self, d: Path, move, labels: dict | None = None) -> None:
         p = self.p
         if p.run(["docker", "volume", "inspect", d.name], check=False).returncode != 0:
-            p.run(["docker", "volume", "create", *[x for k, v in sorted(succession.labels_of(d.name, self.there).items())
+            p.run(["docker", "volume", "create", *[x for k, v in sorted((labels or succession.labels_of(d.name, self.there)).items())
                                                    for x in ("--label", f"{k}={v}")], d.name])
         mp = json.loads(p.run(["docker", "volume", "inspect", d.name]).stdout)[0]["Mountpoint"]
         _copy_tree(p, str(d), mp)
         self.whole(f"volumes/{d.name}", mp)
+        self.store(d.name, files=sum(len(f) for _, _, f in os.walk(mp)))
         if move:                   # rsync put the primary's numbers back: move them every time
             self.j.setdefault("owners_moved", {})[d.name] = succession.renumber(mp, {}, {}, move)
 
@@ -1424,6 +1556,8 @@ class _Promotion:
                                f"until `pctl service backup {rec['name']}` succeeds")
         if isinstance(booted, dict) and "error" not in booted:       # its backups, watchdog and deploys: off on a fresh installation
             self.doors = succession.switch_on(p, self.there)
+            if (self.j.get("handed_over") or {}).get("tunnel"):
+                self.doors = succession.open_tunnel(p, self.doors, log)
             log.append("the automation the primary had is switched on here" if succession.automation(self.there) else
                        "which automation the primary had is not known: ./install.sh --finish switches it on")
         return booted
@@ -1446,8 +1580,9 @@ class _Promotion:
                        by=self.who, steps=len(self.done), generation=j["generation"], resumed=j["resumed"], ready=ready)
         return {"promoted": "complete" if complete else "data", "complete": complete, "ready": ready,
                 "fencing": j.get("fencing"), "fence": j.get("fence"), "override": j.get("override"),
-                "generation": j["generation"], "resumed": self.resuming, "steps": self.log,
+                "generation": j["generation"], "resumed": self.resuming, "steps": self.log, "stores": j.get("stores") or self.plan["stores"],
                 "done": self.done, "seconds": round(time.time() - self.t0, 1), "boot": booted,
+                "backups": j.get("backups"),
                 "next": (["pctl reconcile (and pctl doctor)"] if complete else
                          ["the data is promoted but the platform is not serving everything: " +
                           ("; ".join((booted or {}).get("failed") or []) or (booted or {}).get("error") or "boot not run")[:300],
@@ -1455,7 +1590,11 @@ class _Promotion:
                         [f"pctl service restore {n}   (not kept warm: it comes back from its nightly backup)" for n in from_backup(self.incoming)] +
                         [f"{x}: a SQLite file as it was read while its app wrote it, maybe damaged ({why}). From a backup: pctl recovery files"
                          for x, why in self.as_read()] +
-                        [*(["let visitors in, as they came to the primary. " + d for d in self.doors] or ["point DNS or the tunnel at this server"]),
+                        ["sudo pctl backup run   (this server has no backup of its own yet; the newest is the old primary's: "
+                         + f"{(j.get('backups') or {}).get('last_of_the_old_primary') or 'none that is known'})"] +
+                        [*(["let visitors in, as they came to the primary. " + d for d in self.doors] or
+                           ([] if (j.get("handed_over") or {}).get("tunnel") else ["point DNS or the tunnel at this server"])),
+                         "the old server stays stopped by itself; delete it once you miss nothing here (docs/standby.md, \"A planned move\")" if j.get("handed_over") else
                          "keep the old primary off: it must never serve again with its old data (docs/standby.md, \"After a takeover\")"],
                 "not_covered": self.plan["not_covered"]}
 

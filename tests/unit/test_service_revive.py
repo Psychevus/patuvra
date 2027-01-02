@@ -57,6 +57,26 @@ class Revive(Down):
             self.assertEqual(self.events.pop(), ("service.revived", {"service": "main", "missing": [c], "ok": True}))
             self.assertEqual(self.revive(), [])
 
+    def test_one_that_starts_again_and_again_without_its_keys_gets_them(self):
+        """R15-87: a server that started once under a release that knows no S3 service. Docker made an empty directory where its keys belong, the gateway ended
+        at once, each time, and `restarting` was no reason to look."""
+        import objectstore
+        import supabase
+        self.service("files", "s3", image=services.CATALOG["s3"]["image"], version="1.12.0", major=1)
+        c, main = services.load(self.ctx, "files")["container"], self.rec()["container"]
+        self.states, self.nets = {main: "running", c: "restarting"}, {c: "paas-svc-files"}
+        there = [False]
+        with mock.patch.object(objectstore, "fed", lambda ctx, svc: there[0]):
+            self.assertEqual(self.revive(), [f"service files: started again ({c} had no keys)"])
+            self.assertEqual(self.events.pop(), ("service.revived", {"service": "files", "missing": [c], "ok": True}))
+            self.states[c], there[0] = "restarting", True
+            self.assertEqual(self.revive(), [], "it has them: why it ends is another matter, and the doctor's")
+        self.states[main], self.states[c] = "restarting", "running"
+        self.assertEqual(self.revive(), [], "an engine that is given nothing in memory")
+        plane = {"kind": "supabase", "name": "plane", "container": "x"}
+        with mock.patch.object(supabase, "fed", return_value=False):
+            self.assertEqual(svcrevive.unfed(self.ctx, plane, {"x": ("running", []), "gw": ("restarting", [])}, ["x", "gw", "auth"]), ["gw"])
+
     def test_an_app_that_starts_now_finds_it(self):
         """restarts.Late: an app started while its database is being put back fails, and is tried again only ten minutes later."""
         c, ready = self.rec()["container"], lambda name="main": svcrevive.ready(pctl, self.ctx, name)
@@ -213,10 +233,10 @@ class TheCommandsThatWereCutOff(Down):
             pitr.disable(services, pctl, self.ctx, "main")
         made = []
         with mock.patch.object(pitr, "_recreate", lambda *a: made.append(1)):
-            with mock.patch.object(pitr, "_archives_as_now", lambda p, svc: True):
+            with mock.patch.object(pitr, "_compresses", lambda p, svc: True):
                 self.assertFalse(pitr.disable(services, pctl, self.ctx, "main")["on"])
             self.assertEqual(made, [1])
-            with mock.patch.object(pitr, "_archives_as_now", lambda p, svc: False), self.assertRaisesRegex(pitr.PitrError, "is not on"):
+            with mock.patch.object(pitr, "_compresses", lambda p, svc: False), self.assertRaisesRegex(pitr.PitrError, "is not on"):
                 pitr.disable(services, pctl, self.ctx, "main")
 
 

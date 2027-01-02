@@ -242,9 +242,20 @@ class TheInstaller(unittest.TestCase):
             self.assertIn(why, r.stderr)
 
     def test_a_server_that_has_a_domain_is_left_alone(self):
-        """And nothing is asked of the network before that: the check stands in front of the first change."""
+        """Its own check, run on a configuration: a server with another domain is refused and named, a new one and a trial that is tried again go on. It
+        stands in front of the first change, and so of the first question to the network."""
         text = SCRIPT.read_text()
-        self.assertLess(text.index("--trial is for a first installation"), text.index("# ---------------------------------------------------- firewall prerequisites"))
+        i = text.index("if ((TRIAL)) && [[ $MODE == install ]]; then\n"); check = text[i:text.index("\n  fi\n", i) + 6] + "fi"
+        self.assertLess(i, text.index("# ---------------------------------------------------- firewall prerequisites"))
+        with tempfile.TemporaryDirectory() as t:
+            conf = Path(t) / "platform.toml"
+            for there, stays in ((None, False), (NAME, False), (OWN, True)):
+                if there:
+                    conf.write_text(f'[platform]\ndomain = "{there}"\n')
+                r = subprocess.run(["bash", "-c", f'die() {{ echo "die: $*"; exit 3; }}\n{check}\necho "goes on"'], capture_output=True, text=True, timeout=20,
+                                   env={"PATH": "/usr/bin:/bin", "TRIAL": "1", "MODE": "install", "CONF": str(conf), "DOMAIN": NAME, "HERE": t, "ADDRESS": HERE})
+                self.assertEqual((r.returncode, "goes on" in r.stdout), (3, False) if stays else (0, True), (there, r.stdout, r.stderr))
+            self.assertIn(OWN, r.stdout)
 
 
 if __name__ == "__main__":

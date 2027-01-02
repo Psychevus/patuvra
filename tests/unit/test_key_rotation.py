@@ -19,6 +19,8 @@ from pathlib import Path
 
 import test_upgrade as base
 
+import asroot
+
 ROOT = Path(__file__).resolve().parents[2]
 TOOLS = all(shutil.which(t) for t in ("git", "ssh-keygen", "curl", "sha256sum"))
 NOW_SIGNED = "2026-11-20T00:00:00Z"        # before the old key's end
@@ -26,7 +28,8 @@ END = "20270101"                            # the old key's valid-before in the 
 AFTER_END = "2027-06-01T00:00:00Z"
 
 
-@unittest.skipUnless(TOOLS and os.geteuid() == 0, "needs root, git, ssh-keygen and curl")
+@asroot.needed("installs releases as on a server")
+@unittest.skipUnless(TOOLS, "needs git, ssh-keygen and curl")
 class Upgrade(unittest.TestCase):
     """install.sh --upgrade through a rotation: test_upgrade's repository (v0.1.0, v0.2.0 by the release key; v0.2.0
     adds the key "next"), the server trusting the release key alone and running 0.1.0."""
